@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 390" width="880" height="390" role="img" aria-label="隐私边界与数据最小化防火墙动画">
+  <style>
+    .bg-card { fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 1.5; }
+    .txt-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 18px; font-weight: 700; fill: #0F172A; }
+    .txt-sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12px; fill: #475569; }
+    .txt-h { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; font-weight: 700; fill: #1E293B; }
+    .txt-b { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11.5px; fill: #475569; }
+    .txt-tag { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 11px; font-weight: 700; }
+
+    .zone-local { fill: #F8FAFC; stroke: #94A3B8; stroke-width: 1.2; }
+    .zone-shield { fill: #FFF7ED; stroke: #F97316; stroke-width: 2; }
+    .zone-cloud { fill: #EFF6FF; stroke: #3B82F6; stroke-width: 1.4; }
+    .box-priv { fill: #FEF2F2; stroke: #EF4444; stroke-width: 1.3; }
+    .box-safe { fill: #DCFCE7; stroke: #16A34A; stroke-width: 1.3; }
+    .code-bg { fill: #0F172A; }
+
+    .priv-item { animation: bounce-back 3.6s ease-in-out infinite; }
+    .safe-item { animation: pass-through 3.6s ease-in-out infinite; }
+    .shield-pulse { animation: shield-glow 2.4s ease-in-out infinite; transform-origin: 430px 215px; }
+
+    @media (prefers-color-scheme: dark) {
+      .bg-card { fill: #0F172A; stroke: #334155; }
+      .txt-title { fill: #F8FAFC; }
+      .txt-sub, .txt-b { fill: #94A3B8; }
+      .txt-h { fill: #E2E8F0; }
+      .zone-local { fill: #1E293B; stroke: #475569; }
+      .zone-shield { fill: #431407; stroke: #F97316; }
+      .zone-cloud { fill: #172554; stroke: #3B82F6; }
+      .box-priv { fill: #450A0A; stroke: #EF4444; }
+      .box-safe { fill: #052E16; stroke: #22C55E; }
+      .code-bg { fill: #020617; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
+      .safe-item { transform: translateX(0px); opacity: 1; }
+    }
+
+    @keyframes bounce-back {
+      0%, 15% { transform: translateX(0px); opacity: 1; }
+      45% { transform: translateX(132px); opacity: 1; }
+      55% { transform: translateX(118px); opacity: 0.9; }
+      80%, 100% { transform: translateX(0px); opacity: 1; }
+    }
+    @keyframes pass-through {
+      0% { transform: translateX(0px); opacity: 0.2; }
+      20% { opacity: 1; }
+      80% { transform: translateX(300px); opacity: 1; }
+      100% { transform: translateX(330px); opacity: 0; }
+    }
+    @keyframes shield-glow {
+      0%, 100% { opacity: 0.9; }
+      50% { opacity: 1; }
+    }
+  </style>
+
+  <rect x="8" y="8" width="864" height="374" rx="16" class="bg-card"/>
+  <text x="32" y="40" class="txt-title">隐私边界防火墙：你的代码、对话与凭证，一个字节都不会离开本机</text>
+  <text x="32" y="60" class="txt-sub">由 JSON Schema (additionalProperties: false) + 群密钥 HMAC 硬门禁保障，T3 自动发现绝不外传凭证或密钥</text>
+
+  <!-- Left Zone: Local Machine -->
+  <rect x="28" y="84" width="330" height="276" rx="12" class="zone-local"/>
+  <text x="46" y="108" class="txt-h">你的本机 (transcript.jsonl 与本地实例)</text>
+
+  <!-- Sensitive items blocked -->
+  <g class="priv-item">
+    <rect x="46" y="124" width="212" height="32" rx="8" class="box-priv"/>
+    <text x="58" y="144" class="txt-tag" fill="#EF4444">🔒 源代码 &amp; 本地目录路径</text>
+  </g>
+  <g class="priv-item">
+    <rect x="46" y="166" width="212" height="32" rx="8" class="box-priv"/>
+    <text x="58" y="186" class="txt-tag" fill="#EF4444">🔒 Prompt 提问 &amp; AI 回复</text>
+  </g>
+  <g class="priv-item">
+    <rect x="46" y="208" width="212" height="32" rx="8" class="box-priv"/>
+    <text x="58" y="228" class="txt-tag" fill="#EF4444">🔒 OAuth Secret / Keychain / 密钥</text>
+  </g>
+
+  <!-- Safe items passing -->
+  <g class="safe-item">
+    <rect x="46" y="264" width="214" height="32" rx="8" class="box-safe"/>
+    <text x="58" y="284" class="txt-tag" fill="#16A34A">✓ 客户端 + 模型 + Token 数量</text>
+  </g>
+  <g class="safe-item">
+    <rect x="46" y="306" width="214" height="32" rx="8" class="box-safe"/>
+    <text x="58" y="326" class="txt-tag" fill="#16A34A">✓ 匿名摘要 event_id + UTC</text>
+  </g>
+
+  <!-- Center Shield Wall -->
+  <g class="shield-pulse">
+    <rect x="382" y="84" width="96" height="276" rx="12" class="zone-shield"/>
+    <text x="398" y="114" class="txt-h" fill="#EA580C">脱敏闸门</text>
+    <line x1="430" y1="128" x2="430" y2="244" stroke="#EF4444" stroke-width="4" stroke-linecap="round"/>
+    <rect x="392" y="164" width="76" height="34" rx="8" fill="#EF4444"/>
+    <text x="401" y="185" class="txt-tag" fill="#FFFFFF">绝不离开</text>
+    <rect x="392" y="268" width="76" height="62" rx="8" fill="#16A34A"/>
+    <text x="406" y="294" class="txt-tag" fill="#FFFFFF">白名单</text>
+    <text x="406" y="312" class="txt-tag" fill="#FFFFFF">放行 →</text>
+  </g>
+
+  <!-- Right Zone: Cloud Hub -->
+  <rect x="502" y="84" width="348" height="276" rx="12" class="zone-cloud"/>
+  <text x="522" y="108" class="txt-h" fill="#2563EB">Cloudflare Hub 实际收到的 JSON（Token 鉴权推导身份）</text>
+  <rect x="520" y="124" width="312" height="176" rx="8" class="code-bg"/>
+  <text x="534" y="144" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#93C5FD">{</text>
+  <text x="546" y="161" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#E2E8F0">"event_id": "a94f...c81e",</text>
+  <text x="546" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#E2E8F0">"source_root_id": "t3_auto_antigravity",</text>
+  <text x="546" y="195" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#E2E8F0">"surface": "acp", "client_app": "t3-code",</text>
+  <text x="546" y="212" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#E2E8F0">"model": "gemini-4-neon-xhigh",</text>
+  <text x="546" y="229" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#86EFAC">"input_tokens": 12400, "output_tokens": 1450,</text>
+  <text x="546" y="246" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#86EFAC">"cache_read_tokens": 98000, "is_cron": false,</text>
+  <text x="546" y="263" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#E2E8F0">"event_ts": "2026-12-06T14:20:05Z"</text>
+  <text x="534" y="280" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#93C5FD">}</text>
+  <text x="522" y="324" class="txt-b">• user_id 与 device_id 由 Hub 从设备 Token 反推（防伪造）</text>
+  <text x="522" y="343" class="txt-b">• 原始明细 30 天清理，日汇总保留；未知字段单条隔离拒收</text>
+</svg>
