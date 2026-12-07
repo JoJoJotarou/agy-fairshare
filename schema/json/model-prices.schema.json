@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/schema/json/model-prices.schema.json",
+  "title": "ModelPrices",
+  "description": "Pre-built compact standard API list pricing artifact synced daily via GitHub Actions strictly from models.dev official first-party buckets (google, anthropic, openai). Evaluation order: ignored_models -> overrides -> effort_suffix_regex strip -> model_aliases -> resolved_prices -> pool_rules + default_fallback.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "version",
+    "updated_at",
+    "preprocessed_artifact_url",
+    "upstream_source",
+    "sync_interval_hours",
+    "first_party_providers_only",
+    "allowed_providers",
+    "effort_suffix_regex",
+    "glob_case_insensitive",
+    "ignored_models",
+    "default_fallback",
+    "pools",
+    "pool_rules",
+    "model_aliases",
+    "resolved_prices"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$" },
+    "version": { "type": "string", "minLength": 1 },
+    "updated_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "preprocessed_artifact_url": {
+      "type": "string",
+      "pattern": "^https://",
+      "description": "Compact pre-normalized <30KB JSON published daily by GitHub Actions."
+    },
+    "upstream_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "url", "format"],
+      "properties": {
+        "name": { "type": "string", "const": "models_dev" },
+        "url": { "type": "string", "const": "https://models.dev/api.json" },
+        "format": { "type": "string", "const": "models_dev_json" }
+      }
+    },
+    "sync_interval_hours": { "type": "integer", "minimum": 1, "maximum": 168 },
+    "first_party_providers_only": {
+      "type": "boolean",
+      "const": true,
+      "description": "Strict single-source mode reading only official first-party provider buckets in models.dev/api.json (ignoring cloud/reseller buckets)."
+    },
+    "allowed_providers": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "enum": ["google", "anthropic", "openai"] }
+    },
+    "effort_suffix_regex": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Trailing Antigravity tier/effort/agent suffix stripped before matching (e.g. -(extra-low|low|medium|high|xhigh|max|tiered|control|thinking|agent|orchestrator|trial|n|r)$)."
+    },
+    "glob_case_insensitive": { "type": "boolean", "const": true },
+    "ignored_models": {
+      "type": "array",
+      "description": "Evaluated BEFORE pool_rules. Exempts BYOM / external API models.",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "default_fallback": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Fallback unit rates only (pool_id comes strictly from pool_rules; unmatched pool triggers unpriced warning).",
+      "required": ["input_per_1m_usd", "cache_read_per_1m_usd", "output_per_1m_usd"],
+      "properties": {
+        "input_per_1m_usd": { "type": "number", "minimum": 0 },
+        "cache_read_per_1m_usd": { "type": "number", "minimum": 0 },
+        "output_per_1m_usd": { "type": "number", "minimum": 0 }
+      }
+    },
+    "pools": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pool_id", "display_name", "initial_cap_5h_usd", "initial_cap_7d_usd"],
+        "properties": {
+          "pool_id": { "type": "string", "enum": ["gemini", "3p"] },
+          "display_name": { "type": "string", "minLength": 1 },
+          "initial_cap_5h_usd": { "type": "number", "exclusiveMinimum": 0 },
+          "initial_cap_7d_usd": { "type": "number", "exclusiveMinimum": 0 }
+        }
+      }
+    },
+    "pool_rules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pattern", "pool_id"],
+        "properties": {
+          "pattern": { "type": "string", "minLength": 1 },
+          "pool_id": { "type": "string", "enum": ["gemini", "3p"] }
+        }
+      }
+    },
+    "model_aliases": {
+      "type": "array",
+      "description": "Maps Antigravity internal/versioned names (after effort suffix strip) to models.dev <provider>/<model_id> keys.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["match_pattern", "upstream_key", "pool_id"],
+        "properties": {
+          "match_pattern": { "type": "string", "minLength": 1 },
+          "upstream_key": { "type": "string", "minLength": 1 },
+          "pool_id": { "type": "string", "enum": ["gemini", "3p"] }
+        }
+      }
+    },
+    "resolved_prices": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Concrete per-model standard API list prices (USD / 1M tokens) consumed directly by Hub ingest.",
+      "additionalProperties": { "$ref": "#/$defs/ResolvedModelPrice" }
+    },
+    "overrides": {
+      "type": "array",
+      "minItems": 0,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pattern",
+          "pool_id",
+          "input_per_1m_usd",
+          "cache_read_per_1m_usd",
+          "output_per_1m_usd",
+          "effective_from",
+          "price_source"
+        ],
+        "properties": {
+          "pattern": { "type": "string", "minLength": 1 },
+          "pool_id": { "type": "string", "enum": ["gemini", "3p"] },
+          "input_per_1m_usd": { "type": "number", "minimum": 0 },
+          "cache_read_per_1m_usd": { "type": "number", "minimum": 0 },
+          "cache_creation_per_1m_usd": { "type": "number", "minimum": 0 },
+          "output_per_1m_usd": { "type": "number", "minimum": 0 },
+          "long_context_threshold_tokens": { "type": "integer", "minimum": 100000 },
+          "long_context_input_per_1m_usd": { "type": "number", "minimum": 0 },
+          "effective_from": { "type": "string", "format": "date" },
+          "price_source": { "type": "string", "enum": ["official_list", "estimated"] },
+          "notes": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "ResolvedModelPrice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pool_id",
+        "input_per_1m_usd",
+        "cache_read_per_1m_usd",
+        "output_per_1m_usd",
+        "source",
+        "synced_at"
+      ],
+      "properties": {
+        "pool_id": { "type": "string", "enum": ["gemini", "3p"] },
+        "input_per_1m_usd": { "type": "number", "minimum": 0 },
+        "cache_read_per_1m_usd": { "type": "number", "minimum": 0 },
+        "cache_creation_per_1m_usd": { "type": "number", "minimum": 0 },
+        "output_per_1m_usd": { "type": "number", "minimum": 0 },
+        "long_context_threshold_tokens": { "type": "integer", "minimum": 100000 },
+        "long_context_input_per_1m_usd": { "type": "number", "minimum": 0 },
+        "source": { "type": "string", "enum": ["models_dev", "override"] },
+        "synced_at": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        }
+      }
+    }
+  }
+}

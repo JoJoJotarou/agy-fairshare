@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0.0",
+  "anchors": [
+    {
+      "pool_id": "gemini",
+      "window_type": "5h",
+      "reported_remaining_pct": 44.6,
+      "reported_reset_at": "2026-12-06T18:30:00Z",
+      "observed_at": "2026-12-06T14:18:00Z",
+      "had_active_sessions": false,
+      "is_baseline": false,
+      "source": "agy_usage_cli",
+      "account_email_verified": true
+    },
+    {
+      "pool_id": "gemini",
+      "window_type": "7d",
+      "reported_remaining_pct": 70.0,
+      "reported_reset_at": "2026-12-13T02:07:13Z",
+      "observed_at": "2026-12-06T14:18:00Z",
+      "had_active_sessions": false,
+      "is_baseline": false,
+      "source": "agy_usage_cli",
+      "account_email_verified": true
+    }
+  ]
+}

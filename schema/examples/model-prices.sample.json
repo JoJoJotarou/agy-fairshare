@@ -1,0 +1,108 @@
+{
+  "schema_version": "1.0.0",
+  "version": "2026.12.06.1",
+  "updated_at": "2026-12-06T23:55:00Z",
+  "preprocessed_artifact_url": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/dist/resolved-prices.json",
+  "upstream_source": {
+    "name": "models_dev",
+    "url": "https://models.dev/api.json",
+    "format": "models_dev_json"
+  },
+  "sync_interval_hours": 24,
+  "first_party_providers_only": true,
+  "allowed_providers": ["google", "anthropic", "openai"],
+  "effort_suffix_regex": "-(extra-low|low|medium|high|xhigh|max|tiered|control|thinking|agent|orchestrator|trial|n|r)$",
+  "glob_case_insensitive": true,
+  "ignored_models": [
+    "*BYOM*",
+    "MODEL_GOOGLE_GEMINI_INTERNAL_BYOM"
+  ],
+  "default_fallback": {
+    "input_per_1m_usd": 3.0,
+    "cache_read_per_1m_usd": 0.15,
+    "output_per_1m_usd": 15.0
+  },
+  "pools": [
+    {
+      "pool_id": "gemini",
+      "display_name": "Gemini Models (Neon / Carbon / Hydrogen / Flash)",
+      "initial_cap_5h_usd": 15.0,
+      "initial_cap_7d_usd": 120.0
+    },
+    {
+      "pool_id": "3p",
+      "display_name": "Claude and GPT Models (Opus / Sonnet / GPT)",
+      "initial_cap_5h_usd": 12.0,
+      "initial_cap_7d_usd": 90.0
+    }
+  ],
+  "pool_rules": [
+    { "pattern": "*gemini*", "pool_id": "gemini" },
+    { "pattern": "*claude*", "pool_id": "3p" },
+    { "pattern": "*gpt*", "pool_id": "3p" }
+  ],
+  "model_aliases": [
+    { "match_pattern": "gemini-4-carbon*", "upstream_key": "google/gemini-4-carbon", "pool_id": "gemini" },
+    { "match_pattern": "gemini-4-neon*", "upstream_key": "google/gemini-4-neon", "pool_id": "gemini" },
+    { "match_pattern": "gemini-4-hydrogen*", "upstream_key": "google/gemini-4-hydrogen", "pool_id": "gemini" },
+    { "match_pattern": "gemini-3.8-flash*", "upstream_key": "google/gemini-3.8-flash", "pool_id": "gemini" },
+    { "match_pattern": "gemini-pro-orchestrator*", "upstream_key": "google/gemini-4-neon", "pool_id": "gemini" },
+    { "match_pattern": "gemini-3-flash-agent-*", "upstream_key": "google/gemini-3-flash", "pool_id": "gemini" },
+    { "match_pattern": "claude-4-5-sonnet*", "upstream_key": "anthropic/claude-sonnet-4-5", "pool_id": "3p" },
+    { "match_pattern": "claude-opus-5-5*", "upstream_key": "anthropic/claude-opus-5.5", "pool_id": "3p" },
+    { "match_pattern": "claude-sonnet-5-5*", "upstream_key": "anthropic/claude-sonnet-5.5", "pool_id": "3p" }
+  ],
+  "resolved_prices": {
+    "gemini-4-carbon": {
+      "pool_id": "gemini",
+      "input_per_1m_usd": 4.0,
+      "cache_read_per_1m_usd": 0.2,
+      "output_per_1m_usd": 20.0,
+      "long_context_threshold_tokens": 200000,
+      "long_context_input_per_1m_usd": 8.0,
+      "source": "models_dev",
+      "synced_at": "2026-12-06T23:55:00Z"
+    },
+    "gemini-4-neon": {
+      "pool_id": "gemini",
+      "input_per_1m_usd": 3.0,
+      "cache_read_per_1m_usd": 0.15,
+      "output_per_1m_usd": 15.0,
+      "source": "models_dev",
+      "synced_at": "2026-12-06T23:55:00Z"
+    },
+    "gemini-4-hydrogen": {
+      "pool_id": "gemini",
+      "input_per_1m_usd": 1.5,
+      "cache_read_per_1m_usd": 0.07,
+      "output_per_1m_usd": 7.5,
+      "source": "models_dev",
+      "synced_at": "2026-12-06T23:55:00Z"
+    },
+    "gemini-3.8-flash": {
+      "pool_id": "gemini",
+      "input_per_1m_usd": 0.75,
+      "cache_read_per_1m_usd": 0.075,
+      "output_per_1m_usd": 3.75,
+      "source": "models_dev",
+      "synced_at": "2026-12-06T23:55:00Z"
+    },
+    "claude-opus-5-5": {
+      "pool_id": "3p",
+      "input_per_1m_usd": 4.0,
+      "cache_read_per_1m_usd": 0.2,
+      "output_per_1m_usd": 20.0,
+      "source": "models_dev",
+      "synced_at": "2026-12-06T23:55:00Z"
+    },
+    "claude-sonnet-5-5": {
+      "pool_id": "3p",
+      "input_per_1m_usd": 2.0,
+      "cache_read_per_1m_usd": 0.1,
+      "output_per_1m_usd": 10.0,
+      "source": "models_dev",
+      "synced_at": "2026-12-06T23:55:00Z"
+    }
+  },
+  "overrides": []
+}

@@ -1,0 +1,92 @@
+{
+  "schema_version": "1.0.0",
+  "synced_at": "2026-12-06T14:25:00Z",
+  "stale_after_sec": 300,
+  "user_id": "alice",
+  "active_member_count": 2,
+  "level": "L1_BLUE",
+  "burn_rate_anomaly": false,
+  "unattributed_pct": 1.8,
+  "unattributed_reason": "unmonitored_or_staged_rollout",
+  "opt_in_soft_gate": false,
+  "advisory_code": "pacing_advisory",
+  "advisory_params": {
+    "pool_id": "gemini",
+    "active_members": 2,
+    "group_share_pct": 58.0,
+    "budget_pct": 79.1,
+    "equiv_usd": 4.82
+  },
+  "advisory_markdown": "**[agy-fairshare]** 当前 2 人活跃 (`gemini`)：本周期你占全组消耗 **58%**（已达当前阶段上限 **79.1%**；订阅包内等效正价估值 ≈ $4.82，无额外扣费）。",
+  "client_breakdown_7d": {
+    "t3-code": 68.0,
+    "antigravity-cli": 22.0,
+    "antigravity-app": 10.0
+  },
+  "pools": {
+    "gemini": {
+      "w5h": {
+        "user_share_of_group_pct": 58.0,
+        "user_equiv_api_usd": 4.82,
+        "user_budget_usd": 6.09,
+        "user_budget_pct": 79.1,
+        "estimated_pool_cap_usd": 15.0,
+        "group_used_pct": 55.4,
+        "pre_adoption_baseline_pct": 0.0,
+        "reset_at": "2026-12-06T16:24:00Z",
+        "calibration_age_sec": 420,
+        "calibration_confidence": "high",
+        "calibration_source": "agy_usage_cli"
+      },
+      "w7d": {
+        "user_share_of_group_pct": 39.5,
+        "user_equiv_api_usd": 14.2,
+        "user_budget_usd": 40.0,
+        "user_budget_pct": 35.5,
+        "estimated_pool_cap_usd": 120.0,
+        "group_used_pct": 30.0,
+        "pre_adoption_baseline_pct": 4.0,
+        "reset_at": "2026-12-13T02:07:13Z",
+        "calibration_age_sec": 420,
+        "calibration_confidence": "high",
+        "calibration_source": "agy_usage_cli"
+      },
+      "window_5h_state": "calibrated_active",
+      "window_5h_progress_pct": 62.0,
+      "overflow_active": false,
+      "member_7d_exhausted": false
+    },
+    "3p": {
+      "w5h": {
+        "user_share_of_group_pct": 0.0,
+        "user_equiv_api_usd": 0.0,
+        "user_budget_usd": 5.2,
+        "user_budget_pct": 0.0,
+        "estimated_pool_cap_usd": 12.0,
+        "group_used_pct": 0.0,
+        "pre_adoption_baseline_pct": 0.0,
+        "reset_at": null,
+        "calibration_age_sec": 0,
+        "calibration_confidence": "low",
+        "calibration_source": "initial"
+      },
+      "w7d": {
+        "user_share_of_group_pct": 0.0,
+        "user_equiv_api_usd": 0.0,
+        "user_budget_usd": 30.0,
+        "user_budget_pct": 0.0,
+        "estimated_pool_cap_usd": 90.0,
+        "group_used_pct": 0.0,
+        "pre_adoption_baseline_pct": 0.0,
+        "reset_at": null,
+        "calibration_age_sec": 0,
+        "calibration_confidence": "low",
+        "calibration_source": "initial"
+      },
+      "window_5h_state": "idle",
+      "window_5h_progress_pct": 0.0,
+      "overflow_active": false,
+      "member_7d_exhausted": false
+    }
+  }
+}

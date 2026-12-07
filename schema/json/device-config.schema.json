@@ -1,0 +1,205 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/schema/json/device-config.schema.json",
+  "title": "DeviceConfig",
+  "description": "Device-local Go collector and optional Antigravity Plugin config across App, IDE, CLI, and zero-manual T3 Code auto-discovery.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "hub_url",
+    "user_id",
+    "device_id",
+    "os",
+    "device_enrolled_at",
+    "plugin_hooks_installed",
+    "agy_usage_poll_minutes",
+    "state_cache_path",
+    "account_filter",
+    "t3_auto_discovery",
+    "cache_ttl_guard",
+    "watch_roots"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$" },
+    "hub_url": { "type": "string", "pattern": "^https://" },
+    "user_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
+    "device_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+    "os": { "type": "string", "enum": ["macos", "windows", "linux"] },
+    "device_enrolled_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "plugin_hooks_installed": { "type": "boolean" },
+    "agy_usage_poll_minutes": { "type": "integer", "minimum": 5, "maximum": 60 },
+    "state_cache_path": {
+      "type": "string",
+      "pattern": "^(/|[A-Za-z]:\\\\)",
+      "description": "Resolved absolute local state snapshot path synced atomically from Hub (no '~', overridable via AGY_FAIRSHARE_STATE so T3 isolated HOME never breaks Plugin hook reads)."
+    },
+    "account_filter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "family_email_hmacs",
+        "ignore_gcp_tos_accounts",
+        "cli_statusline_enabled",
+        "app_storage_path",
+        "app_storage_username_key",
+        "app_storage_gcp_tos_key",
+        "unverified_policy"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "family_email_hmacs": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "description": "Group-keyed HMAC-SHA256 hex digests of normalized lowercase family Gmail addresses."
+        },
+        "ignore_gcp_tos_accounts": {
+          "type": "boolean",
+          "description": "Skips App events when app_storage.json marks lastLoginIsGcpTos == 'true'."
+        },
+        "cli_statusline_enabled": {
+          "type": "boolean",
+          "description": "Reads agy statusLine stdin JSON email when active (chained safely with user scripts)."
+        },
+        "app_storage_path": {
+          "type": ["string", "null"],
+          "description": "Resolved absolute path to Antigravity App 0644 JSON (null when absent)."
+        },
+        "app_storage_username_key": { "type": "string", "minLength": 1 },
+        "app_storage_gcp_tos_key": { "type": "string", "minLength": 1 },
+        "ide_vscdb_path": {
+          "type": ["string", "null"],
+          "description": "Resolved absolute path to Antigravity IDE User/globalStorage/state.vscdb."
+        },
+        "ide_vscdb_email_key": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "SQLite ItemTable key + parser hint extracting only the active IDE account email."
+        },
+        "unverified_policy": {
+          "type": "string",
+          "enum": ["track_unattributed_only"],
+          "description": "Never silently discards unverified-account usage; increments heartbeat unverified_events_24h instead."
+        }
+      }
+    },
+    "t3_auto_discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Zero-manual T3 Code ACP scanner reading <userdata>/settings.json providerInstances (driver=='antigravity' && enabled) and deriving <userdata>/providers/antigravity/<sha256(instanceId)>/antigravity-acp/brain.",
+      "required": [
+        "enabled",
+        "userdata_dir",
+        "email_resolution_mode",
+        "skip_proxy_and_api_key_instances",
+        "enable_usage_home_probe",
+        "read_t3_limits_cache"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "userdata_dir": {
+          "type": "string",
+          "pattern": "^(/|[A-Za-z]:\\\\)",
+          "description": "Resolved absolute path to T3 Code userdata directory."
+        },
+        "email_resolution_mode": {
+          "type": "string",
+          "enum": ["auto_id_token_email", "instance_id_allowlist"],
+          "description": "'auto_id_token_email' reads ONLY id_token_email in-memory to HMAC-match family_email_hmacs (never reads/stores/sends tokens or Keychain); 'instance_id_allowlist' skips reading auth files completely via human-readable include/exclude instance IDs."
+        },
+        "skip_proxy_and_api_key_instances": {
+          "type": "boolean",
+          "const": true,
+          "description": "Excludes acpRegistry drivers and instances carrying GEMINI_API_KEY, GOOGLE_API_KEY, GOOGLE_APPLICATION_CREDENTIALS, GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION, GOOGLE_CLOUD_QUOTA_PROJECT, GOOGLE_GENAI_USE_VERTEXAI, GCLOUD_PROJECT, CLOUDSDK_CORE_PROJECT, AGY_ACP_CCPA_PROJECT, GOOGLE_GEMINI_BASE_URL, or AGY_ACP_ENABLE_OAUTH."
+        },
+        "enable_usage_home_probe": {
+          "type": "boolean",
+          "description": "When T3 usageAccess has generated <instance_dir>/usage-home/, invokes the activated T3 antigravity binary (>=1.5.22) with HOME/USERPROFILE=<usage-home> and zero token copying."
+        },
+        "read_t3_limits_cache": {
+          "type": "boolean",
+          "description": "Optionally reads fresh non-credential usageLimits from <t3_root>/caches/<instanceId>.json for family-matched T3 instances."
+        },
+        "include_instance_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "exclude_instance_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "cache_ttl_guard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "min_context_tokens",
+        "min_samples_for_ttl",
+        "same_model_only",
+        "trigger_mode",
+        "first_invocation_only",
+        "skip_auto_model"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "min_context_tokens": { "type": "integer", "minimum": 10000 },
+        "min_samples_for_ttl": { "type": "integer", "minimum": 5 },
+        "same_model_only": { "type": "boolean", "const": true },
+        "trigger_mode": {
+          "type": "string",
+          "const": "post_expiry_reprefill_warning",
+          "description": "Warns once context is already past empirical TTL (>=50k tokens) to show re-prefill USD cost before another round."
+        },
+        "first_invocation_only": { "type": "boolean", "const": true },
+        "skip_auto_model": { "type": "boolean", "const": true }
+      }
+    },
+    "watch_roots": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_root_id", "surface", "client_app", "path", "enabled"],
+        "properties": {
+          "source_root_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
+          "surface": { "type": "string", "enum": ["app", "ide", "cli", "acp"] },
+          "client_app": {
+            "type": "string",
+            "enum": ["antigravity-app", "antigravity-ide", "antigravity-cli", "t3-code", "acp-other"]
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^(/|[A-Za-z]:\\\\)",
+            "description": "Resolved absolute brain directory path at enrollment time."
+          },
+          "enabled": { "type": "boolean" },
+          "calibration_probe": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["enabled", "binary_path", "args", "require_account_match"],
+            "description": "Per-root quota probe verifying active account email against family_email_hmacs before submitting.",
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "binary_path": { "type": "string", "minLength": 1 },
+              "args": { "type": "array", "items": { "type": "string" } },
+              "env": {
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+              },
+              "require_account_match": { "type": "boolean", "const": true },
+              "account_email_field": { "type": "string", "minLength": 1 }
+            }
+          },
+          "notes": { "type": "string" }
+        }
+      }
+    }
+  }
+}

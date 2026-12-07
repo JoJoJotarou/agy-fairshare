@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/schema/json/ingest-batch.schema.json",
+  "title": "IngestBatch",
+  "description": "Batch ingestion request and response contracts for /v1/events/ingest. Hub enforces max 200 events and 256KB body (HTTP 413 if exceeded) and supports partial acceptance via rejected[].",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "client_sent_at",
+    "agent_version",
+    "events"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$" },
+    "client_sent_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "agent_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32
+    },
+    "events": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 200,
+      "items": {
+        "$ref": "./usage-event.schema.json"
+      }
+    }
+  },
+  "$defs": {
+    "IngestRejectedItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "error_code", "message"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 0 },
+        "event_id": { "type": ["string", "null"] },
+        "error_code": { "type": "string", "minLength": 1 },
+        "message": { "type": "string", "minLength": 1 }
+      }
+    },
+    "IngestBatchResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accepted_count",
+        "duplicate_count",
+        "rejected",
+        "server_time_utc",
+        "clock_skew_ms",
+        "clock_skew_warning"
+      ],
+      "properties": {
+        "accepted_count": { "type": "integer", "minimum": 0 },
+        "duplicate_count": { "type": "integer", "minimum": 0 },
+        "rejected": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IngestRejectedItem" },
+          "description": "Invalid/stale/future-timestamped items isolated without blocking valid events in the batch."
+        },
+        "server_time_utc": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        },
+        "clock_skew_ms": { "type": "integer" },
+        "clock_skew_warning": { "type": "boolean" }
+      }
+    }
+  }
+}

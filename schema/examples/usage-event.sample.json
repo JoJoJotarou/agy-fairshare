@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0.0",
+  "event_id": "a94f3c1e8b7d2045f61234567890abcdef1234567890abcdef1234567890c81e",
+  "source_root_id": "t3_auto_antigravity",
+  "os": "macos",
+  "surface": "acp",
+  "client_app": "t3-code",
+  "model": "gemini-4-neon-xhigh",
+  "pool_id": "gemini",
+  "input_tokens": 12400,
+  "cache_read_tokens": 98000,
+  "cache_creation_tokens": 0,
+  "output_tokens": 1450,
+  "thinking_tokens": 0,
+  "event_ts": "2026-12-06T14:20:05Z",
+  "is_subagent": false,
+  "is_cron": false,
+  "cache_cliff": false
+}

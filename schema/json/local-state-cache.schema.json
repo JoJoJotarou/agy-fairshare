@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/schema/json/local-state-cache.schema.json",
+  "title": "LocalStateCache",
+  "description": "Atomic local state snapshot written by the Go daemon (overridable via AGY_FAIRSHARE_STATE) and read by optional Antigravity PreInvocation hooks (<50ms budget, 1s Fail-Open timeout).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "synced_at",
+    "stale_after_sec",
+    "user_id",
+    "active_member_count",
+    "level",
+    "burn_rate_anomaly",
+    "unattributed_pct",
+    "unattributed_reason",
+    "opt_in_soft_gate",
+    "advisory_code",
+    "advisory_params",
+    "advisory_markdown",
+    "client_breakdown_7d",
+    "pools"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$" },
+    "synced_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "stale_after_sec": { "type": "integer", "minimum": 30 },
+    "user_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
+    "active_member_count": { "type": "integer", "minimum": 0, "maximum": 6 },
+    "level": {
+      "type": "string",
+      "enum": ["L0_GREEN", "L1_BLUE", "L2_YELLOW", "L3_ORANGE", "L4_RED"]
+    },
+    "burn_rate_anomaly": { "type": "boolean" },
+    "unattributed_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+    "unattributed_reason": {
+      "type": "string",
+      "enum": [
+        "none",
+        "offline_devices",
+        "unmonitored_or_staged_rollout",
+        "unverified_account_events",
+        "platform_drift"
+      ]
+    },
+    "opt_in_soft_gate": { "type": "boolean" },
+    "advisory_code": {
+      "type": "string",
+      "enum": [
+        "none",
+        "pacing_advisory",
+        "pacing_warning",
+        "pacing_limit",
+        "burn_rate_spike",
+        "overflow_open",
+        "weekly_limit_reached"
+      ],
+      "description": "Structured code for client-localized rendering."
+    },
+    "advisory_params": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "number", "boolean", "null"] }
+    },
+    "advisory_markdown": {
+      "type": "string",
+      "description": "Pre-formatted fallback string (localized client-side when advisory_code != 'none')."
+    },
+    "client_breakdown_7d": {
+      "type": "object",
+      "additionalProperties": { "type": "number", "minimum": 0, "maximum": 100 }
+    },
+    "pools": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["gemini", "3p"],
+      "properties": {
+        "gemini": { "$ref": "#/$defs/PoolSnapshot" },
+        "3p": { "$ref": "#/$defs/PoolSnapshot" }
+      }
+    }
+  },
+  "$defs": {
+    "PoolSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["w5h", "w7d", "window_5h_state", "window_5h_progress_pct", "overflow_active", "member_7d_exhausted"],
+      "properties": {
+        "w5h": { "$ref": "#/$defs/WindowSnapshot" },
+        "w7d": { "$ref": "#/$defs/WindowSnapshot" },
+        "window_5h_state": {
+          "type": "string",
+          "enum": ["idle", "provisional_active", "calibrated_active"],
+          "description": "5h clock does not run while idle; starts provisional_active on first group request and locks exact reset_at once calibrated."
+        },
+        "window_5h_progress_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "overflow_active": { "type": "boolean" },
+        "member_7d_exhausted": {
+          "type": "boolean",
+          "description": "True when this member has exhausted their 7d base quota prior to tail release (effective 5h new-spend budget = 0)."
+        }
+      }
+    },
+    "WindowSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "user_share_of_group_pct",
+        "user_equiv_api_usd",
+        "user_budget_usd",
+        "user_budget_pct",
+        "estimated_pool_cap_usd",
+        "group_used_pct",
+        "pre_adoption_baseline_pct",
+        "reset_at",
+        "calibration_age_sec",
+        "calibration_confidence",
+        "calibration_source"
+      ],
+      "properties": {
+        "user_share_of_group_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "user_equiv_api_usd": { "type": "number", "minimum": 0 },
+        "user_budget_usd": { "type": "number", "minimum": 0 },
+        "user_budget_pct": { "type": "number", "minimum": 0 },
+        "estimated_pool_cap_usd": { "type": "number", "minimum": 0 },
+        "group_used_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "pre_adoption_baseline_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "reset_at": {
+          "type": ["string", "null"],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+        },
+        "calibration_age_sec": { "type": "integer", "minimum": 0 },
+        "calibration_confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+        "calibration_source": {
+          "type": "string",
+          "enum": ["agy_usage_cli", "admin_override", "initial"]
+        }
+      }
+    }
+  }
+}
