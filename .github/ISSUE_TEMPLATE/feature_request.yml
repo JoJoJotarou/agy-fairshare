@@ -1,0 +1,32 @@
+name: Feature Request / 功能与设计建议
+description: 提出公平算法改进、ACP/多账号适配、新通知渠道或功能建议
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        注意：本项目明确 **不引入** 付费 AI Credits 追踪与跨周借用区（Borrowing Zone），也不接受任何涉及逆向/绕过官方限制的提案。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么痛点？ / What problem does this solve?
+      description: 从“2~6 人、N 台电脑（含 ACP 多账号/中途接入）公平协作”的真实场景出发描述需求。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案 / Proposed solution
+      description: 简述设计思路，是否需要修改 `schema/` 或新增 ADR？
+    validations:
+      required: true
+  - type: checkboxes
+    id: compliance
+    attributes:
+      label: 合规与简洁性自检
+      options:
+        - label: 该提案不涉及上传代码/Prompt/OAuth Token 等隐私数据
+          required: true
+        - label: 该提案不会破坏 Cloudflare Workers + D1 免费额度上限
+          required: true

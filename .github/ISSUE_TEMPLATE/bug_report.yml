@@ -1,0 +1,42 @@
+name: Bug Report / 问题反馈
+description: 反馈文档错误、契约冲突、计量偏差或程序缺陷
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢提交反馈！请先确认你没有在日志中贴入任何个人代码片段、Prompt 原文或 Webhook 密钥。
+  - type: dropdown
+    id: component
+    attributes:
+      label: 涉及模块 / Component
+      options:
+        - Docs / SVG 图解
+        - Schema / OpenAPI / D1 契约
+        - Collector (端侧采集与 Hook)
+        - Hub (Cloudflare Workers / D1)
+        - Notifier (微信 / 飞书 / Telegram)
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统 / OS (如适用)
+      options:
+        - 不适用 (文档/设计类问题)
+        - macOS
+        - Windows
+        - Linux (Desktop / Headless SSH)
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Describe the bug
+      description: 清晰描述发生了什么，以及你预期应该怎样。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤或上下文 / Reproduction or Context
+      description: 请附上相关文件路径、报错信息或脱敏后的样本数据。
