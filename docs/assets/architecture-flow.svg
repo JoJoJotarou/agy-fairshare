@@ -110,9 +110,9 @@
   <text x="424" y="144" class="txt-tag" fill="#FFFFFF">Cloudflare Workers + D1</text>
   <text x="404" y="176" class="txt-h">协调中心 &amp; 内置 Web 站点</text>
   <text x="404" y="196" class="txt-b">• Token 鉴权 + 邀请码 + 会话</text>
-  <text x="404" y="214" class="txt-b">• usage_hourly 预聚合 (低 D1 读)</text>
-  <text x="404" y="232" class="txt-b">• 5h 时间缓释 + 7d 尾期释放</text>
-  <text x="404" y="250" class="txt-b">• 差分 EWMA &amp; 每日预处理正价</text>
+  <text x="404" y="214" class="txt-b">• 精确 5h + 触发器防重 7d 预聚合</text>
+  <text x="404" y="232" class="txt-b">• 5h 加权注水 + 7d 尾期释放</text>
+  <text x="404" y="250" class="txt-b">• 冷启动差分 EWMA &amp; 可用模型正价</text>
   <text x="404" y="268" class="txt-b">• 30 天明细 + 永久客户端日汇总</text>
   <text x="404" y="286" class="txt-b">• 分钟级 ETag 缓存 + 通知防抖</text>
   <rect x="404" y="304" width="176" height="34" rx="8" class="box-hub-pill"/>
@@ -128,7 +128,7 @@
   <rect x="664" y="86" width="186" height="88" rx="10" class="box-hook"/>
   <text x="680" y="110" class="txt-h">1. 可选 agy Plugin (Hooks)</text>
   <text x="680" y="130" class="txt-b">对话首步 0-Token 卡片 (&lt;50ms)</text>
-  <text x="680" y="148" class="txt-b">已过期长上下文重算代价提醒</text>
+  <text x="680" y="148" class="txt-b">本地只读 state.json / 可选软拦截</text>
   <rect x="680" y="156" width="84" height="14" rx="7" fill="#FEF08A"/>
   <text x="688" y="166" class="txt-tag" fill="#854D0E">Fail-Open 1s</text>
 

@@ -57,6 +57,7 @@
     "week_tail_release_hours": 24,
     "ewma_alpha": 0.25,
     "ewma_min_delta_pct": 3.0,
+    "ewma_bootstrap_min_delta_pct": 5.0,
     "ewma_settle_delay_minutes": 30,
     "burn_rate_alert_pct": 30.0,
     "hysteresis_drop_pct": 10.0,

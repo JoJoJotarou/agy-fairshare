@@ -16,7 +16,7 @@
 
 ## Why `agy-fairshare`?
 
-When **2–6 family members** share a Google One Antigravity subscription across multiple machines and all four surfaces (**Antigravity App**, **Antigravity IDE**, **Antigravity CLI**, and **T3 Code ACP** including Subagents & Cron):
+When **2–6 family members** share a Google One (AI Pro / AI Ultra) Antigravity subscription across multiple machines and all four surfaces (**Antigravity App**, **Antigravity IDE**, **Antigravity CLI**, and **T3 Code ACP** including Subagents & Cron):
 
 - One heavy session early in a 5-hour cycle can drain the shared pool for everyone else;
 - Standard UI shows only raw `%` remaining with no visibility into per-member share, client mix, or API equivalent value (`$`);
@@ -29,16 +29,18 @@ When **2–6 family members** share a Google One Antigravity subscription across
 
 ## Core Architecture & Features
 
-- **Go Background Service + Local Snapshot (`~/.agy-fairshare/state.json`)**: Runs quietly (`<20MB` RAM), parses finalized `transcript.jsonl` logs (ignoring `transcript_full.jsonl` & `logs/chunks/`), atomically writes the resolved absolute `state_cache_path` (overridable via `AGY_FAIRSHARE_STATE`), and lets optional Plugin hooks render in `<50ms` (`1s` Fail-Open).
-- **Activation-Triggered Fairness & 7d Exhaustion Re-Allocation (`min(5h, 7d)`)**:
-  - **5h Cycle (`idle` → `provisional_active` → `calibrated_active`)**: Does not start counting down while nobody uses the pool; activates on the first group request. Re-normalizes weights exclusively over members with remaining 7d base quota (a 7d-exhausted member receives `$0` new 5h budget with `weekly_limit_reached` and locks zero 5h reserve), protects only offline members' remaining unused shares capped by their 7d remainder, and converges smoothly by active weights when multiple members are active (`share_weight == 0` pauses).
-  - **7d Cycle**: Protects weighted bases for days 1–6 and opens a tail surplus pool in the final 24–36h. Borrowing ledgers and paid AI Credits are explicitly excluded ([ADR-0007](./docs/adr/0007-window-semantics-and-fairness-math.md)).
-- **First-Party Official Price Feed & Zero-Copy T3 Calibration**:
-  - Daily GitHub Actions job compiles `<30KB` `resolved-prices.json` strictly from official first-party provider buckets (`google`, `anthropic`, `openai`) in `models.dev/api.json`, supporting extended suffix stripping (`-n`, `-agent`, `-orchestrator`, etc.), `model_aliases`, `>200k` tiered input rates, optional `cache_creation_tokens`, and `*BYOM*` exemption.
-  - Compliant `calibration_probe` instances (including T3 instances reusing `<instance_dir>/usage-home/` with zero token copying) verify active family email HMAC before running `agy usage --json` (`>= 1.5.22`); Hub settles EWMA capacity via 30-minute delayed differential estimation over high-precision float `remaining_fraction`.
-- **Zero-Manual T3 Code Multi-Account Auto-Discovery**: Reads T3 `settings.json` (`driver == "antigravity"`), skips proxies/API-key instances, computes `<sha256(instanceId)>` directories, and automatically identifies family-owned vs. work Antigravity instances via in-memory `id_token_email` HMAC matching (or strict `instance_id_allowlist` without touching auth files). Unverified events surface via `unverified_events_24h` instead of silent drops.
-- **Post-Expiry Context Re-Prefill Warning**: Warns once on `invocationNum == 1` when a same-model long session (`≥ 50k`, skipping `auto`) is already past empirical cache TTL, showing re-prefill USD impact before continuing.
-- **Built-in Web Dashboard (`GET /`), `usage_hourly` & Notifiers**: Bounded D1 reads, minute-bucketed ETag caching, optional Google OAuth (`openid email` Testing mode), soft-deleted members preserving `usage_daily_rollups`, and WeCom / Server酱 / PushPlus / Feishu / Telegram alerts.
+- **Go Background Service + Local Snapshot (`~/.agy-fairshare/state.json`)**: Runs quietly (`<20MB` RAM), parses finalized `transcript.jsonl` logs (ignoring `transcript_full.jsonl` & `logs/chunks/`), atomically writes the resolved absolute `state_cache_path` (overridable via `AGY_FAIRSHARE_STATE`), and lets optional native Plugin hooks (`<plugin_dir>/hooks.json`) render in `<50ms` (`1s` Fail-Open). v1 intentionally excludes stateful `cache_ttl_guard` to keep clients minimal and reliable.
+- **Activation-Triggered Fairness, Weighted Water-Filling & 7d Exhaustion Re-Allocation (`min(5h, 7d)`)**:
+  - **5h & 7d Cycles (`idle` → `provisional_active` → `calibrated_active`)**: Do not count down while nobody uses the pool; activate on the first group request. Re-normalizes weights over members with remaining effective 7d quota (a 7d-exhausted member receives `$0` new 5h budget with `weekly_limit_reached` and locks zero 5h reserve), protects only offline members' remaining unused shares, and uses **Weighted Water-Filling** across active members so total allocated + reserved share strictly never exceeds `100%` (`share_weight == 0` pauses).
+  - **7d Cycle**: Protects weighted bases for days 1–6 and opens a shared tail surplus pool in the final 24–36h. Borrowing ledgers and paid AI Credits are explicitly excluded ([ADR-0007](./docs/adr/0007-window-semantics-and-fairness-math.md)).
+- **Usable-Models-Only Official Price Feed & Hub-Derived Pool Mapping**:
+  - Daily GitHub Actions job compiles `<10KB` `resolved-prices.json` strictly from `models.dev/api.json` first-party buckets (`google`, `anthropic`) for **Antigravity-usable models only** (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-argon`, `claude-opus-5-5`, `claude-sonnet-5-5`, plus `antigravity-default` & `gemini-pro-orchestrator*` aliases, `cache_write`, and full long-context tiers when applicable).
+  - Hub authoritatively derives `pool_id` and `api_equiv_usd` from `model` on ingest (clients ship only `model` + token counts).
+- **Unified Account Verification, Cache-First T3 Calibration & Cold-Start EWMA**:
+  - Because `agy usage --json` (`>= 1.5.22`) emits no email field, both CLI and T3 unify around in-memory `id_token_email` HMAC verification (or zero-touch `statusline_only` / `instance_id_allowlist`).
+  - Family-matched T3 instances read fresh `~/.t3/caches/<instanceId>.json` `usageLimits` first (zero subprocess) and fall back to `HOME=<usage-home> agy usage --json` (zero token copying). Hub bootstraps directly on cold start (fast convergence for AI Ultra 5x–20x) and settles steady-state EWMA over exact `usage_events` intervals.
+- **Zero-Manual T3 Code Auto-Discovery**: Reads T3 `settings.json` `providerInstances` map (`driver == "antigravity" && enabled !== false`, plus built-in default `antigravity`), skips proxies/API-key instances, computes `<sha256(instanceId)>`, and surfaces unverified events via `unverified_events_24h` instead of silent drops.
+- **D1 Free-Safe Hub & Built-in Web Dashboard (`GET /`)**: Exact 5h reads on `usage_events` + 7d `usage_hourly`/boundary hybrid, `AFTER INSERT` trigger preventing retry double-counting, chunked `db.batch()` (respecting D1's 100-param / 50-query limits), per-user time-bucketed ETags, CSRF-protected `WebSessionCookieAuth`, separated `device_enroll` vs `web_login` invites, optional Google OAuth (`openid email` Testing mode), and WeCom / ServerChan / PushPlus / Feishu / Telegram alerts.
 
 ---
 

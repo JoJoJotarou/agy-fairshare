@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/schema/json/model-prices.schema.json",
   "title": "ModelPrices",
-  "description": "Pre-built compact standard API list pricing artifact synced daily via GitHub Actions strictly from models.dev official first-party buckets (google, anthropic, openai). Evaluation order: ignored_models -> overrides -> effort_suffix_regex strip -> model_aliases -> resolved_prices -> pool_rules + default_fallback.",
+  "description": "Pre-built compact standard API list pricing artifact synced daily via GitHub Actions strictly from models.dev official first-party buckets, collecting ONLY models actually usable in Antigravity. Evaluation order: ignored_models -> overrides -> effort_suffix_regex strip -> model_aliases -> resolved_prices -> pool_rules + default_fallback.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -33,7 +33,7 @@
     "preprocessed_artifact_url": {
       "type": "string",
       "pattern": "^https://",
-      "description": "Compact pre-normalized <30KB JSON published daily by GitHub Actions."
+      "description": "Compact pre-normalized JSON (<10KB, usable Antigravity models only) published daily by GitHub Actions."
     },
     "upstream_source": {
       "type": "object",
@@ -54,12 +54,13 @@
     "allowed_providers": {
       "type": "array",
       "minItems": 1,
-      "items": { "type": "string", "enum": ["google", "anthropic", "openai"] }
+      "items": { "type": "string", "enum": ["google", "anthropic", "openai"] },
+      "description": "First-party provider buckets pulled for Antigravity-available models (currently ['google', 'anthropic']; 'openai' allowed if Antigravity exposes OpenAI models later)."
     },
     "effort_suffix_regex": {
       "type": "string",
       "minLength": 1,
-      "description": "Trailing Antigravity tier/effort/agent suffix stripped before matching (e.g. -(extra-low|low|medium|high|xhigh|max|tiered|control|thinking|agent|orchestrator|trial|n|r)$)."
+      "description": "Trailing Antigravity effort/variant suffix stripped before matching (excludes '-orchestrator' which is part of model family names)."
     },
     "glob_case_insensitive": { "type": "boolean", "const": true },
     "ignored_models": {
@@ -108,7 +109,7 @@
     },
     "model_aliases": {
       "type": "array",
-      "description": "Maps Antigravity internal/versioned names (after effort suffix strip) to models.dev <provider>/<model_id> keys.",
+      "description": "Ordered rules mapping Antigravity model slugs (after effort suffix strip) to models.dev <provider>/<model_id> keys. Specific patterns MUST precede wildcards.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -123,7 +124,7 @@
     "resolved_prices": {
       "type": "object",
       "minProperties": 1,
-      "description": "Concrete per-model standard API list prices (USD / 1M tokens) consumed directly by Hub ingest.",
+      "description": "Concrete per-model standard API list prices (USD / 1M tokens) ONLY for Antigravity-usable models, keyed by canonical model_id.",
       "additionalProperties": { "$ref": "#/$defs/ResolvedModelPrice" }
     },
     "overrides": {
@@ -150,6 +151,9 @@
           "output_per_1m_usd": { "type": "number", "minimum": 0 },
           "long_context_threshold_tokens": { "type": "integer", "minimum": 100000 },
           "long_context_input_per_1m_usd": { "type": "number", "minimum": 0 },
+          "long_context_output_per_1m_usd": { "type": "number", "minimum": 0 },
+          "long_context_cache_read_per_1m_usd": { "type": "number", "minimum": 0 },
+          "long_context_cache_creation_per_1m_usd": { "type": "number", "minimum": 0 },
           "effective_from": { "type": "string", "format": "date" },
           "price_source": { "type": "string", "enum": ["official_list", "estimated"] },
           "notes": { "type": "string" }
@@ -177,6 +181,9 @@
         "output_per_1m_usd": { "type": "number", "minimum": 0 },
         "long_context_threshold_tokens": { "type": "integer", "minimum": 100000 },
         "long_context_input_per_1m_usd": { "type": "number", "minimum": 0 },
+        "long_context_output_per_1m_usd": { "type": "number", "minimum": 0 },
+        "long_context_cache_read_per_1m_usd": { "type": "number", "minimum": 0 },
+        "long_context_cache_creation_per_1m_usd": { "type": "number", "minimum": 0 },
         "source": { "type": "string", "enum": ["models_dev", "override"] },
         "synced_at": {
           "type": "string",

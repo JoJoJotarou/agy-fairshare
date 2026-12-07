@@ -5,7 +5,7 @@
 ## 1. 全 4 端本地只读边界
 
 - **日志来源**：只读解析 4 种本地客户端的 `.system_generated/logs/transcript.jsonl`（严格跳过 `transcript_full.jsonl` 与 `logs/chunks/`，仅统计 `source=MODEL, status=DONE, tokens>0`）。
-- **状态识别与校准**：主要依托官方 CLI `agy usage --json`（仅在核验命中家庭账号后提交）与可选链式 `statusLine`；对桌面端 `app_storage.json`、IDE `state.vscdb` 及 T3 Code `settings.json` / `id_token_email`（可切至 `instance_id_allowlist` 零触碰）等未公开文档化的本地辅助状态仅作只读识别（版本迭代时可通过配置热适配），绝不逆向私人后台 RPC、不代理 HTTPS 流量、不绕过限流。
+- **状态识别与校准**：主要依托官方 CLI `agy usage --json` 与 T3 新鲜 `usageLimits` 缓存（仅在核验命中家庭账号后提交）与可选链式 `statusLine`；对桌面端 `app_storage.json`、IDE `state.vscdb`、CLI/T3 `id_token_email`（均可切至零触碰模式 `statusline_only` / `instance_id_allowlist`）及 T3 Code `settings.json` 等未公开文档化的本地辅助状态仅作只读识别（版本迭代时可通过配置热适配），绝不逆向私人后台 RPC、不代理 HTTPS 流量、不绕过限流。
 - **可观测透明性**：未验明身份的消耗计数（`unverified_events_24h`）直接体现在状态与看板上，不做静默屏蔽或误记他人。
 
 ## 2. 通知渠道、权限与订阅范围

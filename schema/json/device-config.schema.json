@@ -17,7 +17,6 @@
     "state_cache_path",
     "account_filter",
     "t3_auto_discovery",
-    "cache_ttl_guard",
     "watch_roots"
   ],
   "properties": {
@@ -44,6 +43,7 @@
         "enabled",
         "family_email_hmacs",
         "ignore_gcp_tos_accounts",
+        "cli_email_resolution_mode",
         "cli_statusline_enabled",
         "app_storage_path",
         "app_storage_username_key",
@@ -60,6 +60,16 @@
         "ignore_gcp_tos_accounts": {
           "type": "boolean",
           "description": "Skips App events when app_storage.json marks lastLoginIsGcpTos == 'true'."
+        },
+        "cli_email_resolution_mode": {
+          "type": "string",
+          "enum": ["auto_id_token_email", "statusline_only"],
+          "description": "How antigravity-cli verifies active account email before event attribution and calibration probing (agy usage --json emits no email field). 'auto_id_token_email' reads ONLY id_token_email in-memory from cli_oauth_token_path to HMAC-match family_email_hmacs; 'statusline_only' never touches auth files."
+        },
+        "cli_oauth_token_path": {
+          "type": ["string", "null"],
+          "pattern": "^(/|[A-Za-z]:\\\\)",
+          "description": "Resolved absolute path to ~/.gemini/antigravity-cli/antigravity-oauth-token (used strictly in-memory for id_token_email HMAC when cli_email_resolution_mode=='auto_id_token_email')."
         },
         "cli_statusline_enabled": {
           "type": "boolean",
@@ -90,14 +100,14 @@
     "t3_auto_discovery": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Zero-manual T3 Code ACP scanner reading <userdata>/settings.json providerInstances (driver=='antigravity' && enabled) and deriving <userdata>/providers/antigravity/<sha256(instanceId)>/antigravity-acp/brain.",
+      "description": "Zero-manual T3 Code ACP scanner reading <userdata>/settings.json providerInstances map (driver=='antigravity' && enabled!==false, plus built-in default 'antigravity' when present) and deriving <userdata>/providers/antigravity/<sha256(instanceId)>/antigravity-acp/brain.",
       "required": [
         "enabled",
         "userdata_dir",
         "email_resolution_mode",
         "skip_proxy_and_api_key_instances",
-        "enable_usage_home_probe",
-        "read_t3_limits_cache"
+        "read_t3_limits_cache",
+        "enable_usage_home_probe"
       ],
       "properties": {
         "enabled": { "type": "boolean" },
@@ -116,13 +126,13 @@
           "const": true,
           "description": "Excludes acpRegistry drivers and instances carrying GEMINI_API_KEY, GOOGLE_API_KEY, GOOGLE_APPLICATION_CREDENTIALS, GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION, GOOGLE_CLOUD_QUOTA_PROJECT, GOOGLE_GENAI_USE_VERTEXAI, GCLOUD_PROJECT, CLOUDSDK_CORE_PROJECT, AGY_ACP_CCPA_PROJECT, GOOGLE_GEMINI_BASE_URL, or AGY_ACP_ENABLE_OAUTH."
         },
-        "enable_usage_home_probe": {
-          "type": "boolean",
-          "description": "When T3 usageAccess has generated <instance_dir>/usage-home/, invokes the activated T3 antigravity binary (>=1.5.22) with HOME/USERPROFILE=<usage-home> and zero token copying."
-        },
         "read_t3_limits_cache": {
           "type": "boolean",
-          "description": "Optionally reads fresh non-credential usageLimits from <t3_root>/caches/<instanceId>.json for family-matched T3 instances."
+          "description": "Primary zero-subprocess calibration source for family-matched T3 instances: reads fresh usageLimits from <t3_root>/caches/<instanceId>.json when checkedAt is within agy_usage_poll_minutes."
+        },
+        "enable_usage_home_probe": {
+          "type": "boolean",
+          "description": "Fallback when T3 limits cache is absent/stale: if <instance_dir>/usage-home/ exists, invokes agy usage --json (>=1.5.22) with HOME/USERPROFILE=<usage-home> and zero token copying."
         },
         "include_instance_ids": {
           "type": "array",
@@ -134,35 +144,10 @@
         }
       }
     },
-    "cache_ttl_guard": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "enabled",
-        "min_context_tokens",
-        "min_samples_for_ttl",
-        "same_model_only",
-        "trigger_mode",
-        "first_invocation_only",
-        "skip_auto_model"
-      ],
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "min_context_tokens": { "type": "integer", "minimum": 10000 },
-        "min_samples_for_ttl": { "type": "integer", "minimum": 5 },
-        "same_model_only": { "type": "boolean", "const": true },
-        "trigger_mode": {
-          "type": "string",
-          "const": "post_expiry_reprefill_warning",
-          "description": "Warns once context is already past empirical TTL (>=50k tokens) to show re-prefill USD cost before another round."
-        },
-        "first_invocation_only": { "type": "boolean", "const": true },
-        "skip_auto_model": { "type": "boolean", "const": true }
-      }
-    },
     "watch_roots": {
       "type": "array",
-      "minItems": 1,
+      "minItems": 0,
+      "description": "Static brain roots for App/IDE/CLI/custom ACP. May be empty when t3_auto_discovery.enabled is true.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -183,8 +168,8 @@
           "calibration_probe": {
             "type": ["object", "null"],
             "additionalProperties": false,
-            "required": ["enabled", "binary_path", "args", "require_account_match"],
-            "description": "Per-root quota probe verifying active account email against family_email_hmacs before submitting.",
+            "required": ["enabled", "binary_path", "args", "require_account_match", "account_verification_mode"],
+            "description": "Per-root quota probe verifying active account identity against family_email_hmacs BEFORE invoking agy usage --json (which emits no email field).",
             "properties": {
               "enabled": { "type": "boolean" },
               "binary_path": { "type": "string", "minLength": 1 },
@@ -194,7 +179,16 @@
                 "additionalProperties": { "type": "string" }
               },
               "require_account_match": { "type": "boolean", "const": true },
-              "account_email_field": { "type": "string", "minLength": 1 }
+              "account_verification_mode": {
+                "type": "string",
+                "enum": ["auto_id_token_email", "statusline_only", "instance_id_allowlist"],
+                "description": "Mechanism verifying the probe account belongs to the family group prior to submitting anchors."
+              },
+              "oauth_token_path": {
+                "type": ["string", "null"],
+                "pattern": "^(/|[A-Za-z]:\\\\)",
+                "description": "Optional explicit path to antigravity-oauth-token for in-memory id_token_email HMAC verification (never reads/logs/transmits tokens)."
+              }
             }
           },
           "notes": { "type": "string" }

@@ -16,6 +16,8 @@
       "3333333333333333333333333333333333333333333333333333333333333333"
     ],
     "ignore_gcp_tos_accounts": true,
+    "cli_email_resolution_mode": "auto_id_token_email",
+    "cli_oauth_token_path": "/Users/alice/.gemini/antigravity-cli/antigravity-oauth-token",
     "cli_statusline_enabled": true,
     "app_storage_path": "/Users/alice/Library/Application Support/antigravity/app_storage.json",
     "app_storage_username_key": "agy.onboarding.lastLoginUsername",
@@ -29,17 +31,8 @@
     "userdata_dir": "/Users/alice/.t3/userdata",
     "email_resolution_mode": "auto_id_token_email",
     "skip_proxy_and_api_key_instances": true,
-    "enable_usage_home_probe": true,
-    "read_t3_limits_cache": true
-  },
-  "cache_ttl_guard": {
-    "enabled": true,
-    "min_context_tokens": 50000,
-    "min_samples_for_ttl": 15,
-    "same_model_only": true,
-    "trigger_mode": "post_expiry_reprefill_warning",
-    "first_invocation_only": true,
-    "skip_auto_model": true
+    "read_t3_limits_cache": true,
+    "enable_usage_home_probe": true
   },
   "watch_roots": [
     {
@@ -71,7 +64,8 @@
         "args": ["usage", "--json"],
         "env": {},
         "require_account_match": true,
-        "account_email_field": "email"
+        "account_verification_mode": "auto_id_token_email",
+        "oauth_token_path": "/Users/alice/.gemini/antigravity-cli/antigravity-oauth-token"
       }
     }
   ]

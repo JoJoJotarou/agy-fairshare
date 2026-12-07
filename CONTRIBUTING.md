@@ -25,7 +25,7 @@
 ```bash
 python3 scripts/validate-contracts.py
 ```
-1. **Schema 与数学**：8 份 Schema 与 5 份示例通过严格字段与数值校对（`usage-event.schema.json` 保持 `"additionalProperties": false`）。
-2. **D1 索引校验**：`schema/d1/queries.sql` 全量查询 `EXPLAIN QUERY PLAN` 命中 `SEARCH ... USING INDEX`（零 `SCAN`）。
+1. **Schema 与数学**：8 份 Schema 与 6 份示例通过严格类型/范围/字段与数学自洽校对（`usage-event.schema.json` 保持 `"additionalProperties": false`）。
+2. **D1 触发器与索引校验**：`schema/d1/0001_initial.sql` 通过 `AFTER INSERT` 触发器防重测试，`schema/d1/queries.sql` 全 16 条热查询 `EXPLAIN QUERY PLAN` 命中 `SEARCH ... USING INDEX`（零 `SCAN`）。
 3. **SVG 规范**：`docs/assets/*.svg` 仅用 CSS `@keyframes`，含 `prefers-color-scheme: dark` 与 `prefers-reduced-motion: reduce`，禁止 `<script>`、SMIL `<animate>` 与外链。
 4. **YAML & Markdown**：OpenAPI / Issue 模板通过 `YAML.safe_load`，Markdown 相对路径无断链。

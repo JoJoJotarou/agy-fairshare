@@ -136,7 +136,7 @@
         "calibration_confidence": { "type": "string", "enum": ["high", "medium", "low"] },
         "calibration_source": {
           "type": "string",
-          "enum": ["agy_usage_cli", "admin_override", "initial"]
+          "enum": ["agy_usage_cli", "t3_limits_cache", "admin_override", "initial"]
         }
       }
     }

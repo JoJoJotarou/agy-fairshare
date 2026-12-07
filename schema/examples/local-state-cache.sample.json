@@ -33,7 +33,7 @@
         "estimated_pool_cap_usd": 15.0,
         "group_used_pct": 55.4,
         "pre_adoption_baseline_pct": 0.0,
-        "reset_at": "2026-12-06T16:24:00Z",
+        "reset_at": "2026-12-06T16:19:00Z",
         "calibration_age_sec": 420,
         "calibration_confidence": "high",
         "calibration_source": "agy_usage_cli"
@@ -41,8 +41,8 @@
       "w7d": {
         "user_share_of_group_pct": 39.5,
         "user_equiv_api_usd": 14.2,
-        "user_budget_usd": 40.0,
-        "user_budget_pct": 35.5,
+        "user_budget_usd": 38.4,
+        "user_budget_pct": 37.0,
         "estimated_pool_cap_usd": 120.0,
         "group_used_pct": 30.0,
         "pre_adoption_baseline_pct": 4.0,

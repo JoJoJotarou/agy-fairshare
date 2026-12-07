@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/schema/json/calibration-anchor.schema.json",
   "title": "CalibrationAnchorBatch",
-  "description": "Automatic account-verified agy usage --json calibration anchor batch (2 pools x 2 windows). Hub derives reporter_user_id and reporter_device_id exclusively from DeviceBearerAuth. Admin overrides use /v1/admin/calibrations/override.",
+  "description": "Automatic account-verified quota calibration anchor batch (2 pools x 2 windows) from T3 fresh limits cache (zero-subprocess primary) or agy usage --json CLI probe (fallback). Hub derives reporter_user_id and reporter_device_id exclusively from DeviceBearerAuth. Admin overrides use /v1/admin/calibrations/override.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "anchors"],
@@ -43,11 +43,11 @@
         },
         "had_active_sessions": { "type": "boolean" },
         "is_baseline": { "type": "boolean" },
-        "source": { "type": "string", "enum": ["agy_usage_cli"] },
+        "source": { "type": "string", "enum": ["agy_usage_cli", "t3_limits_cache"] },
         "account_email_verified": {
           "type": "boolean",
           "const": true,
-          "description": "Collector MUST verify the probed account matches family_email_hmacs before submitting."
+          "description": "Collector MUST verify the probed account matches family_email_hmacs (via in-memory id_token_email HMAC, statusLine, or explicit instance_id_allowlist) before submitting."
         }
       }
     }

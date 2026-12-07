@@ -112,6 +112,7 @@
         "week_tail_release_hours",
         "ewma_alpha",
         "ewma_min_delta_pct",
+        "ewma_bootstrap_min_delta_pct",
         "ewma_settle_delay_minutes",
         "burn_rate_alert_pct",
         "hysteresis_drop_pct",
@@ -128,6 +129,12 @@
         "week_tail_release_hours": { "type": "integer", "minimum": 0, "maximum": 72 },
         "ewma_alpha": { "type": "number", "exclusiveMinimum": 0, "maximum": 0.5 },
         "ewma_min_delta_pct": { "type": "number", "minimum": 2, "maximum": 30 },
+        "ewma_bootstrap_min_delta_pct": {
+          "type": "number",
+          "minimum": 2,
+          "maximum": 30,
+          "description": "Minimum percentage delta for direct cold-start bootstrap when last_calibration_source == 'initial' (avoids slow 1.3x convergence on AI Ultra 5x-20x tiers)."
+        },
         "ewma_settle_delay_minutes": { "type": "integer", "minimum": 5, "maximum": 60 },
         "burn_rate_alert_pct": { "type": "number", "minimum": 10, "maximum": 100 },
         "hysteresis_drop_pct": { "type": "number", "minimum": 5, "maximum": 30 },

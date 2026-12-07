@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/schema/json/usage-event.schema.json",
   "title": "UsageEvent",
-  "description": "Single finalized model usage telemetry event from Antigravity .system_generated/logs/transcript.jsonl (source=MODEL, status=DONE, tokens>0; ignores transcript_full.jsonl and logs/chunks/). Enforces additionalProperties=false. user_id and device_id are derived by Hub from DeviceBearerAuth.",
+  "description": "Single finalized model usage telemetry event from Antigravity .system_generated/logs/transcript.jsonl (source=MODEL, status=DONE, tokens>0; ignores transcript_full.jsonl and logs/chunks/). Enforces additionalProperties=false. user_id and device_id are derived by Hub from DeviceBearerAuth; pool_id and api_equiv_usd are derived authoritatively by Hub from model + resolved_prices.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -13,7 +13,6 @@
     "surface",
     "client_app",
     "model",
-    "pool_id",
     "input_tokens",
     "cache_read_tokens",
     "cache_creation_tokens",
@@ -43,8 +42,12 @@
       "enum": ["antigravity-app", "antigravity-ide", "antigravity-cli", "t3-code", "acp-other"],
       "description": "Client identifier for Web Dashboard breakdown."
     },
-    "model": { "type": "string", "minLength": 1, "maxLength": 128 },
-    "pool_id": { "type": "string", "enum": ["gemini", "3p"] },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Raw model slug from transcript.jsonl; Hub strips effort suffix, resolves model_aliases, filters ignored_models (BYOM), and derives pool_id + api_equiv_usd."
+    },
     "input_tokens": { "type": "integer", "minimum": 0 },
     "cache_read_tokens": { "type": "integer", "minimum": 0 },
     "cache_creation_tokens": {
@@ -67,7 +70,7 @@
     "is_cron": { "type": "boolean" },
     "cache_cliff": {
       "type": "boolean",
-      "description": "Silent troubleshooting marker recorded for Web Dashboard diagnostics."
+      "description": "Passive troubleshooting marker recorded for Web Dashboard diagnostics."
     }
   }
 }

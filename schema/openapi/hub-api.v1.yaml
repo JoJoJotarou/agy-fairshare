@@ -4,8 +4,11 @@ info:
   version: 1.0.0
   description: |
     Zero-cost coordination API and Built-in Web Dashboard (PC & Mobile) running on Cloudflare Workers + D1
-    for 2-6 family group members. Uses pre-built Official Standard API List Prices synced strictly from models.dev (google, anthropic, openai)
-    and differential account-verified `agy usage --json` calibration across Antigravity's `gemini` and `3p` pools.
+    for 2-6 family group members. Uses pre-built Official Standard API List Prices synced strictly from models.dev
+    (only Antigravity-usable models from google & anthropic) and account-verified T3 limits-cache / `agy usage --json`
+    differential EWMA calibration across Antigravity's `gemini` and `3p` pools.
+    Hub authoritatively derives `pool_id` and `api_equiv_usd` from `model`. All mutating routes accepting
+    `WebSessionCookieAuth` enforce `Origin` / `Sec-Fetch-Site: same-origin` CSRF verification.
     Explicitly excludes paid AI Credits and cross-week borrowing ledgers.
   license:
     name: MIT
@@ -34,7 +37,10 @@ paths:
 
   /auth/token-login:
     post:
-      summary: Exchange an admin token or member invite link secret for a D1-backed WebSessionCookieAuth cookie
+      summary: Exchange an admin token or single-use web_login link secret for a D1-backed WebSessionCookieAuth cookie
+      description: |
+        Accepts either a valid ADMIN_TOKENS entry or an unused invite with purpose='web_login' (rejects device_enroll invites).
+        Rate-limited against brute-force guessing; issues an HttpOnly, Secure, SameSite=Lax session cookie stored in web_sessions.
       security: []
       requestBody:
         required: true
@@ -51,6 +57,8 @@ paths:
           description: HttpOnly session cookie issued and stored in web_sessions
         "401":
           $ref: "#/components/responses/UnauthorizedError"
+        "429":
+          $ref: "#/components/responses/RateLimitError"
 
   /auth/google/login:
     get:
@@ -115,7 +123,7 @@ paths:
       summary: Exchange an admin-issued single-use invite code (>=128-bit) for a scoped device Bearer token and client config
       security: []
       description: |
-        Redeems invites atomically via UPDATE ... WHERE used_at IS NULL AND expires_at > now (changes() == 1).
+        Redeems invites atomically via UPDATE ... WHERE purpose = 'device_enroll' AND used_at IS NULL AND expires_at > now (changes() == 1).
         Rate-limited against brute-force guessing; rejects duplicate active device_id with 409 Conflict.
       requestBody:
         required: true
@@ -202,10 +210,11 @@ paths:
     post:
       summary: Idempotent batch upload of finalized transcript usage events
       description: |
-        Hub derives user_id and device_id exclusively from DeviceBearerAuth (never trusted from payload).
-        Rejects requests over 200 items or 256KB with HTTP 413; isolates invalid/out-of-range items into
-        rejected[] rather than poisoning valid events; atomically UPSERTs usage_hourly and usage_daily_rollups
-        and bumps state_version.
+        Hub derives user_id and device_id exclusively from DeviceBearerAuth (never trusted from payload),
+        and authoritatively resolves model -> pool_id + api_equiv_usd via resolved_prices (skipping ignored_models such as *BYOM*).
+        Rejects requests over 200 items or 256KB with HTTP 413; isolates invalid/out-of-range items into rejected[]
+        rather than poisoning valid events; inserts via chunked db.batch() respecting D1's 100-bind-param limit so
+        trg_usage_events_after_insert atomically updates usage_hourly and usage_daily_rollups without duplicate double-counting.
       requestBody:
         required: true
         content:
@@ -270,7 +279,9 @@ paths:
       description: |
         Derives caller user_id from DeviceBearerAuth or WebSessionCookieAuth (optional ?user_id query parameter
         is honored only for AdminBearerAuth or admin WebSessionCookieAuth; returns 403 otherwise).
-        Time-bucketed ETag W/"<state_version>-<floor(now/60s)>" keeps 304 checks to a 1-row config_kv read.
+        Time-bucketed per-user ETag W/"<target_user_id>-<state_version>-<floor(now/60s)>" (with Vary: Authorization, Cookie
+        and Cache-Control: private, no-cache) prevents cross-user 304 collisions and keeps 304 checks to a 1-row config_kv read.
+        Computes 5h sums directly from usage_events (second-exact) and 7d sums from usage_hourly + partial first-hour usage_events.
       security:
         - DeviceBearerAuth: []
         - WebSessionCookieAuth: []
@@ -287,10 +298,14 @@ paths:
           schema: { type: string }
       responses:
         "200":
-          description: Fresh LocalStateCache snapshot computed from usage_hourly
+          description: Fresh LocalStateCache snapshot computed from exact 5h usage_events + 7d usage_hourly/boundary
           headers:
             ETag:
               schema: { type: string }
+            Cache-Control:
+              schema: { type: string, const: "private, no-cache" }
+            Vary:
+              schema: { type: string, const: "Authorization, Cookie" }
           content:
             application/json:
               schema:
@@ -334,7 +349,7 @@ paths:
 
   /v1/calibrations:
     post:
-      summary: Submit account-verified `agy usage --json` anchor batch for deferred differential EWMA calibration
+      summary: Submit account-verified T3 limits-cache or `agy usage --json` anchor batch for deferred differential EWMA calibration
       description: Hub derives reporter_user_id and reporter_device_id exclusively from DeviceBearerAuth.
       requestBody:
         required: true
@@ -367,7 +382,7 @@ paths:
 
   /v1/prices:
     get:
-      summary: Fetch compact (<30KB) pre-built Standard API List Price table synced from GitHub Actions artifact
+      summary: Fetch compact (<10KB) pre-built Standard API List Price table (Antigravity-usable models only) synced from GitHub Actions artifact
       parameters:
         - name: If-None-Match
           in: header
@@ -419,14 +434,45 @@ paths:
       responses:
         "200":
           description: Member list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [members]
+                properties:
+                  members:
+                    type: array
+                    items: { $ref: "#/components/schemas/MemberRecord" }
     post:
       summary: "[Admin Only] Add a member (max 6 active members)"
       security:
         - AdminBearerAuth: []
         - WebSessionCookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_id, display_name, role, share_weight]
+              properties:
+                user_id: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" }
+                display_name: { type: string, minLength: 1, maxLength: 32 }
+                role: { type: string, enum: [admin, member] }
+                share_weight: { type: number, minimum: 0, maximum: 1 }
+                email_hmac: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" }
+                oauth_email: { type: ["string", "null"], format: email }
       responses:
         "201":
           description: Member created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberRecord" }
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
 
   /v1/admin/members/{user_id}:
     patch:
@@ -439,9 +485,28 @@ paths:
           in: path
           required: true
           schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 32 }
+                role: { type: string, enum: [admin, member] }
+                status: { type: string, enum: [active, paused] }
+                share_weight: { type: number, minimum: 0, maximum: 1 }
+                email_hmac: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" }
+                oauth_email: { type: ["string", "null"], format: email }
       responses:
         "200":
           description: Member updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberRecord" }
+        "400":
+          $ref: "#/components/responses/ValidationError"
     delete:
       summary: "[Admin Only] Soft-delete member (sets status='removed' while preserving historical rollups)"
       security:
@@ -455,18 +520,44 @@ paths:
       responses:
         "200":
           description: Member soft-deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, status]
+                properties:
+                  user_id: { type: string }
+                  status: { type: string, const: removed }
 
   /v1/admin/invites:
     get:
-      summary: "[Admin Only] List active and redeemed device enrollment invites"
+      summary: "[Admin Only] List active and redeemed invites (device_enroll and web_login)"
       security:
         - AdminBearerAuth: []
         - WebSessionCookieAuth: []
       responses:
         "200":
           description: Invite list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invites]
+                properties:
+                  invites:
+                    type: array
+                    items:
+                      type: object
+                      required: [invite_code_hash, purpose, user_id, expires_at, created_at]
+                      properties:
+                        invite_code_hash: { type: string }
+                        purpose: { type: string, enum: [device_enroll, web_login] }
+                        user_id: { type: string }
+                        expires_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
+                        used_at: { type: ["string", "null"], pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
+                        created_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
     post:
-      summary: "[Admin Only] Issue a single-use >=128-bit device enrollment invite code"
+      summary: "[Admin Only] Issue a single-use >=128-bit invite code (scoped to device_enroll or web_login)"
       security:
         - AdminBearerAuth: []
         - WebSessionCookieAuth: []
@@ -477,9 +568,10 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [user_id, ttl_hours]
+              required: [user_id, purpose, ttl_hours]
               properties:
                 user_id: { type: string }
+                purpose: { type: string, enum: [device_enroll, web_login] }
                 ttl_hours: { type: integer, minimum: 1, maximum: 168 }
       responses:
         "201":
@@ -488,9 +580,10 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [invite_code, user_id, expires_at]
+                required: [invite_code, purpose, user_id, expires_at]
                 properties:
                   invite_code: { type: string, minLength: 24 }
+                  purpose: { type: string, enum: [device_enroll, web_login] }
                   user_id: { type: string }
                   expires_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
 
@@ -518,6 +611,26 @@ paths:
       responses:
         "200":
           description: Device inventory
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices:
+                    type: array
+                    items:
+                      type: object
+                      required: [device_id, user_id, status, os, agent_version, last_seen_at, clock_skew_ms, unverified_events_24h]
+                      properties:
+                        device_id: { type: string }
+                        user_id: { type: string }
+                        status: { type: string, enum: [active, revoked] }
+                        os: { type: string, enum: [macos, windows, linux] }
+                        agent_version: { type: string }
+                        last_seen_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
+                        clock_skew_ms: { type: integer }
+                        unverified_events_24h: { type: integer, minimum: 0 }
 
   /v1/admin/devices/{device_id}:
     delete:
@@ -600,12 +713,25 @@ components:
       type: apiKey
       in: cookie
       name: agy_fairshare_session
-      description: HttpOnly, Secure, SameSite=Lax session cookie backed by D1 web_sessions table.
+      description: HttpOnly, Secure, SameSite=Lax session cookie backed by D1 web_sessions table. All non-GET/HEAD requests MUST pass Origin / Sec-Fetch-Site same-origin CSRF verification.
     AdminBearerAuth:
       type: http
       scheme: bearer
       description: Rotatable ADMIN_TOKENS secret list stored in Cloudflare Worker Secrets with actor_user_id audit trail.
   schemas:
+    MemberRecord:
+      type: object
+      additionalProperties: false
+      required: [user_id, display_name, role, status, share_weight, member_joined_at]
+      properties:
+        user_id: { type: string }
+        display_name: { type: string }
+        role: { type: string, enum: [admin, member] }
+        status: { type: string, enum: [active, paused, removed] }
+        share_weight: { type: number, minimum: 0, maximum: 1 }
+        email_hmac: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" }
+        oauth_email: { type: ["string", "null"], format: email }
+        member_joined_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
     ClientConfigPayload:
       type: object
       additionalProperties: false

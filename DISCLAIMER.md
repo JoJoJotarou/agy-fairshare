@@ -12,7 +12,7 @@
 ### 2. 本地数据来源与合规红线
 - 本项目通过两类只读机制本地工作：
   1. 官方 CLI 与生命周期机制（`agy usage --json`、可选链式 `statusLine`、`hooks.json`）；
-  2. 只读本地非凭证状态或半结构化本地产物（`.system_generated/logs/transcript.jsonl`、`app_storage.json`、`state.vscdb` 非 Token 邮箱键、`~/.t3/userdata/settings.json`；T3 Code 在默认 `auto_id_token_email` 模式下仅内存核对 `id_token_email` 计算群 HMAC 后丢弃，亦可设为 `instance_id_allowlist` 完全不读取认证文件）。上述局部内部文件随官方版本更新可能失效，维护者不承诺向后兼容。
+  2. 只读本地非凭证状态或半结构化本地产物（`.system_generated/logs/transcript.jsonl`、`app_storage.json`、`state.vscdb` 非 Token 邮箱键、`~/.t3/userdata/settings.json` 与 `~/.t3/caches/<id>.json`；CLI 与 T3 Code 在默认 `auto_id_token_email` 模式下仅内存核对 `id_token_email` 计算群 HMAC 后丢弃，亦可切为 `statusline_only` / `instance_id_allowlist` 完全不读取认证文件）。上述局部内部文件随官方版本更新可能失效，维护者不承诺向后兼容。
 - **严禁行为**：不抓包或逆向未公开私有服务端接口；不读取、存储或上传任何 Google Access/Refresh Token、Keychain、Cookie 或 `secrets/`；不绕过官方速率限制或权限控制；不上传源代码、Prompt 原文或本地文件路径。
 
 ### 3. 用户责任与功能边界
@@ -27,6 +27,6 @@
 ## English Notice
 
 1. **No Affiliation**: `agy-fairshare` is an independent open-source project and is **not** affiliated with or endorsed by Google LLC, Google Antigravity, or T3 Code.
-2. **Read-Only Local Boundaries**: Works via official CLI/plugin surfaces (`agy usage --json`, optional chained `statusLine`, `hooks.json`) and read-only local artifacts (`transcript.jsonl`, `app_storage.json`, non-token email lookup in `state.vscdb`, T3 `settings.json`; optional `auto_id_token_email` hashes only `id_token_email` in memory and can be switched to strict `instance_id_allowlist` to skip auth files altogether). Undocumented local file layouts may change across client updates. Never stores/transmits OAuth secrets, Keychain items, cookies, source code, prompts, or raw file paths.
+2. **Read-Only Local Boundaries**: Works via official CLI/plugin surfaces (`agy usage --json`, optional chained `statusLine`, `hooks.json`) and read-only local artifacts (`transcript.jsonl`, `app_storage.json`, non-token email lookup in `state.vscdb`, T3 `settings.json` and `caches/<id>.json`; optional `auto_id_token_email` on CLI & T3 hashes only `id_token_email` in memory and can be switched to strict `statusline_only` / `instance_id_allowlist` to skip auth files altogether). Undocumented local file layouts may change across client updates. Never stores/transmits OAuth secrets, Keychain items, cookies, source code, prompts, or raw file paths.
 3. **Scope & Compliance**: Users are responsible for complying with Google Terms of Service (2–6 member family sharing). Commercial resale and paid **AI Credits** tracking are explicitly out of scope.
 4. **Best-Effort Estimates (MIT "AS IS")**: Quota percentages and USD API equivalents are advisory only, provided "AS IS" under the [MIT License](./LICENSE) without warranty of any kind.

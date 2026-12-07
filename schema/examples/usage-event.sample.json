@@ -6,7 +6,6 @@
   "surface": "acp",
   "client_app": "t3-code",
   "model": "gemini-4-neon-xhigh",
-  "pool_id": "gemini",
   "input_tokens": 12400,
   "cache_read_tokens": 98000,
   "cache_creation_tokens": 0,
