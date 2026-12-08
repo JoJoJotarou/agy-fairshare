@@ -17,8 +17,8 @@ import type {
 } from './types';
 import { formatRelativeTime, PLAN_TIER_LABELS } from './utils';
 
-type TopTab = 'overview' | 'breakdown' | 'manage' | 'groups' | 'my-devices';
-type ManageSubTab = 'members' | 'devices' | 'settings' | 'rates';
+type TopTab = 'overview' | 'breakdown' | 'manage' | 'groups' | 'rates' | 'my-devices';
+type ManageSubTab = 'members' | 'devices' | 'settings';
 
 function extractLoginTokenFromUrl(): string | null {
   if (typeof window === 'undefined') return null;
@@ -145,8 +145,7 @@ export function App() {
       }
 
       if (operator && running.length === 0) {
-        setTab((prev) => (prev === 'manage' ? 'manage' : 'groups'));
-        setManageSub('rates');
+        setTab((prev) => (prev === 'rates' ? 'rates' : 'groups'));
       }
       return { operator, running, nextGroupId };
     } catch (err) {
@@ -205,7 +204,7 @@ export function App() {
       if (isOperator) {
         if (tab === 'groups') {
           await refreshGroupsAndSession();
-        } else if (tab === 'manage' && manageSub === 'rates') {
+        } else if (tab === 'rates') {
           const r = await hubApi.getGlobalRates();
           setGlobalRates(r.model_rates);
         } else if (activeGroupId) {
@@ -474,7 +473,7 @@ export function App() {
 
             <span class="header-divider" aria-hidden="true" />
 
-            {/* Role-Specific Primary Navigation */}
+            {/* Role-Specific Primary Navigation (Strictly Group-Scoped 3 Tabs; Global Items Live in Account Menu) */}
             <nav class="nav" aria-label="主导航">
               {isOperator ? (
                 <>
@@ -497,19 +496,10 @@ export function App() {
                   <button
                     type="button"
                     class={`nav-item ${tab === 'manage' ? 'active' : ''}`}
-                    onClick={() => {
-                      setTab('manage');
-                      if (!hasActiveGroup) setManageSub('rates');
-                    }}
+                    disabled={!hasActiveGroup}
+                    onClick={() => setTab('manage')}
                   >
-                    管理
-                  </button>
-                  <button
-                    type="button"
-                    class={`nav-item ${tab === 'groups' ? 'active' : ''}`}
-                    onClick={() => setTab('groups')}
-                  >
-                    家庭组
+                    组设置
                   </button>
                 </>
               ) : (
@@ -629,6 +619,33 @@ export function App() {
                       {isOperator ? 'Hub 全局管理权限' : me?.google_email || myDevicesEmail || '家庭成员'}
                     </div>
                   </div>
+                  {isOperator && (
+                    <>
+                      <div class="popover-divider" />
+                      <div class="popover-heading">全局管理</div>
+                      <button
+                        type="button"
+                        class={`popover-item ${tab === 'groups' ? 'active' : ''}`}
+                        onClick={() => {
+                          setOpenMenu('none');
+                          setTab('groups');
+                        }}
+                      >
+                        <span class="popover-item-title">家庭组管理</span>
+                        <span class="popover-item-sub">{allGroups.length} 个组</span>
+                      </button>
+                      <button
+                        type="button"
+                        class={`popover-item ${tab === 'rates' ? 'active' : ''}`}
+                        onClick={() => {
+                          setOpenMenu('none');
+                          setTab('rates');
+                        }}
+                      >
+                        <span class="popover-item-title">全局模型倍率</span>
+                      </button>
+                    </>
+                  )}
                   <div class="popover-divider" />
                   <button type="button" class="popover-item popover-danger" onClick={handleLogout}>
                     退出登录
@@ -680,7 +697,7 @@ export function App() {
           />
         )}
 
-        {/* TAB: ADMIN FAMILY GROUPS LIST */}
+        {/* GLOBAL: ADMIN FAMILY GROUPS LIST */}
         {tab === 'groups' && isOperator && (
           <AdminGroupsView
             groups={allGroups}
@@ -697,15 +714,26 @@ export function App() {
           />
         )}
 
-        {/* TAB: ADMIN MANAGE (Horizontal Mobbin Segmented Sub-Nav, ZERO Sidebar) */}
-        {tab === 'manage' && isOperator && (
+        {/* GLOBAL: MODEL RATES */}
+        {tab === 'rates' && isOperator && (
+          <ModelRatesView
+            rates={globalRates}
+            onRefresh={async () => {
+              const r = await hubApi.getGlobalRates();
+              setGlobalRates(r.model_rates);
+            }}
+            notify={notify}
+          />
+        )}
+
+        {/* TAB: GROUP SETTINGS (Strictly Current Group: Members & Shares / Devices / Group Config) */}
+        {tab === 'manage' && isOperator && currentGroup && (
           <div class="view-stage">
             <div class="manage-subbar">
-              <div class="segmented" role="tablist" aria-label="管理子项">
+              <div class="segmented" role="tablist" aria-label="组设置子项">
                 <button
                   type="button"
                   class={`seg-btn ${manageSub === 'members' ? 'active' : ''}`}
-                  disabled={!hasActiveGroup}
                   onClick={() => setManageSub('members')}
                 >
                   成员与份额
@@ -713,7 +741,6 @@ export function App() {
                 <button
                   type="button"
                   class={`seg-btn ${manageSub === 'devices' ? 'active' : ''}`}
-                  disabled={!hasActiveGroup}
                   onClick={() => setManageSub('devices')}
                 >
                   设备管理
@@ -721,22 +748,14 @@ export function App() {
                 <button
                   type="button"
                   class={`seg-btn ${manageSub === 'settings' ? 'active' : ''}`}
-                  disabled={!hasActiveGroup}
                   onClick={() => setManageSub('settings')}
                 >
-                  组设置
-                </button>
-                <button
-                  type="button"
-                  class={`seg-btn ${manageSub === 'rates' ? 'active' : ''}`}
-                  onClick={() => setManageSub('rates')}
-                >
-                  模型倍率（全局）
+                  基本信息与上限
                 </button>
               </div>
             </div>
 
-            {manageSub === 'members' && currentGroup && adminOverview && (
+            {manageSub === 'members' && adminOverview && (
               <MembersSharesView
                 groupId={currentGroup.group_id}
                 members={adminOverview.members}
@@ -752,7 +771,7 @@ export function App() {
               />
             )}
 
-            {manageSub === 'devices' && currentGroup && adminOverview && (
+            {manageSub === 'devices' && adminOverview && (
               <DevicesView
                 mode="admin"
                 groupId={currentGroup.group_id}
@@ -769,7 +788,7 @@ export function App() {
               />
             )}
 
-            {manageSub === 'settings' && currentGroup && adminOverview && (
+            {manageSub === 'settings' && adminOverview && (
               <GroupSettingsView
                 groupId={currentGroup.group_id}
                 groupConfig={adminOverview.group_config}
@@ -786,17 +805,6 @@ export function App() {
                   setDashboard(null);
                   const info = await refreshGroupsAndSession(null);
                   setTab(info && info.running.length > 0 ? 'overview' : 'groups');
-                }}
-                notify={notify}
-              />
-            )}
-
-            {manageSub === 'rates' && (
-              <ModelRatesView
-                rates={globalRates}
-                onRefresh={async () => {
-                  const r = await hubApi.getGlobalRates();
-                  setGlobalRates(r.model_rates);
                 }}
                 notify={notify}
               />
