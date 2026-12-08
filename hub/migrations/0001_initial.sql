@@ -4,7 +4,7 @@
 --   * 500 MB per database (5 GB account total), 5M rows read/day, 100k rows written/day
 --   * 50 queries per Worker invocation (use db.batch()) & max 100 bound params per statement
 -- Design principles:
---   * 7 tables, 0 triggers, 10 secondary indexes (every hot & runtime query hits SEARCH ... USING INDEX, zero SCAN)
+--   * 8 tables, 0 triggers, 11 secondary indexes (every hot & runtime query hits SEARCH ... USING INDEX, zero SCAN)
 --   * Strict physical isolation via group_id prefix on all primary keys, foreign keys, and indexes
 --   * Single covering index on usage_events computes BOTH 7d and 5h USD + 4-bucket tokens in ONE query
 --   * Per-user covering index supports instant strict-alert checks on ingest without busting group cache
@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS members (
     group_id       TEXT NOT NULL REFERENCES groups(group_id) ON DELETE RESTRICT,
     user_id        TEXT NOT NULL,
     display_name   TEXT NOT NULL,
+    google_email   TEXT,
     role           TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
     status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'removed')),
     share_weight   REAL NOT NULL CHECK (share_weight >= 0.0 AND share_weight <= 1.0),
@@ -39,11 +40,16 @@ CREATE TABLE IF NOT EXISTS members (
     PRIMARY KEY (group_id, user_id)
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_members_group_email
+    ON members (group_id, google_email)
+    WHERE google_email IS NOT NULL AND status != 'removed';
+
 -- 3. Registered N devices per member per group (scoped DeviceBearerAuth token hash + sync watermark)
 -- logs_flushed_until records the UTC watermark up to which local logs have been scanned & uploaded.
 CREATE TABLE IF NOT EXISTS devices (
     group_id           TEXT NOT NULL,
     device_id          TEXT NOT NULL,
+    device_name        TEXT,
     user_id            TEXT NOT NULL,
     token_hash         TEXT NOT NULL UNIQUE,
     status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
@@ -158,3 +164,10 @@ CREATE TABLE IF NOT EXISTS config_kv (
 
 CREATE INDEX IF NOT EXISTS idx_config_kv_key
     ON config_kv (key, group_id);
+
+-- 8. Hub-wide key-value store (e.g. global default model_rates shared across all family groups)
+CREATE TABLE IF NOT EXISTS global_kv (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);

@@ -563,7 +563,7 @@ def validate_sqlite():
 
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
     triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()]
-    assert len(tables) == 7, f"Expected 7 tables (with groups), got {len(tables)}: {tables}"
+    assert len(tables) == 8, f"Expected 8 tables (with groups and global_kv), got {len(tables)}: {tables}"
     assert len(triggers) == 0, f"Expected 0 triggers in v2.1, got {triggers}"
 
     conn.executescript("""

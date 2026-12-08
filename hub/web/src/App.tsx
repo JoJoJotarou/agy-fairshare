@@ -15,19 +15,10 @@ import type {
   MeProfile,
   ModelRates,
 } from './types';
+import { formatRelativeTime, PLAN_TIER_LABELS } from './utils';
 
-type AdminTab = 'overview' | 'breakdown' | 'members' | 'devices' | 'settings' | 'groups' | 'rates';
-type MemberTab = 'overview' | 'breakdown' | 'my-devices';
-
-const ADMIN_TAB_TITLES: Record<AdminTab, string> = {
-  overview: '总览',
-  breakdown: '消费明细',
-  members: '成员与份额',
-  devices: '设备管理',
-  settings: '组设置',
-  groups: '家庭组列表',
-  rates: '模型倍率',
-};
+type TopTab = 'overview' | 'breakdown' | 'manage' | 'groups' | 'my-devices';
+type ManageSubTab = 'members' | 'devices' | 'settings' | 'rates';
 
 function extractLoginTokenFromUrl(): string | null {
   if (typeof window === 'undefined') return null;
@@ -45,11 +36,23 @@ function extractLoginTokenFromUrl(): string | null {
 function scrubTokenFromUrl() {
   if (typeof window === 'undefined') return;
   try {
-    const clean = `${window.location.pathname}`;
-    window.history.replaceState(null, '', clean);
+    window.history.replaceState(null, '', window.location.pathname);
   } catch {
     // ignore
   }
+}
+
+function BrandMark() {
+  return (
+    <div class="brand-mark">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="17" height="17" rx="5" fill="currentColor" />
+        <path d="M6 12.8V7.2h5.2v1.6H7.8v1.1h2.9v1.5H7.8v1.4H6Z" fill="var(--inv)" />
+        <circle cx="13.4" cy="12.2" r="1.4" fill="var(--inv)" />
+      </svg>
+      <span class="brand-text">FairShare</span>
+    </div>
+  );
 }
 
 export function App() {
@@ -58,24 +61,21 @@ export function App() {
   const [isOperator, setIsOperator] = useState(false);
   const [me, setMe] = useState<MeProfile | null>(null);
 
-  // Login screen state
+  // Login screen
   const [loginToken, setLoginToken] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginErr, setLoginErr] = useState<string | null>(null);
 
-  // Groups & navigation state
+  // Groups & unified Header navigation (NO sidebar!)
   const [allGroups, setAllGroups] = useState<GroupSummary[]>([]);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
-  const [adminTab, setAdminTab] = useState<AdminTab>('groups');
-  const [memberTab, setMemberTab] = useState<MemberTab>('overview');
+  const [tab, setTab] = useState<TopTab>('overview');
+  const [manageSub, setManageSub] = useState<ManageSubTab>('members');
   const [showCreateGroup, setShowCreateGroup] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Dropdown menus
-  const [groupMenuOpen, setGroupMenuOpen] = useState(false);
-  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
-  const groupMenuRef = useRef<HTMLDivElement>(null);
-  const accountMenuRef = useRef<HTMLDivElement>(null);
+  // Header popovers
+  const [openMenu, setOpenMenu] = useState<'none' | 'group' | 'sync' | 'account'>('none');
+  const headerRef = useRef<HTMLDivElement>(null);
 
   // Loaded data
   const [syncing, setSyncing] = useState(false);
@@ -96,15 +96,10 @@ export function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
-  // Close popovers on outside click
   useEffect(() => {
     function onDocClick(e: MouseEvent) {
-      const target = e.target as Node;
-      if (groupMenuRef.current && !groupMenuRef.current.contains(target)) {
-        setGroupMenuOpen(false);
-      }
-      if (accountMenuRef.current && !accountMenuRef.current.contains(target)) {
-        setAccountMenuOpen(false);
+      if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
+        setOpenMenu('none');
       }
     }
     document.addEventListener('mousedown', onDocClick);
@@ -148,10 +143,9 @@ export function App() {
         setActiveGroupId(nextGroupId);
       }
 
-      if (operator) {
-        if (running.length === 0) {
-          setAdminTab((prev) => (prev === 'rates' ? 'rates' : 'groups'));
-        }
+      if (operator && running.length === 0) {
+        setTab((prev) => (prev === 'manage' ? 'manage' : 'groups'));
+        setManageSub('rates');
       }
       return { operator, running, nextGroupId };
     } catch (err) {
@@ -167,7 +161,6 @@ export function App() {
     }
   }, []);
 
-  // Bootstrap: exchange URL #token= if present, then check session
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -184,8 +177,12 @@ export function App() {
           }
         }
         const info = await refreshGroupsAndSession();
-        if (!cancelled && info && info.operator) {
-          setAdminTab(info.running.length > 0 ? 'overview' : 'groups');
+        if (!cancelled && info) {
+          if (info.operator) {
+            setTab(info.running.length > 0 ? 'overview' : 'groups');
+          } else {
+            setTab('overview');
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -200,39 +197,38 @@ export function App() {
     };
   }, [refreshGroupsAndSession]);
 
-  // Load view-specific data whenever group / tab / auth changes
   const refreshActiveData = useCallback(async () => {
     if (!authed) return;
     setSyncing(true);
     try {
       if (isOperator) {
-        if (adminTab === 'rates') {
+        if (tab === 'groups') {
+          await refreshGroupsAndSession();
+        } else if (tab === 'manage' && manageSub === 'rates') {
           const r = await hubApi.getGlobalRates();
           setGlobalRates(r.model_rates);
-        } else if (adminTab === 'groups') {
-          await refreshGroupsAndSession();
         } else if (activeGroupId) {
-          if (adminTab === 'overview') {
+          if (tab === 'overview') {
             const [d, ov] = await Promise.all([
               hubApi.getDashboard(activeGroupId),
               hubApi.getAdminOverview(activeGroupId),
             ]);
             setDashboard(d);
             setAdminOverview(ov);
-          } else if (adminTab === 'breakdown') {
+          } else if (tab === 'breakdown') {
             const [b, ov] = await Promise.all([
               hubApi.getBreakdown(activeGroupId),
               hubApi.getAdminOverview(activeGroupId),
             ]);
             setBreakdown(b);
             setAdminOverview(ov);
-          } else {
+          } else if (tab === 'manage') {
             const ov = await hubApi.getAdminOverview(activeGroupId);
             setAdminOverview(ov);
           }
         }
       } else if (activeGroupId) {
-        if (memberTab === 'overview') {
+        if (tab === 'overview') {
           const [d, dev] = await Promise.all([
             hubApi.getDashboard(activeGroupId),
             hubApi.getMyDevices(),
@@ -240,14 +236,14 @@ export function App() {
           setDashboard(d);
           setMyDevices(dev.devices);
           setMyDevicesEmail(dev.google_email);
-        } else if (memberTab === 'breakdown') {
+        } else if (tab === 'breakdown') {
           const [b, d] = await Promise.all([
             hubApi.getBreakdown(activeGroupId),
             hubApi.getDashboard(activeGroupId),
           ]);
           setBreakdown(b);
           setDashboard(d);
-        } else if (memberTab === 'my-devices') {
+        } else if (tab === 'my-devices') {
           const dev = await hubApi.getMyDevices();
           setMyDevices(dev.devices);
           setMyDevicesEmail(dev.google_email);
@@ -262,13 +258,12 @@ export function App() {
     } finally {
       setSyncing(false);
     }
-  }, [authed, isOperator, adminTab, memberTab, activeGroupId, refreshGroupsAndSession, notify]);
+  }, [authed, isOperator, tab, manageSub, activeGroupId, refreshGroupsAndSession, notify]);
 
   useEffect(() => {
     void refreshActiveData();
   }, [refreshActiveData]);
 
-  // Background 60s refresh
   useEffect(() => {
     if (!authed) return;
     const id = window.setInterval(() => {
@@ -281,7 +276,7 @@ export function App() {
     e.preventDefault();
     const tok = loginToken.trim();
     if (!tok) {
-      setLoginErr('请输入管理员 Token 或成员登录 Token');
+      setLoginErr('请输入管理员 Token');
       return;
     }
     setLoginBusy(true);
@@ -291,9 +286,9 @@ export function App() {
       setLoginToken('');
       const info = await refreshGroupsAndSession();
       if (info?.operator) {
-        setAdminTab(info.running.length > 0 ? 'overview' : 'groups');
+        setTab(info.running.length > 0 ? 'overview' : 'groups');
       } else {
-        setMemberTab('overview');
+        setTab('overview');
       }
     } catch (err) {
       setLoginErr(err instanceof ApiError ? err.message : '登录失败，请检查 Token');
@@ -303,11 +298,11 @@ export function App() {
   }
 
   async function handleLogout() {
-    setAccountMenuOpen(false);
+    setOpenMenu('none');
     try {
       await hubApi.logout();
     } catch {
-      // clear UI even if session already expired
+      // ignore if already expired
     }
     setAuthed(false);
     setIsOperator(false);
@@ -335,284 +330,415 @@ export function App() {
 
   if (booting) {
     return (
-      <div class="auth-page">
-        <div class="auth-card">
-          <div class="brand-lockup">
-            <span class="brand-dot" />
-            <span>FairShare</span>
-          </div>
-          <p class="auth-sub">正在检查会话状态...</p>
+      <main class="page">
+        <div class="auth-gate">
+          <BrandMark />
+          <p class="section-hint">正在检查登录状态...</p>
         </div>
-      </div>
+      </main>
     );
   }
 
   if (!authed) {
     return (
-      <div class="auth-page">
-        <div class="auth-card">
-          <div class="brand-lockup">
-            <span class="brand-dot" />
-            <span>FairShare</span>
+      <main class="page">
+        <form class="auth-gate" onSubmit={handleLoginSubmit}>
+          <BrandMark />
+          <div>
+            <h1 class="section-title" style={{ fontSize: '18px' }}>
+              登录家庭配额看板
+            </h1>
+            <p class="section-hint" style={{ marginTop: '4px' }}>
+              管理员请输入部署时设置的 <code class="mono">ADMIN_TOKENS</code>；普通成员请直接打开管理员发送的专属链接免密进入。
+            </p>
           </div>
-          <h1 class="auth-title">登录配额管理看板</h1>
-          <p class="auth-sub">
-            管理员请输入部署时设置的 <code class="mono">ADMIN_TOKENS</code>；普通家庭成员请直接打开管理员发送的专属链接免密进入。
-          </p>
-          <form onSubmit={handleLoginSubmit} class="auth-form">
-            <div class="field">
-              <label>管理员 Token</label>
-              <input
-                type="password"
-                value={loginToken}
-                onInput={(e) => setLoginToken((e.target as HTMLInputElement).value)}
-                placeholder="输入 ADMIN_TOKENS..."
-                autoComplete="current-password"
-                autoFocus
-              />
-            </div>
-            {loginErr && <div class="form-error">{loginErr}</div>}
-            <button type="submit" class="btn btn-primary btn-block" disabled={loginBusy}>
-              {loginBusy ? '登录中...' : '登录'}
-            </button>
-          </form>
-        </div>
+          <input
+            type="password"
+            class="auth-input mono"
+            value={loginToken}
+            onInput={(e) => setLoginToken((e.target as HTMLInputElement).value)}
+            placeholder="输入 ADMIN_TOKENS..."
+            autoComplete="current-password"
+            autoFocus
+          />
+          {loginErr && <div class="form-error">{loginErr}</div>}
+          <button type="submit" class="btn-ink" disabled={loginBusy} style={{ padding: '10px 16px' }}>
+            {loginBusy ? '登录中...' : '登录'}
+          </button>
+        </form>
         {toast && <div class="toast">{toast}</div>}
-      </div>
+      </main>
     );
   }
 
-  // =========================================================================
-  // ADMIN SHELL: Fixed Slim Left Sidebar (Current Group vs Global) + Pure Topbar
-  // =========================================================================
-  if (isOperator) {
-    const hasActiveGroup = Boolean(currentGroup);
-    const groupNavItems: Array<{ id: AdminTab; label: string }> = [
-      { id: 'overview', label: '总览' },
-      { id: 'breakdown', label: '消费明细' },
-      { id: 'members', label: '成员与份额' },
-      { id: 'devices', label: '设备管理' },
-      { id: 'settings', label: '组设置' },
-    ];
-    const globalNavItems: Array<{ id: AdminTab; label: string }> = [
-      { id: 'groups', label: '家庭组列表' },
-      { id: 'rates', label: '模型倍率' },
-    ];
+  const hasActiveGroup = Boolean(currentGroup);
+  const onlineList = dashboard?.state?.members_online ?? [];
+  const activeOnline = onlineList.filter((m) => m.status === 'active');
+  const syncedCount = activeOnline.filter(
+    (m) => m.logs_flushed_until && Date.now() - new Date(m.logs_flushed_until).getTime() <= 30 * 60_000,
+  ).length;
+  const allSynced = activeOnline.length === 0 || syncedCount === activeOnline.length;
+  const activeMyDeviceCount = myDevices.filter((d) => d.status === 'active').length;
 
-    const topbarTitle =
-      adminTab === 'groups' || adminTab === 'rates'
-        ? ADMIN_TAB_TITLES[adminTab]
-        : currentGroup
-          ? `${currentGroup.group_name} / ${ADMIN_TAB_TITLES[adminTab]}`
-          : ADMIN_TAB_TITLES[adminTab];
+  return (
+    <>
+      {/* ── Unified Mobbin Header (Admin & Member, ZERO Sidebar) ───────────── */}
+      <div class="header-wrap" ref={headerRef}>
+        <header class="header">
+          <div class="header-left">
+            <BrandMark />
+            <span class="header-slash">/</span>
 
-    return (
-      <div class="admin-shell">
-        {mobileMenuOpen && (
-          <div class="sidebar-scrim" onClick={() => setMobileMenuOpen(false)} />
-        )}
+            {/* Group Switcher (Admin) or Static Group Pill (Member) */}
+            {isOperator ? (
+              hasActiveGroup ? (
+                <div class="group-switcher">
+                  <button
+                    type="button"
+                    class="group-trigger"
+                    onClick={() => setOpenMenu((m) => (m === 'group' ? 'none' : 'group'))}
+                    aria-expanded={openMenu === 'group'}
+                  >
+                    <span>{currentGroup!.group_name}</span>
+                    <span class="tier-tag">
+                      {PLAN_TIER_LABELS[currentGroup!.plan_tier] || currentGroup!.plan_tier}
+                    </span>
+                    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
 
-        <aside class={`sidebar${mobileMenuOpen ? ' is-open' : ''}`}>
-          <div class="sidebar-brand">
-            <span class="brand-dot" />
-            <span>FairShare</span>
-          </div>
-
-          {/* Group Switcher */}
-          <div class="sidebar-switcher" ref={groupMenuRef}>
-            {hasActiveGroup ? (
-              <>
-                <button
-                  type="button"
-                  class="switcher-btn"
-                  onClick={() => setGroupMenuOpen((v) => !v)}
-                  aria-expanded={groupMenuOpen}
-                >
-                  <span class="switcher-name">{currentGroup!.group_name}</span>
-                  <span class="caret">▾</span>
-                </button>
-                {groupMenuOpen && (
-                  <div class="popover-menu switcher-pop">
-                    <div class="popover-section-label">切换家庭组</div>
-                    {activeGroups.map((g) => (
+                  {openMenu === 'group' && (
+                    <div class="popover-menu">
+                      <div class="popover-heading">切换家庭组</div>
+                      {activeGroups.map((g) => (
+                        <button
+                          key={g.group_id}
+                          type="button"
+                          class={`popover-item ${g.group_id === activeGroupId ? 'active' : ''}`}
+                          onClick={() => {
+                            setActiveGroupId(g.group_id);
+                            setOpenMenu('none');
+                            if (tab === 'groups') setTab('overview');
+                          }}
+                        >
+                          <span class="popover-item-title">{g.group_name}</span>
+                          <span class="popover-item-sub">
+                            {PLAN_TIER_LABELS[g.plan_tier]} · {g.member_count}人
+                          </span>
+                        </button>
+                      ))}
+                      <div class="popover-divider" />
                       <button
-                        key={g.group_id}
                         type="button"
-                        class={`popover-item${g.group_id === activeGroupId ? ' is-selected' : ''}`}
+                        class="popover-item"
                         onClick={() => {
-                          setActiveGroupId(g.group_id);
-                          setGroupMenuOpen(false);
-                          setMobileMenuOpen(false);
-                          if (adminTab === 'groups' || adminTab === 'rates') {
-                            setAdminTab('overview');
-                          }
+                          setOpenMenu('none');
+                          setShowCreateGroup(true);
                         }}
                       >
-                        <span>{g.group_name}</span>
-                        {g.group_id === activeGroupId && <span class="check-mark">当前</span>}
+                        <span class="popover-item-title" style={{ fontSize: '12.5px' }}>
+                          + 新建家庭组
+                        </span>
                       </button>
-                    ))}
-                    <div class="popover-divider" />
-                    <button
-                      type="button"
-                      class="popover-item popover-action"
-                      onClick={() => {
-                        setGroupMenuOpen(false);
-                        setMobileMenuOpen(false);
-                        setShowCreateGroup(true);
-                      }}
-                    >
-                      + 新建家庭组
-                    </button>
-                  </div>
-                )}
-              </>
+                      <button
+                        type="button"
+                        class="popover-item"
+                        onClick={() => {
+                          setOpenMenu('none');
+                          setTab('groups');
+                        }}
+                      >
+                        <span class="popover-item-sub">管理所有家庭组</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  class="btn-ink"
+                  onClick={() => setShowCreateGroup(true)}
+                >
+                  + 新建家庭组
+                </button>
+              )
             ) : (
-              <button
-                type="button"
-                class="btn btn-primary btn-block btn-sm"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  setShowCreateGroup(true);
-                }}
-              >
-                + 新建家庭组
-              </button>
+              currentGroup && (
+                <span class="group-trigger" style={{ cursor: 'default' }}>
+                  <span>{currentGroup.group_name}</span>
+                  <span class="tier-tag">
+                    {PLAN_TIER_LABELS[currentGroup.plan_tier] || currentGroup.plan_tier}
+                  </span>
+                </span>
+              )
             )}
+
+            <span class="header-divider" aria-hidden="true" />
+
+            {/* Role-Specific Primary Navigation */}
+            <nav class="nav" aria-label="主导航">
+              {isOperator ? (
+                <>
+                  <button
+                    type="button"
+                    class={`nav-item ${tab === 'overview' ? 'active' : ''}`}
+                    disabled={!hasActiveGroup}
+                    onClick={() => setTab('overview')}
+                  >
+                    总览
+                  </button>
+                  <button
+                    type="button"
+                    class={`nav-item ${tab === 'breakdown' ? 'active' : ''}`}
+                    disabled={!hasActiveGroup}
+                    onClick={() => setTab('breakdown')}
+                  >
+                    消费明细
+                  </button>
+                  <button
+                    type="button"
+                    class={`nav-item ${tab === 'manage' ? 'active' : ''}`}
+                    onClick={() => {
+                      setTab('manage');
+                      if (!hasActiveGroup) setManageSub('rates');
+                    }}
+                  >
+                    管理
+                  </button>
+                  <button
+                    type="button"
+                    class={`nav-item ${tab === 'groups' ? 'active' : ''}`}
+                    onClick={() => setTab('groups')}
+                  >
+                    家庭组
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    class={`nav-item ${tab === 'overview' ? 'active' : ''}`}
+                    onClick={() => setTab('overview')}
+                  >
+                    总览
+                  </button>
+                  <button
+                    type="button"
+                    class={`nav-item ${tab === 'breakdown' ? 'active' : ''}`}
+                    onClick={() => setTab('breakdown')}
+                  >
+                    消费明细
+                  </button>
+                  <button
+                    type="button"
+                    class={`nav-item ${tab === 'my-devices' ? 'active' : ''}`}
+                    onClick={() => setTab('my-devices')}
+                  >
+                    我的设备
+                  </button>
+                </>
+              )}
+            </nav>
           </div>
 
-          <nav class="sidebar-nav">
-            <div class="nav-section-label">当前家庭组</div>
-            {groupNavItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                class={`side-nav-item${adminTab === item.id ? ' is-active' : ''}`}
-                disabled={!hasActiveGroup}
-                onClick={() => {
-                  setAdminTab(item.id);
-                  setMobileMenuOpen(false);
-                }}
-              >
-                {item.label}
-              </button>
-            ))}
-
-            <div class="sidebar-divider" />
-
-            <div class="nav-section-label">全局管理</div>
-            {globalNavItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                class={`side-nav-item${adminTab === item.id ? ' is-active' : ''}`}
-                onClick={() => {
-                  setAdminTab(item.id);
-                  setMobileMenuOpen(false);
-                }}
-              >
-                {item.label}
-              </button>
-            ))}
-          </nav>
-        </aside>
-
-        <div class="admin-main-col">
-          <header class="topbar">
-            <div class="topbar-left">
-              <button
-                type="button"
-                class="icon-btn mobile-menu-btn"
-                onClick={() => setMobileMenuOpen((v) => !v)}
-                aria-label="打开菜单"
-              >
-                ≡
-              </button>
-              <span class="topbar-title">{topbarTitle}</span>
-            </div>
-
-            <div class="topbar-right">
+          <div class="header-right">
+            {/* Sync Status Pill */}
+            <div class="group-switcher">
               <button
                 type="button"
                 class="sync-pill"
-                onClick={() => void refreshActiveData()}
-                title="点击刷新数据"
+                onClick={() => setOpenMenu((m) => (m === 'sync' ? 'none' : 'sync'))}
+                title="查看同步状态"
               >
-                <span class={`sync-dot${syncing ? ' is-syncing' : ''}`} />
-                <span>{syncing ? '同步中' : '正常'}</span>
+                <span class={`status-dot ${syncing ? 'dot-warn' : allSynced ? 'dot-ok live' : 'dot-warn'}`} />
+                <span class="sync-text tnum">
+                  {syncing
+                    ? '同步中'
+                    : activeOnline.length > 0
+                      ? `${syncedCount}/${activeOnline.length} 已同步`
+                      : '已就绪'}
+                </span>
               </button>
 
-              <div class="account-wrap" ref={accountMenuRef}>
+              {openMenu === 'sync' && (
+                <div class="popover-menu right">
+                  <div class="popover-heading">成员设备同步状态</div>
+                  {onlineList.length === 0 ? (
+                    <div class="popover-item" style={{ cursor: 'default' }}>
+                      <span class="popover-item-sub">暂无同步记录</span>
+                    </div>
+                  ) : (
+                    onlineList.map((m) => {
+                      const fresh =
+                        m.status === 'active' &&
+                        m.logs_flushed_until &&
+                        Date.now() - new Date(m.logs_flushed_until).getTime() <= 30 * 60_000;
+                      return (
+                        <div class="popover-item" style={{ cursor: 'default' }} key={m.user_id}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
+                            <span
+                              class={`status-dot ${
+                                m.status !== 'active' ? 'dot-muted' : fresh ? 'dot-ok' : 'dot-warn'
+                              }`}
+                            />
+                            <span class="popover-item-title">{m.display_name}</span>
+                          </span>
+                          <span class="popover-item-sub">
+                            {m.status !== 'active'
+                              ? '已暂停'
+                              : formatRelativeTime(m.logs_flushed_until || m.last_seen_at)}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                  <div class="popover-divider" />
+                  <button
+                    type="button"
+                    class="popover-item"
+                    onClick={() => {
+                      setOpenMenu('none');
+                      void refreshActiveData();
+                    }}
+                  >
+                    <span class="popover-item-title" style={{ fontSize: '12.5px' }}>
+                      立即刷新数据
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Dedicated Account Menu (Logout lives HERE, never in Group Switcher) */}
+            <div class="account-wrap">
+              <button
+                type="button"
+                class="account-trigger"
+                onClick={() => setOpenMenu((m) => (m === 'account' ? 'none' : 'account'))}
+              >
+                <span>{isOperator ? '管理员' : me?.display_name || '成员'}</span>
+                <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+
+              {openMenu === 'account' && (
+                <div class="popover-menu right">
+                  <div class="popover-header">
+                    <div class="popover-name">{isOperator ? '管理员' : me?.display_name || '成员'}</div>
+                    <div class={`popover-sub${!isOperator ? ' mono' : ''}`}>
+                      {isOperator ? 'Hub 全局管理权限' : me?.google_email || myDevicesEmail || '家庭成员'}
+                    </div>
+                  </div>
+                  <div class="popover-divider" />
+                  <button type="button" class="popover-item popover-danger" onClick={handleLogout}>
+                    退出登录
+                  </button>
+                  {!isOperator && <div class="popover-hint">退出后重新打开专属链接即可进入</div>}
+                </div>
+              )}
+            </div>
+          </div>
+        </header>
+      </div>
+
+      {/* ── Main Content Canvas (Centered 1040px Mobbin Pure White) ────────── */}
+      <main class="page">
+        {/* TAB: OVERVIEW */}
+        {tab === 'overview' && currentGroup && (
+          <OverviewView
+            dashboard={dashboard}
+            modelRates={adminOverview?.model_rates ?? breakdown?.model_rates ?? globalRates}
+            isOperator={isOperator}
+            myDeviceCount={activeMyDeviceCount}
+            myGoogleEmail={me?.google_email || myDevicesEmail}
+            onGoConnectDevice={() => setTab(isOperator ? 'manage' : 'my-devices')}
+            onGoMembers={() => {
+              setTab('manage');
+              setManageSub('members');
+            }}
+          />
+        )}
+
+        {/* TAB: BREAKDOWN */}
+        {tab === 'breakdown' && currentGroup && (
+          <BreakdownView breakdown={breakdown} memberNames={memberNameMap} />
+        )}
+
+        {/* TAB: MEMBER MY DEVICES */}
+        {tab === 'my-devices' && !isOperator && currentGroup && (
+          <DevicesView
+            mode="member"
+            groupId={currentGroup.group_id}
+            devices={myDevices}
+            myGoogleEmail={me?.google_email || myDevicesEmail}
+            onRefresh={async () => {
+              const dev = await hubApi.getMyDevices();
+              setMyDevices(dev.devices);
+              setMyDevicesEmail(dev.google_email);
+            }}
+            notify={notify}
+          />
+        )}
+
+        {/* TAB: ADMIN FAMILY GROUPS LIST */}
+        {tab === 'groups' && isOperator && (
+          <AdminGroupsView
+            groups={allGroups}
+            activeGroupId={activeGroupId}
+            onEnterGroup={(gid) => {
+              setActiveGroupId(gid);
+              setTab('overview');
+            }}
+            onOpenCreate={() => setShowCreateGroup(true)}
+            onRefresh={async () => {
+              await refreshGroupsAndSession();
+            }}
+            notify={notify}
+          />
+        )}
+
+        {/* TAB: ADMIN MANAGE (Horizontal Mobbin Segmented Sub-Nav, ZERO Sidebar) */}
+        {tab === 'manage' && isOperator && (
+          <div class="view-stage">
+            <div class="manage-subbar">
+              <div class="segmented" role="tablist" aria-label="管理子项">
                 <button
                   type="button"
-                  class="account-btn"
-                  onClick={() => setAccountMenuOpen((v) => !v)}
+                  class={`seg-btn ${manageSub === 'members' ? 'active' : ''}`}
+                  disabled={!hasActiveGroup}
+                  onClick={() => setManageSub('members')}
                 >
-                  <span>管理员</span>
-                  <span class="caret">▾</span>
+                  成员与份额
                 </button>
-                {accountMenuOpen && (
-                  <div class="popover-menu account-pop">
-                    <div class="popover-header">
-                      <div class="popover-name">管理员</div>
-                      <div class="popover-sub">Hub 全局管理权限</div>
-                    </div>
-                    <div class="popover-divider" />
-                    <button
-                      type="button"
-                      class="popover-item popover-danger"
-                      onClick={handleLogout}
-                    >
-                      退出登录
-                    </button>
-                  </div>
-                )}
+                <button
+                  type="button"
+                  class={`seg-btn ${manageSub === 'devices' ? 'active' : ''}`}
+                  disabled={!hasActiveGroup}
+                  onClick={() => setManageSub('devices')}
+                >
+                  设备管理
+                </button>
+                <button
+                  type="button"
+                  class={`seg-btn ${manageSub === 'settings' ? 'active' : ''}`}
+                  disabled={!hasActiveGroup}
+                  onClick={() => setManageSub('settings')}
+                >
+                  组设置
+                </button>
+                <button
+                  type="button"
+                  class={`seg-btn ${manageSub === 'rates' ? 'active' : ''}`}
+                  onClick={() => setManageSub('rates')}
+                >
+                  模型倍率（全局）
+                </button>
               </div>
             </div>
-          </header>
 
-          <main class="content-area">
-            {adminTab === 'groups' && (
-              <AdminGroupsView
-                groups={allGroups}
-                activeGroupId={activeGroupId}
-                onEnterGroup={(gid) => {
-                  setActiveGroupId(gid);
-                  setAdminTab('overview');
-                }}
-                onOpenCreate={() => setShowCreateGroup(true)}
-                onRefresh={async () => {
-                  await refreshGroupsAndSession();
-                }}
-                notify={notify}
-              />
-            )}
-
-            {adminTab === 'rates' && (
-              <ModelRatesView
-                rates={globalRates}
-                onRefresh={async () => {
-                  const r = await hubApi.getGlobalRates();
-                  setGlobalRates(r.model_rates);
-                }}
-                notify={notify}
-              />
-            )}
-
-            {adminTab === 'overview' && currentGroup && (
-              <OverviewView
-                dashboard={dashboard}
-                isOperator={true}
-                onGoConnectDevice={() => setAdminTab('devices')}
-                onGoMembers={() => setAdminTab('members')}
-              />
-            )}
-
-            {adminTab === 'breakdown' && currentGroup && (
-              <BreakdownView breakdown={breakdown} memberNames={memberNameMap} />
-            )}
-
-            {adminTab === 'members' && currentGroup && adminOverview && (
+            {manageSub === 'members' && currentGroup && adminOverview && (
               <MembersSharesView
                 groupId={currentGroup.group_id}
                 members={adminOverview.members}
@@ -628,7 +754,7 @@ export function App() {
               />
             )}
 
-            {adminTab === 'devices' && currentGroup && adminOverview && (
+            {manageSub === 'devices' && currentGroup && adminOverview && (
               <DevicesView
                 mode="admin"
                 groupId={currentGroup.group_id}
@@ -645,7 +771,7 @@ export function App() {
               />
             )}
 
-            {adminTab === 'settings' && currentGroup && adminOverview && (
+            {manageSub === 'settings' && currentGroup && adminOverview && (
               <GroupSettingsView
                 groupId={currentGroup.group_id}
                 groupConfig={adminOverview.group_config}
@@ -661,148 +787,41 @@ export function App() {
                   setAdminOverview(null);
                   setDashboard(null);
                   const info = await refreshGroupsAndSession(null);
-                  setAdminTab(info && info.running.length > 0 ? 'overview' : 'groups');
+                  setTab(info && info.running.length > 0 ? 'overview' : 'groups');
                 }}
                 notify={notify}
               />
             )}
-          </main>
-        </div>
 
-        {showCreateGroup && (
-          <CreateGroupModal
-            onClose={() => setShowCreateGroup(false)}
-            onCreated={async (created) => {
-              setShowCreateGroup(false);
-              await refreshGroupsAndSession(created.group_id);
-              setActiveGroupId(created.group_id);
-              setAdminTab('members');
-            }}
-            notify={notify}
-          />
-        )}
-
-        {toast && <div class="toast">{toast}</div>}
-      </div>
-    );
-  }
-
-  // =========================================================================
-  // MEMBER SHELL: Lightweight Minimal Topbar (3 Tabs: 总览 | 消费明细 | 我的设备)
-  // =========================================================================
-  const memberNavItems: Array<{ id: MemberTab; label: string }> = [
-    { id: 'overview', label: '总览' },
-    { id: 'breakdown', label: '消费明细' },
-    { id: 'my-devices', label: '我的设备' },
-  ];
-  const activeMyDeviceCount = myDevices.filter((d) => d.status === 'active').length;
-
-  return (
-    <div class="member-shell">
-      <header class="member-header-wrap">
-        <div class="member-header">
-          <div class="member-header-left">
-            <div class="brand-lockup">
-              <span class="brand-dot" />
-              <span>FairShare</span>
-            </div>
-            {currentGroup && (
-              <>
-                <span class="crumb-sep">/</span>
-                <span class="crumb-group">{currentGroup.group_name}</span>
-              </>
+            {manageSub === 'rates' && (
+              <ModelRatesView
+                rates={globalRates}
+                onRefresh={async () => {
+                  const r = await hubApi.getGlobalRates();
+                  setGlobalRates(r.model_rates);
+                }}
+                notify={notify}
+              />
             )}
-            <nav class="member-nav">
-              {memberNavItems.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  class={`top-nav-item${memberTab === item.id ? ' is-active' : ''}`}
-                  onClick={() => setMemberTab(item.id)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </nav>
           </div>
-
-          <div class="topbar-right">
-            <button
-              type="button"
-              class="sync-pill"
-              onClick={() => void refreshActiveData()}
-              title="点击刷新数据"
-            >
-              <span class={`sync-dot${syncing ? ' is-syncing' : ''}`} />
-              <span>{syncing ? '同步中' : '正常'}</span>
-            </button>
-
-            <div class="account-wrap" ref={accountMenuRef}>
-              <button
-                type="button"
-                class="account-btn"
-                onClick={() => setAccountMenuOpen((v) => !v)}
-              >
-                <span>{me?.display_name || '成员'}</span>
-                <span class="caret">▾</span>
-              </button>
-              {accountMenuOpen && (
-                <div class="popover-menu account-pop">
-                  <div class="popover-header">
-                    <div class="popover-name">{me?.display_name || '成员'}</div>
-                    <div class="popover-sub mono">
-                      {me?.google_email || myDevicesEmail || '家庭成员'}
-                    </div>
-                  </div>
-                  <div class="popover-divider" />
-                  <button
-                    type="button"
-                    class="popover-item popover-danger"
-                    onClick={handleLogout}
-                  >
-                    退出登录
-                  </button>
-                  <div class="popover-hint">退出后重新打开专属链接即可进入</div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      </header>
-
-      <main class="member-content">
-        {memberTab === 'overview' && currentGroup && (
-          <OverviewView
-            dashboard={dashboard}
-            isOperator={false}
-            myDeviceCount={activeMyDeviceCount}
-            myGoogleEmail={me?.google_email || myDevicesEmail}
-            onGoConnectDevice={() => setMemberTab('my-devices')}
-            onGoMembers={() => setMemberTab('overview')}
-          />
-        )}
-
-        {memberTab === 'breakdown' && currentGroup && (
-          <BreakdownView breakdown={breakdown} memberNames={memberNameMap} />
-        )}
-
-        {memberTab === 'my-devices' && currentGroup && (
-          <DevicesView
-            mode="member"
-            groupId={currentGroup.group_id}
-            devices={myDevices}
-            myGoogleEmail={me?.google_email || myDevicesEmail}
-            onRefresh={async () => {
-              const dev = await hubApi.getMyDevices();
-              setMyDevices(dev.devices);
-              setMyDevicesEmail(dev.google_email);
-            }}
-            notify={notify}
-          />
         )}
       </main>
 
+      {showCreateGroup && (
+        <CreateGroupModal
+          onClose={() => setShowCreateGroup(false)}
+          onCreated={async (created) => {
+            setShowCreateGroup(false);
+            await refreshGroupsAndSession(created.group_id);
+            setActiveGroupId(created.group_id);
+            setTab('manage');
+            setManageSub('members');
+          }}
+          notify={notify}
+        />
+      )}
+
       {toast && <div class="toast">{toast}</div>}
-    </div>
+    </>
   );
 }
