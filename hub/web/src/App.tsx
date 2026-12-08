@@ -388,90 +388,87 @@ export function App() {
         <header class="header">
           <div class="header-left">
             <BrandMark />
-            <span class="header-slash">/</span>
 
-            {/* Group Switcher (Admin) or Static Group Pill (Member) */}
+            {/* Group Switcher (Admin, only when >=1 active group) or Static Group Pill (Member) */}
             {isOperator ? (
               hasActiveGroup ? (
-                <div class="group-switcher">
-                  <button
-                    type="button"
-                    class="group-trigger"
-                    onClick={() => setOpenMenu((m) => (m === 'group' ? 'none' : 'group'))}
-                    aria-expanded={openMenu === 'group'}
-                  >
-                    <span>{currentGroup!.group_name}</span>
-                    <span class="tier-tag">
-                      {PLAN_TIER_LABELS[currentGroup!.plan_tier] || currentGroup!.plan_tier}
-                    </span>
-                    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                      <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-                    </svg>
-                  </button>
+                <>
+                  <span class="header-slash">/</span>
+                  <div class="group-switcher">
+                    <button
+                      type="button"
+                      class="group-trigger"
+                      onClick={() => setOpenMenu((m) => (m === 'group' ? 'none' : 'group'))}
+                      aria-expanded={openMenu === 'group'}
+                    >
+                      <span>{currentGroup!.group_name}</span>
+                      <span class="tier-tag">
+                        {PLAN_TIER_LABELS[currentGroup!.plan_tier] || currentGroup!.plan_tier}
+                      </span>
+                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                        <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </button>
 
-                  {openMenu === 'group' && (
-                    <div class="popover-menu">
-                      <div class="popover-heading">切换家庭组</div>
-                      {activeGroups.map((g) => (
+                    {openMenu === 'group' && (
+                      <div class="popover-menu">
+                        <div class="popover-heading">切换家庭组</div>
+                        {activeGroups.map((g) => (
+                          <button
+                            key={g.group_id}
+                            type="button"
+                            class={`popover-item ${g.group_id === activeGroupId ? 'active' : ''}`}
+                            onClick={() => {
+                              setActiveGroupId(g.group_id);
+                              setOpenMenu('none');
+                              if (tab === 'groups') setTab('overview');
+                            }}
+                          >
+                            <span class="popover-item-title">{g.group_name}</span>
+                            <span class="popover-item-sub">
+                              {PLAN_TIER_LABELS[g.plan_tier]} · {g.member_count}人
+                            </span>
+                          </button>
+                        ))}
+                        <div class="popover-divider" />
                         <button
-                          key={g.group_id}
                           type="button"
-                          class={`popover-item ${g.group_id === activeGroupId ? 'active' : ''}`}
+                          class="popover-item"
                           onClick={() => {
-                            setActiveGroupId(g.group_id);
                             setOpenMenu('none');
-                            if (tab === 'groups') setTab('overview');
+                            setShowCreateGroup(true);
                           }}
                         >
-                          <span class="popover-item-title">{g.group_name}</span>
-                          <span class="popover-item-sub">
-                            {PLAN_TIER_LABELS[g.plan_tier]} · {g.member_count}人
+                          <span class="popover-item-title" style={{ fontSize: '12.5px' }}>
+                            + 新建家庭组
                           </span>
                         </button>
-                      ))}
-                      <div class="popover-divider" />
-                      <button
-                        type="button"
-                        class="popover-item"
-                        onClick={() => {
-                          setOpenMenu('none');
-                          setShowCreateGroup(true);
-                        }}
-                      >
-                        <span class="popover-item-title" style={{ fontSize: '12.5px' }}>
-                          + 新建家庭组
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        class="popover-item"
-                        onClick={() => {
-                          setOpenMenu('none');
-                          setTab('groups');
-                        }}
-                      >
-                        <span class="popover-item-sub">管理所有家庭组</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  class="btn-ink"
-                  onClick={() => setShowCreateGroup(true)}
-                >
-                  + 新建家庭组
-                </button>
-              )
+                        <button
+                          type="button"
+                          class="popover-item"
+                          onClick={() => {
+                            setOpenMenu('none');
+                            setTab('groups');
+                          }}
+                        >
+                          <span class="popover-item-sub">管理所有家庭组</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : null
             ) : (
               currentGroup && (
-                <span class="group-trigger" style={{ cursor: 'default' }}>
-                  <span>{currentGroup.group_name}</span>
-                  <span class="tier-tag">
-                    {PLAN_TIER_LABELS[currentGroup.plan_tier] || currentGroup.plan_tier}
+                <>
+                  <span class="header-slash">/</span>
+                  <span class="group-trigger" style={{ cursor: 'default' }}>
+                    <span>{currentGroup.group_name}</span>
+                    <span class="tier-tag">
+                      {PLAN_TIER_LABELS[currentGroup.plan_tier] || currentGroup.plan_tier}
+                    </span>
                   </span>
-                </span>
+                </>
               )
             )}
 

@@ -259,9 +259,11 @@ export function AdminGroupsView({
           <h2 class="page-title">家庭组列表</h2>
           <p class="page-sub">管理当前 Hub 上托管的所有家庭组，随时新建、编辑或归档删除。</p>
         </div>
-        <button type="button" class="btn btn-primary" onClick={onOpenCreate}>
-          + 新建家庭组
-        </button>
+        {groups.length > 0 && (
+          <button type="button" class="btn btn-primary" onClick={onOpenCreate}>
+            + 新建家庭组
+          </button>
+        )}
       </div>
 
       {groups.length === 0 ? (
