@@ -73,7 +73,7 @@ export interface ModelRates {
 }
 
 export interface FairnessConfig {
-  tail_5h_minutes: number;
+  tail_7d_enabled: boolean;
   tail_7d_hours: number;
   pool_low_pct: number;
   warn_pct: number;
@@ -92,24 +92,29 @@ export interface CalibrationConfig {
 
 export interface WecomNotifierConfig {
   enabled: boolean;
-  webhook_url_env: string;
+  webhook_url?: string;
+  webhook_url_env?: string;
 }
 
 export interface FeishuNotifierConfig {
   enabled: boolean;
-  webhook_url_env: string;
+  webhook_url?: string;
+  signing_secret?: string | null;
+  webhook_url_env?: string;
   signing_secret_env?: string | null;
 }
 
 export interface TelegramNotifierConfig {
   enabled: boolean;
-  bot_token_env: string;
+  bot_token?: string;
+  bot_token_env?: string;
   chat_id: string;
 }
 
 export interface GenericWebhookNotifierConfig {
   enabled: boolean;
-  url_env: string;
+  url?: string;
+  url_env?: string;
 }
 
 export interface NotifiersConfig {

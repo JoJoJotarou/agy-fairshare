@@ -33,7 +33,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "tail_5h_minutes",
+        "tail_7d_enabled",
         "tail_7d_hours",
         "pool_low_pct",
         "warn_pct",
@@ -43,17 +43,15 @@
         "state_cache_seconds"
       ],
       "properties": {
-        "tail_5h_minutes": {
-          "type": "integer",
-          "minimum": 15,
-          "maximum": 120,
-          "description": "Last N minutes before 5h reset_at when unused 5h pool opens for shared borrowing (default 60; still capped by 7d remaining W_i)."
+        "tail_7d_enabled": {
+          "type": "boolean",
+          "description": "Whether to open 7d end-of-cycle surplus sharing before 7d reset_at (default false; 5h never uses surplus sharing)."
         },
         "tail_7d_hours": {
           "type": "integer",
-          "minimum": 6,
-          "maximum": 48,
-          "description": "Last N hours before 7d reset_at when unused 7d pool opens for shared borrowing (default 24)."
+          "minimum": 1,
+          "maximum": 72,
+          "description": "Last N hours before 7d reset_at when unused 7d pool opens for shared use if tail_7d_enabled is true (default 24)."
         },
         "pool_low_pct": { "type": "number", "minimum": 10, "maximum": 30 },
         "warn_pct": {
@@ -125,15 +123,21 @@
         "wecom_webhook": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "webhook_url_env"],
-          "properties": { "enabled": { "type": "boolean" }, "webhook_url_env": { "type": "string" } }
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "webhook_url": { "type": "string" },
+            "webhook_url_env": { "type": "string" }
+          }
         },
         "feishu_webhook": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "webhook_url_env"],
+          "required": ["enabled"],
           "properties": {
             "enabled": { "type": "boolean" },
+            "webhook_url": { "type": "string" },
+            "signing_secret": { "type": ["string", "null"] },
             "webhook_url_env": { "type": "string" },
             "signing_secret_env": { "type": ["string", "null"] }
           }
@@ -141,9 +145,10 @@
         "telegram_bot": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "bot_token_env", "chat_id"],
+          "required": ["enabled", "chat_id"],
           "properties": {
             "enabled": { "type": "boolean" },
+            "bot_token": { "type": "string" },
             "bot_token_env": { "type": "string" },
             "chat_id": { "type": "string" }
           }
@@ -151,8 +156,12 @@
         "generic_webhook": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "url_env"],
-          "properties": { "enabled": { "type": "boolean" }, "url_env": { "type": "string" } }
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "url": { "type": "string" },
+            "url_env": { "type": "string" }
+          }
         }
       }
     }

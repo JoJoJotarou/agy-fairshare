@@ -4,7 +4,7 @@
   "group_timezone": "Asia/Shanghai",
   "plan_tier": "ultra_5x",
   "fairness": {
-    "tail_5h_minutes": 60,
+    "tail_7d_enabled": false,
     "tail_7d_hours": 24,
     "pool_low_pct": 20,
     "warn_pct": 80,

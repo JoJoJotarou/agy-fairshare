@@ -488,10 +488,10 @@ export function computeWindowEffectiveTiming(
       win.remaining_pct !== null && obsMs !== null && obsMs >= effectiveStartMs;
 
     const remainingToResetMs = resetMs - nowMs;
-    const tailMs = tailSeconds * 1000;
-    const tailBorrowOpen = remainingToResetMs > 0 && remainingToResetMs <= tailMs;
+    const tailMs = Math.max(0, tailSeconds) * 1000;
+    const tailBorrowOpen = tailMs > 0 && remainingToResetMs > 0 && remainingToResetMs <= tailMs;
 
-    const tailStartMs = resetMs - tailMs;
+    const tailStartMs = tailMs > 0 ? resetMs - tailMs : resetMs;
     const nextBoundaryMs = tailStartMs > nowMs ? tailStartMs : resetMs;
 
     return {
@@ -602,7 +602,7 @@ export function formatAdvisoryMarkdown(
     top.win.official_remaining_pct !== null
       ? ` · 官方全池剩 ${top.win.official_remaining_pct.toFixed(1)}%`
       : '';
-  const tailNote = top.win.tail_borrow_open ? '（尾期借用开放）' : '';
+  const tailNote = top.win.tail_borrow_open ? '（周池末期余量共享已开放）' : '';
 
   return `${label} ${top.label} 已达个人份额 ${pctStr}（约剩 ${remStr} 计额，${resetStr}）${tailNote}${offStr}`;
 }

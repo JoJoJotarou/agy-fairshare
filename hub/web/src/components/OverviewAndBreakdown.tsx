@@ -66,7 +66,7 @@ function stateBadge(st: AlertStatus, reason: RemainingReason): { text: string; c
     return { text: '暂停分配', cls: 'muted', dot: 'dot-muted' };
   }
   if (reason === 'tail_borrow') {
-    return { text: '尾期开放共享', cls: 'tail', dot: 'dot-tail' };
+    return { text: '末期共享已开放', cls: 'tail', dot: 'dot-tail' };
   }
   if (st === 'OVER_100' || st === 'OVER_REPEAT') {
     return { text: '已超出个人份额', cls: 'danger', dot: 'dot-danger' };
@@ -88,7 +88,7 @@ function stateBadge(st: AlertStatus, reason: RemainingReason): { text: string; c
 
 function rowStatusLabel(st: AlertStatus, reason: RemainingReason): { text: string; tone: '' | 'warn' | 'danger' | 'tail' } {
   if (st === 'N_A' || reason === 'paused_or_zero_weight') return { text: '已暂停', tone: '' };
-  if (reason === 'tail_borrow') return { text: '尾期共享', tone: 'tail' };
+  if (reason === 'tail_borrow') return { text: '末期共享', tone: 'tail' };
   if (st === 'OVER_100' || st === 'OVER_REPEAT') return { text: '已超额', tone: 'danger' };
   if (st === 'WARN_95') return { text: '临近上限', tone: 'danger' };
   if (st === 'WARN_80') return { text: '接近上限', tone: 'warn' };
@@ -442,15 +442,22 @@ export function OverviewView({
                 {activeSnap.unexplained_pct === null ? '—' : `${activeSnap.unexplained_pct.toFixed(1)}%`}
               </span>
             </div>
-            <div class="stat-cell">
-              <span class="stat-label">尾期借用</span>
-              <span
-                class="stat-value"
-                style={{ color: activeSnap.tail_borrow_open ? 'var(--tail)' : 'var(--ink-2)' }}
-              >
-                {activeSnap.tail_borrow_open ? '已开放' : '未开放'}
-              </span>
-            </div>
+            {win === '7d' ? (
+              <div class="stat-cell">
+                <span class="stat-label">末期余量共享</span>
+                <span
+                  class="stat-value"
+                  style={{ color: activeSnap.tail_borrow_open ? 'var(--tail)' : 'var(--ink-2)' }}
+                >
+                  {activeSnap.tail_borrow_open ? '已开放' : '未开放'}
+                </span>
+              </div>
+            ) : (
+              <div class="stat-cell">
+                <span class="stat-label">5h 池上限</span>
+                <span class="stat-value">{formatUsd(activeSnap.cap_usd)}</span>
+              </div>
+            )}
           </div>
         </div>
       </section>

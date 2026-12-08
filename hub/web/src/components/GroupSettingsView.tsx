@@ -39,14 +39,26 @@ export function GroupSettingsView({
   const [capDrafts, setCapDrafts] = useState<Record<string, string>>({});
   const [winBusyKey, setWinBusyKey] = useState<string | null>(null);
 
-  // Card 3: Thresholds & Notifications
+  // Card 3: Thresholds, 7d Surplus Sharing & Notifications
   const [warnPct, setWarnPct] = useState(String(groupConfig.fairness.warn_pct));
   const [nearPct, setNearPct] = useState(String(groupConfig.fairness.near_limit_pct));
+  const [tail7dOn, setTail7dOn] = useState(Boolean(groupConfig.fairness.tail_7d_enabled));
+  const [tail7dHours, setTail7dHours] = useState(String(groupConfig.fairness.tail_7d_hours ?? 24));
+
   const [wecomOn, setWecomOn] = useState(Boolean(groupConfig.notifiers.wecom_webhook?.enabled));
+  const [wecomUrl, setWecomUrl] = useState(groupConfig.notifiers.wecom_webhook?.webhook_url || '');
+
   const [feishuOn, setFeishuOn] = useState(Boolean(groupConfig.notifiers.feishu_webhook?.enabled));
+  const [feishuUrl, setFeishuUrl] = useState(groupConfig.notifiers.feishu_webhook?.webhook_url || '');
+  const [feishuSecret, setFeishuSecret] = useState(groupConfig.notifiers.feishu_webhook?.signing_secret || '');
+
   const [tgOn, setTgOn] = useState(Boolean(groupConfig.notifiers.telegram_bot?.enabled));
+  const [tgBotToken, setTgBotToken] = useState(groupConfig.notifiers.telegram_bot?.bot_token || '');
   const [tgChatId, setTgChatId] = useState(groupConfig.notifiers.telegram_bot?.chat_id || '');
+
   const [genericOn, setGenericOn] = useState(Boolean(groupConfig.notifiers.generic_webhook?.enabled));
+  const [genericUrl, setGenericUrl] = useState(groupConfig.notifiers.generic_webhook?.url || '');
+
   const [alertBusy, setAlertBusy] = useState(false);
   const [testBusy, setTestBusy] = useState(false);
 
@@ -62,11 +74,18 @@ export function GroupSettingsView({
     setRetentionDays(String(groupConfig.retention_days));
     setWarnPct(String(groupConfig.fairness.warn_pct));
     setNearPct(String(groupConfig.fairness.near_limit_pct));
+    setTail7dOn(Boolean(groupConfig.fairness.tail_7d_enabled));
+    setTail7dHours(String(groupConfig.fairness.tail_7d_hours ?? 24));
     setWecomOn(Boolean(groupConfig.notifiers.wecom_webhook?.enabled));
+    setWecomUrl(groupConfig.notifiers.wecom_webhook?.webhook_url || '');
     setFeishuOn(Boolean(groupConfig.notifiers.feishu_webhook?.enabled));
+    setFeishuUrl(groupConfig.notifiers.feishu_webhook?.webhook_url || '');
+    setFeishuSecret(groupConfig.notifiers.feishu_webhook?.signing_secret || '');
     setTgOn(Boolean(groupConfig.notifiers.telegram_bot?.enabled));
+    setTgBotToken(groupConfig.notifiers.telegram_bot?.bot_token || '');
     setTgChatId(groupConfig.notifiers.telegram_bot?.chat_id || '');
     setGenericOn(Boolean(groupConfig.notifiers.generic_webhook?.enabled));
+    setGenericUrl(groupConfig.notifiers.generic_webhook?.url || '');
   }, [groupConfig]);
 
   useEffect(() => {
@@ -156,36 +175,51 @@ export function GroupSettingsView({
     e.preventDefault();
     const w = Number(warnPct);
     const n = Number(nearPct);
+    const t7h = Number(tail7dHours);
     if (!Number.isFinite(w) || !Number.isFinite(n) || w < 70 || w > 89 || n < 90 || n > 99 || w >= n) {
       notify('预警阈值须为 70-89%，临界告警须为 90-99%');
+      return;
+    }
+    if (!Number.isInteger(t7h) || t7h < 1 || t7h > 72) {
+      notify('7 日末期余量共享开启时长须为 1 - 72 的整数小时');
       return;
     }
     setAlertBusy(true);
     try {
       await hubApi.updateGroup(groupId, {
-        fairness: { warn_pct: w, near_limit_pct: n },
+        fairness: {
+          warn_pct: w,
+          near_limit_pct: n,
+          tail_7d_enabled: tail7dOn,
+          tail_7d_hours: t7h,
+        },
         notifiers: {
           wecom_webhook: {
             enabled: wecomOn,
+            webhook_url: wecomUrl.trim(),
             webhook_url_env: groupConfig.notifiers.wecom_webhook?.webhook_url_env || '',
           },
           feishu_webhook: {
             enabled: feishuOn,
+            webhook_url: feishuUrl.trim(),
+            signing_secret: feishuSecret.trim(),
             webhook_url_env: groupConfig.notifiers.feishu_webhook?.webhook_url_env || '',
             signing_secret_env: groupConfig.notifiers.feishu_webhook?.signing_secret_env ?? null,
           },
           telegram_bot: {
             enabled: tgOn,
+            bot_token: tgBotToken.trim(),
             bot_token_env: groupConfig.notifiers.telegram_bot?.bot_token_env || '',
             chat_id: tgChatId.trim(),
           },
           generic_webhook: {
             enabled: genericOn,
+            url: genericUrl.trim(),
             url_env: groupConfig.notifiers.generic_webhook?.url_env || '',
           },
         },
       });
-      notify('已保存预警阈值与通知配置');
+      notify('已保存公平规则与通知配置');
       await onRefresh();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '保存失败');
@@ -202,7 +236,13 @@ export function GroupSettingsView({
         notify('当前未启用任何通知渠道');
       } else {
         const okCount = res.results.filter((r) => r.ok).length;
-        notify(`测试通知完成：${okCount}/${res.results.length} 个渠道成功`);
+        const failed = res.results.filter((r) => !r.ok);
+        if (failed.length === 0) {
+          notify(`测试通知成功（${okCount}/${res.results.length} 个渠道）`);
+        } else {
+          const detail = failed.map((f) => `${f.channel}: ${f.error || '失败'}`).join('；');
+          notify(`测试通知：${okCount}/${res.results.length} 成功（${detail}）`);
+        }
       }
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '发送测试通知失败');
@@ -396,11 +436,11 @@ export function GroupSettingsView({
         </div>
       </div>
 
-      {/* Card 3: Thresholds & Notifications */}
+      {/* Card 3: Thresholds, 7d Surplus Sharing & Notifications */}
       <form class="panel-card settings-card" onSubmit={saveAlerts}>
         <div class="settings-card-head">
-          <h3>预警阈值与通知</h3>
-          <p>个人份额触达阈值时触发状态提示与已配置的 Webhook 通知。</p>
+          <h3>预警阈值、末期共享与通知</h3>
+          <p>配置个人份额预警线、7 日周期末余量共享策略，以及直接填写各平台 Webhook 通知地址。</p>
         </div>
         <div class="settings-grid">
           <div class="field">
@@ -429,27 +469,80 @@ export function GroupSettingsView({
           <label class="checkbox-row">
             <input
               type="checkbox"
+              checked={tail7dOn}
+              onChange={(e) => setTail7dOn((e.target as HTMLInputElement).checked)}
+            />
+            <span>开启 7 日末期余量共享（默认关闭）</span>
+          </label>
+          <p class="field-hint indent-field" style={{ marginTop: '-2px', marginBottom: '6px' }}>
+            仅作用于 7 日窗口（5 小时窗口不生效）。开启后，在 7 日周期重置前指定小时内放开个人 7 日上限，允许成员共同消耗全组剩余额度，避免清零浪费。
+          </p>
+          {tail7dOn && (
+            <div class="field indent-field">
+              <label>距离 7 日重置剩余多少小时内开启（1 - 72 小时）</label>
+              <input
+                type="number"
+                min="1"
+                max="72"
+                value={tail7dHours}
+                onInput={(e) => setTail7dHours((e.target as HTMLInputElement).value)}
+              />
+            </div>
+          )}
+        </div>
+
+        <div class="notifier-list">
+          <label class="checkbox-row">
+            <input
+              type="checkbox"
               checked={wecomOn}
               onChange={(e) => setWecomOn((e.target as HTMLInputElement).checked)}
             />
-            <span>启用企业微信 Webhook（环境变量绑定）</span>
+            <span>启用企业微信 Webhook</span>
           </label>
+          {wecomOn && (
+            <div class="field indent-field">
+              <label>企业微信 Webhook URL</label>
+              <input
+                type="url"
+                value={wecomUrl}
+                onInput={(e) => setWecomUrl((e.target as HTMLInputElement).value)}
+                placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+              />
+            </div>
+          )}
+
           <label class="checkbox-row">
             <input
               type="checkbox"
               checked={feishuOn}
               onChange={(e) => setFeishuOn((e.target as HTMLInputElement).checked)}
             />
-            <span>启用飞书 Webhook（环境变量绑定）</span>
+            <span>启用飞书 Webhook</span>
           </label>
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={genericOn}
-              onChange={(e) => setGenericOn((e.target as HTMLInputElement).checked)}
-            />
-            <span>启用通用 Webhook（环境变量绑定）</span>
-          </label>
+          {feishuOn && (
+            <div class="indent-field" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div class="field">
+                <label>飞书 Webhook URL</label>
+                <input
+                  type="url"
+                  value={feishuUrl}
+                  onInput={(e) => setFeishuUrl((e.target as HTMLInputElement).value)}
+                  placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                />
+              </div>
+              <div class="field">
+                <label>飞书签名密钥（可选，未开启签名校验可留空）</label>
+                <input
+                  type="password"
+                  value={feishuSecret}
+                  onInput={(e) => setFeishuSecret((e.target as HTMLInputElement).value)}
+                  placeholder="留空则不签名"
+                />
+              </div>
+            </div>
+          )}
+
           <label class="checkbox-row">
             <input
               type="checkbox"
@@ -459,13 +552,44 @@ export function GroupSettingsView({
             <span>启用 Telegram Bot 通知</span>
           </label>
           {tgOn && (
+            <div class="indent-field" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div class="field">
+                <label>Telegram Bot Token</label>
+                <input
+                  type="password"
+                  value={tgBotToken}
+                  onInput={(e) => setTgBotToken((e.target as HTMLInputElement).value)}
+                  placeholder="例如：123456789:ABCdefGHIjklMNO..."
+                />
+              </div>
+              <div class="field">
+                <label>Telegram Chat ID</label>
+                <input
+                  type="text"
+                  value={tgChatId}
+                  onInput={(e) => setTgChatId((e.target as HTMLInputElement).value)}
+                  placeholder="例如：-1001234567890"
+                />
+              </div>
+            </div>
+          )}
+
+          <label class="checkbox-row">
+            <input
+              type="checkbox"
+              checked={genericOn}
+              onChange={(e) => setGenericOn((e.target as HTMLInputElement).checked)}
+            />
+            <span>启用通用 Webhook</span>
+          </label>
+          {genericOn && (
             <div class="field indent-field">
-              <label>Telegram Chat ID</label>
+              <label>通用 Webhook URL（POST JSON）</label>
               <input
-                type="text"
-                value={tgChatId}
-                onInput={(e) => setTgChatId((e.target as HTMLInputElement).value)}
-                placeholder="例如：-1001234567890"
+                type="url"
+                value={genericUrl}
+                onInput={(e) => setGenericUrl((e.target as HTMLInputElement).value)}
+                placeholder="https://example.com/webhook/fairshare"
               />
             </div>
           )}
@@ -476,7 +600,7 @@ export function GroupSettingsView({
             {testBusy ? '发送中...' : '发送测试通知'}
           </button>
           <button type="submit" class="btn btn-primary btn-sm" disabled={alertBusy}>
-            {alertBusy ? '保存中...' : '保存通知设置'}
+            {alertBusy ? '保存中...' : '保存规则与通知'}
           </button>
         </div>
       </form>

@@ -378,4 +378,148 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     const delBobJson = (await delBob.json()) as { deleted: boolean };
     expect(delBobJson.deleted).toBe(true);
   });
+
+  it('7d-only end-of-cycle surplus sharing (default OFF, 5h never opens) + direct webhook/bot URL config', async () => {
+    const webhooks: Array<{ url: string; body: unknown }> = [];
+    const db = new SqliteD1Mock();
+    const now = new Date('2026-12-08T12:00:00Z');
+    const app = createApp({
+      now: () => now,
+      fetchImpl: async (input, init) => {
+        webhooks.push({
+          url: String(input),
+          body: init?.body ? JSON.parse(String(init.body)) : null,
+        });
+        return new Response('ok', { status: 200 });
+      },
+    });
+    const env: Env = { DB: db, ADMIN_TOKENS: ADMIN_TOKEN };
+
+    async function call(path: string, opts: { method?: string; body?: unknown } = {}) {
+      const headers = new Headers({
+        Authorization: `Bearer ${ADMIN_TOKEN}`,
+        'Content-Type': 'application/json',
+      });
+      return app.fetch(
+        new Request(`https://hub.example.test${path}`, {
+          method: opts.method ?? 'GET',
+          headers,
+          body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        }),
+        env,
+      );
+    }
+
+    const createRes = await call('/v1/admin/groups', {
+      method: 'POST',
+      body: {
+        name: 'Direct Notify & 7d Share',
+        plan_tier: 'ultra_20x',
+        initial_member: { display_name: 'Me', google_email: 'me@gmail.com' },
+      },
+    });
+    expect(createRes.status).toBe(201);
+    const { group } = (await createRes.json()) as { group: { group_id: string } };
+
+    // Seed official windows: 5h resets in 10 minutes, 7d resets in 10 hours
+    await db
+      .prepare(
+        `UPDATE quota_windows
+         SET remaining_pct = 50.0, reset_at = ?, observed_at = ?
+         WHERE group_id = ? AND pool_id = 'gemini' AND window_type = '5h'`,
+      )
+      .bind('2026-12-08T12:10:00Z', '2026-12-08T11:55:00Z', group.group_id)
+      .run();
+    await db
+      .prepare(
+        `UPDATE quota_windows
+         SET remaining_pct = 40.0, reset_at = ?, observed_at = ?
+         WHERE group_id = ? AND pool_id = 'gemini' AND window_type = '7d'`,
+      )
+      .bind('2026-12-08T22:00:00Z', '2026-12-08T11:55:00Z', group.group_id)
+      .run();
+
+    // 1. Default OFF: neither 5h nor 7d opens surplus sharing
+    const dashOff = (await (await call(`/v1/dashboard?group_id=${group.group_id}`)).json()) as {
+      state: { pools: { gemini: { w5h: { tail_borrow_open: boolean }; w7d: { tail_borrow_open: boolean } } } };
+    };
+    expect(dashOff.state.pools.gemini.w5h.tail_borrow_open).toBe(false);
+    expect(dashOff.state.pools.gemini.w7d.tail_borrow_open).toBe(false);
+
+    // 2. Enable 7d surplus sharing with 8h window (10h left -> still false)
+    const patch8h = await call(`/v1/admin/groups/${group.group_id}`, {
+      method: 'PATCH',
+      body: { fairness: { tail_7d_enabled: true, tail_7d_hours: 8 } },
+    });
+    expect(patch8h.status).toBe(200);
+    const dash8h = (await (await call(`/v1/dashboard?group_id=${group.group_id}`)).json()) as {
+      state: { pools: { gemini: { w5h: { tail_borrow_open: boolean }; w7d: { tail_borrow_open: boolean } } } };
+    };
+    expect(dash8h.state.pools.gemini.w5h.tail_borrow_open).toBe(false);
+    expect(dash8h.state.pools.gemini.w7d.tail_borrow_open).toBe(false);
+
+    // 3. Raise 7d window to 12h (10h left -> 7d opens, 5h STILL false!)
+    const patch12h = await call(`/v1/admin/groups/${group.group_id}`, {
+      method: 'PATCH',
+      body: { fairness: { tail_7d_enabled: true, tail_7d_hours: 12 } },
+    });
+    expect(patch12h.status).toBe(200);
+    const dash12h = (await (await call(`/v1/dashboard?group_id=${group.group_id}`)).json()) as {
+      state: { pools: { gemini: { w5h: { tail_borrow_open: boolean }; w7d: { tail_borrow_open: boolean } } } };
+    };
+    expect(dash12h.state.pools.gemini.w5h.tail_borrow_open).toBe(false);
+    expect(dash12h.state.pools.gemini.w7d.tail_borrow_open).toBe(true);
+
+    // 4. Reject non-HTTPS / localhost webhook URLs
+    const badUrl = await call(`/v1/admin/groups/${group.group_id}`, {
+      method: 'PATCH',
+      body: {
+        notifiers: {
+          wecom_webhook: { enabled: true, webhook_url: 'http://127.0.0.1/hook' },
+        },
+      },
+    });
+    expect(badUrl.status).toBe(400);
+
+    // 5. Direct webhook URLs & Telegram bot_token work with zero env vars!
+    const directSave = await call(`/v1/admin/groups/${group.group_id}`, {
+      method: 'PATCH',
+      body: {
+        notifiers: {
+          wecom_webhook: { enabled: true, webhook_url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc' },
+          feishu_webhook: {
+            enabled: true,
+            webhook_url: 'https://open.feishu.cn/open-apis/bot/v2/hook/xyz',
+            signing_secret: 'my-secret',
+          },
+          telegram_bot: {
+            enabled: true,
+            bot_token: '123456:DIRECT_TOKEN',
+            chat_id: '-100777888',
+          },
+          generic_webhook: {
+            enabled: true,
+            url: 'https://hooks.example.org/fairshare',
+          },
+        },
+      },
+    });
+    expect(directSave.status).toBe(200);
+
+    const testNotify = await call(`/v1/admin/notify-test?group_id=${group.group_id}`, {
+      method: 'POST',
+    });
+    expect(testNotify.status).toBe(200);
+    const notifyJson = (await testNotify.json()) as {
+      results: Array<{ channel: string; ok: boolean; error: string | null }>;
+    };
+    expect(notifyJson.results).toHaveLength(4);
+    expect(notifyJson.results.every((r) => r.ok && r.error === null)).toBe(true);
+    expect(webhooks.map((w) => w.url)).toEqual([
+      'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc',
+      'https://open.feishu.cn/open-apis/bot/v2/hook/xyz',
+      'https://api.telegram.org/bot123456:DIRECT_TOKEN/sendMessage',
+      'https://hooks.example.org/fairshare',
+    ]);
+  });
 });

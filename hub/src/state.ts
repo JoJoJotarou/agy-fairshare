@@ -74,13 +74,57 @@ export async function getGroupConfig(
   groupId: string,
   groupRow?: Pick<GroupRow, 'name' | 'plan_tier'> | null,
 ): Promise<GroupConfig> {
-  const kv = await getConfigKv<GroupConfig>(db, groupId, 'group_config');
-  if (kv) return kv.value;
-  return createDefaultGroupConfig(
+  const defaults = createDefaultGroupConfig(
     groupRow?.name ?? groupId,
     groupRow?.plan_tier ?? 'ultra_5x',
     groupId,
   );
+  const kv = await getConfigKv<GroupConfig>(db, groupId, 'group_config');
+  if (!kv) return defaults;
+  const rawFairness = kv.value.fairness as Partial<GroupConfig['fairness']> | undefined;
+  return {
+    ...defaults,
+    ...kv.value,
+    fairness: {
+      tail_7d_enabled: Boolean(rawFairness?.tail_7d_enabled),
+      tail_7d_hours:
+        typeof rawFairness?.tail_7d_hours === 'number'
+          ? rawFairness.tail_7d_hours
+          : defaults.fairness.tail_7d_hours,
+      pool_low_pct:
+        typeof rawFairness?.pool_low_pct === 'number'
+          ? rawFairness.pool_low_pct
+          : defaults.fairness.pool_low_pct,
+      warn_pct:
+        typeof rawFairness?.warn_pct === 'number'
+          ? rawFairness.warn_pct
+          : defaults.fairness.warn_pct,
+      near_limit_pct:
+        typeof rawFairness?.near_limit_pct === 'number'
+          ? rawFairness.near_limit_pct
+          : defaults.fairness.near_limit_pct,
+      overspend_step_pct:
+        typeof rawFairness?.overspend_step_pct === 'number'
+          ? rawFairness.overspend_step_pct
+          : defaults.fairness.overspend_step_pct,
+      overspend_repeat_minutes:
+        typeof rawFairness?.overspend_repeat_minutes === 'number'
+          ? rawFairness.overspend_repeat_minutes
+          : defaults.fairness.overspend_repeat_minutes,
+      state_cache_seconds:
+        typeof rawFairness?.state_cache_seconds === 'number'
+          ? rawFairness.state_cache_seconds
+          : defaults.fairness.state_cache_seconds,
+    },
+    calibration: {
+      ...defaults.calibration,
+      ...kv.value.calibration,
+    },
+    notifiers: {
+      ...defaults.notifiers,
+      ...kv.value.notifiers,
+    },
+  };
 }
 
 export async function getGlobalModelRates(db: D1Database): Promise<ModelRates> {
@@ -396,18 +440,11 @@ export async function getOrComputeGroupState(
         observed_at: null,
       };
 
-      const t7 = computeWindowEffectiveTiming(
-        w7,
-        '7d',
-        nowMs,
-        groupConfig.fairness.tail_7d_hours * 3600,
-      );
-      const t5 = computeWindowEffectiveTiming(
-        w5,
-        '5h',
-        nowMs,
-        groupConfig.fairness.tail_5h_minutes * 60,
-      );
+      const tail7dSeconds = groupConfig.fairness.tail_7d_enabled
+        ? groupConfig.fairness.tail_7d_hours * 3600
+        : 0;
+      const t7 = computeWindowEffectiveTiming(w7, '7d', nowMs, tail7dSeconds);
+      const t5 = computeWindowEffectiveTiming(w5, '5h', nowMs, 0);
 
       if (t7.nextBoundaryMs !== null && t7.nextBoundaryMs > nowMs && t7.nextBoundaryMs < validUntilMs) {
         validUntilMs = t7.nextBoundaryMs;
@@ -757,7 +794,7 @@ export async function getOrComputeBreakdown(
             w7,
             '7d',
             nowMs,
-            groupConfig.fairness.tail_7d_hours * 3600,
+            groupConfig.fairness.tail_7d_enabled ? groupConfig.fairness.tail_7d_hours * 3600 : 0,
           ).effectiveStartIso
         : toUtcIso(nowMs - 7 * 86400 * 1000);
 

@@ -204,7 +204,7 @@ export interface ModelRates {
 }
 
 export interface FairnessConfig {
-  tail_5h_minutes: number;
+  tail_7d_enabled: boolean;
   tail_7d_hours: number;
   pool_low_pct: number;
   warn_pct: number;
@@ -215,10 +215,16 @@ export interface FairnessConfig {
 }
 
 export interface NotifiersConfig {
-  wecom_webhook?: { enabled: boolean; webhook_url_env: string };
-  feishu_webhook?: { enabled: boolean; webhook_url_env: string; signing_secret_env?: string | null };
-  telegram_bot?: { enabled: boolean; bot_token_env: string; chat_id: string };
-  generic_webhook?: { enabled: boolean; url_env: string };
+  wecom_webhook?: { enabled: boolean; webhook_url?: string; webhook_url_env?: string };
+  feishu_webhook?: {
+    enabled: boolean;
+    webhook_url?: string;
+    signing_secret?: string | null;
+    webhook_url_env?: string;
+    signing_secret_env?: string | null;
+  };
+  telegram_bot?: { enabled: boolean; bot_token?: string; bot_token_env?: string; chat_id: string };
+  generic_webhook?: { enabled: boolean; url?: string; url_env?: string };
 }
 
 export interface GroupConfig {

@@ -122,7 +122,7 @@ export function createDefaultGroupConfig(
     plan_tier: planTier,
     share_mode: 'equal',
     fairness: {
-      tail_5h_minutes: 60,
+      tail_7d_enabled: false,
       tail_7d_hours: 24,
       pool_low_pct: 20,
       warn_pct: 80,
@@ -139,18 +139,29 @@ export function createDefaultGroupConfig(
     },
     retention_days: 30,
     notifiers: {
-      wecom_webhook: { enabled: false, webhook_url_env: prefix ? `${prefix}WECOM_WEBHOOK_URL` : '' },
+      wecom_webhook: {
+        enabled: false,
+        webhook_url: '',
+        webhook_url_env: prefix ? `${prefix}WECOM_WEBHOOK_URL` : '',
+      },
       feishu_webhook: {
         enabled: false,
+        webhook_url: '',
+        signing_secret: '',
         webhook_url_env: prefix ? `${prefix}FEISHU_WEBHOOK_URL` : '',
         signing_secret_env: prefix ? `${prefix}FEISHU_SIGNING_SECRET` : null,
       },
       telegram_bot: {
         enabled: false,
+        bot_token: '',
         bot_token_env: prefix ? `${prefix}TELEGRAM_BOT_TOKEN` : '',
         chat_id: '',
       },
-      generic_webhook: { enabled: false, url_env: prefix ? `${prefix}GENERIC_WEBHOOK_URL` : '' },
+      generic_webhook: {
+        enabled: false,
+        url: '',
+        url_env: prefix ? `${prefix}GENERIC_WEBHOOK_URL` : '',
+      },
     },
   };
 }
@@ -268,11 +279,11 @@ export function validateGroupConfig(raw: unknown): { ok: true; value: GroupConfi
   if (!f || typeof f !== 'object' || Array.isArray(f)) {
     return { ok: false, message: 'group_config.fairness is required' };
   }
-  if (!Number.isInteger(f.tail_5h_minutes) || (f.tail_5h_minutes as number) < 15 || (f.tail_5h_minutes as number) > 120) {
-    return { ok: false, message: 'fairness.tail_5h_minutes must be 15..120' };
+  if (typeof f.tail_7d_enabled !== 'boolean') {
+    return { ok: false, message: 'fairness.tail_7d_enabled must be a boolean' };
   }
-  if (!Number.isInteger(f.tail_7d_hours) || (f.tail_7d_hours as number) < 6 || (f.tail_7d_hours as number) > 48) {
-    return { ok: false, message: 'fairness.tail_7d_hours must be 6..48' };
+  if (!Number.isInteger(f.tail_7d_hours) || (f.tail_7d_hours as number) < 1 || (f.tail_7d_hours as number) > 72) {
+    return { ok: false, message: 'fairness.tail_7d_hours must be 1..72' };
   }
   if (typeof f.pool_low_pct !== 'number' || f.pool_low_pct < 10 || f.pool_low_pct > 30) {
     return { ok: false, message: 'fairness.pool_low_pct must be 10..30' };
