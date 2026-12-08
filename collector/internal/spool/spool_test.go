@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -346,5 +347,183 @@ func TestCheckpointOwnerRevokedWatermarkStores_PersistenceAnd0600(t *testing.T) 
 				t.Fatalf("expected 0600 on %s, got %04o", p, perm)
 			}
 		}
+	}
+}
+
+func TestTurnAccountStore_RecordDedupeReloadTruncationAndLookup(t *testing.T) {
+	dir := t.TempDir()
+
+	st1, err := NewTurnAccountStore(dir)
+	if err != nil {
+		t.Fatalf("NewTurnAccountStore missing file failed: %v", err)
+	}
+	txPath := filepath.Join(dir, "brain", "conv-1", ".system_generated", "logs", "transcript.jsonl")
+	if st1.HasMarkers(txPath) {
+		t.Fatalf("expected empty store to have no markers")
+	}
+	if wrote, err := st1.RecordIfChanged(TurnAccountMarker{Path: "   ", Account: "a@gmail.com"}); err != nil || wrote {
+		t.Fatalf("expected empty path to be ignored, got wrote=%v err=%v", wrote, err)
+	}
+
+	// 1. First marker at offset 100 (pre-existing bytes before plugin install).
+	wrote, err := st1.RecordIfChanged(TurnAccountMarker{
+		Path:    txPath + string(filepath.Separator) + ".",
+		Offset:  100,
+		Step:    2,
+		Account: "  Alice@Gmail.com ",
+		TS:      "2026-12-08T01:00:00Z",
+	})
+	if err != nil || !wrote {
+		t.Fatalf("expected first marker write, got wrote=%v err=%v", wrote, err)
+	}
+	if !st1.HasMarkers(txPath) {
+		t.Fatalf("expected HasMarkers true for cleaned path")
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(st1.Path())
+		if err != nil {
+			t.Fatalf("stat turn-accounts.jsonl: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected 0600 permissions, got %04o", perm)
+		}
+	}
+
+	rawBefore, err := os.ReadFile(st1.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Duplicate account & gcp_tos at higher offset MUST return (false, nil) with ZERO disk write!
+	wrote, err = st1.RecordIfChanged(TurnAccountMarker{
+		Path:    txPath,
+		Offset:  350,
+		Step:    3,
+		Account: "alice@gmail.com",
+		TS:      "2026-12-08T01:01:00Z",
+	})
+	if err != nil || wrote {
+		t.Fatalf("expected duplicate account to skip write, got wrote=%v err=%v", wrote, err)
+	}
+	rawAfter, err := os.ReadFile(st1.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawAfter) != string(rawBefore) {
+		t.Fatalf("expected zero disk write on unchanged account")
+	}
+
+	// 3. Switch to personal account at offset 400 -> MUST append.
+	wrote, err = st1.RecordIfChanged(TurnAccountMarker{
+		Path:    txPath,
+		Offset:  400,
+		Step:    4,
+		Account: "personal@gmail.com",
+		TS:      "2026-12-08T01:02:00Z",
+	})
+	if err != nil || !wrote {
+		t.Fatalf("expected append on account switch, got wrote=%v err=%v", wrote, err)
+	}
+
+	// 4. External append (simulating another CLI hook process) + malformed line -> Reload() picks it up.
+	st2, err := NewTurnAccountStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(st1.Path(), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("{corrupt json line\n")
+	_ = f.Close()
+
+	wrote, err = st2.RecordIfChanged(TurnAccountMarker{
+		Path:     txPath,
+		Offset:   700,
+		Step:     5,
+		Account:  "alice@gmail.com",
+		IsGcpTos: true,
+		TS:       "2026-12-08T01:03:00Z",
+	})
+	if err != nil || !wrote {
+		t.Fatalf("expected st2 append after external write, got wrote=%v err=%v", wrote, err)
+	}
+
+	// 4b. Empty-account marker MUST be rejected (never poisons a conversation).
+	if wrote, err := st1.RecordIfChanged(TurnAccountMarker{Path: txPath, Offset: 800, Account: "", IsGcpTos: false}); err != nil || wrote {
+		t.Fatalf("expected empty-account marker to be rejected, got wrote=%v err=%v", wrote, err)
+	}
+
+	// Privacy invariant: turn-accounts.jsonl on disk MUST NEVER contain plaintext emails or raw file paths!
+	diskRaw, err := os.ReadFile(st1.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskStr := string(diskRaw)
+	for _, forbidden := range []string{"alice@gmail.com", "personal@gmail.com", "transcript.jsonl", txPath} {
+		if strings.Contains(strings.ToLower(diskStr), strings.ToLower(forbidden)) {
+			t.Fatalf("turn-accounts.jsonl leaked sensitive plaintext %q:\n%s", forbidden, diskStr)
+		}
+	}
+
+	if err := st1.Reload(); err != nil {
+		t.Fatalf("st1.Reload failed: %v", err)
+	}
+	aliceHash := model.HashAccountEmail("alice@gmail.com")
+	personalHash := model.HashAccountEmail("personal@gmail.com")
+
+	// Pre-first-marker offset -> false.
+	if m, ok := st1.Lookup(txPath, 50); ok {
+		t.Fatalf("expected false before first marker, got %+v", m)
+	}
+	// Exact & intermediate offsets -> last marker <= lineOffset.
+	if m, ok := st1.Lookup(txPath, 100); !ok || m.AccountHash != aliceHash || m.IsGcpTos {
+		t.Fatalf("offset 100 expected alice non-gcp, got ok=%v m=%+v", ok, m)
+	}
+	if m, ok := st1.Lookup(txPath, 550); !ok || m.AccountHash != personalHash {
+		t.Fatalf("offset 550 expected personal hash, got ok=%v m=%+v", ok, m)
+	}
+	if m, ok := st1.Lookup(txPath, 700); !ok || m.AccountHash != aliceHash || !m.IsGcpTos {
+		t.Fatalf("offset 700 expected alice gcp_tos=true, got ok=%v m=%+v", ok, m)
+	}
+
+	// Symlink path normalization: lookup through a symlinked parent dir MUST match!
+	if runtime.GOOS != "windows" {
+		symDir := filepath.Join(t.TempDir(), "sym-brain-root")
+		if err := os.Symlink(dir, symDir); err == nil {
+			symTxPath := filepath.Join(symDir, "brain", "conv-1", ".system_generated", "logs", "transcript.jsonl")
+			if !st1.HasMarkers(symTxPath) {
+				t.Fatalf("expected symlinked path %q to match canonical markers", symTxPath)
+			}
+			if m, ok := st1.Lookup(symTxPath, 550); !ok || m.AccountHash != personalHash {
+				t.Fatalf("expected symlinked lookup to return personal hash, got ok=%v m=%+v", ok, m)
+			}
+		}
+	}
+
+	// 5. Truncation reset: offset wraps back to 0 even for same account/gcp_tos -> MUST append & start new generation!
+	wrote, err = st1.RecordIfChanged(TurnAccountMarker{
+		Path:    txPath,
+		Offset:  0,
+		Step:    1,
+		Account: "alice@gmail.com",
+		TS:      "2026-12-08T02:00:00Z",
+	})
+	if err != nil || !wrote {
+		t.Fatalf("expected append on truncation offset reset, got wrote=%v err=%v", wrote, err)
+	}
+	if m, ok := st1.Lookup(txPath, 500); !ok || m.AccountHash != aliceHash || m.IsGcpTos || m.Offset != 0 {
+		t.Fatalf("expected lookup in latest generation after reset, got ok=%v m=%+v", ok, m)
+	}
+
+	// 6. Removing file -> Reload resets in-memory state cleanly.
+	if err := os.Remove(st1.Path()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st1.Reload(); err != nil {
+		t.Fatalf("Reload after remove failed: %v", err)
+	}
+	if st1.HasMarkers(txPath) {
+		t.Fatalf("expected empty store after file removal")
 	}
 }

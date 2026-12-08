@@ -30,6 +30,7 @@ type IngestBatch struct {
 	LogsFlushedUntil string       `json:"logs_flushed_until"`
 	AgentVersion     string       `json:"agent_version"`
 	IsBackfill       bool         `json:"is_backfill"`
+	BackfillID       string       `json:"backfill_id,omitempty"`
 	Events           []UsageEvent `json:"events"`
 }
 
@@ -49,6 +50,14 @@ type IngestBatchResponse struct {
 	Rejected       []IngestRejectedItem `json:"rejected"`
 	ServerTimeUTC  string               `json:"server_time_utc"`
 	ClockSkewMs    int64                `json:"clock_skew_ms"`
+	BackfillID     string               `json:"backfill_id,omitempty"`
+}
+
+// BackfillRollbackResponse matches DELETE /v1/backfill/:backfill_id 200 response.
+type BackfillRollbackResponse struct {
+	BackfillID    string `json:"backfill_id"`
+	DeletedCount  int    `json:"deleted_count"`
+	ServerTimeUTC string `json:"server_time_utc"`
 }
 
 // QuotaAnchorItem matches schema/json/calibration-anchor.schema.json#/$defs/QuotaAnchorItem.

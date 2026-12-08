@@ -2,12 +2,15 @@ package syncer
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +24,8 @@ import (
 )
 
 const cliProbeTimeout = 15 * time.Second
+
+var validBackfillIDRe = regexp.MustCompile(`^bf_[A-Za-z0-9_-]{8,48}$`)
 
 // IdentityHint represents the strictly in-memory local account identity for a watch source.
 type IdentityHint struct {
@@ -38,30 +43,73 @@ type CommandRunner func(ctx context.Context, binaryPath string, args ...string) 
 
 // BackfillOptions controls manual historical backfill (`agy-fairshare backfill`).
 type BackfillOptions struct {
-	Since          time.Time
-	GroupID        string
-	DryRun         bool
-	IncludeUnowned bool
+	Since     time.Time
+	Until     *time.Time
+	Sources   []string
+	GroupID   string
+	DryRun    bool
+	OwnedOnly bool
+}
+
+// SourceBackfillStats breaks down matched backfill events for a single local watch source.
+type SourceBackfillStats struct {
+	RootID        string
+	ClientApp     string
+	MatchedEvents int
+	OwnedEvents   int
+	UnownedEvents int
+	Conversations int
+	EarliestTS    string
+	LatestTS      string
+}
+
+// SkippedSourceInfo records why a configured/discovered source produced no backfill events.
+type SkippedSourceInfo struct {
+	RootID    string
+	ClientApp string
+	Reason    string
 }
 
 // GroupBackfillResult summarizes backfill results for one family group.
 type GroupBackfillResult struct {
-	GroupID        string
-	MatchedEvents  int
-	UploadedEvents int
-	AcceptedCount  int
-	DuplicateCount int
-	IgnoredCount   int
-	RejectedCount  int
-	BatchesSent    int
-	Revoked        bool
+	GroupID               string
+	StorageKey            string
+	BackfillID            string
+	MatchedEvents         int
+	UploadedEvents        int
+	AcceptedCount         int
+	DuplicateCount        int
+	IgnoredCount          int
+	RejectedCount         int
+	BatchesSent           int
+	Revoked               bool
+	SkippedOwnedOnlyFiles int
+	SkippedConflictFiles  int
+	EarliestTS            string
+	LatestTS              string
+	Sources               []SourceBackfillStats
 }
 
 // BackfillResult aggregates manual backfill results across matched groups.
 type BackfillResult struct {
-	DryRun bool
-	Since  time.Time
-	Groups map[string]*GroupBackfillResult
+	DryRun                bool
+	Since                 time.Time
+	Until                 *time.Time
+	Sources               []string
+	OwnedOnly             bool
+	Groups                map[string]*GroupBackfillResult
+	SkippedSources        []SkippedSourceInfo
+	SkippedOwnedOnlyFiles int
+	SkippedConflictFiles  int
+}
+
+// RollbackBackfillResult summarizes DELETE /v1/backfill/:backfill_id results.
+type RollbackBackfillResult struct {
+	BackfillID    string
+	GroupID       string
+	StorageKey    string
+	DeletedCount  int
+	ServerTimeUTC string
 }
 
 type groupRuntime struct {
@@ -94,11 +142,14 @@ type Daemon struct {
 	owners           *spool.ConversationOwnerStore
 	revokedStore     *spool.RevocationStore
 	watermarks       *spool.WatermarkStore
+	backfills        *spool.BackfillStore
+	turnAccounts     *spool.TurnAccountStore
 	client           *Client
 	logger           *log.Logger
 	identityResolver IdentityResolver
 	cmdRunner        CommandRunner
 	nowFunc          func() time.Time
+	backfillOnly     bool
 
 	mu              sync.Mutex
 	groups                  map[string]*groupRuntime
@@ -140,8 +191,25 @@ func WithNowFunc(fn func() time.Time) DaemonOption {
 	return func(d *Daemon) { d.nowFunc = fn }
 }
 
+// WithBackfillOnly skips live spool/revocation disk mutations during NewDaemon so
+// `backfill` / `--dry-run` / `--list` / `--rollback` can safely run alongside a live `run` daemon.
+func WithBackfillOnly() DaemonOption {
+	return func(d *Daemon) { d.backfillOnly = true }
+}
+
 func defaultCommandRunner(ctx context.Context, binaryPath string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, binaryPath, args...).Output()
+	cmd := exec.CommandContext(ctx, binaryPath, args...)
+	env := os.Environ()
+	filtered := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=") ||
+			strings.HasPrefix(kv, "AGY_ACP_FORCE_FILE_STORAGE=") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	cmd.Env = filtered
+	return cmd.Output()
 }
 
 // NewDaemon initializes a multi-group collector daemon backed by durable spool, checkpoints,
@@ -173,6 +241,14 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 	if err != nil {
 		return nil, err
 	}
+	bfStore, err := spool.NewBackfillStore(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	turnAccounts, err := spool.NewTurnAccountStore(dataDir)
+	if err != nil {
+		return nil, err
+	}
 
 	d := &Daemon{
 		cfg:             cfg,
@@ -183,6 +259,8 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 		owners:          owners,
 		revokedStore:    revStore,
 		watermarks:      wmStore,
+		backfills:       bfStore,
+		turnAccounts:    turnAccounts,
 		client:          NewClient(model.DefaultAgentVersion),
 		logger:          log.New(os.Stderr, "[agy-fairshare] ", log.LstdFlags),
 		cmdRunner:       defaultCommandRunner,
@@ -214,11 +292,13 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 			storageKey = compositeKey
 		}
 
-		// Isolate spool per enrollment identity (hub_origin | group_id | user_id).
-		if qPath, err := sp.EnsureEnrollment(storageKey, g.HubURL, g.UserID); err != nil {
-			return nil, fmt.Errorf("ensure spool enrollment for group %q: %w", g.GroupID, err)
-		} else if qPath != "" {
-			d.logger.Printf("quarantined previous spool for group %s after enrollment change", g.GroupID)
+		if !d.backfillOnly {
+			// Isolate spool per enrollment identity (hub_origin | group_id | user_id).
+			if qPath, err := sp.EnsureEnrollment(storageKey, g.HubURL, g.UserID); err != nil {
+				return nil, fmt.Errorf("ensure spool enrollment for group %q: %w", g.GroupID, err)
+			} else if qPath != "" {
+				d.logger.Printf("quarantined previous spool for group %s after enrollment change", g.GroupID)
+			}
 		}
 
 		tok, _ := tokens.GetForBinding(g.HubURL, g.GroupID, allowLegacyBare)
@@ -227,10 +307,10 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 			if revStore.IsRevoked(storageKey, tok) {
 				isRevoked = true
 				// Ensure stale state cache is removed for already-revoked group.
-				if g.StateCachePath != "" {
+				if !d.backfillOnly && g.StateCachePath != "" {
 					_ = os.Remove(g.StateCachePath)
 				}
-			} else if revStore.HasEntry(storageKey) {
+			} else if !d.backfillOnly && revStore.HasEntry(storageKey) {
 				// Re-enrollment replaced the token -> automatically clear stale revocation!
 				_ = revStore.Clear(storageKey)
 			}
@@ -284,6 +364,11 @@ func (d *Daemon) now() time.Time {
 // Spool returns the underlying durable Spool (useful for inspection and testing).
 func (d *Daemon) Spool() *spool.Spool {
 	return d.spool
+}
+
+// TurnAccounts returns the local PreInvocation turn-account marker store.
+func (d *Daemon) TurnAccounts() *spool.TurnAccountStore {
+	return d.turnAccounts
 }
 
 // IsGroupRevoked returns true if Hub returned HTTP 401 for groupID or storageKey (persisted across restarts).
@@ -417,6 +502,10 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 //   - Verifies handle-scoped FileID and TailFingerprint on the already-opened file before reading,
 //     rewinding to 0 on rotation, truncation, or in-place overwrite.
 func (d *Daemon) ScanLogs() int {
+	if d.turnAccounts != nil {
+		_ = d.turnAccounts.Reload()
+	}
+
 	sources := d.collectLogSources()
 	totalEnqueued := 0
 	checkpointsDirty := false
@@ -433,9 +522,13 @@ func (d *Daemon) ScanLogs() int {
 		}
 
 		// Resolve local account identity strictly from this client's own configured profile.
-		hint := d.resolveIdentity(src)
+		hint, transientErr := d.resolveIdentityDetailed(src)
 		target, verified := d.router.RouteVerified(src.clientApp, hint.AccountEmail, hint.T3InstanceID, hint.IsGcpTos)
 		normHintEmail := strings.ToLower(strings.TrimSpace(hint.AccountEmail))
+		var targetKey string
+		if target != nil {
+			targetKey = d.keyForBinding(target)
+		}
 
 		for _, filePath := range files {
 			cp, hasCP := d.checkpoints.Get(filePath)
@@ -462,53 +555,60 @@ func (d *Daemon) ScanLogs() int {
 			convID := parser.ExtractConversationID(filePath)
 			convKey := conversationOwnerKey(src.rootID, convID)
 			owner, hasOwner := d.owners.Get(convKey)
+			hasMarkers := src.clientApp != "t3-code" && d.turnAccounts != nil && d.turnAccounts.HasMarkers(filePath)
 
-			// If account is unmatched (personal, GCP ToS, or unknown), advance checkpoint to
-			// last complete newline boundary and silently drop!
-			if target == nil {
-				eofInfo, err := parser.InspectTranscriptEOF(filePath)
-				if err != nil {
+			if !hasMarkers {
+				// Transient read/parse errors (e.g. truncated app_storage.json mid-write):
+				// skip without advancing checkpoint so events are picked up on the next tick.
+				if transientErr {
 					continue
 				}
-				if !hasCP || eofInfo.Offset != cp.Offset || eofInfo.Size != cp.Size || eofInfo.FileID != cp.FileID || eofInfo.TailFingerprint != cp.TailFingerprint {
-					d.checkpoints.Set(filePath, spool.FileCheckpoint{
-						Offset:          eofInfo.Offset,
-						Size:            eofInfo.Size,
-						ModTimeUnix:     eofInfo.ModTimeUnix,
-						FileID:          eofInfo.FileID,
-						TailFingerprint: eofInfo.TailFingerprint,
-						LastEventTS:     cp.LastEventTS,
-					})
-					checkpointsDirty = true
-				}
-				continue
-			}
 
-			targetKey := d.keyForBinding(target)
-
-			// P0-2: Enforce conversation ownership conflict suppression.
-			if hasOwner && ownerConflicts(owner, targetKey, normHintEmail) {
-				eofInfo, err := parser.InspectTranscriptEOF(filePath)
-				if err != nil {
+				// If account is unmatched (personal, GCP ToS, or unknown), advance checkpoint to
+				// last complete newline boundary and silently drop!
+				if target == nil {
+					eofInfo, err := parser.InspectTranscriptEOF(filePath)
+					if err != nil {
+						continue
+					}
+					if !hasCP || eofInfo.Offset != cp.Offset || eofInfo.Size != cp.Size || eofInfo.FileID != cp.FileID || eofInfo.TailFingerprint != cp.TailFingerprint {
+						d.checkpoints.Set(filePath, spool.FileCheckpoint{
+							Offset:          eofInfo.Offset,
+							Size:            eofInfo.Size,
+							ModTimeUnix:     eofInfo.ModTimeUnix,
+							FileID:          eofInfo.FileID,
+							TailFingerprint: eofInfo.TailFingerprint,
+							LastEventTS:     cp.LastEventTS,
+						})
+						checkpointsDirty = true
+					}
 					continue
 				}
-				if !hasCP || eofInfo.Offset != cp.Offset || eofInfo.Size != cp.Size || eofInfo.FileID != cp.FileID || eofInfo.TailFingerprint != cp.TailFingerprint {
-					d.logger.Printf("suppressing conflicting conversation usage for group %s (owner mismatch)", targetKey)
-					d.checkpoints.Set(filePath, spool.FileCheckpoint{
-						Offset:          eofInfo.Offset,
-						Size:            eofInfo.Size,
-						ModTimeUnix:     eofInfo.ModTimeUnix,
-						FileID:          eofInfo.FileID,
-						TailFingerprint: eofInfo.TailFingerprint,
-						LastEventTS:     cp.LastEventTS,
-					})
-					checkpointsDirty = true
-				}
-				continue
-			}
 
-			if d.IsGroupRevoked(targetKey) {
-				continue
+				// P0-2: Enforce conversation ownership conflict suppression.
+				if hasOwner && ownerConflicts(owner, targetKey, normHintEmail) {
+					eofInfo, err := parser.InspectTranscriptEOF(filePath)
+					if err != nil {
+						continue
+					}
+					if !hasCP || eofInfo.Offset != cp.Offset || eofInfo.Size != cp.Size || eofInfo.FileID != cp.FileID || eofInfo.TailFingerprint != cp.TailFingerprint {
+						d.logger.Printf("suppressing conflicting conversation usage for group %s (owner mismatch)", targetKey)
+						d.checkpoints.Set(filePath, spool.FileCheckpoint{
+							Offset:          eofInfo.Offset,
+							Size:            eofInfo.Size,
+							ModTimeUnix:     eofInfo.ModTimeUnix,
+							FileID:          eofInfo.FileID,
+							TailFingerprint: eofInfo.TailFingerprint,
+							LastEventTS:     cp.LastEventTS,
+						})
+						checkpointsDirty = true
+					}
+					continue
+				}
+
+				if d.IsGroupRevoked(targetKey) {
+					continue
+				}
 			}
 
 			startOffset := int64(0)
@@ -535,26 +635,78 @@ func (d *Daemon) ScanLogs() int {
 				continue
 			}
 
-			if len(res.Events) > 0 {
-				if err := d.spool.Enqueue(targetKey, res.Events); err != nil {
+			eventsByGroup := make(map[string][]model.UsageEvent)
+			var groupOrderForFile []string
+			abortCheckpoint := false
+
+			for i, ev := range res.Events {
+				var evTarget *config.GroupBinding
+				if hasMarkers {
+					var lineOff int64
+					if i < len(res.EventOffsets) {
+						lineOff = res.EventOffsets[i]
+					}
+					if m, ok := d.turnAccounts.Lookup(filePath, lineOff); ok {
+						evTarget, _ = d.router.RouteVerified(src.clientApp, m.AccountHash, "", m.IsGcpTos)
+					} else if transientErr {
+						abortCheckpoint = true
+						break
+					} else if target != nil && (!hasOwner || !ownerConflicts(owner, targetKey, normHintEmail)) {
+						evTarget = target
+					}
+				} else {
+					evTarget = target
+				}
+
+				if evTarget == nil {
+					continue
+				}
+				evTargetKey := d.keyForBinding(evTarget)
+				if d.IsGroupRevoked(evTargetKey) {
+					continue
+				}
+				if _, exists := eventsByGroup[evTargetKey]; !exists {
+					groupOrderForFile = append(groupOrderForFile, evTargetKey)
+				}
+				eventsByGroup[evTargetKey] = append(eventsByGroup[evTargetKey], ev)
+			}
+
+			if abortCheckpoint {
+				continue
+			}
+
+			enqueueFailed := false
+			for _, evTargetKey := range groupOrderForFile {
+				evs := eventsByGroup[evTargetKey]
+				if len(evs) == 0 {
+					continue
+				}
+				if err := d.spool.Enqueue(evTargetKey, evs); err != nil {
 					var corruptErr *spool.CorruptSpoolError
 					if errors.As(err, &corruptErr) {
-						d.logger.Printf("spool corruption quarantined for group %s: %v", targetKey, corruptErr)
+						d.logger.Printf("spool corruption quarantined for group %s: %v", evTargetKey, corruptErr)
 					} else {
-						d.logger.Printf("spool enqueue error for group %s: %v", targetKey, err)
-						continue
+						d.logger.Printf("spool enqueue error for group %s: %v", evTargetKey, err)
+						enqueueFailed = true
+						break
 					}
 				}
-				if !hasOwner && verified {
-					d.owners.Set(convKey, spool.ConversationOwner{
-						Email:      normHintEmail,
-						GroupID:    targetKey,
-						VerifiedAt: now.Format("2006-01-02T15:04:05Z"),
-					})
-					ownersDirty = true
-				}
-				totalEnqueued += len(res.Events)
-				d.markGroupQueued(targetKey, now)
+				totalEnqueued += len(evs)
+				d.markGroupQueued(evTargetKey, now)
+			}
+			if enqueueFailed {
+				continue
+			}
+
+			// Do not stamp a single conversation-level owner for marker-attributed files because a
+			// conversation with turn markers may mix family and personal turns; markers remain authoritative.
+			if len(groupOrderForFile) > 0 && !hasMarkers && !hasOwner && verified {
+				d.owners.Set(convKey, spool.ConversationOwner{
+					Email:      normHintEmail,
+					GroupID:    targetKey,
+					VerifiedAt: now.Format("2006-01-02T15:04:05Z"),
+				})
+				ownersDirty = true
 			}
 
 			lastTS := cp.LastEventTS
@@ -1318,99 +1470,274 @@ func containsFold(slice []string, want string) bool {
 	return false
 }
 
-// Backfill implements manual `agy-fairshare backfill --since <rfc3339> [--group <id>] [--dry-run]`.
+func newBackfillID(now time.Time) string {
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	return fmt.Sprintf("bf_%s_%s", now.UTC().Format("20060102T150405Z"), hex.EncodeToString(rnd[:]))
+}
+
+// Backfill implements manual `agy-fairshare backfill --since <rfc3339> [--until <rfc3339>] [--source <s1,s2>] [--group <id>] [--owned-only] [--dry-run]`.
 // It scans local logs from offset 0 without altering live checkpoints or live logs_flushed_until,
-// strictly requires verified conversation ownership in conversation_owners.json (skipping unowned
-// or conflicting-owner historical files), filters events >= opts.Since, and either previews counts
-// (DryRun=true, zero HTTP calls) or uploads chunks with is_backfill=true.
+// includes unowned pre-enrollment conversations by default (unless opts.OwnedOnly is true) while
+// always blocking explicit conversation_owners.json conflicts, filters events in [Since, Until),
+// and either previews detailed breakdowns (DryRun=true, zero HTTP calls) or uploads chunks tagged
+// with a shared backfill_id and is_backfill=true.
 func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillResult, error) {
 	if opts.Since.IsZero() {
 		return nil, errors.New("backfill requires non-zero Since timestamp")
 	}
 
-	if opts.GroupID != "" {
-		if d.cfg.FindGroup(opts.GroupID) == nil {
-			return nil, fmt.Errorf("unknown group_id %q", opts.GroupID)
+	sinceUTC := opts.Since.UTC()
+	var untilUTC *time.Time
+	if opts.Until != nil && !opts.Until.IsZero() {
+		u := opts.Until.UTC()
+		if !u.After(sinceUTC) {
+			return nil, errors.New("--until must be after --since")
 		}
+		untilUTC = &u
 	}
 
-	sinceUTC := opts.Since.UTC()
-	sources := d.collectLogSources()
+	groupFilter := strings.TrimSpace(opts.GroupID)
+	if groupFilter != "" && !d.hasGroupFilterMatch(groupFilter) {
+		return nil, fmt.Errorf("unknown group_id %q", groupFilter)
+	}
+
+	if d.turnAccounts != nil {
+		_ = d.turnAccounts.Reload()
+	}
+
+	allSources := d.collectLogSources()
+	selectedSources, cleanSourceFilters, err := filterBackfillSources(allSources, opts.Sources)
+	if err != nil {
+		return nil, err
+	}
+
+	type sourceAccum struct {
+		stats SourceBackfillStats
+		convs map[string]struct{}
+	}
+
 	grouped := make(map[string][]model.UsageEvent)
+	groupDisplayID := make(map[string]string)
 	seenIDs := make(map[string]map[string]struct{})
+	groupSourceStats := make(map[string]map[string]*sourceAccum)
+	groupSkippedOwnedOnly := make(map[string]int)
+	groupSkippedConflict := make(map[string]int)
+	var skippedSources []SkippedSourceInfo
+	totalSkippedOwnedOnly := 0
+	totalSkippedConflict := 0
 
-	for _, src := range sources {
-		files, err := parser.DiscoverTranscriptFiles(src.rootPath)
-		if err != nil || len(files) == 0 {
-			continue
-		}
-
+	for _, src := range selectedSources {
 		hint := d.resolveIdentity(src)
 		target, verified := d.router.RouteVerified(src.clientApp, hint.AccountEmail, hint.T3InstanceID, hint.IsGcpTos)
-		if target == nil || !verified {
+
+		files, discoverErr := parser.DiscoverTranscriptFiles(src.rootPath)
+		anyFileHasMarkers := false
+		if discoverErr == nil && src.clientApp != "t3-code" && d.turnAccounts != nil {
+			for _, f := range files {
+				if d.turnAccounts.HasMarkers(f) {
+					anyFileHasMarkers = true
+					break
+				}
+			}
+		}
+
+		if (target == nil || !verified) && !anyFileHasMarkers {
+			reason := "account_unmatched"
+			if hint.IsGcpTos {
+				reason = "gcp_tos_ignored"
+			} else if strings.TrimSpace(hint.AccountEmail) == "" && strings.TrimSpace(src.t3InstanceID) == "" {
+				reason = "not_logged_in"
+			}
+			skippedSources = append(skippedSources, SkippedSourceInfo{
+				RootID:    src.rootID,
+				ClientApp: src.clientApp,
+				Reason:    reason,
+			})
 			continue
 		}
-		targetKey := d.keyForBinding(target)
-		if opts.GroupID != "" && target.GroupID != opts.GroupID && targetKey != opts.GroupID {
+
+		var sourceTargetKey string
+		sourceMatchesGroupFilter := false
+		if target != nil && verified {
+			sourceTargetKey = d.keyForBinding(target)
+			groupDisplayID[sourceTargetKey] = target.GroupID
+			sourceMatchesGroupFilter = groupFilter == "" || target.GroupID == groupFilter || sourceTargetKey == groupFilter
+			if !sourceMatchesGroupFilter && !anyFileHasMarkers {
+				skippedSources = append(skippedSources, SkippedSourceInfo{
+					RootID:    src.rootID,
+					ClientApp: src.clientApp,
+					Reason:    "group_filtered",
+				})
+				continue
+			}
+		}
+
+		if discoverErr != nil || len(files) == 0 {
+			skippedSources = append(skippedSources, SkippedSourceInfo{
+				RootID:    src.rootID,
+				ClientApp: src.clientApp,
+				Reason:    "no_transcripts",
+			})
 			continue
 		}
+
 		normHintEmail := strings.ToLower(strings.TrimSpace(hint.AccountEmail))
 
-		if seenIDs[targetKey] == nil {
-			seenIDs[targetKey] = make(map[string]struct{})
-		}
-
 		for _, filePath := range files {
-			// P0-2: Shared roots (App/IDE/CLI) require verified conversation ownership in
-			// conversation_owners.json so historical files from another account are never attributed.
-			// T3 Code provider instance directories are physically isolated per provider instance +
-			// dedicated oauth token, so unowned historical transcripts inside a verified T3 instance
-			// can be backfilled safely (while still rejecting any explicit owner conflict).
-			convID := parser.ExtractConversationID(filePath)
-			convKey := conversationOwnerKey(src.rootID, convID)
-			owner, hasOwner := d.owners.Get(convKey)
-			if src.clientApp == "t3-code" || opts.IncludeUnowned {
-				if hasOwner && ownerConflicts(owner, targetKey, normHintEmail) {
-					continue
-				}
-			} else if !hasOwner || owner.VerifiedAt == "" || ownerConflicts(owner, targetKey, normHintEmail) {
+			hasMarkers := src.clientApp != "t3-code" && d.turnAccounts != nil && d.turnAccounts.HasMarkers(filePath)
+			if !hasMarkers && (target == nil || !verified || !sourceMatchesGroupFilter) {
 				continue
 			}
 
-			events, _, err := parser.ParseUsageFile(filePath, parser.ParseUsageOptions{
+			convID := parser.ExtractConversationID(filePath)
+			convKey := conversationOwnerKey(src.rootID, convID)
+			owner, hasOwner := d.owners.Get(convKey)
+
+			if !hasMarkers {
+				// Always reject explicit owner conflicts in conversation_owners.json.
+				if hasOwner && ownerConflicts(owner, sourceTargetKey, normHintEmail) {
+					groupSkippedConflict[sourceTargetKey]++
+					totalSkippedConflict++
+					continue
+				}
+
+				isOwned := hasOwner && owner.VerifiedAt != ""
+				if opts.OwnedOnly && !isOwned {
+					groupSkippedOwnedOnly[sourceTargetKey]++
+					totalSkippedOwnedOnly++
+					continue
+				}
+			}
+
+			res, err := parser.ParseUsageFileDetailed(filePath, parser.ParseUsageOptions{
 				ClientApp:      src.clientApp,
 				OS:             d.cfg.OS,
 				RootID:         src.rootID,
 				ConversationID: convID,
 				Offset:         0,
 				Since:          &sinceUTC,
+				Until:          untilUTC,
 			})
 			if err != nil {
 				continue
 			}
-			for _, ev := range events {
-				if _, dup := seenIDs[targetKey][ev.EventID]; dup {
+
+			countedPreMarkerConflict := false
+			countedPreMarkerOwnedOnly := false
+
+			for i, ev := range res.Events {
+				var evTarget *config.GroupBinding
+				var evIsOwned bool
+
+				if hasMarkers {
+					var lineOff int64
+					if i < len(res.EventOffsets) {
+						lineOff = res.EventOffsets[i]
+					}
+					if m, ok := d.turnAccounts.Lookup(filePath, lineOff); ok {
+						t, v := d.router.RouteVerified(src.clientApp, m.AccountHash, "", m.IsGcpTos)
+						if t == nil || !v {
+							continue
+						}
+						tk := d.keyForBinding(t)
+						if groupFilter != "" && t.GroupID != groupFilter && tk != groupFilter {
+							continue
+						}
+						evTarget = t
+						evIsOwned = true
+					} else {
+						// Pre-marker historical line before plugin install: fall back to source-level ownership rules.
+						if target == nil || !verified || !sourceMatchesGroupFilter {
+							continue
+						}
+						if hasOwner && ownerConflicts(owner, sourceTargetKey, normHintEmail) {
+							if !countedPreMarkerConflict {
+								groupSkippedConflict[sourceTargetKey]++
+								totalSkippedConflict++
+								countedPreMarkerConflict = true
+							}
+							continue
+						}
+						isOwned := hasOwner && owner.VerifiedAt != ""
+						if opts.OwnedOnly && !isOwned {
+							if !countedPreMarkerOwnedOnly {
+								groupSkippedOwnedOnly[sourceTargetKey]++
+								totalSkippedOwnedOnly++
+								countedPreMarkerOwnedOnly = true
+							}
+							continue
+						}
+						evTarget = target
+						evIsOwned = isOwned
+					}
+				} else {
+					evTarget = target
+					evIsOwned = hasOwner && owner.VerifiedAt != ""
+				}
+
+				evTargetKey := d.keyForBinding(evTarget)
+				groupDisplayID[evTargetKey] = evTarget.GroupID
+				if seenIDs[evTargetKey] == nil {
+					seenIDs[evTargetKey] = make(map[string]struct{})
+				}
+				if groupSourceStats[evTargetKey] == nil {
+					groupSourceStats[evTargetKey] = make(map[string]*sourceAccum)
+				}
+
+				if _, dup := seenIDs[evTargetKey][ev.EventID]; dup {
 					continue
 				}
-				seenIDs[targetKey][ev.EventID] = struct{}{}
-				grouped[targetKey] = append(grouped[targetKey], ev)
+				seenIDs[evTargetKey][ev.EventID] = struct{}{}
+				grouped[evTargetKey] = append(grouped[evTargetKey], ev)
+
+				acc := groupSourceStats[evTargetKey][src.rootID]
+				if acc == nil {
+					acc = &sourceAccum{
+						stats: SourceBackfillStats{
+							RootID:    src.rootID,
+							ClientApp: src.clientApp,
+						},
+						convs: make(map[string]struct{}),
+					}
+					groupSourceStats[evTargetKey][src.rootID] = acc
+				}
+				acc.stats.MatchedEvents++
+				if evIsOwned {
+					acc.stats.OwnedEvents++
+				} else {
+					acc.stats.UnownedEvents++
+				}
+				acc.convs[convID] = struct{}{}
+				if acc.stats.EarliestTS == "" || ev.EventTS < acc.stats.EarliestTS {
+					acc.stats.EarliestTS = ev.EventTS
+				}
+				if acc.stats.LatestTS == "" || ev.EventTS > acc.stats.LatestTS {
+					acc.stats.LatestTS = ev.EventTS
+				}
 			}
 		}
 	}
 
 	result := &BackfillResult{
-		DryRun: opts.DryRun,
-		Since:  sinceUTC,
-		Groups: make(map[string]*GroupBackfillResult),
+		DryRun:                opts.DryRun,
+		Since:                 sinceUTC,
+		Until:                 untilUTC,
+		Sources:               cleanSourceFilters,
+		OwnedOnly:             opts.OwnedOnly,
+		Groups:                make(map[string]*GroupBackfillResult),
+		SkippedSources:        skippedSources,
+		SkippedOwnedOnlyFiles: totalSkippedOwnedOnly,
+		SkippedConflictFiles:  totalSkippedConflict,
 	}
 
-	groupIDs := make([]string, 0, len(grouped))
+	groupKeys := make([]string, 0, len(grouped))
 	for gid := range grouped {
-		groupIDs = append(groupIDs, gid)
+		groupKeys = append(groupKeys, gid)
 	}
-	sort.Strings(groupIDs)
+	sort.Strings(groupKeys)
 
-	for _, gid := range groupIDs {
+	for _, gid := range groupKeys {
 		events := grouped[gid]
 		sort.Slice(events, func(i, j int) bool {
 			if events[i].EventTS == events[j].EventTS {
@@ -1419,9 +1746,37 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 			return events[i].EventTS < events[j].EventTS
 		})
 
+		srcStats := make([]SourceBackfillStats, 0, len(groupSourceStats[gid]))
+		for _, acc := range groupSourceStats[gid] {
+			st := acc.stats
+			st.Conversations = len(acc.convs)
+			srcStats = append(srcStats, st)
+		}
+		sort.Slice(srcStats, func(i, j int) bool {
+			return srcStats[i].RootID < srcStats[j].RootID
+		})
+
+		earliestTS := ""
+		latestTS := ""
+		if len(events) > 0 {
+			earliestTS = events[0].EventTS
+			latestTS = events[len(events)-1].EventTS
+		}
+
+		displayGroupID := groupDisplayID[gid]
+		if displayGroupID == "" {
+			displayGroupID = gid
+		}
+
 		gres := &GroupBackfillResult{
-			GroupID:       gid,
-			MatchedEvents: len(events),
+			GroupID:               displayGroupID,
+			StorageKey:            gid,
+			MatchedEvents:         len(events),
+			SkippedOwnedOnlyFiles: groupSkippedOwnedOnly[gid],
+			SkippedConflictFiles:  groupSkippedConflict[gid],
+			EarliestTS:            earliestTS,
+			LatestTS:              latestTS,
+			Sources:               srcStats,
 		}
 		result.Groups[gid] = gres
 
@@ -1450,26 +1805,274 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 			return result, fmt.Errorf("missing device token for group %q", gid)
 		}
 
+		backfillID := newBackfillID(d.now())
+
 		// P1-6: Backfill uploads send last confirmed live flush watermark (NEVER advance live watermark).
-		summary, err := d.client.IngestEvents(ctx, hubURL, token, events, confirmedWM, true)
+		summary, err := d.client.IngestEventsWithBackfillID(ctx, hubURL, token, events, confirmedWM, true, backfillID)
+		if summary != nil {
+			gres.UploadedEvents = summary.EventsSent
+			gres.AcceptedCount = summary.AcceptedCount
+			gres.DuplicateCount = summary.DuplicateCount
+			gres.IgnoredCount = summary.IgnoredCount
+			gres.RejectedCount = len(summary.Rejected)
+			gres.BatchesSent = summary.BatchesSent
+		}
 		if err != nil {
 			if errors.Is(err, ErrUnauthorized) {
 				d.markGroupRevoked(gid)
 				gres.Revoked = true
 				continue
 			}
-			return result, fmt.Errorf("backfill group %q: %w", gid, err)
+			// If earlier chunks already inserted rows before a later chunk failed, preserve backfill_id so user can undo.
+			if summary != nil && summary.AcceptedCount > 0 {
+				gres.BackfillID = backfillID
+				d.saveBackfillRecord(backfillID, displayGroupID, gid, hubURL, sinceUTC, untilUTC, cleanSourceFilters, opts.OwnedOnly, gres)
+				return result, fmt.Errorf("backfill group %q partially uploaded (%d accepted, backfill_id=%s): %w", displayGroupID, summary.AcceptedCount, backfillID, err)
+			}
+			return result, fmt.Errorf("backfill group %q: %w", displayGroupID, err)
 		}
 
-		gres.UploadedEvents = summary.EventsSent
-		gres.AcceptedCount = summary.AcceptedCount
-		gres.DuplicateCount = summary.DuplicateCount
-		gres.IgnoredCount = summary.IgnoredCount
-		gres.RejectedCount = len(summary.Rejected)
-		gres.BatchesSent = summary.BatchesSent
+		if summary.AcceptedCount > 0 {
+			finalID := backfillID
+			if summary.BackfillID != "" {
+				finalID = summary.BackfillID
+			}
+			gres.BackfillID = finalID
+			d.saveBackfillRecord(finalID, displayGroupID, gid, hubURL, sinceUTC, untilUTC, cleanSourceFilters, opts.OwnedOnly, gres)
+		}
 	}
 
 	return result, nil
+}
+
+func (d *Daemon) saveBackfillRecord(
+	backfillID, groupID, storageKey, hubURL string,
+	sinceUTC time.Time,
+	untilUTC *time.Time,
+	sources []string,
+	ownedOnly bool,
+	gres *GroupBackfillResult,
+) {
+	if d.backfills == nil || backfillID == "" || gres == nil {
+		return
+	}
+	untilStr := ""
+	if untilUTC != nil && !untilUTC.IsZero() {
+		untilStr = untilUTC.UTC().Format("2006-01-02T15:04:05Z")
+	}
+	rec := spool.BackfillRecord{
+		BackfillID:     backfillID,
+		GroupID:        groupID,
+		BindingKey:     storageKey,
+		HubURL:         hubURL,
+		Since:          sinceUTC.UTC().Format("2006-01-02T15:04:05Z"),
+		Until:          untilStr,
+		Sources:        append([]string(nil), sources...),
+		OwnedOnly:      ownedOnly,
+		MatchedEvents:  gres.MatchedEvents,
+		AcceptedCount:  gres.AcceptedCount,
+		DuplicateCount: gres.DuplicateCount,
+		IgnoredCount:   gres.IgnoredCount,
+		RejectedCount:  gres.RejectedCount,
+		CreatedAt:      d.now().Format("2006-01-02T15:04:05Z"),
+	}
+	if err := d.backfills.Record(rec); err != nil {
+		d.logger.Printf("backfill history save error: %v", err)
+	}
+}
+
+// ListBackfills returns locally recorded manual backfill runs (newest first), optionally filtered by groupID.
+func (d *Daemon) ListBackfills(groupID string) []spool.BackfillRecord {
+	if d.backfills == nil {
+		return nil
+	}
+	return d.backfills.List(groupID)
+}
+
+// RollbackBackfill calls DELETE /v1/backfill/:backfill_id on the matching Hub and marks local history rolled back.
+func (d *Daemon) RollbackBackfill(ctx context.Context, backfillID, groupID string) (*RollbackBackfillResult, error) {
+	cleanID := strings.TrimSpace(backfillID)
+	if !validBackfillIDRe.MatchString(cleanID) {
+		return nil, fmt.Errorf("invalid backfill_id %q (expected bf_<...>)", backfillID)
+	}
+
+	storageKey, gr, err := d.resolveGroupForRollback(cleanID, strings.TrimSpace(groupID))
+	if err != nil {
+		return nil, err
+	}
+
+	d.mu.Lock()
+	revoked := gr.revoked
+	hubURL := gr.binding.HubURL
+	token := gr.token
+	displayGroupID := gr.binding.GroupID
+	d.mu.Unlock()
+
+	if revoked {
+		return nil, fmt.Errorf("group %q is revoked (HTTP 401); cannot rollback", displayGroupID)
+	}
+	if token == "" {
+		return nil, fmt.Errorf("missing device token for group %q", displayGroupID)
+	}
+
+	resp, err := d.client.RollbackBackfill(ctx, hubURL, token, cleanID)
+	if err != nil {
+		if errors.Is(err, ErrUnauthorized) {
+			d.markGroupRevoked(storageKey)
+		}
+		return nil, fmt.Errorf("rollback %s on group %q: %w", cleanID, displayGroupID, err)
+	}
+
+	if d.backfills != nil {
+		if _, saveErr := d.backfills.MarkRolledBack(cleanID, d.now(), resp.DeletedCount); saveErr != nil {
+			d.logger.Printf("update backfill rollback history error: %v", saveErr)
+		}
+	}
+
+	return &RollbackBackfillResult{
+		BackfillID:    resp.BackfillID,
+		GroupID:       displayGroupID,
+		StorageKey:    storageKey,
+		DeletedCount:  resp.DeletedCount,
+		ServerTimeUTC: resp.ServerTimeUTC,
+	}, nil
+}
+
+func (d *Daemon) resolveGroupForRollback(backfillID, groupFilter string) (string, *groupRuntime, error) {
+	var localRec spool.BackfillRecord
+	hasLocal := false
+	if d.backfills != nil {
+		localRec, hasLocal = d.backfills.Find(backfillID)
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if groupFilter != "" {
+		if gr, ok := d.groups[groupFilter]; ok && gr != nil {
+			return groupFilter, gr, nil
+		}
+		var matches []string
+		for _, k := range d.groupOrder {
+			if gr := d.groups[k]; gr != nil && gr.binding.GroupID == groupFilter {
+				matches = append(matches, k)
+			}
+		}
+		if len(matches) == 1 {
+			return matches[0], d.groups[matches[0]], nil
+		}
+		if len(matches) > 1 {
+			if hasLocal {
+				for _, k := range matches {
+					gr := d.groups[k]
+					if k == localRec.BindingKey || config.NormalizeHubOrigin(gr.binding.HubURL) == config.NormalizeHubOrigin(localRec.HubURL) {
+						return k, gr, nil
+					}
+				}
+			}
+			return "", nil, fmt.Errorf("ambiguous --group %q across multiple Hubs; specify binding key (%s)", groupFilter, strings.Join(matches, ", "))
+		}
+		return "", nil, fmt.Errorf("unknown group_id %q", groupFilter)
+	}
+
+	if hasLocal {
+		if localRec.BindingKey != "" {
+			if gr, ok := d.groups[localRec.BindingKey]; ok && gr != nil {
+				return localRec.BindingKey, gr, nil
+			}
+		}
+		for _, k := range d.groupOrder {
+			gr := d.groups[k]
+			if gr != nil && gr.binding.GroupID == localRec.GroupID &&
+				(localRec.HubURL == "" || config.NormalizeHubOrigin(gr.binding.HubURL) == config.NormalizeHubOrigin(localRec.HubURL)) {
+				return k, gr, nil
+			}
+		}
+	}
+
+	if len(d.groupOrder) == 1 {
+		k := d.groupOrder[0]
+		return k, d.groups[k], nil
+	}
+	if len(d.groupOrder) == 0 {
+		return "", nil, errors.New("no enrolled groups configured")
+	}
+	return "", nil, fmt.Errorf("backfill_id %q not found in local history and multiple groups are configured; pass --group <id>", backfillID)
+}
+
+func (d *Daemon) hasGroupFilterMatch(groupFilter string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.groups[groupFilter]; ok {
+		return true
+	}
+	for _, gr := range d.groups {
+		if gr != nil && gr.binding.GroupID == groupFilter {
+			return true
+		}
+	}
+	return false
+}
+
+func filterBackfillSources(all []logSource, requested []string) ([]logSource, []string, error) {
+	if len(requested) == 0 {
+		return all, nil, nil
+	}
+
+	var clean []string
+	seenFilter := make(map[string]struct{}, len(requested))
+	for _, raw := range requested {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		low := strings.ToLower(s)
+		if _, dup := seenFilter[low]; dup {
+			continue
+		}
+		seenFilter[low] = struct{}{}
+		clean = append(clean, s)
+	}
+	if len(clean) == 0 {
+		return all, nil, nil
+	}
+
+	matchedFilter := make(map[string]bool, len(clean))
+	var selected []logSource
+	for _, src := range all {
+		rLow := strings.ToLower(src.rootID)
+		cLow := strings.ToLower(src.clientApp)
+		keep := false
+		for _, f := range clean {
+			fLow := strings.ToLower(f)
+			if fLow == rLow || fLow == cLow {
+				keep = true
+				matchedFilter[fLow] = true
+			}
+		}
+		if keep {
+			selected = append(selected, src)
+		}
+	}
+
+	var unknown []string
+	for _, f := range clean {
+		if !matchedFilter[strings.ToLower(f)] {
+			unknown = append(unknown, f)
+		}
+	}
+	if len(unknown) > 0 {
+		avail := make([]string, 0, len(all))
+		for _, src := range all {
+			avail = append(avail, fmt.Sprintf("%s (%s)", src.rootID, src.clientApp))
+		}
+		if len(avail) == 0 {
+			return nil, nil, fmt.Errorf("unknown --source %q (no enabled sources found)", strings.Join(unknown, ","))
+		}
+		return nil, nil, fmt.Errorf("unknown --source %q (available: %s)", strings.Join(unknown, ","), strings.Join(avail, ", "))
+	}
+
+	return selected, clean, nil
 }
 
 type logSource struct {
@@ -1525,8 +2128,13 @@ func (d *Daemon) collectLogSources() []logSource {
 // resolveIdentity strictly resolves each client's identity ONLY from its own configured profile
 // (NEVER falling back IDE -> App/CLI OAuth, and preserving IsGcpTos across all resolvers).
 func (d *Daemon) resolveIdentity(src logSource) IdentityHint {
+	hint, _ := d.resolveIdentityDetailed(src)
+	return hint
+}
+
+func (d *Daemon) resolveIdentityDetailed(src logSource) (IdentityHint, bool) {
 	if d.identityResolver != nil {
-		return d.identityResolver(src.clientApp, src.rootPath, src.t3InstanceID)
+		return d.identityResolver(src.clientApp, src.rootPath, src.t3InstanceID), false
 	}
 
 	hint := IdentityHint{T3InstanceID: src.t3InstanceID}
@@ -1545,49 +2153,122 @@ func (d *Daemon) resolveIdentity(src logSource) IdentityHint {
 				}
 			}
 		}
-		return hint
+		return hint, false
 
 	case "antigravity-app":
+		hadTransientErr := false
+		anyAppFileExists := false
 		for _, g := range d.cfg.Groups {
 			if g.AccountFilter.AppStoragePath != nil && *g.AccountFilter.AppStoragePath != "" {
-				if h, err := parser.ReadAppStorageHint(*g.AccountFilter.AppStoragePath); err == nil && (h.Email != "" || h.IsGcpTos) {
-					hint.AccountEmail = h.Email
-					hint.IsGcpTos = h.IsGcpTos
-					return hint
+				h, err := parser.ReadAppStorageHint(*g.AccountFilter.AppStoragePath)
+				if err == nil {
+					anyAppFileExists = true
+					if h.Email != "" || h.IsGcpTos {
+						hint.AccountEmail = h.Email
+						hint.IsGcpTos = h.IsGcpTos
+						return hint, false
+					}
+				} else if !errors.Is(err, os.ErrNotExist) {
+					hadTransientErr = true
+					anyAppFileExists = true
 				}
 			}
 		}
-		return hint
+		if !anyAppFileExists && !hadTransientErr {
+			for _, g := range d.cfg.Groups {
+				if g.AccountFilter.IDEVSCDBPath != nil && *g.AccountFilter.IDEVSCDBPath != "" {
+					h, err := parser.ReadIDEVSCDBHint(*g.AccountFilter.IDEVSCDBPath)
+					if err == nil {
+						if h.Email != "" || h.IsGcpTos {
+							hint.AccountEmail = h.Email
+							hint.IsGcpTos = h.IsGcpTos
+							return hint, false
+						}
+					} else if !errors.Is(err, os.ErrNotExist) {
+						hadTransientErr = true
+					}
+				}
+			}
+		}
+		return hint, hadTransientErr
 
 	case "antigravity-ide":
 		// Strictly read ide_vscdb_path ONLY; NEVER fall back to App or CLI OAuth!
+		hadTransientErr := false
 		for _, g := range d.cfg.Groups {
 			if g.AccountFilter.IDEVSCDBPath != nil && *g.AccountFilter.IDEVSCDBPath != "" {
-				if h, err := parser.ReadIDEVSCDBHint(*g.AccountFilter.IDEVSCDBPath); err == nil && (h.Email != "" || h.IsGcpTos) {
-					hint.AccountEmail = h.Email
-					hint.IsGcpTos = h.IsGcpTos
-					return hint
+				h, err := parser.ReadIDEVSCDBHint(*g.AccountFilter.IDEVSCDBPath)
+				if err == nil {
+					if h.Email != "" || h.IsGcpTos {
+						hint.AccountEmail = h.Email
+						hint.IsGcpTos = h.IsGcpTos
+						return hint, false
+					}
+				} else if !errors.Is(err, os.ErrNotExist) {
+					hadTransientErr = true
 				}
 			}
 		}
-		return hint
+		return hint, hadTransientErr
 
 	case "antigravity-cli":
-		// Strictly read cli_oauth_token_paths ONLY, preserving IsGcpTos!
+		// Check cli_oauth_token_paths first; if no token file yields a usable identity
+		// (e.g., macOS Keychain-only CLI or leftover empty token file), fall back to cli-*.log.
+		hadTransientErr := false
+		var cliLogDirs []string
+		seenLogDir := make(map[string]struct{})
+		addLogDir := func(dir string) {
+			if strings.TrimSpace(dir) == "" {
+				return
+			}
+			clean := filepath.Clean(dir)
+			if _, ok := seenLogDir[clean]; ok {
+				return
+			}
+			seenLogDir[clean] = struct{}{}
+			cliLogDirs = append(cliLogDirs, clean)
+		}
+		if strings.TrimSpace(src.rootPath) != "" {
+			addLogDir(filepath.Join(filepath.Dir(filepath.Clean(src.rootPath)), "log"))
+		}
 		for _, g := range d.cfg.Groups {
 			for _, p := range g.AccountFilter.CLIOAuthTokenPaths {
-				if h, err := parser.ReadOAuthTokenHint(p); err == nil && (h.Email != "" || h.IsGcpTos) {
-					hint.AccountEmail = h.Email
-					hint.IsGcpTos = h.IsGcpTos
-					return hint
+				slashed := strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
+				if strings.HasSuffix(slashed, "antigravity-cli/antigravity-oauth-token") {
+					addLogDir(filepath.Join(filepath.Dir(filepath.Clean(p)), "log"))
+				}
+				h, err := parser.ReadOAuthTokenHint(p)
+				if err == nil {
+					if h.Email != "" || h.IsGcpTos {
+						hint.AccountEmail = h.Email
+						hint.IsGcpTos = h.IsGcpTos
+						return hint, false
+					}
+				} else if !errors.Is(err, os.ErrNotExist) {
+					hadTransientErr = true
 				}
 			}
 		}
-		return hint
+		if !hadTransientErr {
+			for _, logDir := range cliLogDirs {
+				st, err := parser.ReadCLILogAuthState(logDir)
+				if err == nil && st.Found {
+					if st.LoggedOut {
+						return IdentityHint{T3InstanceID: src.t3InstanceID}, false
+					}
+					return IdentityHint{
+						AccountEmail: st.Hint.Email,
+						T3InstanceID: src.t3InstanceID,
+						IsGcpTos:     st.Hint.IsGcpTos,
+					}, false
+				}
+			}
+		}
+		return hint, hadTransientErr
 
 	default:
 		// Unknown / acp-other client: do NOT borrow App, IDE, or CLI credentials.
-		return hint
+		return hint, false
 	}
 }
 

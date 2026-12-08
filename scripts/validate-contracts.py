@@ -643,6 +643,8 @@ def validate_sqlite():
         "SELECT g.group_id, kv.value_json FROM groups g LEFT JOIN config_kv kv ON kv.group_id = g.group_id AND kv.key = 'group_config' WHERE g.status IN ('active', 'archived')",
         "DELETE FROM config_kv WHERE key >= 'enroll:' AND key < 'enroll;' AND json_extract(value_json, '$.expires_at') <= '2026-12-06T12:00:00Z'",
         "DELETE FROM usage_events WHERE rowid IN (SELECT rowid FROM usage_events WHERE group_id = 'home-ultra' AND event_ts < '2026-11-06T00:00:00Z' LIMIT 500)",
+        "SELECT DISTINCT user_id FROM usage_events WHERE group_id = 'home-ultra' AND backfill_id = 'bf_20261208T000000Z_a1b2c3d4'",
+        "DELETE FROM usage_events WHERE group_id = 'home-ultra' AND backfill_id = 'bf_20261208T000000Z_a1b2c3d4' AND user_id = 'alice' AND device_id = 'alice-mac'",
     ]
     for i, stmt in enumerate(runtime_stmts, 1):
         plan = [r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {stmt}").fetchall()]
@@ -653,6 +655,46 @@ def validate_sqlite():
     print(f"OK SQLITE: {len(tables)} tables + 0 triggers + multi-group isolation + removed-member auth guard + {len(stmts)} canonical + {len(runtime_stmts)} runtime indexed queries verified (0 SCANs)")
 
 
+def validate_plugin():
+    pj_path = os.path.join("plugin", "plugin.json")
+    hj_path = os.path.join("plugin", "hooks.json")
+    with open(pj_path, "r", encoding="utf-8") as f:
+        pj = json.load(f)
+    for req in ("name", "version", "description"):
+        assert isinstance(pj.get(req), str) and pj[req].strip(), f"{pj_path}: missing {req}"
+    assert "hooks" not in pj, f"{pj_path}: native Antigravity plugins declare hooks in plugin/hooks.json, not plugin.json"
+
+    with open(hj_path, "r", encoding="utf-8") as f:
+        hj = json.load(f)
+    assert isinstance(hj, dict) and len(hj) >= 1, f"{hj_path}: expected top-level hook map"
+    found_pre = False
+    for hook_name, spec in hj.items():
+        assert isinstance(spec, dict), f"{hj_path}.{hook_name}: expected object"
+        pre_list = spec.get("PreInvocation")
+        if pre_list is None:
+            continue
+        assert isinstance(pre_list, list) and len(pre_list) >= 1, f"{hj_path}.{hook_name}.PreInvocation: expected non-empty flat handler array"
+        for idx, handler in enumerate(pre_list):
+            assert isinstance(handler, dict), f"{hj_path}.{hook_name}.PreInvocation[{idx}]: expected object"
+            assert "hooks" not in handler and "matcher" not in handler, (
+                f"{hj_path}.{hook_name}.PreInvocation[{idx}]: PreInvocation uses flat handler objects (no matcher/hooks wrapper)"
+            )
+            assert handler.get("type", "command") == "command", f"{hj_path}.{hook_name}.PreInvocation[{idx}]: unsupported type"
+            cmd = handler.get("command", "")
+            assert isinstance(cmd, str) and cmd.strip(), f"{hj_path}.{hook_name}.PreInvocation[{idx}]: missing command"
+            cmd_path = os.path.normpath(os.path.join("plugin", cmd.split()[0]))
+            assert os.path.isfile(cmd_path) and os.access(cmd_path, os.X_OK), (
+                f"{hj_path}.{hook_name}.PreInvocation[{idx}]: command script {cmd_path!r} must exist and be executable"
+            )
+            timeout = handler.get("timeout", 30)
+            assert isinstance(timeout, int) and not isinstance(timeout, bool) and 1 <= timeout <= 30, (
+                f"{hj_path}.{hook_name}.PreInvocation[{idx}]: timeout must be integer seconds in [1, 30], got {timeout!r}"
+            )
+            found_pre = True
+    assert found_pre, f"{hj_path}: missing PreInvocation hook handler"
+    print("OK PLUGIN: plugin/plugin.json and plugin/hooks.json match Antigravity native hook schema")
+
+
 def main():
     os.chdir(REPO_ROOT)
     validate_json_and_samples()
@@ -660,6 +702,7 @@ def main():
     validate_svgs()
     validate_markdown_links()
     validate_sqlite()
+    validate_plugin()
     print("ALL CHECKS PASSED")
 
 

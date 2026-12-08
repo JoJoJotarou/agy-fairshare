@@ -75,6 +75,7 @@
 ## 文档目录
 
 - **核心原理与算例**：[`docs/DESIGN.md`](./docs/DESIGN.md)（不看代码也能看懂全部规则）
+- **4 端账号识别与防串账原理**：[`docs/ACCOUNT_ATTRIBUTION.md`](./docs/ACCOUNT_ATTRIBUTION.md)（通俗讲清 App / IDE / CLI / T3 切号怎么不串账）
 - **安装与日常使用**：[`docs/USER_GUIDE_CONCEPT.md`](./docs/USER_GUIDE_CONCEPT.md)
 - **隐私与合规**：[`docs/PRIVACY.md`](./docs/PRIVACY.md) · [`docs/COMPLIANCE.md`](./docs/COMPLIANCE.md) · [`SECURITY.md`](./SECURITY.md)
 - **架构决策记录**：[`docs/adr/README.md`](./docs/adr/README.md)

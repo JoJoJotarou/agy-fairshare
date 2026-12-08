@@ -6,7 +6,7 @@
 
 1. **绝不泄露或收集 Google 登录秘钥**：采集端绝不读取系统 Keychain、浏览器 Cookie 或 `~/.t3/userdata/secrets/`，也绝不读取、缓存、日志输出或上传 `access_token`、`refresh_token` 或 `client_secret`。账号过滤仅在本机内存中比对登录邮箱与本地 `family_emails` 白名单（邮箱明文绝不上传，T3 也支持直接用 `include_instance_ids` 实例白名单完全不打开认证文件）。
 2. **严格的数据白名单与服务端身份防伪造**：单条上传事件受 [`usage-event.schema.json`](./schema/json/usage-event.schema.json) 的 `"additionalProperties": false` 约束，不含 `user_id`、`device_id`、`pool_id`、源码、Prompt 或路径；Hub 一律从 `DeviceBearerAuth` 反推身份并验证成员未退组（`status != 'removed'`），再从 `model` 权威归池与计价。
-3. **Hook 零阻塞与原子快照**：可选 Antigravity `PreInvocation` Hook 只读本地绝对路径快照（如 `~/.agy-fairshare/state.json`，支持 `AGY_FAIRSHARE_STATE`），预算 `<50ms`、默认 `1s` 超时 Fail-Open。
+3. **Hook 零阻塞与原子快照**：可选 Antigravity `PreInvocation` Hook 只读本地绝对路径快照（如 `~/.agy-fairshare/state.json`，支持 `AGY_FAIRSHARE_STATE`）并在本地 `turn-accounts.jsonl`（`0600`，仅存 SHA-256 摘要，无明文邮箱/路径）记录逐轮书签，本地读取预算 `<50ms`、`hooks.json` 配置 `5s` 超时且 Fail-Open。
 4. **原子注册、CSRF 防护与可轮换凭证**：设备使用可单台吊销的 `Bearer Token`，单次设备注册码（`enroll:<sha256>`）在单一 D1 事务内完成校验、删除与建设备（并发仅成功一次，设备 ID 冲突不烧码）；管理员支持 `ADMIN_TOKENS` 多令牌轮换，成员看板采用可随时重置的专属链接换取 `HttpOnly; SameSite=Lax; Secure` 会话 Cookie，所有 Cookie 写接口强制 `Origin` / `Sec-Fetch-Site: same-origin` CSRF 校验，飞书 Webhook 支持可选签名校验。
 
 ## 报告安全漏洞（Reporting a Vulnerability）

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/parser"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/router"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/syncer"
 )
@@ -36,10 +38,14 @@ var newClientFunc = func() *syncer.Client {
 }
 
 func main() {
-	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(runCLIWithStdin(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func runCLI(args []string, stdout, stderr io.Writer) int {
+	return runCLIWithStdin(args, strings.NewReader(""), stdout, stderr)
+}
+
+func runCLIWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stderr)
 		return 2
@@ -54,6 +60,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdStatus(args[1:], stdout, stderr)
 	case "backfill":
 		return cmdBackfill(args[1:], stdout, stderr)
+	case "hook":
+		return cmdHook(args[1:], stdin, stdout, stderr)
 	case "version", "-v", "--version":
 		fmt.Fprintf(stdout, "agy-fairshare %s (%s/%s)\n", Version, config.NormalizeOS(runtime.GOOS), runtime.GOARCH)
 		return 0
@@ -74,7 +82,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  agy-fairshare enroll   --hub <url> --code <code> [--device-id <id>] [--config <path>]")
 	fmt.Fprintln(w, "  agy-fairshare run      [--config <path>] [--once]")
 	fmt.Fprintln(w, "  agy-fairshare status   [--config <path>] [--group <id>] [--json]")
-	fmt.Fprintln(w, "  agy-fairshare backfill --since <RFC3339> [--group <id>] [--dry-run] [--config <path>]")
+	fmt.Fprintln(w, "  agy-fairshare backfill --since <RFC3339> [--until <RFC3339>] [--source <s1,s2>] [--group <id>] [--owned-only] [--dry-run] [--config <path>]")
+	fmt.Fprintln(w, "  agy-fairshare backfill --list [--group <id>] [--config <path>]")
+	fmt.Fprintln(w, "  agy-fairshare backfill --rollback <backfill_id> [--group <id>] [--config <path>]")
+	fmt.Fprintln(w, "  agy-fairshare hook     pre-invocation [--config <path>]")
 	fmt.Fprintln(w, "  agy-fairshare version")
 }
 
@@ -485,29 +496,72 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var (
-		sinceStr       string
-		groupID        string
-		dryRun         bool
-		includeUnowned bool
-		configFlag     string
+		sinceStr   string
+		untilStr   string
+		sources    csvFlag
+		groupID    string
+		dryRun     bool
+		ownedOnly  bool
+		listMode   bool
+		rollbackID string
+		configFlag string
 	)
-	fs.StringVar(&sinceStr, "since", "", "Start timestamp in RFC3339 (e.g. 2026-12-07T10:00:00+08:00 or 2026-12-07T02:00:00Z)")
-	fs.StringVar(&groupID, "group", "", "Optional target group_id")
-	fs.BoolVar(&dryRun, "dry-run", false, "Preview matched events locally without uploading")
-	fs.BoolVar(&includeUnowned, "include-unowned", false, "Also backfill pre-enrollment unowned App/IDE/CLI transcripts for the currently logged-in verified account")
+	fs.StringVar(&sinceStr, "since", "", "Start timestamp in RFC3339 inclusive (e.g. 2026-12-07T10:00:00+08:00 or 2026-12-07T02:00:00Z)")
+	fs.StringVar(&untilStr, "until", "", "Optional end timestamp in RFC3339 exclusive (omit for no upper bound)")
+	fs.Var(&sources, "source", "Optional source filter by source_root_id or client_app (comma-separated or repeated; omit for all)")
+	fs.StringVar(&groupID, "group", "", "Optional target group_id (or binding key)")
+	fs.BoolVar(&dryRun, "dry-run", false, "Preview matched events and per-source breakdown locally without uploading")
+	fs.BoolVar(&ownedOnly, "owned-only", false, "Only backfill events verified by turn markers or conversation_owners.json")
+	fs.BoolVar(&listMode, "list", false, "List local backfill history (IDs, ranges, counts, rollback status)")
+	fs.StringVar(&rollbackID, "rollback", "", "Rollback a previous backfill by backfill_id via Hub DELETE /v1/backfill/:id")
 	fs.StringVar(&configFlag, "config", "", "Path to device-config.json")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if strings.TrimSpace(sinceStr) == "" {
-		fmt.Fprintln(stderr, "error: --since <RFC3339> is required")
+
+	rollbackID = strings.TrimSpace(rollbackID)
+	groupID = strings.TrimSpace(groupID)
+	sinceStr = strings.TrimSpace(sinceStr)
+	untilStr = strings.TrimSpace(untilStr)
+
+	if listMode && rollbackID != "" {
+		fmt.Fprintln(stderr, "error: --list and --rollback cannot be used together")
 		return 2
 	}
-	since, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(sinceStr))
-	if err != nil {
-		fmt.Fprintf(stderr, "invalid --since timestamp %q (expected RFC3339): %v\n", sinceStr, err)
+	if (listMode || rollbackID != "") && (sinceStr != "" || untilStr != "" || len(sources) > 0 || dryRun || ownedOnly) {
+		fmt.Fprintln(stderr, "error: --list/--rollback cannot be combined with --since, --until, --source, --owned-only, or --dry-run")
 		return 2
+	}
+
+	var (
+		since time.Time
+		until *time.Time
+		err   error
+	)
+	if !listMode && rollbackID == "" {
+		if sinceStr == "" {
+			fmt.Fprintln(stderr, "error: --since <RFC3339> is required (or use --list / --rollback <backfill_id>)")
+			return 2
+		}
+		since, err = time.Parse(time.RFC3339Nano, sinceStr)
+		if err != nil {
+			fmt.Fprintf(stderr, "invalid --since timestamp %q (expected RFC3339): %v\n", sinceStr, err)
+			return 2
+		}
+		if untilStr != "" {
+			parsedUntil, parseErr := time.Parse(time.RFC3339Nano, untilStr)
+			if parseErr != nil {
+				fmt.Fprintf(stderr, "invalid --until timestamp %q (expected RFC3339): %v\n", untilStr, parseErr)
+				return 2
+			}
+			uUTC := parsedUntil.UTC()
+			if !uUTC.After(since.UTC()) {
+				fmt.Fprintln(stderr, "error: --until must be after --since")
+				return 2
+			}
+			until = &uUTC
+		}
 	}
 
 	cfgPath, err := resolveConfigPath(configFlag)
@@ -517,14 +571,6 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 	}
 
 	dataDir := filepath.Dir(cfgPath)
-	// P0-3: Acquire cross-process exclusive lock before loading or mutating shared data dir.
-	lock, err := fsutil.TryAcquireLock(fsutil.DataDirLockPath(dataDir))
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	defer func() { _ = lock.Release() }()
-
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "load config failed: %v\n", err)
@@ -536,37 +582,86 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	// Backfill/list/rollback never mutate live checkpoints, spool, or watermarks, so run
+	// in backfill-only mode without contending with a background `agy-fairshare run` lock.
 	daemon, err := syncer.NewDaemon(cfg, tokens, dataDir,
 		syncer.WithClient(newClientFunc()),
 		syncer.WithLogger(log.New(stderr, "[agy-fairshare] ", log.LstdFlags)),
+		syncer.WithBackfillOnly(),
 	)
 	if err != nil {
 		fmt.Fprintf(stderr, "init daemon failed: %v\n", err)
 		return 1
 	}
 
+	if listMode {
+		records := daemon.ListBackfills(groupID)
+		if len(records) == 0 {
+			fmt.Fprintln(stdout, "No local backfill history found.")
+			return 0
+		}
+		fmt.Fprintf(stdout, "Local backfill history (%d record(s)):\n", len(records))
+		for _, rec := range records {
+			win := "since " + rec.Since
+			if rec.Until != "" {
+				win = fmt.Sprintf("[%s, %s)", rec.Since, rec.Until)
+			}
+			srcLabel := "all"
+			if len(rec.Sources) > 0 {
+				srcLabel = strings.Join(rec.Sources, ",")
+			}
+			status := "active"
+			if rec.RolledBackAt != "" {
+				status = fmt.Sprintf("rolled_back(%s, deleted=%d)", rec.RolledBackAt, rec.DeletedCount)
+			}
+			fmt.Fprintf(stdout, "  %s  group=%s  %s  sources=%s  accepted=%d duplicate=%d ignored=%d  created=%s  status=%s\n",
+				rec.BackfillID, rec.GroupID, win, srcLabel, rec.AcceptedCount, rec.DuplicateCount, rec.IgnoredCount, rec.CreatedAt, status)
+		}
+		return 0
+	}
+
+	if rollbackID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		rb, err := daemon.RollbackBackfill(ctx, rollbackID, groupID)
+		if err != nil {
+			fmt.Fprintf(stderr, "rollback failed: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Rolled back backfill %s for group %s (deleted=%d, server_time=%s)\n",
+			rb.BackfillID, rb.GroupID, rb.DeletedCount, rb.ServerTimeUTC)
+		return 0
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	res, err := daemon.Backfill(ctx, syncer.BackfillOptions{
-		Since:          since.UTC(),
-		GroupID:        strings.TrimSpace(groupID),
-		DryRun:         dryRun,
-		IncludeUnowned: includeUnowned,
+		Since:     since.UTC(),
+		Until:     until,
+		Sources:   sources,
+		GroupID:   groupID,
+		DryRun:    dryRun,
+		OwnedOnly: ownedOnly,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "backfill failed: %v\n", err)
 		return 1
 	}
 
+	rangeLabel := "since " + res.Since.Format("2006-01-02T15:04:05Z")
+	if res.Until != nil {
+		rangeLabel = fmt.Sprintf("[%s, %s)", res.Since.Format("2006-01-02T15:04:05Z"), res.Until.Format("2006-01-02T15:04:05Z"))
+	}
 	if dryRun {
-		fmt.Fprintf(stdout, "[DRY RUN] Backfill since %s (no data uploaded)\n", res.Since.Format("2006-01-02T15:04:05Z"))
+		fmt.Fprintf(stdout, "[DRY RUN] Backfill %s (no data uploaded)\n", rangeLabel)
 	} else {
-		fmt.Fprintf(stdout, "Backfill complete since %s\n", res.Since.Format("2006-01-02T15:04:05Z"))
+		fmt.Fprintf(stdout, "Backfill complete %s\n", rangeLabel)
 	}
 
 	if len(res.Groups) == 0 {
 		fmt.Fprintln(stdout, "  No matching events found.")
+		printBackfillDiagnostics(stdout, res)
 		return 0
 	}
 
@@ -578,16 +673,58 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 
 	for _, gid := range gids {
 		g := res.Groups[gid]
+		label := g.GroupID
+		if label == "" {
+			label = gid
+		}
 		if dryRun {
-			fmt.Fprintf(stdout, "  group=%s matched=%d\n", gid, g.MatchedEvents)
+			fmt.Fprintf(stdout, "  group=%s matched=%d range=%s..%s\n", label, g.MatchedEvents, g.EarliestTS, g.LatestTS)
 		} else if g.Revoked {
-			fmt.Fprintf(stdout, "  group=%s matched=%d REVOKED (HTTP 401)\n", gid, g.MatchedEvents)
+			fmt.Fprintf(stdout, "  group=%s matched=%d REVOKED (HTTP 401)\n", label, g.MatchedEvents)
 		} else {
-			fmt.Fprintf(stdout, "  group=%s matched=%d uploaded=%d accepted=%d duplicate=%d rejected=%d batches=%d\n",
-				gid, g.MatchedEvents, g.UploadedEvents, g.AcceptedCount, g.DuplicateCount, g.RejectedCount, g.BatchesSent)
+			fmt.Fprintf(stdout, "  group=%s matched=%d uploaded=%d accepted=%d duplicate=%d ignored=%d rejected=%d batches=%d\n",
+				label, g.MatchedEvents, g.UploadedEvents, g.AcceptedCount, g.DuplicateCount, g.IgnoredCount, g.RejectedCount, g.BatchesSent)
+			if g.BackfillID != "" {
+				fmt.Fprintf(stdout, "    backfill_id=%s\n", g.BackfillID)
+				fmt.Fprintf(stdout, "    undo: agy-fairshare backfill --rollback %s\n", g.BackfillID)
+			}
+		}
+		if len(g.Sources) > 0 {
+			parts := make([]string, 0, len(g.Sources))
+			for _, s := range g.Sources {
+				parts = append(parts, fmt.Sprintf("%s=%d (owned=%d, unowned=%d, convs=%d, range=%s..%s)",
+					s.RootID, s.MatchedEvents, s.OwnedEvents, s.UnownedEvents, s.Conversations, s.EarliestTS, s.LatestTS))
+			}
+			fmt.Fprintf(stdout, "    sources: %s\n", strings.Join(parts, "; "))
+		}
+		if g.SkippedConflictFiles > 0 || g.SkippedOwnedOnlyFiles > 0 {
+			fmt.Fprintf(stdout, "    skipped_files: conflict=%d owned_only=%d\n", g.SkippedConflictFiles, g.SkippedOwnedOnlyFiles)
 		}
 	}
+	if len(res.SkippedSources) > 0 {
+		printSkippedSources(stdout, res.SkippedSources)
+	}
 	return 0
+}
+
+func printBackfillDiagnostics(w io.Writer, res *syncer.BackfillResult) {
+	if res == nil {
+		return
+	}
+	if res.SkippedConflictFiles > 0 || res.SkippedOwnedOnlyFiles > 0 {
+		fmt.Fprintf(w, "  skipped_files: conflict=%d owned_only=%d\n", res.SkippedConflictFiles, res.SkippedOwnedOnlyFiles)
+	}
+	if len(res.SkippedSources) > 0 {
+		printSkippedSources(w, res.SkippedSources)
+	}
+}
+
+func printSkippedSources(w io.Writer, skipped []syncer.SkippedSourceInfo) {
+	parts := make([]string, 0, len(skipped))
+	for _, s := range skipped {
+		parts = append(parts, fmt.Sprintf("%s:%s", s.RootID, s.Reason))
+	}
+	fmt.Fprintf(w, "  skipped_sources: %s\n", strings.Join(parts, ", "))
 }
 
 var deviceIDSanitizer = regexp.MustCompile(`[^a-z0-9_-]+`)
@@ -651,9 +788,21 @@ func detectLocalAccountEmails(cfg *config.DeviceConfig) []string {
 				add(h.Email)
 			}
 		}
+		foundCLITokenEmail := false
 		for _, tokPath := range af.CLIOAuthTokenPaths {
-			if h, err := parser.ReadOAuthTokenHint(tokPath); err == nil {
+			if h, err := parser.ReadOAuthTokenHint(tokPath); err == nil && h.Email != "" {
+				foundCLITokenEmail = true
 				add(h.Email)
+			}
+		}
+		if !foundCLITokenEmail {
+			for _, logDir := range collectCLILogDirs(cfg, af.CLIOAuthTokenPaths, "") {
+				if st, err := parser.ReadCLILogAuthState(logDir); err == nil && st.Found {
+					if !st.LoggedOut {
+						add(st.Hint.Email)
+					}
+					break
+				}
 			}
 		}
 	}
@@ -698,4 +847,346 @@ func warnUnmatchedBindings(cfg *config.DeviceConfig, stderr io.Writer) {
 			)
 		}
 	}
+}
+
+type preInvocationHookInput struct {
+	ConversationID  string `json:"conversationId"`
+	TranscriptPath  string `json:"transcriptPath"`
+	InitialNumSteps int    `json:"initialNumSteps"`
+	HookEventName   string `json:"hookEventName"`
+}
+
+type hookInjectOutput struct {
+	InjectSteps []hookInjectStep `json:"injectSteps"`
+}
+
+type hookInjectStep struct {
+	SystemMessage hookSystemMessage `json:"systemMessage"`
+}
+
+type hookSystemMessage struct {
+	SystemMessage string              `json:"systemMessage"`
+	Metadata      hookMessageMetadata `json:"metadata"`
+}
+
+type hookMessageMetadata struct {
+	UserMarkdown string `json:"user_markdown"`
+}
+
+func writeEmptyHookResponse(stdout io.Writer) int {
+	_, _ = fmt.Fprintln(stdout, "{}")
+	return 0
+}
+
+func cmdHook(args []string, stdin io.Reader, stdout, _ io.Writer) int {
+	if len(args) == 0 || args[0] != "pre-invocation" {
+		return writeEmptyHookResponse(stdout)
+	}
+	return cmdHookPreInvocation(args[1:], stdin, stdout)
+}
+
+func cmdHookPreInvocation(args []string, stdin io.Reader, stdout io.Writer) int {
+	fs := flag.NewFlagSet("hook pre-invocation", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var configFlag string
+	fs.StringVar(&configFlag, "config", "", "Path to device-config.json")
+	if err := fs.Parse(args); err != nil {
+		return writeEmptyHookResponse(stdout)
+	}
+
+	var input preInvocationHookInput
+	hasInput := false
+	if stdin != nil {
+		rawStdin, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
+		if err != nil {
+			return writeEmptyHookResponse(stdout)
+		}
+		trimmedStdin := bytes.TrimSpace(rawStdin)
+		if len(trimmedStdin) > 0 {
+			if err := json.Unmarshal(trimmedStdin, &input); err != nil {
+				return writeEmptyHookResponse(stdout)
+			}
+			hasInput = true
+		}
+	}
+
+	statePath := ""
+	if hasInput {
+		if cfgPath, err := resolveConfigPath(configFlag); err == nil {
+			if cfg, err := config.LoadConfig(cfgPath); err == nil {
+				clientApp, hint, t3InstID, isT3, transientErr := resolveHookIdentity(cfg, input.TranscriptPath)
+
+				// Never record empty-account markers (prevents poisoning conversations on unreadable/logged-out state).
+				if !isT3 && strings.TrimSpace(input.TranscriptPath) != "" && !transientErr && (hint.Email != "" || hint.IsGcpTos) {
+					offset := int64(0)
+					if st, err := os.Stat(input.TranscriptPath); err == nil && !st.IsDir() {
+						offset = st.Size()
+					}
+					if turnStore, err := spool.NewTurnAccountStore(filepath.Dir(cfgPath)); err == nil {
+						_, _ = turnStore.RecordIfChanged(spool.TurnAccountMarker{
+							Path:     input.TranscriptPath,
+							Offset:   offset,
+							Step:     input.InitialNumSteps,
+							Account:  hint.Email,
+							IsGcpTos: hint.IsGcpTos,
+							TS:       time.Now().UTC().Format("2006-01-02T15:04:05Z"),
+						})
+					}
+				}
+
+				if clientApp != "" {
+					if target, _ := router.New(cfg.Groups).RouteVerified(clientApp, hint.Email, t3InstID, hint.IsGcpTos); target != nil {
+						statePath = strings.TrimSpace(target.StateCachePath)
+					}
+				}
+			}
+		}
+	}
+	if statePath == "" {
+		statePath = strings.TrimSpace(os.Getenv("AGY_FAIRSHARE_STATE"))
+	}
+	if statePath == "" {
+		return writeEmptyHookResponse(stdout)
+	}
+
+	rawState, err := os.ReadFile(statePath)
+	if err != nil {
+		return writeEmptyHookResponse(stdout)
+	}
+	var st model.LocalStateCache
+	if err := json.Unmarshal(rawState, &st); err != nil {
+		return writeEmptyHookResponse(stdout)
+	}
+
+	switch st.Status {
+	case "WARN_80", "WARN_95", "OVER_100", "OVER_REPEAT":
+		if st.AdvisoryMarkdown != "" {
+			out := hookInjectOutput{
+				InjectSteps: []hookInjectStep{{
+					SystemMessage: hookSystemMessage{
+						SystemMessage: "",
+						Metadata: hookMessageMetadata{
+							UserMarkdown: st.AdvisoryMarkdown,
+						},
+					},
+				}},
+			}
+			rawOut, err := json.Marshal(out)
+			if err == nil {
+				_, _ = fmt.Fprintln(stdout, string(rawOut))
+				return 0
+			}
+		}
+	}
+	return writeEmptyHookResponse(stdout)
+}
+
+func resolveHookIdentity(cfg *config.DeviceConfig, transcriptPath string) (clientApp string, hint parser.LocalAccountHint, t3InstanceID string, isT3 bool, transientErr bool) {
+	trimmedPath := strings.TrimSpace(transcriptPath)
+	if trimmedPath == "" || cfg == nil {
+		return "", parser.LocalAccountHint{}, "", false, false
+	}
+
+	slashedLower := strings.ToLower(filepath.ToSlash(filepath.Clean(trimmedPath)))
+	switch {
+	case strings.Contains(slashedLower, "/.t3/userdata/"):
+		h, instID := resolveT3HookIdentity(cfg, trimmedPath)
+		return "t3-code", h, instID, true, false
+
+	case strings.Contains(slashedLower, "/antigravity-cli/"):
+		h, tErr := resolveCLIHookHint(cfg, trimmedPath)
+		return "antigravity-cli", h, "", false, tErr
+
+	case strings.Contains(slashedLower, "/antigravity-ide/"):
+		h, _, tErr := resolveIDEVSCDBHintFromGroups(cfg.Groups)
+		return "antigravity-ide", h, "", false, tErr
+
+	case strings.Contains(slashedLower, "/antigravity/"):
+		isVSCode := os.Getenv("VSCODE_IPC_HOOK") != "" ||
+			os.Getenv("VSCODE_PID") != "" ||
+			strings.EqualFold(os.Getenv("TERM_PROGRAM"), "vscode")
+		if isVSCode {
+			// Strictly read ide_vscdb_path ONLY for IDE sessions; never borrow App credentials.
+			h, _, tErr := resolveIDEVSCDBHintFromGroups(cfg.Groups)
+			return "antigravity-ide", h, "", false, tErr
+		}
+		h, appExists, tErr := resolveAppStorageHintFromGroups(cfg.Groups)
+		if !appExists && !tErr {
+			h, _, tErr = resolveIDEVSCDBHintFromGroups(cfg.Groups)
+		}
+		return "antigravity-app", h, "", false, tErr
+	}
+
+	// Fallback: match against configured WatchRoots if non-standard path layout is used.
+	cleanTx := filepath.Clean(trimmedPath)
+	for _, wr := range cfg.WatchRoots {
+		if !wr.Enabled || strings.TrimSpace(wr.Path) == "" {
+			continue
+		}
+		cleanRoot := filepath.Clean(wr.Path)
+		if cleanTx == cleanRoot || strings.HasPrefix(cleanTx, cleanRoot+string(filepath.Separator)) {
+			switch wr.ClientApp {
+			case "antigravity-cli":
+				h, tErr := resolveCLIHookHint(cfg, trimmedPath)
+				return "antigravity-cli", h, "", false, tErr
+			case "antigravity-ide":
+				h, _, tErr := resolveIDEVSCDBHintFromGroups(cfg.Groups)
+				return "antigravity-ide", h, "", false, tErr
+			case "antigravity-app":
+				h, appExists, tErr := resolveAppStorageHintFromGroups(cfg.Groups)
+				if !appExists && !tErr {
+					h, _, tErr = resolveIDEVSCDBHintFromGroups(cfg.Groups)
+				}
+				return "antigravity-app", h, "", false, tErr
+			}
+		}
+	}
+
+	return "", parser.LocalAccountHint{}, "", false, false
+}
+
+func resolveAppStorageHintFromGroups(groups []config.GroupBinding) (parser.LocalAccountHint, bool, bool) {
+	fileExists := false
+	transientErr := false
+	for _, g := range groups {
+		if g.AccountFilter.AppStoragePath == nil || *g.AccountFilter.AppStoragePath == "" {
+			continue
+		}
+		h, err := parser.ReadAppStorageHint(*g.AccountFilter.AppStoragePath)
+		if err == nil {
+			fileExists = true
+			if h.Email != "" || h.IsGcpTos {
+				return h, true, false
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			transientErr = true
+			fileExists = true
+		}
+	}
+	return parser.LocalAccountHint{}, fileExists, transientErr
+}
+
+func resolveIDEVSCDBHintFromGroups(groups []config.GroupBinding) (parser.LocalAccountHint, bool, bool) {
+	fileExists := false
+	transientErr := false
+	for _, g := range groups {
+		if g.AccountFilter.IDEVSCDBPath == nil || *g.AccountFilter.IDEVSCDBPath == "" {
+			continue
+		}
+		h, err := parser.ReadIDEVSCDBHint(*g.AccountFilter.IDEVSCDBPath)
+		if err == nil {
+			fileExists = true
+			if h.Email != "" || h.IsGcpTos {
+				return h, true, false
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			transientErr = true
+			fileExists = true
+		}
+	}
+	return parser.LocalAccountHint{}, fileExists, transientErr
+}
+
+func resolveCLIHookHint(cfg *config.DeviceConfig, transcriptPath string) (parser.LocalAccountHint, bool) {
+	transientErr := false
+	var allTokPaths []string
+	for _, g := range cfg.Groups {
+		for _, p := range g.AccountFilter.CLIOAuthTokenPaths {
+			allTokPaths = append(allTokPaths, p)
+			h, err := parser.ReadOAuthTokenHint(p)
+			if err == nil {
+				if h.Email != "" || h.IsGcpTos {
+					return h, false
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				transientErr = true
+			}
+		}
+	}
+	if !transientErr {
+		for _, logDir := range collectCLILogDirs(cfg, allTokPaths, transcriptPath) {
+			st, err := parser.ReadCLILogAuthState(logDir)
+			if err == nil && st.Found {
+				if st.LoggedOut {
+					return parser.LocalAccountHint{}, false
+				}
+				return st.Hint, false
+			}
+		}
+	}
+	return parser.LocalAccountHint{}, transientErr
+}
+
+func collectCLILogDirs(cfg *config.DeviceConfig, tokPaths []string, transcriptPath string) []string {
+	var dirs []string
+	seen := make(map[string]struct{})
+	add := func(d string) {
+		if strings.TrimSpace(d) == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		dirs = append(dirs, clean)
+	}
+
+	if strings.TrimSpace(transcriptPath) != "" {
+		slashed := filepath.ToSlash(filepath.Clean(transcriptPath))
+		lower := strings.ToLower(slashed)
+		if idx := strings.Index(lower, "/antigravity-cli/"); idx >= 0 {
+			add(filepath.Join(filepath.FromSlash(slashed[:idx+len("/antigravity-cli")]), "log"))
+		}
+	}
+	if cfg != nil {
+		for _, wr := range cfg.WatchRoots {
+			if wr.Enabled && wr.ClientApp == "antigravity-cli" && strings.TrimSpace(wr.Path) != "" {
+				add(filepath.Join(filepath.Dir(filepath.Clean(wr.Path)), "log"))
+			}
+		}
+	}
+	for _, tokPath := range tokPaths {
+		slashed := strings.ToLower(filepath.ToSlash(filepath.Clean(tokPath)))
+		if strings.HasSuffix(slashed, "antigravity-cli/antigravity-oauth-token") {
+			add(filepath.Join(filepath.Dir(filepath.Clean(tokPath)), "log"))
+		}
+	}
+	return dirs
+}
+
+func resolveT3HookIdentity(cfg *config.DeviceConfig, transcriptPath string) (parser.LocalAccountHint, string) {
+	if cfg == nil || !cfg.T3AutoDiscovery.Enabled || cfg.T3AutoDiscovery.UserdataDir == "" {
+		return parser.LocalAccountHint{}, ""
+	}
+	instances, err := parser.DiscoverT3Instances(
+		cfg.T3AutoDiscovery.UserdataDir,
+		cfg.T3AutoDiscovery.CachesDir,
+		cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
+	)
+	if err != nil {
+		return parser.LocalAccountHint{}, ""
+	}
+	cleanTx := filepath.Clean(transcriptPath)
+	for _, inst := range instances {
+		cleanBrain := filepath.Clean(inst.BrainDir)
+		if cleanTx == cleanBrain || strings.HasPrefix(cleanTx, cleanBrain+string(filepath.Separator)) {
+			h := parser.LocalAccountHint{
+				Email:    inst.AccountEmail,
+				IsGcpTos: inst.IsGcpTos,
+			}
+			if inst.OAuthTokenPath != "" {
+				if tokH, err := parser.ReadOAuthTokenHint(inst.OAuthTokenPath); err == nil {
+					if tokH.Email != "" {
+						h.Email = tokH.Email
+					}
+					if tokH.IsGcpTos {
+						h.IsGcpTos = true
+					}
+				}
+			}
+			return h, inst.InstanceID
+		}
+	}
+	return parser.LocalAccountHint{}, ""
 }

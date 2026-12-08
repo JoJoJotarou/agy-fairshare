@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -390,6 +391,112 @@ func TestDiscoverTranscriptFiles_SkipsFullAndChunks(t *testing.T) {
 	}
 	if len(found) != 1 || found[0] != keep {
 		t.Fatalf("expected only %q, got %v", keep, found)
+	}
+}
+
+func TestParseUsageFile_SinceUntilHalfOpenRange(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "conv-range", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Join([]string{
+		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":10,"output_tokens":1,"event_ts":"2026-12-08T01:59:59Z"}`,
+		`{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":20,"output_tokens":1,"event_ts":"2026-12-08T02:00:00Z"}`,
+		`{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":30,"output_tokens":1,"event_ts":"2026-12-08T03:30:00Z"}`,
+		`{"step_index":4,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":40,"output_tokens":1,"event_ts":"2026-12-08T04:00:00Z"}`,
+		`{"step_index":5,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":50,"output_tokens":1,"event_ts":"2026-12-08T05:00:00Z"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t2 := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
+	t4 := time.Date(2026, 12, 8, 4, 0, 0, 0, time.UTC)
+
+	// Half-open [02:00, 04:00) MUST include step 2 (02:00) and step 3 (03:30), exclude step 1 and step 4 (04:00)!
+	seg1, _, err := ParseUsageFile(logPath, ParseUsageOptions{
+		ClientApp: "antigravity-app",
+		OS:        "macos",
+		RootID:    "agy_app",
+		Since:     &t2,
+		Until:     &t4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seg1) != 2 || seg1[0].InputTokens != 20 || seg1[1].InputTokens != 30 {
+		t.Fatalf("expected [02:00, 04:00) to match steps 2 & 3, got %+v", seg1)
+	}
+
+	// Next contiguous segment [04:00, +inf) starts cleanly at step 4 with zero overlap!
+	seg2, _, err := ParseUsageFile(logPath, ParseUsageOptions{
+		ClientApp: "antigravity-app",
+		OS:        "macos",
+		RootID:    "agy_app",
+		Since:     &t4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seg2) != 2 || seg2[0].InputTokens != 40 || seg2[1].InputTokens != 50 {
+		t.Fatalf("expected [04:00, +inf) to match steps 4 & 5, got %+v", seg2)
+	}
+}
+
+func TestParseUsageFileDetailed_EventOffsets(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "conv-offsets", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	l1 := `{"step_index":1,"source":"USER","status":"DONE","model":"gemini-4-neon","input_tokens":10,"output_tokens":1,"event_ts":"2026-12-08T01:00:00Z"}` + "\n"
+	l2 := `{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":20,"output_tokens":2,"event_ts":"2026-12-08T01:01:00Z"}` + "\n"
+	l3 := "\n"
+	l4 := `{"step_index":3,"source":"MODEL","status":"STREAMING","model":"gemini-4-neon","input_tokens":30,"output_tokens":3,"event_ts":"2026-12-08T01:02:00Z"}` + "\n"
+	l5 := `{"step_index":4,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":40,"output_tokens":4,"event_ts":"2026-12-08T01:03:00Z"}` + "\n"
+
+	content := l1 + l2 + l3 + l4 + l5
+	if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := ParseUsageOptions{
+		ClientApp: "antigravity-app",
+		OS:        "macos",
+		RootID:    "agy_app",
+	}
+	res, err := ParseUsageFileDetailed(logPath, opts)
+	if err != nil {
+		t.Fatalf("ParseUsageFileDetailed failed: %v", err)
+	}
+	if len(res.Events) != 2 || len(res.EventOffsets) != 2 {
+		t.Fatalf("expected 2 events and 2 offsets, got events=%d offsets=%d", len(res.Events), len(res.EventOffsets))
+	}
+	wantOff0 := int64(len(l1))
+	wantOff1 := int64(len(l1) + len(l2) + len(l3) + len(l4))
+	if res.EventOffsets[0] != wantOff0 || res.EventOffsets[1] != wantOff1 {
+		t.Fatalf("unexpected EventOffsets: got %v, want [%d %d]", res.EventOffsets, wantOff0, wantOff1)
+	}
+
+	// Resuming from mid-file offset preserves exact absolute byte offsets.
+	resResume, err := ParseUsageFileDetailed(logPath, ParseUsageOptions{
+		ClientApp:               "antigravity-app",
+		OS:                      "macos",
+		RootID:                  "agy_app",
+		Offset:                  int64(len(l1) + len(l2)),
+		ExpectedFileID:          res.FileID,
+		ExpectedTailFingerprint: "",
+	})
+	if err != nil {
+		t.Fatalf("resumed ParseUsageFileDetailed failed: %v", err)
+	}
+	if len(resResume.Events) != 1 || len(resResume.EventOffsets) != 1 {
+		t.Fatalf("expected 1 resumed event and 1 offset, got events=%d offsets=%d", len(resResume.Events), len(resResume.EventOffsets))
+	}
+	if resResume.EventOffsets[0] != wantOff1 {
+		t.Fatalf("unexpected resumed EventOffsets[0]: got %d, want %d", resResume.EventOffsets[0], wantOff1)
 	}
 }
 

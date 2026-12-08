@@ -284,3 +284,100 @@ func TestParseT3Cache_RealUsageLimitsWindowsSchema(t *testing.T) {
 		t.Fatalf("unexpected 3p 7d remaining_pct: %.14f", snap.Anchors[3].RemainingPct)
 	}
 }
+
+func TestParseAgyUsageJSON_RealCommandDataGroupsBucketsAndUnixZeroSentinel(t *testing.T) {
+	stdout := `{
+	  "command": {
+	    "name": "usage",
+	    "data": {
+	      "groups": [
+	        {
+	          "name": "Gemini Models",
+	          "buckets": [
+	            {
+	              "id": "5h",
+	              "window": "5h",
+	              "remaining_fraction": 0.7631797194480896,
+	              "reset_time": "2026-12-08T13:07:13Z"
+	            },
+	            {
+	              "id": "gemini-weekly",
+	              "window": "7d",
+	              "remaining_fraction": 0.6910087466239929,
+	              "reset_time": "2026-12-14T02:07:13Z"
+	            }
+	          ]
+	        },
+	        {
+	          "name": "Claude and GPT models",
+	          "buckets": [
+	            {
+	              "id": "3p-5h",
+	              "window": "5h",
+	              "remaining_fraction": 1.0,
+	              "reset_time": "1970-01-01T00:00:00Z"
+	            },
+	            {
+	              "id": "weekly",
+	              "window": "7d",
+	              "remaining_fraction": 0.9497405886650085,
+	              "reset_time": "2026-12-14T11:20:20Z"
+	            }
+	          ]
+	        }
+	      ]
+	    }
+	  }
+	}`
+
+	obs := time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC)
+	snap, err := ParseAgyUsageJSON([]byte(stdout), obs)
+	if err != nil {
+		t.Fatalf("ParseAgyUsageJSON failed on real command.data.groups schema: %v", err)
+	}
+	if len(snap.Anchors) != 4 {
+		t.Fatalf("expected 4 anchors, got %d: %+v", len(snap.Anchors), snap.Anchors)
+	}
+
+	// gemini:5h (pool resolved via parent group name "Gemini Models")
+	a0 := snap.Anchors[0]
+	if a0.PoolID != "gemini" || a0.WindowType != "5h" {
+		t.Fatalf("unexpected anchor[0]: %+v", a0)
+	}
+	if math.Abs(a0.RemainingPct-76.31797194480896) > 1e-12 {
+		t.Fatalf("unexpected gemini 5h remaining_pct: %.14f", a0.RemainingPct)
+	}
+	if a0.ResetAt == nil || *a0.ResetAt != "2026-12-08T13:07:13Z" {
+		t.Fatalf("unexpected gemini 5h reset_at: %v", a0.ResetAt)
+	}
+
+	// gemini:7d
+	a1 := snap.Anchors[1]
+	if a1.PoolID != "gemini" || a1.WindowType != "7d" {
+		t.Fatalf("unexpected anchor[1]: %+v", a1)
+	}
+	if math.Abs(a1.RemainingPct-69.10087466239929) > 1e-12 {
+		t.Fatalf("unexpected gemini 7d remaining_pct: %.14f", a1.RemainingPct)
+	}
+
+	// 3p:5h with 1970-01-01T00:00:00Z sentinel -> ResetAt MUST be nil!
+	a2 := snap.Anchors[2]
+	if a2.PoolID != "3p" || a2.WindowType != "5h" || a2.RemainingPct != 100.0 {
+		t.Fatalf("unexpected 3p 5h anchor: %+v", a2)
+	}
+	if a2.ResetAt != nil {
+		t.Fatalf("expected nil reset_at for 1970-01-01T00:00:00Z sentinel, got %q", *a2.ResetAt)
+	}
+
+	// 3p:7d (pool resolved via parent group name "Claude and GPT models")
+	a3 := snap.Anchors[3]
+	if a3.PoolID != "3p" || a3.WindowType != "7d" {
+		t.Fatalf("unexpected anchor[3]: %+v", a3)
+	}
+	if math.Abs(a3.RemainingPct-94.97405886650085) > 1e-12 {
+		t.Fatalf("unexpected 3p 7d remaining_pct: %.14f", a3.RemainingPct)
+	}
+	if a3.ResetAt == nil || *a3.ResetAt != "2026-12-14T11:20:20Z" {
+		t.Fatalf("unexpected 3p 7d reset_at: %v", a3.ResetAt)
+	}
+}

@@ -62,6 +62,7 @@ type IngestSummary struct {
 	Rejected       []model.IngestRejectedItem
 	ServerTimeUTC  string
 	ClockSkewMs    int64
+	BackfillID     string
 }
 
 // StateFetchResult represents the outcome of GET /v1/state with ETag caching.
@@ -411,6 +412,12 @@ func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch mo
 // Automatically halves chunks on HTTP 413 down to 1 event.
 // Partial HTTP 200 rejected[] items are collected into IngestSummary without aborting valid chunks.
 func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events []model.UsageEvent, logsFlushedUntil time.Time, isBackfill bool) (*IngestSummary, error) {
+	return c.IngestEventsWithBackfillID(ctx, hubURL, token, events, logsFlushedUntil, isBackfill, "")
+}
+
+// IngestEventsWithBackfillID uploads chunked events while tagging all chunks of a manual backfill
+// with a shared backfillID so the entire run can be rolled back atomically via DELETE /v1/backfill/:id.
+func (c *Client) IngestEventsWithBackfillID(ctx context.Context, hubURL, token string, events []model.UsageEvent, logsFlushedUntil time.Time, isBackfill bool, backfillID string) (*IngestSummary, error) {
 	summary := &IngestSummary{}
 	if len(events) == 0 {
 		return summary, nil
@@ -422,12 +429,19 @@ func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events 
 		logsFlushedUntil = c.now()
 	}
 
+	cleanBackfillID := ""
+	if isBackfill {
+		cleanBackfillID = strings.TrimSpace(backfillID)
+	}
+	summary.BackfillID = cleanBackfillID
+
 	template := model.IngestBatch{
 		SchemaVersion:    model.SchemaVersion,
 		ClientSentAt:     c.now().Format("2006-01-02T15:04:05Z"),
 		LogsFlushedUntil: logsFlushedUntil.UTC().Format("2006-01-02T15:04:05Z"),
 		AgentVersion:     c.agentVersion(),
 		IsBackfill:       isBackfill,
+		BackfillID:       cleanBackfillID,
 	}
 
 	chunks, err := ChunkEvents(events, template)
@@ -460,6 +474,9 @@ func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events 
 		summary.Rejected = append(summary.Rejected, resp.Rejected...)
 		summary.ServerTimeUTC = resp.ServerTimeUTC
 		summary.ClockSkewMs = resp.ClockSkewMs
+		if resp.BackfillID != "" {
+			summary.BackfillID = resp.BackfillID
+		}
 		return nil
 	}
 
@@ -470,6 +487,49 @@ func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events 
 	}
 
 	return summary, nil
+}
+
+// RollbackBackfill deletes usage_events newly inserted by backfillID for this device via DELETE /v1/backfill/:id.
+func (c *Client) RollbackBackfill(ctx context.Context, hubURL, token, backfillID string) (*model.BackfillRollbackResponse, error) {
+	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
+		return nil, err
+	}
+	cleanID := strings.TrimSpace(backfillID)
+	if cleanID == "" {
+		return nil, errors.New("backfill_id is required")
+	}
+
+	endpoint := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/v1/backfill/" + url.PathEscape(cleanID)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("User-Agent", "agy-fairshare/"+c.agentVersion())
+
+	resp, err := c.httpClient().Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var out model.BackfillRollbackResponse
+		if err := json.Unmarshal(respBytes, &out); err != nil {
+			return nil, fmt.Errorf("decode rollback response: %w", err)
+		}
+		return &out, nil
+	case http.StatusUnauthorized:
+		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
+	default:
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
+	}
 }
 
 // Anchor submits account-verified official quota window snapshots to POST /v1/anchor.

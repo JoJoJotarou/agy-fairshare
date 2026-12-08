@@ -25,14 +25,15 @@
 
 ## 2. 本机怎么判断「现在登的是不是家庭号」？
 
-为了避免把同一台电脑上的个人号、公司号混算进家庭账本，本机程序只读取「当前登录账号的邮箱」和本地配置的 `family_emails` 白名单比对，**比对全程只在内存里完成，邮箱不上传也不写日志**：
+为了避免把同一台电脑上的个人号、公司号混算进家庭账本，本机程序只读取「当前登录账号的邮箱」和本地配置的 `family_emails` 白名单比对，**邮箱明文绝不上传，也不写入运行日志**：
 
 1. **Antigravity App**：只读本地 `app_storage.json` 里的登录用户名字段和企业账号标记（检测到 GCP 企业号自动跳过）。
-2. **Antigravity IDE**：只读本地 `state.vscdb` 里的账号状态键，不读取任何 Token 键。
-3. **Antigravity CLI**：只读本地认证文件（`antigravity-oauth-token` 或 `jetski-standalone-oauth-token`）中的 `id_token_email` 字段，不读取 `access_token` 或 `refresh_token`。
+2. **Antigravity IDE**：只读本地 `state.vscdb`（含可选 `-wal` 提交帧）里的 `google.google-antigravity` 登录状态键，不读取任何 Token 键。
+3. **Antigravity CLI**：优先读本地认证文件（`antigravity-oauth-token` 或 `jetski-standalone-oauth-token`）中的 `id_token_email` 字段（不读 `access_token` / `refresh_token`）；在 macOS 钥匙串模式下改为限长只读 `~/.gemini/antigravity-cli/log/cli-*.log` 中的登录/退登时间戳事件，绝不触发钥匙串弹窗。
 4. **T3 Code**：
    - 自动读 `settings.json` 里已启用的 `antigravity` 实例，自动跳过代理和自带 API Key 的实例；
    - 支持两种过滤方式：默认内存核对 `id_token_email`，也可以改成**零触碰认证文件模式**（直接填 `include_instance_ids` 实例名白名单，连认证文件都不打开）。
+5. **插件逐轮书签表（`~/.agy-fairshare/turn-accounts.jsonl`）**：安装 `plugin/` 后，为区分同一聊天窗口内反复切号，插件会以 `0600` 权限在本地保存偏移量书签并自动压缩上限；**落盘内容仅包含文件路径与邮箱的不可逆 SHA-256 摘要及字节偏移量**，不含明文邮箱、原始路径或对话内容，且永远不上传。
 
 ---
 

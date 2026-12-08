@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
 )
 
 func testGroups() []config.GroupBinding {
@@ -115,5 +116,25 @@ func TestNoCrossGroupLeakage(t *testing.T) {
 	// If T3 instance belongs to home-ultra but email explicitly belongs to friends-pro, drop instead of leaking!
 	if got := r.Route("t3-code", "alice-pro@gmail.com", "china0001-20x", false); got != nil {
 		t.Fatalf("expected conflicting group identity to be dropped, got %s", got.GroupID)
+	}
+}
+
+func TestRouteVerified_AccountEmailHash(t *testing.T) {
+	r := New(testGroups())
+
+	aliceHash := model.HashAccountEmail("ALICE@Gmail.com")
+	personalHash := model.HashAccountEmail("personal@gmail.com")
+
+	got, verified := r.RouteVerified("antigravity-app", aliceHash, "", false)
+	if got == nil || got.GroupID != "home-ultra" || !verified {
+		t.Fatalf("expected hashed alice email to match home-ultra, got=%v verified=%v", got, verified)
+	}
+	// GCP ToS flag still drops hashed family email when IgnoreGcpTosAccounts=true.
+	if got, verified := r.RouteVerified("antigravity-app", aliceHash, "", true); got != nil || verified {
+		t.Fatalf("expected hashed alice email with GCP ToS to be dropped, got=%v verified=%v", got, verified)
+	}
+	// Hashed personal email drops cleanly.
+	if got, verified := r.RouteVerified("antigravity-app", personalHash, "", false); got != nil || verified {
+		t.Fatalf("expected hashed personal email to be dropped, got=%v verified=%v", got, verified)
 	}
 }

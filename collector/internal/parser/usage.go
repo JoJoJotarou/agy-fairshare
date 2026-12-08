@@ -37,11 +37,13 @@ type ParseUsageOptions struct {
 	ExpectedFileID          string // If non-empty and differs from opened handle's FileID, rewind to 0.
 	ExpectedTailFingerprint string // If non-empty and differs from pre-offset fingerprint, rewind to 0.
 	Since                   *time.Time
+	Until                   *time.Time // Optional exclusive upper bound: keeps events in [Since, Until).
 }
 
 // ParseUsageResult returns parsed events along with verified handle-scoped checkpoint metadata.
 type ParseUsageResult struct {
 	Events          []model.UsageEvent
+	EventOffsets    []int64
 	NextOffset      int64
 	Size            int64
 	ModTimeUnix     int64
@@ -322,6 +324,7 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 	reader := bufio.NewReaderSize(f, 64*1024)
 	curOffset := startOffset
 	var events []model.UsageEvent
+	var eventOffsets []int64
 
 	for {
 		lineStart := curOffset
@@ -334,8 +337,9 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 			curOffset += int64(len(lineBytes))
 			trimmed := bytes.TrimSpace(lineBytes)
 			if len(trimmed) > 0 {
-				if ev, ok := ParseUsageLine(trimmed, opts.ClientApp, normOS, rootID, fallbackConvID, lineStart, opts.Since); ok {
+				if ev, ok := ParseUsageLineInRange(trimmed, opts.ClientApp, normOS, rootID, fallbackConvID, lineStart, opts.Since, opts.Until); ok {
 					events = append(events, ev)
+					eventOffsets = append(eventOffsets, lineStart)
 				}
 			}
 		}
@@ -344,12 +348,13 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 				break
 			}
 			return ParseUsageResult{
-				Events:      events,
-				NextOffset:  curOffset,
-				Size:        size,
-				ModTimeUnix: st.ModTime().UnixNano(),
-				FileID:      actualFileID,
-				Rewound:     rewound,
+				Events:       events,
+				EventOffsets: eventOffsets,
+				NextOffset:   curOffset,
+				Size:         size,
+				ModTimeUnix:  st.ModTime().UnixNano(),
+				FileID:       actualFileID,
+				Rewound:      rewound,
 			}, fmt.Errorf("read usage log %q: %w", path, err)
 		}
 	}
@@ -357,17 +362,19 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 	tailFP, err := ComputeTailFingerprint(f, curOffset)
 	if err != nil {
 		return ParseUsageResult{
-			Events:      events,
-			NextOffset:  curOffset,
-			Size:        size,
-			ModTimeUnix: st.ModTime().UnixNano(),
-			FileID:      actualFileID,
-			Rewound:     rewound,
+			Events:       events,
+			EventOffsets: eventOffsets,
+			NextOffset:   curOffset,
+			Size:         size,
+			ModTimeUnix:  st.ModTime().UnixNano(),
+			FileID:       actualFileID,
+			Rewound:      rewound,
 		}, err
 	}
 
 	return ParseUsageResult{
 		Events:          events,
+		EventOffsets:    eventOffsets,
 		NextOffset:      curOffset,
 		Size:            size,
 		ModTimeUnix:     st.ModTime().UnixNano(),
@@ -379,8 +386,14 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 
 // ParseUsageLine parses a single finalized JSONL record into a strictly anonymized UsageEvent.
 // Returns (event, true) only for finalized MODEL/DONE entries with tokens > 0, valid model slug,
-// and non-BYOM models.
+// and non-BYOM models with event_ts >= since (when since != nil).
 func ParseUsageLine(line []byte, clientApp, normOS, rootID, fallbackConversationID string, lineByteOffset int64, since *time.Time) (model.UsageEvent, bool) {
+	return ParseUsageLineInRange(line, clientApp, normOS, rootID, fallbackConversationID, lineByteOffset, since, nil)
+}
+
+// ParseUsageLineInRange parses a single finalized JSONL record into a strictly anonymized UsageEvent,
+// filtering event_ts into the half-open interval [since, until) when bounds are non-nil.
+func ParseUsageLineInRange(line []byte, clientApp, normOS, rootID, fallbackConversationID string, lineByteOffset int64, since, until *time.Time) (model.UsageEvent, bool) {
 	var raw map[string]any
 	if err := json.Unmarshal(line, &raw); err != nil {
 		return model.UsageEvent{}, false
@@ -430,6 +443,9 @@ func ParseUsageLine(line []byte, clientApp, normOS, rootID, fallbackConversation
 	}
 	tsUTC := ts.UTC()
 	if since != nil && tsUTC.Before(since.UTC()) {
+		return model.UsageEvent{}, false
+	}
+	if until != nil && !tsUTC.Before(until.UTC()) {
 		return model.UsageEvent{}, false
 	}
 	eventTS := tsUTC.Format("2006-01-02T15:04:05Z")

@@ -23,6 +23,7 @@ import (
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
 )
 
 func newTestClient(agentVersion string) *Client {
@@ -678,62 +679,86 @@ func TestDaemon_FirstInstallEOFInit_AndConversationOwnerConflictSuppression(t *t
 
 func TestDaemon_BackfillDryRunVsRealBackfill_AndOwnershipEnforcement(t *testing.T) {
 	var ingestCalls atomic.Int32
+	var rollbackCalls atomic.Int32
 	var receivedBackfillFlag atomic.Bool
 	var receivedWatermark string
+	var receivedBackfillIDs []string
+	var rolledBackIDs []string
 	var receivedEvents []model.UsageEvent
 	var mu sync.Mutex
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/ingest" {
-			http.NotFound(w, r)
-			return
-		}
-		ingestCalls.Add(1)
-		var batch model.IngestBatch
-		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		receivedBackfillFlag.Store(batch.IsBackfill)
-		mu.Lock()
-		receivedWatermark = batch.LogsFlushedUntil
-		receivedEvents = append(receivedEvents, batch.Events...)
-		mu.Unlock()
+		switch {
+		case r.URL.Path == "/v1/ingest" && r.Method == http.MethodPost:
+			ingestCalls.Add(1)
+			var batch model.IngestBatch
+			if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			receivedBackfillFlag.Store(batch.IsBackfill)
+			mu.Lock()
+			receivedWatermark = batch.LogsFlushedUntil
+			receivedBackfillIDs = append(receivedBackfillIDs, batch.BackfillID)
+			receivedEvents = append(receivedEvents, batch.Events...)
+			mu.Unlock()
 
-		_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
-			AcceptedCount: len(batch.Events),
-			Rejected:      []model.IngestRejectedItem{},
-			ServerTimeUTC: "2026-12-07T15:00:00Z",
-		})
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount: len(batch.Events),
+				Rejected:      []model.IngestRejectedItem{},
+				ServerTimeUTC: "2026-12-07T15:00:00Z",
+				BackfillID:    batch.BackfillID,
+			})
+		case strings.HasPrefix(r.URL.Path, "/v1/backfill/") && r.Method == http.MethodDelete:
+			id := strings.TrimPrefix(r.URL.Path, "/v1/backfill/")
+			rollbackCalls.Add(1)
+			mu.Lock()
+			rolledBackIDs = append(rolledBackIDs, id)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(model.BackfillRollbackResponse{
+				BackfillID:    id,
+				DeletedCount:  3,
+				ServerTimeUTC: "2026-12-07T15:05:00Z",
+			})
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer srv.Close()
 
 	dir := t.TempDir()
-	brainDir := filepath.Join(dir, "brain")
+	brainApp := filepath.Join(dir, "brain-app")
+	brainCLI := filepath.Join(dir, "brain-cli")
 	dataDir := filepath.Join(dir, "data")
 
-	// Owned conversation (3 events: 1 before --since, 2 on/after --since).
-	ownedFile := filepath.Join(brainDir, "conv-owned", ".system_generated", "logs", "transcript.jsonl")
+	// Owned conversation (3 events: 1 before --since, 2 on/after --since: 10:00 and 12:00).
+	ownedFile := filepath.Join(brainApp, "conv-owned", ".system_generated", "logs", "transcript.jsonl")
 	writeTranscript(t, ownedFile,
 		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":50,"event_ts":"2026-12-06T09:00:00Z"}`+"\n"+
 			`{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":200,"output_tokens":60,"event_ts":"2026-12-07T10:00:00Z"}`+"\n"+
 			`{"step_index":3,"source":"MODEL","status":"DONE","model":"claude-sonnet-5-5","input_tokens":300,"output_tokens":70,"event_ts":"2026-12-07T12:00:00Z"}`+"\n")
 
-	// Unowned historical conversation -> MUST NOT be blindly attributed during backfill!
-	unownedFile := filepath.Join(brainDir, "conv-unowned", ".system_generated", "logs", "transcript.jsonl")
+	// Unowned historical conversation (11:00) -> included by default, skipped when OwnedOnly=true!
+	unownedFile := filepath.Join(brainApp, "conv-unowned", ".system_generated", "logs", "transcript.jsonl")
 	writeTranscript(t, unownedFile,
 		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":777,"output_tokens":77,"event_ts":"2026-12-07T11:00:00Z"}`+"\n")
 
-	// Conflicting-owner conversation (owned by bob@gmail.com) -> MUST NOT be uploaded by alice!
-	conflictFile := filepath.Join(brainDir, "conv-bob", ".system_generated", "logs", "transcript.jsonl")
+	// Conflicting-owner conversation (owned by bob@gmail.com) -> ALWAYS rejected!
+	conflictFile := filepath.Join(brainApp, "conv-bob", ".system_generated", "logs", "transcript.jsonl")
 	writeTranscript(t, conflictFile,
 		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":888,"output_tokens":88,"event_ts":"2026-12-07T11:30:00Z"}`+"\n")
+
+	// Second source (agy_cli) with 1 unowned event at 10:30 for --source filtering test.
+	cliFile := filepath.Join(brainCLI, "conv-cli", ".system_generated", "logs", "transcript.jsonl")
+	writeTranscript(t, cliFile,
+		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":444,"output_tokens":44,"event_ts":"2026-12-07T10:30:00Z"}`+"\n")
 
 	cfg := &config.DeviceConfig{
 		SchemaVersion: model.SchemaVersion,
 		OS:            "macos",
 		WatchRoots: []config.WatchRoot{
-			{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainDir, Enabled: true},
+			{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainApp, Enabled: true},
+			{SourceRootID: "agy_cli", ClientApp: "antigravity-cli", Path: brainCLI, Enabled: true},
 		},
 		Groups: []config.GroupBinding{
 			{
@@ -766,7 +791,7 @@ func TestDaemon_BackfillDryRunVsRealBackfill_AndOwnershipEnforcement(t *testing.
 		t.Fatal(err)
 	}
 
-	// Register verified owners for conv-owned (alice) and conv-bob (bob); leave conv-unowned unowned!
+	// Register verified owners for conv-owned (alice) and conv-bob (bob); leave conv-unowned & conv-cli unowned!
 	if err := d.RecordConversationOwner("agy_app", "conv-owned", "alice@gmail.com", "home-ultra", fixedNow); err != nil {
 		t.Fatal(err)
 	}
@@ -775,28 +800,56 @@ func TestDaemon_BackfillDryRunVsRealBackfill_AndOwnershipEnforcement(t *testing.
 	}
 
 	since := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	until := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 
-	// 1. Dry-run MUST make zero HTTP calls and match ONLY the 2 owned events (skipping unowned & bob!).
-	dryRes, err := d.Backfill(context.Background(), BackfillOptions{
-		Since:   since,
-		GroupID: "home-ultra",
-		DryRun:  true,
+	// 1. OwnedOnly dry-run MUST skip both conv-unowned and conv-bob (2 owned events only) and make zero HTTP calls.
+	ownedDry, err := d.Backfill(context.Background(), BackfillOptions{
+		Since:     since,
+		Sources:   []string{"agy_app"},
+		GroupID:   "home-ultra",
+		DryRun:    true,
+		OwnedOnly: true,
 	})
 	if err != nil {
-		t.Fatalf("dry-run backfill failed: %v", err)
+		t.Fatalf("owned-only dry-run backfill failed: %v", err)
 	}
 	if ingestCalls.Load() != 0 {
 		t.Fatalf("dry-run made %d HTTP calls, expected 0", ingestCalls.Load())
 	}
-	if g := dryRes.Groups["home-ultra"]; g == nil || g.MatchedEvents != 2 || g.UploadedEvents != 0 {
-		t.Fatalf("unexpected dry-run result: %+v", g)
+	if g := ownedDry.Groups["home-ultra"]; g == nil || g.MatchedEvents != 2 || g.SkippedOwnedOnlyFiles != 1 || g.SkippedConflictFiles != 1 {
+		t.Fatalf("unexpected owned-only dry-run result: %+v", g)
 	}
 
-	// 2. Real backfill MUST send is_backfill=true, send last confirmed live watermark (NOT d.now()!),
-	//    and NOT advance LastConfirmedFlushedUntil!
+	// 2. Default dry-run with [10:00, 12:00) + --source agy_app MUST include unowned (11:00),
+	//    exclude 12:00 (half-open upper bound), exclude agy_cli (10:30), and still exclude conv-bob!
+	segDry, err := d.Backfill(context.Background(), BackfillOptions{
+		Since:   since,
+		Until:   &until,
+		Sources: []string{"agy_app"},
+		GroupID: "home-ultra",
+		DryRun:  true,
+	})
+	if err != nil {
+		t.Fatalf("segment dry-run backfill failed: %v", err)
+	}
+	if g := segDry.Groups["home-ultra"]; g == nil || g.MatchedEvents != 2 || len(g.Sources) != 1 || g.Sources[0].OwnedEvents != 1 || g.Sources[0].UnownedEvents != 1 {
+		t.Fatalf("unexpected segment dry-run result: %+v", g)
+	}
+
+	// 3. Unknown --source or invalid --until <= --since MUST return error.
+	if _, err := d.Backfill(context.Background(), BackfillOptions{Since: since, Sources: []string{"nonexistent"}}); err == nil {
+		t.Fatalf("expected error for unknown --source")
+	}
+	if _, err := d.Backfill(context.Background(), BackfillOptions{Since: until, Until: &since}); err == nil {
+		t.Fatalf("expected error for --until <= --since")
+	}
+
+	// 4. Real backfill for --source agy_app (no --until) MUST include owned(2) + unowned(1) = 3 events,
+	//    exclude conv-bob & agy_cli, tag with backfill_id, keep last confirmed watermark, and save local history!
 	wmBefore := d.LastConfirmedFlushedUntil("home-ultra")
 	realRes, err := d.Backfill(context.Background(), BackfillOptions{
 		Since:   since,
+		Sources: []string{"agy_app"},
 		GroupID: "home-ultra",
 		DryRun:  false,
 	})
@@ -815,11 +868,32 @@ func TestDaemon_BackfillDryRunVsRealBackfill_AndOwnershipEnforcement(t *testing.
 	if !d.LastConfirmedFlushedUntil("home-ultra").Equal(wmBefore) {
 		t.Fatalf("backfill must NOT advance live logs_flushed_until")
 	}
-	if len(receivedEvents) != 2 {
-		t.Fatalf("expected 2 uploaded events, got %d", len(receivedEvents))
+	if len(receivedEvents) != 3 {
+		t.Fatalf("expected 3 uploaded events (2 owned + 1 unowned), got %d", len(receivedEvents))
 	}
-	if g := realRes.Groups["home-ultra"]; g == nil || g.AcceptedCount != 2 || g.UploadedEvents != 2 {
+	g := realRes.Groups["home-ultra"]
+	if g == nil || g.AcceptedCount != 3 || g.UploadedEvents != 3 || !validBackfillIDRe.MatchString(g.BackfillID) {
 		t.Fatalf("unexpected real backfill result: %+v", g)
+	}
+	if len(receivedBackfillIDs) != 1 || receivedBackfillIDs[0] != g.BackfillID {
+		t.Fatalf("expected Hub to receive backfill_id %q, got %v", g.BackfillID, receivedBackfillIDs)
+	}
+	hist := d.ListBackfills("")
+	if len(hist) != 1 || hist[0].BackfillID != g.BackfillID || hist[0].AcceptedCount != 3 || hist[0].RolledBackAt != "" {
+		t.Fatalf("unexpected local backfill history: %+v", hist)
+	}
+
+	// 5. RollbackBackfill MUST call DELETE /v1/backfill/<id> and mark local history rolled back!
+	rbRes, err := d.RollbackBackfill(context.Background(), g.BackfillID, "")
+	if err != nil {
+		t.Fatalf("RollbackBackfill failed: %v", err)
+	}
+	if rollbackCalls.Load() != 1 || rbRes.DeletedCount != 3 || len(rolledBackIDs) != 1 || rolledBackIDs[0] != g.BackfillID {
+		t.Fatalf("unexpected rollback result: %+v calls=%d ids=%v", rbRes, rollbackCalls.Load(), rolledBackIDs)
+	}
+	histAfter := d.ListBackfills("home-ultra")
+	if len(histAfter) != 1 || histAfter[0].RolledBackAt == "" || histAfter[0].DeletedCount != 3 {
+		t.Fatalf("expected local backfill record marked rolled back, got %+v", histAfter)
 	}
 }
 
@@ -1557,5 +1631,289 @@ func appendTranscript(t *testing.T, path, content string) {
 	defer f.Close()
 	if _, err := f.WriteString(content); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDaemon_TurnAccountMarkers_MixedConversationsScanLogsAndBackfill(t *testing.T) {
+	dir := t.TempDir()
+	brainApp := filepath.Join(dir, "brain-app")
+	dataDir := filepath.Join(dir, "data")
+	appStoragePath := filepath.Join(dir, "app_storage.json")
+
+	// Currently logged-in account is personal (to prove markers work even when instantaneous account != family!).
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"personal@gmail.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots: []config.WatchRoot{
+			{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainApp, Enabled: true},
+		},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         "https://hub.example.com",
+			UserID:         "alice",
+			DeviceID:       "alice-mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+			AccountFilter: config.AccountFilter{
+				Enabled:              true,
+				FamilyEmails:         []string{"alice@gmail.com"},
+				IgnoreGcpTosAccounts: true,
+				AppStoragePath:       &appStoragePath,
+			},
+		}},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+
+	d, err := NewDaemon(cfg, tokens, dataDir, WithLogger(log.New(io.Discard, "", 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Baseline root.
+	d.ScanLogs()
+
+	turnStore, err := spool.NewTurnAccountStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Conversation 1: family -> personal -> family (all written during an offline gap before ScanLogs runs).
+	conv1 := filepath.Join(brainApp, "conv-fpf", ".system_generated", "logs", "transcript.jsonl")
+	line1 := `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":101,"output_tokens":10,"event_ts":"2026-12-08T01:00:00Z"}` + "\n"
+	line2 := `{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":202,"output_tokens":20,"event_ts":"2026-12-08T01:05:00Z"}` + "\n"
+	line3 := `{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":303,"output_tokens":30,"event_ts":"2026-12-08T01:10:00Z"}` + "\n"
+
+	_, _ = turnStore.RecordIfChanged(spool.TurnAccountMarker{Path: conv1, Offset: 0, Step: 1, Account: "alice@gmail.com", TS: "2026-12-08T01:00:00Z"})
+	_, _ = turnStore.RecordIfChanged(spool.TurnAccountMarker{Path: conv1, Offset: int64(len(line1)), Step: 2, Account: "personal@gmail.com", TS: "2026-12-08T01:05:00Z"})
+	_, _ = turnStore.RecordIfChanged(spool.TurnAccountMarker{Path: conv1, Offset: int64(len(line1) + len(line2)), Step: 3, Account: "alice@gmail.com", TS: "2026-12-08T01:10:00Z"})
+	writeTranscript(t, conv1, line1+line2+line3)
+
+	// Conversation 2: personal -> family -> personal (also while instantaneous account is personal!).
+	conv2 := filepath.Join(brainApp, "conv-pfp", ".system_generated", "logs", "transcript.jsonl")
+	p1 := `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":404,"output_tokens":40,"event_ts":"2026-12-08T02:00:00Z"}` + "\n"
+	p2 := `{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":505,"output_tokens":50,"event_ts":"2026-12-08T02:05:00Z"}` + "\n"
+	p3 := `{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":606,"output_tokens":60,"event_ts":"2026-12-08T02:10:00Z"}` + "\n"
+
+	_, _ = turnStore.RecordIfChanged(spool.TurnAccountMarker{Path: conv2, Offset: 0, Step: 1, Account: "personal@gmail.com", TS: "2026-12-08T02:00:00Z"})
+	_, _ = turnStore.RecordIfChanged(spool.TurnAccountMarker{Path: conv2, Offset: int64(len(p1)), Step: 2, Account: "alice@gmail.com", TS: "2026-12-08T02:05:00Z"})
+	_, _ = turnStore.RecordIfChanged(spool.TurnAccountMarker{Path: conv2, Offset: int64(len(p1) + len(p2)), Step: 3, Account: "personal@gmail.com", TS: "2026-12-08T02:10:00Z"})
+	writeTranscript(t, conv2, p1+p2+p3)
+
+	// ScanLogs MUST attribute ONLY the 3 family turns (101, 303, 505) and drop all 3 personal turns (202, 404, 606)!
+	if n := d.ScanLogs(); n != 3 {
+		t.Fatalf("expected 3 family events from mixed conversations in ScanLogs, got %d", n)
+	}
+	spooled, err := d.Spool().Peek("home-ultra", 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spooled) != 3 {
+		t.Fatalf("expected 3 spooled events, got %d", len(spooled))
+	}
+	gotTokens := map[int64]bool{}
+	for _, ev := range spooled {
+		gotTokens[ev.InputTokens] = true
+	}
+	for _, want := range []int64{101, 303, 505} {
+		if !gotTokens[want] {
+			t.Fatalf("missing expected family turn input_tokens=%d in spool: %+v", want, spooled)
+		}
+	}
+	for _, forbid := range []int64{202, 404, 606} {
+		if gotTokens[forbid] {
+			t.Fatalf("personal turn input_tokens=%d leaked into spool!", forbid)
+		}
+	}
+	// Static conversation_owners.json MUST NOT be recorded for marker-tracked conversations.
+	if _, hasOwner := d.ConversationOwner("agy_app", "conv-fpf"); hasOwner {
+		t.Fatalf("expected no static conversation owner recorded for marker-tracked conversation")
+	}
+
+	// Backfill (1) while currently logged-in account is PERSONAL -> MUST still recover the exact 3 family turns!
+	since := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	bfPersonal, err := d.Backfill(context.Background(), BackfillOptions{
+		Since:     since,
+		DryRun:    true,
+		OwnedOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("Backfill under personal login failed: %v", err)
+	}
+	if g := bfPersonal.Groups["home-ultra"]; g == nil || g.MatchedEvents != 3 || g.Sources[0].OwnedEvents != 3 {
+		t.Fatalf("expected 3 owned family events in Backfill under personal login, got %+v", g)
+	}
+
+	// Backfill (2) while currently logged-in account is FAMILY -> MUST STILL exclude all 3 personal turns!
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"alice@gmail.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bfFamily, err := d.Backfill(context.Background(), BackfillOptions{
+		Since:  since,
+		DryRun: true,
+	})
+	if err != nil {
+		t.Fatalf("Backfill under family login failed: %v", err)
+	}
+	if g := bfFamily.Groups["home-ultra"]; g == nil || g.MatchedEvents != 3 {
+		t.Fatalf("expected strictly 3 family events (zero personal leak) in Backfill under family login, got %+v", g)
+	}
+}
+
+func TestDaemon_TransientMalformedAppStorage_DoesNotAdvanceCheckpointAndRecovers(t *testing.T) {
+	dir := t.TempDir()
+	brainApp := filepath.Join(dir, "brain-app")
+	dataDir := filepath.Join(dir, "data")
+	appStoragePath := filepath.Join(dir, "app_storage.json")
+
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"alice@gmail.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots: []config.WatchRoot{
+			{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainApp, Enabled: true},
+		},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         "https://hub.example.com",
+			UserID:         "alice",
+			DeviceID:       "alice-mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+			AccountFilter: config.AccountFilter{
+				Enabled:              true,
+				FamilyEmails:         []string{"alice@gmail.com"},
+				IgnoreGcpTosAccounts: true,
+				AppStoragePath:       &appStoragePath,
+			},
+		}},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+
+	d, err := NewDaemon(cfg, tokens, dataDir, WithLogger(log.New(io.Discard, "", 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	txFile := filepath.Join(brainApp, "conv-1", ".system_generated", "logs", "transcript.jsonl")
+	line1 := `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":111,"output_tokens":11,"event_ts":"2026-12-08T03:00:00Z"}` + "\n"
+	writeTranscript(t, txFile, line1)
+	d.ScanLogs() // baseline at line1
+
+	// Write new event while app_storage.json is transiently truncated/corrupt!
+	line2 := `{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":222,"output_tokens":22,"event_ts":"2026-12-08T03:05:00Z"}` + "\n"
+	appendTranscript(t, txFile, line2)
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := d.ScanLogs(); n != 0 {
+		t.Fatalf("expected 0 events during transient malformed app_storage.json, got %d", n)
+	}
+	cp, ok := d.checkpoints.Get(txFile)
+	if !ok || cp.Offset != int64(len(line1)) {
+		t.Fatalf("expected checkpoint NOT to advance past line1 (%d), got ok=%v cp=%+v", len(line1), ok, cp)
+	}
+
+	// Restore valid app_storage.json -> next ScanLogs MUST pick up line2!
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"alice@gmail.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n := d.ScanLogs(); n != 1 {
+		t.Fatalf("expected 1 recovered event after valid app_storage.json restored, got %d", n)
+	}
+	spooled, err := d.Spool().Peek("home-ultra", 10, 0)
+	if err != nil || len(spooled) != 1 || spooled[0].InputTokens != 222 {
+		t.Fatalf("expected recovered event input_tokens=222, got %+v err=%v", spooled, err)
+	}
+}
+
+func TestDaemon_CLIIdentityFallbackViaLog_LoginSwitchLogout(t *testing.T) {
+	dir := t.TempDir()
+	cliRoot := filepath.Join(dir, ".gemini", "antigravity-cli")
+	brainCLI := filepath.Join(cliRoot, "brain")
+	logDir := filepath.Join(cliRoot, "log")
+	dataDir := filepath.Join(dir, "data")
+	missingTok := filepath.Join(cliRoot, "antigravity-oauth-token")
+
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots: []config.WatchRoot{
+			{SourceRootID: "agy_cli", ClientApp: "antigravity-cli", Path: brainCLI, Enabled: true},
+		},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         "https://hub.example.com",
+			UserID:         "alice",
+			DeviceID:       "alice-mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+			AccountFilter: config.AccountFilter{
+				Enabled:              true,
+				FamilyEmails:         []string{"alice@gmail.com"},
+				IgnoreGcpTosAccounts: true,
+				CLIOAuthTokenPaths:   []string{missingTok},
+			},
+		}},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+
+	d, err := NewDaemon(cfg, tokens, dataDir, WithLogger(log.New(io.Discard, "", 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ScanLogs()
+
+	cliTx := filepath.Join(brainCLI, "conv-cli-log", ".system_generated", "logs", "transcript.jsonl")
+	writeTranscript(t, cliTx, "")
+	d.ScanLogs() // baseline
+
+	// 1. Login via cli-*.log -> family account enqueued!
+	logPath := filepath.Join(logDir, "cli-20261208-010000.log")
+	if err := os.WriteFile(logPath, []byte(
+		"I1208 01:00:00.100000 1234 auth.go:10] applyAuthResult: email=alice@gmail.com, authMethod=consumer\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appendTranscript(t, cliTx,
+		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":10,"event_ts":"2026-12-08T01:01:00Z"}`+"\n")
+	if n := d.ScanLogs(); n != 1 {
+		t.Fatalf("expected 1 event after CLI login via log, got %d", n)
+	}
+
+	// 2. Switch to personal account in cli-*.log -> dropped!
+	if err := os.WriteFile(logPath, []byte(
+		"I1208 01:00:00.100000 1234 auth.go:10] applyAuthResult: email=alice@gmail.com, authMethod=consumer\n"+
+			"I1208 01:02:00.200000 1234 auth.go:10] applyAuthResult: email=personal@gmail.com, authMethod=consumer\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appendTranscript(t, cliTx,
+		`{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":200,"output_tokens":20,"event_ts":"2026-12-08T01:03:00Z"}`+"\n")
+	if n := d.ScanLogs(); n != 0 {
+		t.Fatalf("expected 0 events after CLI switch to personal via log, got %d", n)
+	}
+
+	// 3. Switch back to alice, then logout -> dropped!
+	if err := os.WriteFile(logPath, []byte(
+		"I1208 01:04:00.100000 1234 auth.go:10] applyAuthResult: email=alice@gmail.com, authMethod=consumer\n"+
+			"I1208 01:05:00.200000 1234 auth.go:20] Logging out current user\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appendTranscript(t, cliTx,
+		`{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":300,"output_tokens":30,"event_ts":"2026-12-08T01:06:00Z"}`+"\n")
+	if n := d.ScanLogs(); n != 0 {
+		t.Fatalf("expected 0 events after CLI logout via log, got %d", n)
 	}
 }

@@ -320,9 +320,14 @@ func isProxyOrAPIKeyInstance(cfg map[string]any) bool {
 
 func unwrapAnchorContainers(root map[string]any) []map[string]any {
 	out := []map[string]any{root}
-	for _, key := range []string{"data", "payload", "usage", "usageLimits", "usage_limits", "result", "quota", "quotas", "limits", "rateLimits", "rate_limits"} {
+	for _, key := range []string{"data", "payload", "usage", "usageLimits", "usage_limits", "result", "quota", "quotas", "limits", "rateLimits", "rate_limits", "command"} {
 		if m, ok := asMap(root[key]); ok {
 			out = append(out, m)
+			if key == "command" {
+				if dm, ok := asMap(m["data"]); ok {
+					out = append(out, dm)
+				}
+			}
 		}
 	}
 	return out
@@ -437,6 +442,46 @@ func extractAnchorItems(containers []map[string]any, source, defaultObservedAt s
 				}
 			}
 		}
+
+		// Pattern D: groups array where each group has name/id and buckets array (real `agy usage --json` format)
+		if groups, ok := c["groups"].([]any); ok {
+			for _, grpElem := range groups {
+				gm, ok := asMap(grpElem)
+				if !ok {
+					continue
+				}
+				groupPoolID := extractPoolIDFromMap(gm)
+				for _, bKey := range []string{"buckets", "windows"} {
+					bArr, ok := gm[bKey].([]any)
+					if !ok {
+						continue
+					}
+					for _, bElem := range bArr {
+						wm, ok := asMap(bElem)
+						if !ok {
+							continue
+						}
+						poolID := extractPoolIDFromMap(wm)
+						if poolID == "" {
+							poolID = groupPoolID
+						}
+						winType := extractWindowTypeFromMap(wm)
+						if poolID == "" || winType == "" {
+							continue
+						}
+						item, present, err := parseWindowObject(wm, poolID, winType, source, defaultObservedAt)
+						if err != nil {
+							return nil, err
+						}
+						if present {
+							if err := put(item); err != nil {
+								return nil, err
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
 	orderedKeys := []string{"gemini:5h", "gemini:7d", "3p:5h", "3p:7d"}
@@ -468,8 +513,12 @@ func parseWindowObject(wm map[string]any, poolID, winType, source, defaultObserv
 			if !ok {
 				return model.QuotaAnchorItem{}, false, fmt.Errorf("window %s:%s malformed %s timestamp: %v", poolID, winType, k, v)
 			}
-			formatted := ts.UTC().Format("2006-01-02T15:04:05Z")
-			resetAt = &formatted
+			// Antigravity CLI uses Unix epoch 0 ("1970-01-01T00:00:00Z") as a sentinel for
+			// an idle/unstarted window with no active reset timer; normalize <= 0 to nil.
+			if ts.Unix() > 0 {
+				formatted := ts.UTC().Format("2006-01-02T15:04:05Z")
+				resetAt = &formatted
+			}
 			break
 		}
 	}
@@ -553,9 +602,6 @@ func anchorsConflict(a, b model.QuotaAnchorItem) bool {
 		return true
 	}
 	if a.ResetAt != nil && b.ResetAt != nil && *a.ResetAt != *b.ResetAt {
-		return true
-	}
-	if a.ObservedAt != b.ObservedAt {
 		return true
 	}
 	return false
@@ -675,9 +721,9 @@ func extractBool(m map[string]any, keys ...string) (bool, bool) {
 			}
 			if s, ok := v.(string); ok {
 				switch strings.ToLower(strings.TrimSpace(s)) {
-				case "true":
+				case "true", "1":
 					return true, true
-				case "false":
+				case "false", "0":
 					return false, true
 				}
 			}

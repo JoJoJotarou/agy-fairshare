@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
 )
 
 // Router deterministically routes local usage events and quota anchors to the
@@ -15,6 +16,7 @@ type Router struct {
 type compiledGroup struct {
 	binding     config.GroupBinding
 	emails      map[string]struct{}
+	emailHashes map[string]struct{}
 	t3Instances map[string]struct{}
 }
 
@@ -25,12 +27,16 @@ func New(groups []config.GroupBinding) *Router {
 		cg := compiledGroup{
 			binding:     g,
 			emails:      make(map[string]struct{}, len(g.AccountFilter.FamilyEmails)),
+			emailHashes: make(map[string]struct{}, len(g.AccountFilter.FamilyEmails)),
 			t3Instances: make(map[string]struct{}, len(g.AccountFilter.T3Instances)),
 		}
 		for _, e := range g.AccountFilter.FamilyEmails {
 			norm := strings.ToLower(strings.TrimSpace(e))
 			if norm != "" {
 				cg.emails[norm] = struct{}{}
+				if h := model.HashAccountEmail(norm); h != "" {
+					cg.emailHashes[h] = struct{}{}
+				}
 			}
 		}
 		for _, inst := range g.AccountFilter.T3Instances {
@@ -132,7 +138,10 @@ func (r *Router) RouteVerified(clientApp, accountEmail, t3InstanceID string, isG
 }
 
 func (cg *compiledGroup) hasEmail(normEmail string) bool {
-	_, ok := cg.emails[normEmail]
+	if _, ok := cg.emails[normEmail]; ok {
+		return true
+	}
+	_, ok := cg.emailHashes[normEmail]
 	return ok
 }
 

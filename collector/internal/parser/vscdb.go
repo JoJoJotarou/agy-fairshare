@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -11,54 +13,189 @@ import (
 
 var sqliteMagic = []byte("SQLite format 3\x00")
 
-// ReadIDEVSCDBHint reads Antigravity IDE's state.vscdb (SQLite3 ItemTable) or JSON
-// purely in Go with zero CGO to extract the logged-in Google account email and GCP ToS flag.
-// If the file is missing, unreadable, or contains no recognizable account entry, it returns
-// an empty LocalAccountHint (never falling back to App or CLI credentials).
+const (
+	sqliteWALMagicLE = 0x377f0682
+	sqliteWALMagicBE = 0x377f0683
+)
+
+// ReadIDEVSCDBHint reads Antigravity IDE's state.vscdb (SQLite3 ItemTable, with optional -wal
+// committed-frame overlay) or JSON purely in Go with zero CGO to extract the logged-in Google
+// account email and GCP ToS flag.
+// Returns ErrMalformedAccountFile on torn/truncated SQLite headers, malformed JSON, or mid-write
+// WAL states so callers treat it as transient rather than "not logged in".
 func ReadIDEVSCDBHint(path string) (LocalAccountHint, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return LocalAccountHint{}, err
 	}
-	return ParseIDEVSCDBHintBytes(raw), nil
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return LocalAccountHint{}, nil
+	}
+
+	// If SQLite binary has a sibling -wal file, overlay any committed WAL frames purely in memory.
+	walActivePending := false
+	if len(raw) >= 16 && bytes.Equal(raw[:16], sqliteMagic) {
+		walRaw, walErr := os.ReadFile(path + "-wal")
+		if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
+			return LocalAccountHint{}, walErr
+		}
+		if walErr == nil && len(walRaw) > 0 {
+			merged, pending, ok := applySQLiteWAL(raw, walRaw)
+			if !ok {
+				return LocalAccountHint{}, fmt.Errorf("%w: unreadable or torn sqlite wal", ErrMalformedAccountFile)
+			}
+			raw = merged
+			walActivePending = pending
+		}
+	}
+
+	hint, err := parseIDEVSCDBHintBytesStrict(raw)
+	if err != nil {
+		return LocalAccountHint{}, err
+	}
+	if walActivePending && hint.Email == "" && !hint.IsGcpTos {
+		return LocalAccountHint{}, fmt.Errorf("%w: sqlite wal transaction in progress", ErrMalformedAccountFile)
+	}
+	return hint, nil
 }
 
 // ParseIDEVSCDBHintBytes parses state.vscdb (SQLite3 binary) or JSON bytes strictly in memory.
 func ParseIDEVSCDBHintBytes(raw []byte) LocalAccountHint {
-	if len(raw) == 0 {
+	hint, err := parseIDEVSCDBHintBytesStrict(raw)
+	if err != nil {
 		return LocalAccountHint{}
+	}
+	return hint
+}
+
+func parseIDEVSCDBHintBytesStrict(raw []byte) (LocalAccountHint, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return LocalAccountHint{}, nil
 	}
 
 	// 1. SQLite3 binary format (VS Code / Antigravity IDE state.vscdb ItemTable).
-	if len(raw) >= 100 && bytes.Equal(raw[:16], sqliteMagic) {
-		items := extractSQLiteKeyValues(raw)
-		return extractHintFromVSCDBItems(items)
+	if bytes.HasPrefix(raw, sqliteMagic) || (len(raw) < len(sqliteMagic) && bytes.HasPrefix(sqliteMagic, raw)) {
+		items, err := extractSQLiteKeyValuesStrict(raw)
+		if err != nil {
+			return LocalAccountHint{}, err
+		}
+		return extractHintFromVSCDBItems(items), nil
 	}
 
 	// 2. Plain JSON fallback (e.g., exported ItemTable JSON or flat auth JSON).
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
-		if h := ParseAppStorageHintBytes(trimmed); h.Email != "" || h.IsGcpTos {
-			return h
-		}
 		var rawMap map[string]any
-		if err := json.Unmarshal(trimmed, &rawMap); err == nil {
-			items := make(map[string]string, len(rawMap))
-			for k, v := range rawMap {
-				switch tv := v.(type) {
-				case string:
-					items[k] = tv
-				default:
-					if b, err := json.Marshal(tv); err == nil {
-						items[k] = string(b)
-					}
+		if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+			return LocalAccountHint{}, fmt.Errorf("%w: invalid state.vscdb JSON: %v", ErrMalformedAccountFile, err)
+		}
+		if h, err := parseAppStorageHintBytes(trimmed); err == nil && (h.Email != "" || h.IsGcpTos) {
+			return h, nil
+		}
+		items := make(map[string]string, len(rawMap))
+		for k, v := range rawMap {
+			switch tv := v.(type) {
+			case string:
+				items[k] = tv
+			default:
+				if b, err := json.Marshal(tv); err == nil {
+					items[k] = string(b)
 				}
 			}
-			return extractHintFromVSCDBItems(items)
 		}
+		return extractHintFromVSCDBItems(items), nil
 	}
 
-	return LocalAccountHint{}
+	return LocalAccountHint{}, fmt.Errorf("%w: unrecognized state.vscdb format", ErrMalformedAccountFile)
+}
+
+// applySQLiteWAL overlays committed frames from a SQLite WAL buffer onto a copy of raw.
+// Returns (mergedBytes, hasUncommittedPendingFrames, headerValid).
+func applySQLiteWAL(raw, wal []byte) ([]byte, bool, bool) {
+	if len(raw) < 100 || !bytes.Equal(raw[:16], sqliteMagic) {
+		return raw, false, false
+	}
+	if len(wal) < 32 {
+		// Partially created WAL header mid-write.
+		return raw, true, true
+	}
+	magic := binary.BigEndian.Uint32(wal[0:4])
+	if magic != sqliteWALMagicLE && magic != sqliteWALMagicBE {
+		return raw, false, false
+	}
+	walPageSize := int(binary.BigEndian.Uint32(wal[8:12]))
+	dbPageSize := int(binary.BigEndian.Uint16(raw[16:18]))
+	if dbPageSize == 1 {
+		dbPageSize = 65536
+	}
+	if walPageSize != dbPageSize || walPageSize < 512 || (walPageSize&(walPageSize-1)) != 0 {
+		return raw, false, false
+	}
+	salt1 := binary.BigEndian.Uint32(wal[16:20])
+	salt2 := binary.BigEndian.Uint32(wal[20:24])
+
+	frameSize := 24 + walPageSize
+	committed := make(map[int][]byte)
+	pending := make(map[int][]byte)
+	committedDBSize := 0
+
+	off := 32
+	for off+frameSize <= len(wal) {
+		hdr := wal[off : off+24]
+		pageNum := int(binary.BigEndian.Uint32(hdr[0:4]))
+		dbSize := int(binary.BigEndian.Uint32(hdr[4:8]))
+		fSalt1 := binary.BigEndian.Uint32(hdr[8:12])
+		fSalt2 := binary.BigEndian.Uint32(hdr[12:16])
+		if fSalt1 != salt1 || fSalt2 != salt2 {
+			break
+		}
+		if pageNum <= 0 || pageNum > 1<<20 {
+			return raw, false, false
+		}
+		pageData := wal[off+24 : off+frameSize]
+		pending[pageNum] = pageData
+		if dbSize > 0 {
+			for pNum, pBytes := range pending {
+				committed[pNum] = pBytes
+			}
+			committedDBSize = dbSize
+			pending = make(map[int][]byte)
+		}
+		off += frameSize
+	}
+
+	hasPending := len(pending) > 0 || (len(wal)-off) > 0
+	if len(committed) == 0 {
+		return raw, hasPending, true
+	}
+
+	numPages := len(raw) / walPageSize
+	if committedDBSize > 0 {
+		numPages = committedDBSize
+	}
+	for pNum := range committed {
+		if pNum > numPages {
+			numPages = pNum
+		}
+	}
+	// Guard against absurdly large DB allocation from malformed WAL metadata.
+	if numPages <= 0 || numPages*walPageSize > 256<<20 {
+		return raw, false, false
+	}
+
+	merged := make([]byte, numPages*walPageSize)
+	copyLen := len(raw)
+	if copyLen > len(merged) {
+		copyLen = len(merged)
+	}
+	copy(merged[:copyLen], raw[:copyLen])
+	for pNum, pBytes := range committed {
+		if pNum >= 1 && pNum <= numPages {
+			dstOff := (pNum - 1) * walPageSize
+			copy(merged[dstOff:dstOff+walPageSize], pBytes)
+		}
+	}
+	return merged, hasPending, true
 }
 
 func extractHintFromVSCDBItems(items map[string]string) LocalAccountHint {
@@ -111,6 +248,8 @@ func scoreVSCDBAuthKey(key string) int {
 	switch {
 	case lk == "antigravityauthstatus" || lk == "antigravity.authstatus" || lk == "antigravity.userstatus":
 		return 100
+	case lk == "google.google-antigravity":
+		return 95
 	case strings.Contains(lk, "antigravity") && (strings.Contains(lk, "auth") || strings.Contains(lk, "account") || strings.Contains(lk, "login") || strings.Contains(lk, "user") || strings.Contains(lk, "session") || strings.Contains(lk, "tos")):
 		return 90
 	case strings.Contains(lk, "jetski") && (strings.Contains(lk, "auth") || strings.Contains(lk, "account") || strings.Contains(lk, "login") || strings.Contains(lk, "user")):
@@ -158,7 +297,10 @@ func extractHintFromVSCDBValue(key, rawVal string) LocalAccountHint {
 	if len(val) > 0 && (val[0] == '{' || val[0] == '[') {
 		var parsed any
 		if err := json.Unmarshal([]byte(val), &parsed); err == nil {
-			return extractHintRecursive(parsed, 0)
+			// For the broad google.google-antigravity extension storage blob, only trust explicit
+			// login/onboarding keys so arbitrary telemetry/support "email" fields are never picked.
+			strictOnboardingOnly := lk == "google.google-antigravity"
+			return extractHintRecursive(parsed, 0, strictOnboardingOnly)
 		}
 	}
 
@@ -175,31 +317,44 @@ func extractHintFromVSCDBValue(key, rawVal string) LocalAccountHint {
 	return LocalAccountHint{}
 }
 
-func extractHintRecursive(v any, depth int) LocalAccountHint {
+func extractHintRecursive(v any, depth int, strictOnboardingOnly bool) LocalAccountHint {
 	if depth > 6 || v == nil {
 		return LocalAccountHint{}
 	}
 	var hint LocalAccountHint
+	emailKeys := []string{
+		"agy.onboarding.lastLoginUsername",
+		"lastLoginUsername",
+		"last_login_username",
+		"lastLoginEmail",
+		"last_login_email",
+	}
+	if !strictOnboardingOnly {
+		emailKeys = append(emailKeys, "email", "userEmail", "user_email", "accountEmail", "account_email", "id_token_email", "idTokenEmail")
+	}
+
 	switch t := v.(type) {
 	case map[string]any:
 		// Check direct fields first.
-		for _, k := range []string{"lastLoginEmail", "last_login_email", "email", "userEmail", "user_email", "accountEmail", "account_email", "id_token_email", "idTokenEmail"} {
+		for _, k := range emailKeys {
 			if s, ok := asNonEmptyString(t[k]); ok && strings.Contains(s, "@") && !strings.ContainsAny(s, " \t\r\n") {
 				hint.Email = strings.ToLower(s)
 				break
 			}
 		}
-		if b, ok := extractBool(t, "lastLoginIsGcpTos", "last_login_is_gcp_tos", "isGcpTos", "is_gcp_tos", "gcpTos", "gcp_tos", "is_gcp_tos_account"); ok && b {
+		if b, ok := extractBool(t, "agy.onboarding.lastLoginIsGcpTos", "lastLoginIsGcpTos", "last_login_is_gcp_tos", "isGcpTos", "is_gcp_tos", "gcpTos", "gcp_tos", "is_gcp_tos_account"); ok && b {
 			hint.IsGcpTos = true
 		}
-		for _, k := range []string{"id_token", "idToken"} {
-			if s, ok := asNonEmptyString(t[k]); ok {
-				jh := extractHintFromJWT(s)
-				if hint.Email == "" && jh.Email != "" {
-					hint.Email = jh.Email
-				}
-				if jh.IsGcpTos {
-					hint.IsGcpTos = true
+		if !strictOnboardingOnly {
+			for _, k := range []string{"id_token", "idToken"} {
+				if s, ok := asNonEmptyString(t[k]); ok {
+					jh := extractHintFromJWT(s)
+					if hint.Email == "" && jh.Email != "" {
+						hint.Email = jh.Email
+					}
+					if jh.IsGcpTos {
+						hint.IsGcpTos = true
+					}
 				}
 			}
 		}
@@ -210,7 +365,7 @@ func extractHintRecursive(v any, depth int) LocalAccountHint {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			sub := extractHintRecursive(t[k], depth+1)
+			sub := extractHintRecursive(t[k], depth+1, strictOnboardingOnly)
 			if hint.Email == "" && sub.Email != "" {
 				hint.Email = sub.Email
 			}
@@ -220,7 +375,7 @@ func extractHintRecursive(v any, depth int) LocalAccountHint {
 		}
 	case []any:
 		for _, elem := range t {
-			sub := extractHintRecursive(elem, depth+1)
+			sub := extractHintRecursive(elem, depth+1, strictOnboardingOnly)
 			if hint.Email == "" && sub.Email != "" {
 				hint.Email = sub.Email
 			}
@@ -236,8 +391,16 @@ func extractHintRecursive(v any, depth int) LocalAccountHint {
 // database binary and extracts 2-column (TEXT/BLOB key, TEXT/BLOB value) rows such as
 // VS Code's ItemTable(key, value), with full overflow page support and zero CGO.
 func extractSQLiteKeyValues(raw []byte) map[string]string {
-	if len(raw) < 100 || !bytes.Equal(raw[:16], sqliteMagic) {
+	items, err := extractSQLiteKeyValuesStrict(raw)
+	if err != nil {
 		return nil
+	}
+	return items
+}
+
+func extractSQLiteKeyValuesStrict(raw []byte) (map[string]string, error) {
+	if len(raw) < 100 || !bytes.Equal(raw[:16], sqliteMagic) {
+		return nil, fmt.Errorf("%w: truncated sqlite3 header", ErrMalformedAccountFile)
 	}
 
 	pageSize := int(binary.BigEndian.Uint16(raw[16:18]))
@@ -245,17 +408,21 @@ func extractSQLiteKeyValues(raw []byte) map[string]string {
 		pageSize = 65536
 	}
 	if pageSize < 512 || (pageSize&(pageSize-1)) != 0 {
-		return nil
+		return nil, fmt.Errorf("%w: invalid sqlite3 page size %d", ErrMalformedAccountFile, pageSize)
 	}
 	reserved := int(raw[20])
 	usableSize := pageSize - reserved
 	if usableSize < 480 {
-		return nil
+		return nil, fmt.Errorf("%w: invalid sqlite3 usable size %d", ErrMalformedAccountFile, usableSize)
 	}
 
+	if len(raw) < pageSize || len(raw)%pageSize != 0 {
+		return nil, fmt.Errorf("%w: truncated sqlite3 file (%d bytes, pageSize %d)", ErrMalformedAccountFile, len(raw), pageSize)
+	}
 	numPages := len(raw) / pageSize
-	if numPages <= 0 {
-		return nil
+	declaredPages := int(binary.BigEndian.Uint32(raw[28:32]))
+	if declaredPages > 0 && numPages < declaredPages {
+		return nil, fmt.Errorf("%w: sqlite3 file shorter than header page count (%d < %d)", ErrMalformedAccountFile, numPages, declaredPages)
 	}
 
 	items := make(map[string]string)
@@ -311,7 +478,7 @@ func extractSQLiteKeyValues(raw []byte) map[string]string {
 		}
 	}
 
-	return items
+	return items, nil
 }
 
 func readSQLiteTablePayload(raw, page []byte, localStart, payloadSize, pageSize, usableSize, numPages int) []byte {
