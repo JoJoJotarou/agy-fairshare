@@ -1360,12 +1360,19 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 		}
 
 		for _, filePath := range files {
-			// P0-2: Backfill requires verified conversation ownership — never blindly attribute
-			// unowned or conflicting-owner historical files to whichever account happens to be logged in!
+			// P0-2: Shared roots (App/IDE/CLI) require verified conversation ownership in
+			// conversation_owners.json so historical files from another account are never attributed.
+			// T3 Code provider instance directories are physically isolated per provider instance +
+			// dedicated oauth token, so unowned historical transcripts inside a verified T3 instance
+			// can be backfilled safely (while still rejecting any explicit owner conflict).
 			convID := parser.ExtractConversationID(filePath)
 			convKey := conversationOwnerKey(src.rootID, convID)
 			owner, hasOwner := d.owners.Get(convKey)
-			if !hasOwner || owner.VerifiedAt == "" || ownerConflicts(owner, targetKey, normHintEmail) {
+			if src.clientApp == "t3-code" {
+				if hasOwner && ownerConflicts(owner, targetKey, normHintEmail) {
+					continue
+				}
+			} else if !hasOwner || owner.VerifiedAt == "" || ownerConflicts(owner, targetKey, normHintEmail) {
 				continue
 			}
 
