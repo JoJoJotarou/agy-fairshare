@@ -1,9 +1,12 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -279,10 +282,46 @@ func normalizeStringSlice(in []string, lower bool) []string {
 	return out
 }
 
-// UpsertGroup adds or updates a GroupBinding by group_id.
+// NormalizeHubOrigin normalizes a Hub URL into a canonical scheme://host origin.
+func NormalizeHubOrigin(hubURL string) string {
+	raw := strings.TrimSpace(hubURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return strings.ToLower(strings.TrimRight(raw, "/"))
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Host)
+	if (scheme == "https" && strings.HasSuffix(host, ":443")) || (scheme == "http" && strings.HasSuffix(host, ":80")) {
+		host = strings.TrimSuffix(strings.TrimSuffix(host, ":443"), ":80")
+	}
+	return scheme + "://" + host
+}
+
+// BindingKey builds a filesystem-safe, collision-free composite key for (hub_origin, group_id)
+// so joining two independent Hubs that share the same group_id (e.g. "default") never collides locally.
+func BindingKey(hubURL, groupID string) string {
+	cleanID := strings.TrimSpace(groupID)
+	origin := NormalizeHubOrigin(hubURL)
+	if origin == "" {
+		return cleanID
+	}
+	sum := sha256.Sum256([]byte(origin))
+	return fmt.Sprintf("%s__%s", cleanID, hex.EncodeToString(sum[:4]))
+}
+
+// DefaultStateCachePathForBinding returns the per-(hub_origin, group_id) local state cache path.
+func DefaultStateCachePathForBinding(configDir, hubURL, groupID string) string {
+	return filepath.Join(configDir, fmt.Sprintf("state-cache-%s.json", BindingKey(hubURL, groupID)))
+}
+
+// UpsertGroup adds or updates a GroupBinding keyed by (normalized hub_origin, group_id).
 func (c *DeviceConfig) UpsertGroup(binding GroupBinding) {
+	wantOrigin := NormalizeHubOrigin(binding.HubURL)
 	for i := range c.Groups {
-		if c.Groups[i].GroupID == binding.GroupID {
+		if c.Groups[i].GroupID == binding.GroupID && NormalizeHubOrigin(c.Groups[i].HubURL) == wantOrigin {
 			c.Groups[i] = binding
 			return
 		}
@@ -290,11 +329,43 @@ func (c *DeviceConfig) UpsertGroup(binding GroupBinding) {
 	c.Groups = append(c.Groups, binding)
 }
 
-// FindGroup returns a pointer to the GroupBinding matching groupID, or nil.
+// FindGroup returns a pointer to the first GroupBinding matching groupID, or nil.
 func (c *DeviceConfig) FindGroup(groupID string) *GroupBinding {
 	for i := range c.Groups {
 		if c.Groups[i].GroupID == groupID {
 			return &c.Groups[i]
+		}
+	}
+	return nil
+}
+
+// FindGroupByHub returns a pointer to the GroupBinding matching (hubURL, groupID), or nil.
+func (c *DeviceConfig) FindGroupByHub(hubURL, groupID string) *GroupBinding {
+	wantOrigin := NormalizeHubOrigin(hubURL)
+	for i := range c.Groups {
+		if c.Groups[i].GroupID == groupID && NormalizeHubOrigin(c.Groups[i].HubURL) == wantOrigin {
+			return &c.Groups[i]
+		}
+	}
+	return nil
+}
+
+// FindEmailConflict returns another GroupBinding that already claims email under a different (hub_origin, group_id).
+func (c *DeviceConfig) FindEmailConflict(hubURL, groupID, email string) *GroupBinding {
+	normEmail := strings.ToLower(strings.TrimSpace(email))
+	if normEmail == "" {
+		return nil
+	}
+	wantOrigin := NormalizeHubOrigin(hubURL)
+	for i := range c.Groups {
+		g := &c.Groups[i]
+		if g.GroupID == groupID && NormalizeHubOrigin(g.HubURL) == wantOrigin {
+			continue
+		}
+		for _, existingEmail := range g.AccountFilter.FamilyEmails {
+			if strings.ToLower(strings.TrimSpace(existingEmail)) == normEmail {
+				return g
+			}
 		}
 	}
 	return nil
@@ -368,19 +439,36 @@ func SaveTokens(path string, store *TokenStore) error {
 	return fsutil.WriteFileAtomic(path, data, 0o600)
 }
 
-// Set stores a device token for groupID.
-func (s *TokenStore) Set(groupID, token string) {
+// Set stores a device token for key (group_id or BindingKey).
+func (s *TokenStore) Set(key, token string) {
 	if s.Tokens == nil {
 		s.Tokens = make(map[string]string)
 	}
-	s.Tokens[groupID] = token
+	s.Tokens[key] = token
 }
 
-// Get retrieves the device token for groupID.
-func (s *TokenStore) Get(groupID string) (string, bool) {
+// SetForBinding stores a device token keyed by BindingKey(hubURL, groupID).
+func (s *TokenStore) SetForBinding(hubURL, groupID, token string) {
+	s.Set(BindingKey(hubURL, groupID), token)
+}
+
+// Get retrieves the device token for key.
+func (s *TokenStore) Get(key string) (string, bool) {
 	if s == nil || s.Tokens == nil {
 		return "", false
 	}
-	tok, ok := s.Tokens[groupID]
+	tok, ok := s.Tokens[key]
 	return tok, ok && tok != ""
+}
+
+// GetForBinding retrieves the token for (hubURL, groupID), preferring the composite BindingKey
+// and falling back to bare groupID only when allowLegacyBare is true.
+func (s *TokenStore) GetForBinding(hubURL, groupID string, allowLegacyBare bool) (string, bool) {
+	if tok, ok := s.Get(BindingKey(hubURL, groupID)); ok {
+		return tok, true
+	}
+	if allowLegacyBare {
+		return s.Get(groupID)
+	}
+	return "", false
 }

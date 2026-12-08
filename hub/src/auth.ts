@@ -308,7 +308,9 @@ export type EnrollRedemptionResult =
   | {
       ok: true;
       group_id: string;
+      group_name: string;
       user_id: string;
+      google_email: string | null;
       device_id: string;
       device_token: string;
       enrolled_at: string;
@@ -439,10 +441,22 @@ export async function redeemEnrollCodeAtomic(
       };
     }
 
+    const metaRow = await db
+      .prepare(
+        `SELECT g.name AS group_name, m.google_email
+         FROM groups g
+         JOIN members m ON m.group_id = g.group_id
+         WHERE g.group_id = ? AND m.user_id = ?`,
+      )
+      .bind(groupId, userId)
+      .first<{ group_name: string; google_email: string | null }>();
+
     return {
       ok: true,
       group_id: groupId,
+      group_name: metaRow?.group_name ?? groupId,
       user_id: userId,
+      google_email: metaRow?.google_email ?? null,
       device_id: params.deviceId,
       device_token: deviceToken,
       enrolled_at: params.nowIso,

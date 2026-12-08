@@ -120,6 +120,7 @@ export function createDefaultGroupConfig(
     group_name: groupName,
     group_timezone: 'Asia/Shanghai',
     plan_tier: planTier,
+    share_mode: 'equal',
     fairness: {
       tail_5h_minutes: 60,
       tail_7d_hours: 24,
@@ -159,6 +160,18 @@ export const SCHEMA_VER_RE = /^2\.[0-9]+\.[0-9]+$/;
 export const USER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const GROUP_OR_DEVICE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const EVENT_ID_RE = /^[0-9a-f]{64}$/;
+export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function normalizeGoogleEmail(raw: unknown): { ok: true; value: string | null } | { ok: false; message: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false, message: 'google_email must be a string' };
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === '') return { ok: true, value: null };
+  if (trimmed.length > 254 || !EMAIL_RE.test(trimmed)) {
+    return { ok: false, message: 'Invalid google_email format' };
+  }
+  return { ok: true, value: trimmed };
+}
 
 export function toUtcIso(dateOrMs: Date | number): string {
   const d = typeof dateOrMs === 'number' ? new Date(dateOrMs) : dateOrMs;
@@ -238,6 +251,9 @@ export function validateGroupConfig(raw: unknown): { ok: true; value: GroupConfi
   }
   if (!['pro_1x', 'ultra_5x', 'ultra_20x', 'custom'].includes(String(obj.plan_tier))) {
     return { ok: false, message: 'Invalid plan_tier' };
+  }
+  if (obj.share_mode !== undefined && obj.share_mode !== 'equal' && obj.share_mode !== 'custom') {
+    return { ok: false, message: 'share_mode must be equal or custom' };
   }
   if (
     typeof obj.retention_days !== 'number' ||

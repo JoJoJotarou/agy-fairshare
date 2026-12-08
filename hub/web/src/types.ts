@@ -1,5 +1,8 @@
 export type PoolId = 'gemini' | '3p';
 export type WindowType = '5h' | '7d';
+export type PlanTier = 'pro_1x' | 'ultra_5x' | 'ultra_20x' | 'custom';
+export type ShareMode = 'equal' | 'custom';
+export type GroupStatus = 'active' | 'archived';
 export type MemberStatus = 'active' | 'paused' | 'removed';
 export type MemberRole = 'admin' | 'member';
 export type AlertStatus = 'OK' | 'WARN_80' | 'WARN_95' | 'OVER_100' | 'OVER_REPEAT' | 'N_A';
@@ -16,6 +19,15 @@ export type ClientApp =
   | 'antigravity-cli'
   | 't3-code'
   | 'acp-other';
+
+export interface MeProfile {
+  user_id: string | null;
+  display_name: string | null;
+  google_email: string | null;
+  group_id: string | null;
+  role: MemberRole;
+  is_operator: boolean;
+}
 
 export interface MemberOnline {
   user_id: string;
@@ -63,8 +75,12 @@ export interface PoolSnapshot {
 export interface GroupSummary {
   group_id: string;
   group_name: string;
-  plan_tier: 'pro_1x' | 'ultra_5x' | 'ultra_20x' | 'custom';
+  plan_tier: PlanTier;
+  status?: GroupStatus;
+  group_timezone?: string;
+  share_mode?: ShareMode;
   member_count: number;
+  device_count?: number;
   role: MemberRole;
 }
 
@@ -82,7 +98,6 @@ export interface LocalStateCache {
   pools: Record<PoolId, PoolSnapshot>;
 }
 
-/** Per-member summary row rendered in the family board (derived from group state or per-member views). */
 export interface FamilyMemberPoolRow {
   user_id: string;
   display_name: string;
@@ -125,21 +140,28 @@ export interface BreakdownResponse {
 }
 
 export interface DashboardResponse {
-  state: LocalStateCache;
+  empty_members?: boolean;
+  group_id?: string;
+  group_name?: string;
+  state: LocalStateCache | null;
   member_rows: Record<PoolId, FamilyMemberPoolRow[]>;
 }
 
 export interface MemberRecord {
   user_id: string;
   display_name: string;
+  google_email?: string | null;
   role: MemberRole;
   status: MemberStatus;
   share_weight: number;
+  effective_share_pct?: number;
+  has_web_link?: boolean;
   joined_at: string;
 }
 
 export interface DeviceRecord {
   device_id: string;
+  device_name?: string | null;
   user_id: string;
   status: 'active' | 'revoked';
   os: 'macos' | 'windows' | 'linux';
@@ -181,21 +203,31 @@ export interface ModelRates {
   models: Record<string, ModelRateEntry>;
 }
 
+export interface FairnessConfig {
+  tail_5h_minutes: number;
+  tail_7d_hours: number;
+  pool_low_pct: number;
+  warn_pct: number;
+  near_limit_pct: number;
+  overspend_step_pct: number;
+  overspend_repeat_minutes: number;
+  state_cache_seconds: number;
+}
+
+export interface NotifiersConfig {
+  wecom_webhook?: { enabled: boolean; webhook_url_env: string };
+  feishu_webhook?: { enabled: boolean; webhook_url_env: string; signing_secret_env?: string | null };
+  telegram_bot?: { enabled: boolean; bot_token_env: string; chat_id: string };
+  generic_webhook?: { enabled: boolean; url_env: string };
+}
+
 export interface GroupConfig {
   schema_version: string;
   group_name: string;
   group_timezone: string;
-  plan_tier: 'pro_1x' | 'ultra_5x' | 'ultra_20x' | 'custom';
-  fairness: {
-    tail_5h_minutes: number;
-    tail_7d_hours: number;
-    pool_low_pct: number;
-    warn_pct: number;
-    near_limit_pct: number;
-    overspend_step_pct: number;
-    overspend_repeat_minutes: number;
-    state_cache_seconds: number;
-  };
+  plan_tier: PlanTier;
+  share_mode?: ShareMode;
+  fairness: FairnessConfig;
   calibration: {
     auto_median_samples: 3;
     min_drop_pct: number;
@@ -203,7 +235,7 @@ export interface GroupConfig {
     redrift_threshold_pct: 25.0;
   };
   retention_days: number;
-  notifiers: Record<string, Record<string, unknown>>;
+  notifiers: NotifiersConfig;
 }
 
 export interface AdminOverview {

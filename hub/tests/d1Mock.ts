@@ -1,11 +1,14 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const SCHEMA_SQL_PATH = resolve(__dirname, '../migrations/0001_initial.sql');
-const INITIAL_DDL = readFileSync(SCHEMA_SQL_PATH, 'utf-8');
+const MIGRATIONS_DIR = resolve(__dirname, '../migrations');
+const MIGRATION_DDLS = readdirSync(MIGRATIONS_DIR)
+  .filter((name) => name.endsWith('.sql'))
+  .sort()
+  .map((name) => readFileSync(resolve(MIGRATIONS_DIR, name), 'utf-8'));
 
 function normalizeParams(values: unknown[]): SQLInputValue[] {
   if (values.length > 100) {
@@ -119,7 +122,9 @@ export class SqliteD1Mock implements D1Database {
   constructor() {
     this.sqlite = new DatabaseSync(':memory:');
     this.sqlite.exec('PRAGMA foreign_keys = ON;');
-    this.sqlite.exec(INITIAL_DDL);
+    for (const ddl of MIGRATION_DDLS) {
+      this.sqlite.exec(ddl);
+    }
   }
 
   prepare(query: string): D1PreparedStatement {

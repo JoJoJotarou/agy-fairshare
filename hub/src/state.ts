@@ -83,9 +83,24 @@ export async function getGroupConfig(
   );
 }
 
+export async function getGlobalModelRates(db: D1Database): Promise<ModelRates> {
+  try {
+    const row = await db
+      .prepare(`SELECT value_json FROM global_kv WHERE key = 'model_rates'`)
+      .first<{ value_json: string }>();
+    if (row?.value_json) {
+      return JSON.parse(row.value_json) as ModelRates;
+    }
+  } catch {
+    // Fallback gracefully if global_kv migration has not been applied yet
+  }
+  return DEFAULT_MODEL_RATES;
+}
+
 export async function getModelRates(db: D1Database, groupId: string): Promise<ModelRates> {
   const kv = await getConfigKv<ModelRates>(db, groupId, 'model_rates');
-  return kv ? kv.value : DEFAULT_MODEL_RATES;
+  if (kv) return kv.value;
+  return getGlobalModelRates(db);
 }
 
 export async function getStateVersion(db: D1Database, groupId: string): Promise<number> {
@@ -163,6 +178,7 @@ export function buildInitGroupStatements(
   groupTimezone = 'Asia/Shanghai',
   guardSql = '',
   guardBinds: unknown[] = [],
+  initialRates?: ModelRates,
 ): D1PreparedStatement[] {
   const preset = TIER_PRESETS[planTier] ?? TIER_PRESETS.ultra_5x;
   const groupConfig = createDefaultGroupConfig(groupName, planTier, groupId);
@@ -213,7 +229,7 @@ export function buildInitGroupStatements(
          FROM (SELECT 1)
          WHERE 1 = 1${guardSql}`,
       )
-      .bind(groupId, JSON.stringify(DEFAULT_MODEL_RATES), nowIso, ...guardBinds),
+      .bind(groupId, JSON.stringify(initialRates ?? DEFAULT_MODEL_RATES), nowIso, ...guardBinds),
     db
       .prepare(
         `INSERT INTO config_kv (group_id, key, value_json, updated_at)

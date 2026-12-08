@@ -568,7 +568,7 @@ export function formatAdvisoryMarkdown(
   nowMs: number,
 ): string {
   if (overallStatus === 'N_A') {
-    return '⚪ 当前成员处于暂停或零权重状态，不参与本周期配额分配。';
+    return '[已暂停] 当前成员处于暂停或零权重状态，不参与本周期配额分配。';
   }
 
   const candidates: Array<{ label: string; win: PoolSnapshot['w5h'] }> = [
@@ -585,14 +585,14 @@ export function formatAdvisoryMarkdown(
   });
 
   const top = candidates[0];
-  const icon =
+  const label =
     overallStatus === 'OVER_100' || overallStatus === 'OVER_REPEAT'
-      ? '🔴'
+      ? '[已超额]'
       : overallStatus === 'WARN_95'
-        ? '🟠'
+        ? '[临界预警]'
         : overallStatus === 'WARN_80'
-          ? '🟡'
-          : '🟢';
+          ? '[接近上限]'
+          : '[配额充裕]';
 
   const pctStr =
     top.win.user_share_progress_pct !== null ? `${top.win.user_share_progress_pct.toFixed(1)}%` : '0.0%';
@@ -604,5 +604,5 @@ export function formatAdvisoryMarkdown(
       : '';
   const tailNote = top.win.tail_borrow_open ? '（尾期借用开放）' : '';
 
-  return `${icon} ${top.label} 已达个人份额 ${pctStr}（约剩 ${remStr} 计额，${resetStr}）${tailNote}${offStr}`;
+  return `${label} ${top.label} 已达个人份额 ${pctStr}（约剩 ${remStr} 计额，${resetStr}）${tailNote}${offStr}`;
 }

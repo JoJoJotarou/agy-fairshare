@@ -91,8 +91,9 @@ func TestCLI_VersionEnrollStatusAndBackfillDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadTokens failed: %v", err)
 	}
-	if tok, ok := tokens.Get("home-ultra"); !ok || tok != "tok-secret-xyz" {
-		t.Fatalf("expected saved token, got ok=%v tok=%q", ok, tok)
+	bKey := config.BindingKey(srv.URL, "home-ultra")
+	if tok, ok := tokens.GetForBinding(srv.URL, "home-ultra", false); !ok || tok != "tok-secret-xyz" {
+		t.Fatalf("expected saved token for %q, got ok=%v tok=%q", bKey, ok, tok)
 	}
 
 	// 3. status (--json and human-readable) from local state_cache_path (<5ms)
@@ -182,7 +183,8 @@ func TestCLI_RunOnceExclusiveLockAndNonZeroExitOnUploadFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sp.Enqueue("home-ultra", []model.UsageEvent{{
+	bKey := config.BindingKey(srv.URL, "home-ultra")
+	if err := sp.Enqueue(bKey, []model.UsageEvent{{
 		SchemaVersion: model.SchemaVersion,
 		EventID:       fmt.Sprintf("%064x", 1),
 		OS:            "macos",
@@ -217,7 +219,7 @@ func TestCLI_RunOnceExclusiveLockAndNonZeroExitOnUploadFailure(t *testing.T) {
 		t.Fatalf("expected run --once to return non-zero exit code when ingest upload fails")
 	}
 	// Event MUST remain in spool!
-	if n, _ := sp.Len("home-ultra"); n != 1 {
+	if n, _ := sp.Len(bKey); n != 1 {
 		t.Fatalf("expected unuploaded event preserved in spool, got len=%d", n)
 	}
 }
@@ -252,7 +254,8 @@ func TestCLI_ReenrollQuarantinesOldSpoolOnUserChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sp.Enqueue("home-ultra", []model.UsageEvent{{
+	bKey := config.BindingKey(srv.URL, "home-ultra")
+	if err := sp.Enqueue(bKey, []model.UsageEvent{{
 		SchemaVersion: model.SchemaVersion,
 		EventID:       fmt.Sprintf("%064x", 99),
 		OS:            "macos",
@@ -275,7 +278,116 @@ func TestCLI_ReenrollQuarantinesOldSpoolOnUserChange(t *testing.T) {
 	if !strings.Contains(out.String(), "Quarantined previous spool") {
 		t.Fatalf("expected quarantine notice on re-enrollment, got: %s", out.String())
 	}
-	if n, _ := sp.Len("home-ultra"); n != 0 {
+	if n, _ := sp.Len(bKey); n != 0 {
 		t.Fatalf("expected empty live spool after re-enrollment quarantine, got len=%d", n)
+	}
+}
+
+func TestCLI_MultiHubSameGroupIDCoexistenceAndEmailConflict(t *testing.T) {
+	srvB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/enroll" {
+			_ = json.NewEncoder(w).Encode(model.EnrollResponse{
+				GroupID:     "default",
+				GroupName:   "Family B",
+				UserID:      "usr_a_in_b",
+				GoogleEmail: "a-for-b@gmail.com",
+				DeviceID:    "a-mac",
+				DeviceToken: "tok-hub-b",
+				EnrolledAt:  "2026-12-07T04:00:00Z",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srvB.Close()
+
+	emailForC := "a-for-c@gmail.com"
+	srvC := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/enroll" {
+			_ = json.NewEncoder(w).Encode(model.EnrollResponse{
+				GroupID:     "default",
+				GroupName:   "Family C",
+				UserID:      "usr_a_in_c",
+				GoogleEmail: emailForC,
+				DeviceID:    "a-mac",
+				DeviceToken: "tok-hub-c",
+				EnrolledAt:  "2026-12-07T05:00:00Z",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srvC.Close()
+
+	// Trust both TLS test servers
+	origFactory := newClientFunc
+	t.Cleanup(func() { newClientFunc = origFactory })
+	newClientFunc = func() *syncer.Client {
+		c := syncer.NewClient(Version)
+		c.HTTPClient = srvB.Client()
+		return c
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "device-config.json")
+	var out, errOut bytes.Buffer
+
+	// 1. Enroll into Hub B without passing --group or --email (auto-populated from Hub response)
+	if code := runCLI([]string{"enroll", "--hub", srvB.URL, "--code", "code-b", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("enroll Hub B failed: %s", errOut.String())
+	}
+
+	// Switch HTTP client to trust Hub C
+	newClientFunc = func() *syncer.Client {
+		c := syncer.NewClient(Version)
+		c.HTTPClient = srvC.Client()
+		return c
+	}
+
+	// 2. Duplicate Google email across Hub B and Hub C MUST be rejected!
+	emailForC = "a-for-b@gmail.com"
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"enroll", "--hub", srvC.URL, "--code", "code-c-dup", "--config", cfgPath}, &out, &errOut); code == 0 {
+		t.Fatalf("expected enroll to reject duplicate Google email across Hubs")
+	}
+	if !strings.Contains(errOut.String(), "already bound") {
+		t.Fatalf("expected already bound error, got: %s", errOut.String())
+	}
+
+	// 3. Distinct Google email with SAME group_id="default" on Hub C MUST coexist cleanly!
+	emailForC = "a-for-c@gmail.com"
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"enroll", "--hub", srvC.URL, "--code", "code-c-ok", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("enroll Hub C failed: %s", errOut.String())
+	}
+
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Groups) != 2 {
+		t.Fatalf("expected 2 coexisting group bindings for Hub B and Hub C, got %d: %+v", len(cfg.Groups), cfg.Groups)
+	}
+	if cfg.Groups[0].StateCachePath == cfg.Groups[1].StateCachePath {
+		t.Fatalf("expected distinct state cache paths for Hub B and Hub C, both were %q", cfg.Groups[0].StateCachePath)
+	}
+	if len(cfg.Groups[0].AccountFilter.FamilyEmails) != 1 || cfg.Groups[0].AccountFilter.FamilyEmails[0] != "a-for-b@gmail.com" {
+		t.Fatalf("expected Hub B auto-matched email a-for-b@gmail.com, got %+v", cfg.Groups[0].AccountFilter.FamilyEmails)
+	}
+	if len(cfg.Groups[1].AccountFilter.FamilyEmails) != 1 || cfg.Groups[1].AccountFilter.FamilyEmails[0] != "a-for-c@gmail.com" {
+		t.Fatalf("expected Hub C auto-matched email a-for-c@gmail.com, got %+v", cfg.Groups[1].AccountFilter.FamilyEmails)
+	}
+
+	tokens, err := config.LoadTokens(config.TokensPathForConfig(cfgPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tokB, ok := tokens.GetForBinding(srvB.URL, "default", false); !ok || tokB != "tok-hub-b" {
+		t.Fatalf("expected Hub B token preserved, got ok=%v tok=%q", ok, tokB)
+	}
+	if tokC, ok := tokens.GetForBinding(srvC.URL, "default", false); !ok || tokC != "tok-hub-c" {
+		t.Fatalf("expected Hub C token saved, got ok=%v tok=%q", ok, tokC)
 	}
 }

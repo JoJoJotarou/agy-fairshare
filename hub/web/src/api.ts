@@ -2,12 +2,18 @@ import type {
   AdminOverview,
   BreakdownResponse,
   DashboardResponse,
+  DeviceRecord,
+  GroupConfig,
+  GroupStatus,
   GroupSummary,
-  LocalStateCache,
+  MeProfile,
+  MemberRecord,
   MemberRole,
   MemberStatus,
   ModelRates,
+  PlanTier,
   PoolId,
+  ShareMode,
   WindowType,
 } from './types';
 
@@ -47,53 +53,75 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const hubApi = {
-  listGroups: () => requestJson<{ groups: GroupSummary[]; is_operator?: boolean }>('/v1/groups'),
-
-  createGroup: (payload: { group_id: string; name: string; plan_tier: GroupSummary['plan_tier'] }) =>
-    requestJson<{ group: { group_id: string; name: string; plan_tier: GroupSummary['plan_tier'] } }>(
-      '/v1/admin/groups',
-      { method: 'POST', body: JSON.stringify(payload) },
-    ),
-
-  getDashboard: (groupId: string) =>
-    requestJson<DashboardResponse>(`/v1/dashboard?group_id=${encodeURIComponent(groupId)}`),
-
-  getState: (groupId: string, userId?: string) => {
-    const q = new URLSearchParams({ group_id: groupId });
-    if (userId) q.set('user_id', userId);
-    return requestJson<LocalStateCache>(`/v1/state?${q.toString()}`);
-  },
-
-  getBreakdown: (groupId: string) =>
-    requestJson<BreakdownResponse>(`/v1/breakdown?group_id=${encodeURIComponent(groupId)}`),
-
+  // Auth
   loginWithToken: (token: string) =>
-    requestJson<{ group_id: string | null; user_id: string; role: MemberRole; expires_at: string }>(
+    requestJson<{ user_id: string | null; role: MemberRole; expires_at: string }>(
       '/v1/auth/session',
-      {
-        method: 'POST',
-        body: JSON.stringify({ token }),
-      },
+      { method: 'POST', body: JSON.stringify({ token }) },
     ),
 
   logout: () => requestJson<void>('/v1/auth/session', { method: 'DELETE' }),
 
+  // Groups
+  listGroups: (includeArchived = false) =>
+    requestJson<{ groups: GroupSummary[]; is_operator?: boolean; me?: MeProfile }>(
+      includeArchived ? '/v1/groups?include_archived=1' : '/v1/groups',
+    ),
+
+  createGroup: (payload: {
+    name: string;
+    plan_tier: PlanTier;
+    group_timezone?: string;
+    initial_member?: { display_name: string; google_email?: string | null } | null;
+  }) =>
+    requestJson<{ group: GroupSummary }>('/v1/admin/groups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateGroup: (
+    groupId: string,
+    payload: {
+      name?: string;
+      plan_tier?: PlanTier;
+      status?: GroupStatus;
+      group_timezone?: string;
+      share_mode?: ShareMode;
+      retention_days?: number;
+      fairness?: Partial<GroupConfig['fairness']>;
+      notifiers?: GroupConfig['notifiers'];
+    },
+  ) =>
+    requestJson<{ group: GroupSummary; group_config: GroupConfig }>(
+      `/v1/admin/groups/${encodeURIComponent(groupId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
+
+  deleteGroup: (groupId: string) =>
+    requestJson<void>(`/v1/admin/groups/${encodeURIComponent(groupId)}`, { method: 'DELETE' }),
+
+  // Dashboard & Breakdown
+  getDashboard: (groupId: string) =>
+    requestJson<DashboardResponse>(`/v1/dashboard?group_id=${encodeURIComponent(groupId)}`),
+
+  getBreakdown: (groupId: string) =>
+    requestJson<BreakdownResponse>(`/v1/breakdown?group_id=${encodeURIComponent(groupId)}`),
+
   getAdminOverview: (groupId: string) =>
     requestJson<AdminOverview>(`/v1/admin/overview?group_id=${encodeURIComponent(groupId)}`),
 
+  // Members & Shares
   createMember: (
     groupId: string,
     payload: {
-      user_id: string;
       display_name: string;
-      role: MemberRole;
-      status: MemberStatus;
-      share_weight: number;
-      issue_enroll_code?: boolean;
+      google_email?: string | null;
+      status?: MemberStatus;
+      share_weight?: number;
       rotate_web_token?: boolean;
     },
   ) =>
-    requestJson<{ member: unknown; enroll_code: string | null; web_login_url: string | null }>(
+    requestJson<{ member: MemberRecord; web_login_url: string | null }>(
       `/v1/admin/members?group_id=${encodeURIComponent(groupId)}`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
@@ -101,29 +129,100 @@ export const hubApi = {
   patchMember: (
     groupId: string,
     userId: string,
-    payload: { display_name?: string; role?: MemberRole; status?: MemberStatus; share_weight?: number },
+    payload: {
+      display_name?: string;
+      google_email?: string | null;
+      status?: MemberStatus;
+      share_weight?: number;
+    },
   ) =>
-    requestJson<{ member: unknown }>(
+    requestJson<{ member: MemberRecord }>(
       `/v1/admin/members/${encodeURIComponent(userId)}?group_id=${encodeURIComponent(groupId)}`,
       { method: 'PATCH', body: JSON.stringify(payload) },
     ),
 
-  issueEnrollCode: (groupId: string, userId: string, rotateWebToken = true) =>
-    requestJson<{ enroll_code: string; web_login_url: string | null; expires_at: string }>(
-      `/v1/admin/members/${encodeURIComponent(userId)}/enroll-code?group_id=${encodeURIComponent(groupId)}`,
-      { method: 'POST', body: JSON.stringify({ rotate_web_token: rotateWebToken }) },
+  deleteMember: (groupId: string, userId: string) =>
+    requestJson<{ deleted: boolean; status: string }>(
+      `/v1/admin/members/${encodeURIComponent(userId)}?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'DELETE' },
     ),
 
-  revokeDevice: (groupId: string, deviceId: string) =>
+  saveGroupShares: (
+    groupId: string,
+    payload: { mode: ShareMode; shares?: Array<{ user_id: string; percent: number }> },
+  ) =>
+    requestJson<{ share_mode: ShareMode; members: MemberRecord[] }>(
+      `/v1/admin/groups/${encodeURIComponent(groupId)}/shares`,
+      { method: 'PUT', body: JSON.stringify(payload) },
+    ),
+
+  rotateMemberWebLink: (groupId: string, userId: string) =>
+    requestJson<{ user_id: string; web_login_url: string }>(
+      `/v1/admin/members/${encodeURIComponent(userId)}/web-link?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'POST' },
+    ),
+
+  revokeMemberWebLink: (groupId: string, userId: string) =>
+    requestJson<void>(
+      `/v1/admin/members/${encodeURIComponent(userId)}/web-link?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'DELETE' },
+    ),
+
+  issueAdminEnrollCode: (groupId: string, userId: string, ttlMinutes = 10) =>
+    requestJson<{
+      group_id: string;
+      user_id: string;
+      google_email: string | null;
+      enroll_code: string;
+      enroll_code_expires_at: string;
+    }>(
+      `/v1/admin/members/${encodeURIComponent(userId)}/enroll-code?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'POST', body: JSON.stringify({ ttl_minutes: ttlMinutes }) },
+    ),
+
+  // Admin Device CRUD
+  renameAdminDevice: (groupId: string, deviceId: string, deviceName: string) =>
+    requestJson<{ device_id: string; device_name: string }>(
+      `/v1/admin/devices/${encodeURIComponent(deviceId)}?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'PATCH', body: JSON.stringify({ device_name: deviceName }) },
+    ),
+
+  revokeAdminDevice: (groupId: string, deviceId: string) =>
     requestJson<{ device_id: string; status: string }>(
       `/v1/admin/devices/${encodeURIComponent(deviceId)}/revoke?group_id=${encodeURIComponent(groupId)}`,
       { method: 'POST' },
     ),
 
-  updateRates: (groupId: string, modelRates: ModelRates) =>
-    requestJson<{ updated_at: string; state_version: number }>(
-      `/v1/admin/rates?group_id=${encodeURIComponent(groupId)}`,
-      { method: 'PUT', body: JSON.stringify(modelRates) },
+  // Member Self-Service Device CRUD
+  getMyDevices: () =>
+    requestJson<{ devices: DeviceRecord[]; google_email: string | null }>('/v1/me/devices'),
+
+  issueMyEnrollCode: () =>
+    requestJson<{
+      group_id: string;
+      user_id: string;
+      google_email: string | null;
+      enroll_code: string;
+      enroll_code_expires_at: string;
+    }>('/v1/me/enroll-code', { method: 'POST' }),
+
+  renameMyDevice: (deviceId: string, deviceName: string) =>
+    requestJson<{ device_id: string; device_name: string }>(
+      `/v1/me/devices/${encodeURIComponent(deviceId)}`,
+      { method: 'PATCH', body: JSON.stringify({ device_name: deviceName }) },
+    ),
+
+  revokeMyDevice: (deviceId: string) =>
+    requestJson<{ device_id: string; status: string }>(
+      `/v1/me/devices/${encodeURIComponent(deviceId)}`,
+      { method: 'DELETE' },
+    ),
+
+  // Windows & Notifications
+  overrideWindowCap: (groupId: string, poolId: PoolId, windowType: WindowType, capUsd: number) =>
+    requestJson<{ window: unknown; state_version: number }>(
+      `/v1/admin/windows/override?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'POST', body: JSON.stringify({ pool_id: poolId, window_type: windowType, cap_usd: capUsd }) },
     ),
 
   resetWindow: (groupId: string, pool: PoolId, win: WindowType) =>
@@ -142,5 +241,14 @@ export const hubApi = {
     requestJson<{ results: Array<{ channel: string; ok: boolean; error: string | null }> }>(
       `/v1/admin/notify/test?group_id=${encodeURIComponent(groupId)}`,
       { method: 'POST' },
+    ),
+
+  // Global & Group Model Rates
+  getGlobalRates: () => requestJson<{ model_rates: ModelRates }>('/v1/admin/rates'),
+
+  updateGlobalRates: (modelRates: ModelRates) =>
+    requestJson<{ updated_at: string; updated_groups?: number; state_version: number }>(
+      '/v1/admin/rates',
+      { method: 'PUT', body: JSON.stringify(modelRates) },
     ),
 };

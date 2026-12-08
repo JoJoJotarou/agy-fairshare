@@ -20,7 +20,10 @@ import {
   GROUP_OR_DEVICE_ID_RE,
   isValidIanaTimezone,
   isValidUtcIso,
+  normalizeGoogleEmail,
   parseUtcMs,
+  round2,
+  round4,
   SCHEMA_VER_RE,
   toUtcIso,
   USER_ID_RE,
@@ -37,6 +40,7 @@ import {
   buildBumpStateVersionStatements,
   buildInitGroupStatements,
   buildStateEtag,
+  getGlobalModelRates,
   getGroupConfig,
   getModelRates,
   getOrComputeBreakdown,
@@ -51,6 +55,7 @@ import type {
   Env,
   ErrorCode,
   GroupConfig,
+  GroupStatus,
   GroupSummary,
   IngestBatchResponse,
   IngestRejectedItem,
@@ -63,6 +68,7 @@ import type {
   PoolId,
   QuotaAnchorItem,
   QuotaWindowRecord,
+  ShareMode,
   UsageEventInput,
   WindowType,
 } from './types.js';
@@ -327,15 +333,40 @@ async function rejectRevokedAdminSession(
   return jsonError(c, 401, 'unauthorized', 'Session expired, rotated, or member removed');
 }
 
-function toMemberRecord(row: MemberDbRow): MemberRecord {
+function toMemberRecord(row: MemberDbRow, activeWeightSum = 0): MemberRecord {
+  const effectiveSharePct =
+    row.status === 'active' && row.share_weight > 0 && activeWeightSum > 0
+      ? round2((row.share_weight / activeWeightSum) * 100)
+      : 0;
   return {
     user_id: row.user_id,
     display_name: row.display_name,
+    google_email: row.google_email ?? null,
     role: row.role,
     status: row.status,
     share_weight: row.share_weight,
+    effective_share_pct: effectiveSharePct,
+    has_web_link: Boolean(row.web_token_hash),
     joined_at: row.joined_at,
   };
+}
+
+function toMemberRecordsWithNormalizedShares(rows: MemberDbRow[]): MemberRecord[] {
+  let total = 0;
+  for (const r of rows) {
+    if (r.status === 'active' && r.share_weight > 0) {
+      total += r.share_weight;
+    }
+  }
+  return rows.map((r) => toMemberRecord(r, total));
+}
+
+function generateGroupId(): string {
+  return `grp_${randomTokenHex(5)}`;
+}
+
+function generateUserId(): string {
+  return `usr_${randomTokenHex(4)}`;
 }
 
 async function assertAtLeastOneActiveWeightedMember(
@@ -442,7 +473,9 @@ export function createApp(options: AppOptions = {}) {
 
     return c.json({
       group_id: result.group_id,
+      group_name: result.group_name,
       user_id: result.user_id,
+      google_email: result.google_email,
       device_id: result.device_id,
       device_token: result.device_token,
       enrolled_at: result.enrolled_at,
@@ -1026,47 +1059,79 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const groups: GroupSummary[] = [];
+    const includeArchived = c.req.query('include_archived') === '1';
+    const isOperator =
+      auth.kind === 'admin_bearer' || (auth.kind === 'web_session' && auth.authMethod === 'admin_token');
 
-    if (auth.kind === 'admin_bearer' || (auth.kind === 'web_session' && auth.authMethod === 'admin_token')) {
+    if (isOperator) {
+      const statusClause = includeArchived ? '' : `WHERE g.status = 'active'`;
       const res = await c.env.DB.prepare(
-        `SELECT g.group_id, g.name AS group_name, g.plan_tier,
-                COUNT(CASE WHEN m.status != 'removed' THEN 1 END) AS member_count
+        `SELECT g.group_id, g.name AS group_name, g.plan_tier, g.status,
+                COUNT(DISTINCT CASE WHEN m.status != 'removed' THEN m.user_id END) AS member_count,
+                COUNT(DISTINCT CASE WHEN d.status = 'active' THEN d.device_id END) AS device_count,
+                kv.value_json AS group_config_json
          FROM groups g
          LEFT JOIN members m ON m.group_id = g.group_id
-         WHERE g.status = 'active'
-         GROUP BY g.group_id, g.name, g.plan_tier
+         LEFT JOIN devices d ON d.group_id = g.group_id
+         LEFT JOIN config_kv kv ON kv.group_id = g.group_id AND kv.key = 'group_config'
+         ${statusClause}
+         GROUP BY g.group_id, g.name, g.plan_tier, g.status, kv.value_json
          ORDER BY g.created_at ASC, g.group_id ASC`,
       ).all<{
         group_id: string;
         group_name: string;
         plan_tier: PlanTier;
+        status: GroupStatus;
         member_count: number;
+        device_count: number;
+        group_config_json: string | null;
       }>();
 
       for (const r of res.results ?? []) {
+        let groupTimezone = 'Asia/Shanghai';
+        let shareMode: ShareMode = 'equal';
+        if (r.group_config_json) {
+          try {
+            const parsedCfg = JSON.parse(r.group_config_json) as Partial<GroupConfig>;
+            if (parsedCfg.group_timezone) groupTimezone = parsedCfg.group_timezone;
+            if (parsedCfg.share_mode === 'custom' || parsedCfg.share_mode === 'equal') {
+              shareMode = parsedCfg.share_mode;
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        }
         groups.push({
           group_id: r.group_id,
           group_name: r.group_name,
           plan_tier: r.plan_tier,
+          status: r.status,
+          group_timezone: groupTimezone,
+          share_mode: shareMode,
           member_count: Number(r.member_count ?? 0),
+          device_count: Number(r.device_count ?? 0),
           role: 'admin',
         });
       }
     } else if (auth.groupId) {
       const row = await c.env.DB.prepare(
-        `SELECT g.group_id, g.name AS group_name, g.plan_tier,
-                COUNT(CASE WHEN m.status != 'removed' THEN 1 END) AS member_count
+        `SELECT g.group_id, g.name AS group_name, g.plan_tier, g.status,
+                COUNT(DISTINCT CASE WHEN m.status != 'removed' THEN m.user_id END) AS member_count,
+                COUNT(DISTINCT CASE WHEN d.status = 'active' THEN d.device_id END) AS device_count
          FROM groups g
          LEFT JOIN members m ON m.group_id = g.group_id
+         LEFT JOIN devices d ON d.group_id = g.group_id
          WHERE g.group_id = ? AND g.status = 'active'
-         GROUP BY g.group_id, g.name, g.plan_tier`,
+         GROUP BY g.group_id, g.name, g.plan_tier, g.status`,
       )
         .bind(auth.groupId)
         .first<{
           group_id: string;
           group_name: string;
           plan_tier: PlanTier;
+          status: GroupStatus;
           member_count: number;
+          device_count: number;
         }>();
 
       if (row) {
@@ -1074,16 +1139,49 @@ export function createApp(options: AppOptions = {}) {
           group_id: row.group_id,
           group_name: row.group_name,
           plan_tier: row.plan_tier,
+          status: row.status,
           member_count: Number(row.member_count ?? 0),
+          device_count: Number(row.device_count ?? 0),
           role: auth.role,
         });
       }
     }
 
-    const isOperator =
-      auth.kind === 'admin_bearer' || (auth.kind === 'web_session' && auth.authMethod === 'admin_token');
+    let me: {
+      user_id: string | null;
+      display_name: string | null;
+      google_email: string | null;
+      group_id: string | null;
+      role: MemberRole;
+      is_operator: boolean;
+    } = {
+      user_id: auth.userId,
+      display_name: isOperator ? '管理员' : null,
+      google_email: null,
+      group_id: auth.groupId,
+      role: isOperator ? 'admin' : 'member',
+      is_operator: isOperator,
+    };
 
-    return c.json({ groups, is_operator: isOperator });
+    if (!isOperator && auth.groupId && auth.userId) {
+      const memberInfo = await c.env.DB.prepare(
+        `SELECT display_name, google_email FROM members WHERE group_id = ? AND user_id = ?`,
+      )
+        .bind(auth.groupId, auth.userId)
+        .first<{ display_name: string; google_email: string | null }>();
+      if (memberInfo) {
+        me = {
+          user_id: auth.userId,
+          display_name: memberInfo.display_name,
+          google_email: memberInfo.google_email ?? null,
+          group_id: auth.groupId,
+          role: 'member',
+          is_operator: false,
+        };
+      }
+    }
+
+    return c.json({ groups, is_operator: isOperator, me });
   });
 
   // -------------------------------------------------------------------------
@@ -1124,7 +1222,13 @@ export function createApp(options: AppOptions = {}) {
     }
 
     if (!targetUserId || !cached.per_user[targetUserId]) {
-      return jsonError(c, 404, 'not_found', 'Target member not found in group');
+      return c.json({
+        empty_members: true,
+        group_id: cached.group_id,
+        group_name: cached.group_name,
+        state: null,
+        member_rows: { gemini: [], '3p': [] },
+      });
     }
 
     const etag = buildStateEtag(targetUserId, cached);
@@ -1170,7 +1274,13 @@ export function createApp(options: AppOptions = {}) {
       targetUserId = firstActive?.user_id ?? null;
     }
     if (!targetUserId || !cached.per_user[targetUserId]) {
-      return jsonError(c, 404, 'not_found', 'Target member not found in group');
+      return c.json({
+        empty_members: true,
+        group_id: cached.group_id,
+        group_name: cached.group_name,
+        state: null,
+        member_rows: { gemini: [], '3p': [] },
+      });
     }
 
     const etag = `W/"dash-${cached.group_id}-${targetUserId}-v${cached.state_version}-${cached.computed_at}-${cached.valid_until}"`;
@@ -1389,7 +1499,7 @@ export function createApp(options: AppOptions = {}) {
 
     const [membersRes, devicesRes, windowsRes, groupConfig, modelRates] = await Promise.all([
       c.env.DB.prepare(
-        `SELECT group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at
+        `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
          FROM members
          WHERE group_id = ?
          ORDER BY joined_at ASC, user_id ASC`,
@@ -1397,7 +1507,7 @@ export function createApp(options: AppOptions = {}) {
         .bind(groupId)
         .all<MemberDbRow>(),
       c.env.DB.prepare(
-        `SELECT device_id, user_id, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms
+        `SELECT device_id, device_name, user_id, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms
          FROM devices
          WHERE group_id = ?
          ORDER BY last_seen_at DESC`,
@@ -1417,7 +1527,7 @@ export function createApp(options: AppOptions = {}) {
     ]);
 
     return c.json({
-      members: (membersRes.results ?? []).map(toMemberRecord),
+      members: toMemberRecordsWithNormalizedShares(membersRes.results ?? []),
       devices: devicesRes.results ?? [],
       windows: windowsRes.results ?? [],
       group_config: groupConfig,
@@ -1426,7 +1536,7 @@ export function createApp(options: AppOptions = {}) {
   });
 
   // -------------------------------------------------------------------------
-  // POST /v1/admin/groups (create a new isolated family group!)
+  // POST /v1/admin/groups (create a new isolated family group; auto-generates group_id if omitted!)
   // -------------------------------------------------------------------------
   app.post('/v1/admin/groups', async (c) => {
     const nowIso = toUtcIso(getNow());
@@ -1451,15 +1561,27 @@ export function createApp(options: AppOptions = {}) {
       return jsonError(c, 400, 'bad_request', 'Invalid JSON body');
     }
     const body = parsed.data as Record<string, unknown>;
-    if (typeof body.group_id !== 'string' || !GROUP_OR_DEVICE_ID_RE.test(body.group_id)) {
+
+    let groupId: string;
+    if (body.group_id === undefined || body.group_id === null || String(body.group_id).trim() === '') {
+      groupId = generateGroupId();
+    } else if (typeof body.group_id === 'string' && GROUP_OR_DEVICE_ID_RE.test(body.group_id)) {
+      groupId = body.group_id;
+    } else {
       return jsonError(c, 400, 'bad_request', 'Invalid group_id format');
     }
-    const groupName = typeof body.name === 'string' ? body.name.trim() : typeof body.group_name === 'string' ? body.group_name.trim() : '';
+
+    const groupName =
+      typeof body.name === 'string'
+        ? body.name.trim()
+        : typeof body.group_name === 'string'
+          ? body.group_name.trim()
+          : '';
     if (groupName.length < 1 || groupName.length > 64) {
       return jsonError(c, 400, 'bad_request', 'name must be 1..64 chars');
     }
     const planTier: PlanTier =
-      body.plan_tier === undefined ? 'ultra_5x' : (body.plan_tier as PlanTier);
+      body.plan_tier === undefined ? 'ultra_20x' : (body.plan_tier as PlanTier);
     if (!VALID_TIERS.has(planTier)) {
       return jsonError(c, 400, 'bad_request', 'Invalid plan_tier');
     }
@@ -1471,13 +1593,39 @@ export function createApp(options: AppOptions = {}) {
       return jsonError(c, 400, 'bad_request', 'group_timezone must be a valid IANA timezone');
     }
 
-    const existing = await c.env.DB.prepare(`SELECT group_id FROM groups WHERE group_id = ?`)
-      .bind(body.group_id)
-      .first<{ group_id: string }>();
-    if (existing) {
-      return jsonError(c, 409, 'conflict', `Group '${body.group_id}' already exists`);
+    // Optional initial_member so admin can add themselves in one step
+    let initMember: { user_id: string; display_name: string; google_email: string | null } | null = null;
+    if (body.initial_member !== undefined && body.initial_member !== null) {
+      if (typeof body.initial_member !== 'object' || Array.isArray(body.initial_member)) {
+        return jsonError(c, 400, 'bad_request', 'initial_member must be an object');
+      }
+      const im = body.initial_member as Record<string, unknown>;
+      const dn = typeof im.display_name === 'string' ? im.display_name.trim() : '';
+      if (dn.length < 1 || dn.length > 32) {
+        return jsonError(c, 400, 'bad_request', 'initial_member.display_name must be 1..32 chars');
+      }
+      const emailCheck = normalizeGoogleEmail(im.google_email);
+      if (!emailCheck.ok) {
+        return jsonError(c, 400, 'bad_request', emailCheck.message);
+      }
+      let uid = generateUserId();
+      if (typeof im.user_id === 'string' && im.user_id.trim().length > 0) {
+        if (!USER_ID_RE.test(im.user_id.trim())) {
+          return jsonError(c, 400, 'bad_request', 'Invalid initial_member.user_id');
+        }
+        uid = im.user_id.trim();
+      }
+      initMember = { user_id: uid, display_name: dn, google_email: emailCheck.value };
     }
 
+    const existing = await c.env.DB.prepare(`SELECT group_id FROM groups WHERE group_id = ?`)
+      .bind(groupId)
+      .first<{ group_id: string }>();
+    if (existing) {
+      return jsonError(c, 409, 'conflict', `Group '${groupId}' already exists`);
+    }
+
+    const globalRates = await getGlobalModelRates(c.env.DB);
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
     const stmts: D1PreparedStatement[] = [];
@@ -1485,15 +1633,40 @@ export function createApp(options: AppOptions = {}) {
     stmts.push(
       ...buildInitGroupStatements(
         c.env.DB,
-        body.group_id,
+        groupId,
         groupName,
         planTier,
         nowIso,
         groupTimezone,
         sessionGuard.sql,
         sessionGuard.binds,
+        globalRates,
       ),
     );
+
+    if (initMember) {
+      const rawWebToken = `agy_web_${randomTokenHex(24)}`;
+      const webTokenHash = await sha256Hex(rawWebToken);
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO members (
+             group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
+           )
+           SELECT ?, ?, ?, ?, 'member', 'active', 1.0, ?, ?, ?
+           FROM (SELECT 1)
+           WHERE 1 = 1${sessionGuard.sql}`,
+        ).bind(
+          groupId,
+          initMember.user_id,
+          initMember.display_name,
+          initMember.google_email,
+          webTokenHash,
+          nowIso,
+          nowIso,
+          ...sessionGuard.binds,
+        ),
+      );
+    }
 
     const results = await c.env.DB.batch(stmts);
     if (sessionVerify && (results[0]?.meta?.changes ?? 0) === 0) {
@@ -1503,15 +1676,352 @@ export function createApp(options: AppOptions = {}) {
     return c.json(
       {
         group: {
-          group_id: body.group_id,
+          group_id: groupId,
           group_name: groupName,
           plan_tier: planTier,
-          member_count: 0,
+          status: 'active',
+          group_timezone: groupTimezone,
+          share_mode: 'equal',
+          member_count: initMember ? 1 : 0,
+          device_count: 0,
           role: 'admin',
         } satisfies GroupSummary,
       },
       201,
     );
+  });
+
+  // -------------------------------------------------------------------------
+  // PATCH /v1/admin/groups/:group_id (edit group metadata, plan, timezone, status, thresholds)
+  // -------------------------------------------------------------------------
+  app.patch('/v1/admin/groups/:group_id', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const isWorkerOperator =
+      guard.auth.kind === 'admin_bearer' ||
+      (guard.auth.kind === 'web_session' && guard.auth.authMethod === 'admin_token');
+    if (!isWorkerOperator) {
+      return jsonError(c, 403, 'forbidden', 'Operator authentication required to modify family groups');
+    }
+
+    const groupId = c.req.param('group_id');
+    const existingGroup = await c.env.DB.prepare(
+      `SELECT group_id, name, plan_tier, status, created_at FROM groups WHERE group_id = ?`,
+    )
+      .bind(groupId)
+      .first<{ group_id: string; name: string; plan_tier: PlanTier; status: GroupStatus; created_at: string }>();
+    if (!existingGroup) {
+      return jsonError(c, 404, 'not_found', `Group '${groupId}' not found`);
+    }
+
+    const parsed = await parseJsonBody(c.req.raw);
+    if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
+      return jsonError(c, 400, 'bad_request', 'Invalid JSON body');
+    }
+    const body = parsed.data as Record<string, unknown>;
+
+    const nextName =
+      body.name !== undefined
+        ? String(body.name).trim()
+        : body.group_name !== undefined
+          ? String(body.group_name).trim()
+          : existingGroup.name;
+    if (nextName.length < 1 || nextName.length > 64) {
+      return jsonError(c, 400, 'bad_request', 'name must be 1..64 chars');
+    }
+
+    const nextTier = (body.plan_tier !== undefined ? body.plan_tier : existingGroup.plan_tier) as PlanTier;
+    if (!VALID_TIERS.has(nextTier)) {
+      return jsonError(c, 400, 'bad_request', 'Invalid plan_tier');
+    }
+
+    const nextStatus = (body.status !== undefined ? body.status : existingGroup.status) as GroupStatus;
+    if (nextStatus !== 'active' && nextStatus !== 'archived') {
+      return jsonError(c, 400, 'bad_request', 'status must be active or archived');
+    }
+
+    const currentCfg = await getGroupConfig(c.env.DB, groupId, existingGroup);
+    const nextCfg: GroupConfig = {
+      ...currentCfg,
+      group_name: nextName,
+      plan_tier: nextTier,
+      group_timezone:
+        body.group_timezone !== undefined ? String(body.group_timezone).trim() : currentCfg.group_timezone,
+      share_mode:
+        body.share_mode === 'equal' || body.share_mode === 'custom'
+          ? body.share_mode
+          : (currentCfg.share_mode ?? 'equal'),
+      retention_days:
+        body.retention_days !== undefined ? Number(body.retention_days) : currentCfg.retention_days,
+      fairness:
+        body.fairness && typeof body.fairness === 'object' && !Array.isArray(body.fairness)
+          ? { ...currentCfg.fairness, ...(body.fairness as Partial<GroupConfig['fairness']>) }
+          : currentCfg.fairness,
+      notifiers:
+        body.notifiers && typeof body.notifiers === 'object' && !Array.isArray(body.notifiers)
+          ? { ...currentCfg.notifiers, ...(body.notifiers as GroupConfig['notifiers']) }
+          : currentCfg.notifiers,
+    };
+
+    const cfgCheck = validateGroupConfig(nextCfg);
+    if (!cfgCheck.ok) {
+      return jsonError(c, 400, 'bad_request', cfgCheck.message);
+    }
+    const notifierCheck = validateNotifierConfigForGroup(groupId, nextCfg.notifiers, c.env);
+    if (!notifierCheck.ok) {
+      return jsonError(c, notifierCheck.status, notifierCheck.error, notifierCheck.message);
+    }
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE groups SET name = ?, plan_tier = ?, status = ? WHERE group_id = ?${sessionGuard.sql}`,
+      ).bind(nextName, nextTier, nextStatus, groupId, ...sessionGuard.binds),
+      c.env.DB.prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         SELECT ?, 'group_config', ?, ?
+         FROM (SELECT 1)
+         WHERE 1 = 1${sessionGuard.sql}
+         ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      ).bind(groupId, JSON.stringify(nextCfg), nowIso, ...sessionGuard.binds),
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
+        groupId,
+        nowIso,
+        true,
+        sessionGuard.sql,
+        sessionGuard.binds,
+      ),
+    );
+
+    if (nextStatus === 'archived') {
+      stmts.push(
+        c.env.DB.prepare(
+          `DELETE FROM web_sessions WHERE group_id = ? AND auth_method = 'member_link'`,
+        ).bind(groupId),
+      );
+    }
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+
+    return c.json({
+      group: {
+        group_id: groupId,
+        group_name: nextName,
+        plan_tier: nextTier,
+        status: nextStatus,
+        group_timezone: nextCfg.group_timezone,
+        share_mode: nextCfg.share_mode ?? 'equal',
+      },
+      group_config: nextCfg,
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // DELETE /v1/admin/groups/:group_id (permanently delete a family group and all scoped rows)
+  // -------------------------------------------------------------------------
+  app.delete('/v1/admin/groups/:group_id', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const isWorkerOperator =
+      guard.auth.kind === 'admin_bearer' ||
+      (guard.auth.kind === 'web_session' && guard.auth.authMethod === 'admin_token');
+    if (!isWorkerOperator) {
+      return jsonError(c, 403, 'forbidden', 'Operator authentication required to delete family groups');
+    }
+
+    const groupId = c.req.param('group_id');
+    const existingGroup = await c.env.DB.prepare(`SELECT group_id FROM groups WHERE group_id = ?`)
+      .bind(groupId)
+      .first<{ group_id: string }>();
+    if (!existingGroup) {
+      return jsonError(c, 404, 'not_found', `Group '${groupId}' not found`);
+    }
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+
+    // Detach admin_token sessions pointing at this group, delete member_link sessions, then cascade in FK-safe order
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE web_sessions SET group_id = NULL, user_id = NULL WHERE group_id = ? AND auth_method = 'admin_token'`,
+      ).bind(groupId),
+      c.env.DB.prepare(`DELETE FROM web_sessions WHERE group_id = ?`).bind(groupId),
+      c.env.DB.prepare(`DELETE FROM usage_events WHERE group_id = ?`).bind(groupId),
+      c.env.DB.prepare(`DELETE FROM devices WHERE group_id = ?`).bind(groupId),
+      c.env.DB.prepare(`DELETE FROM members WHERE group_id = ?`).bind(groupId),
+      c.env.DB.prepare(`DELETE FROM quota_windows WHERE group_id = ?`).bind(groupId),
+      c.env.DB.prepare(`DELETE FROM config_kv WHERE group_id = ?`).bind(groupId),
+      c.env.DB.prepare(`DELETE FROM groups WHERE group_id = ?`).bind(groupId),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+
+    return c.body(null, 204);
+  });
+
+  // -------------------------------------------------------------------------
+  // PUT /v1/admin/groups/:group_id/shares (atomic equal vs custom 100% share allocation)
+  // -------------------------------------------------------------------------
+  app.put('/v1/admin/groups/:group_id/shares', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const groupId = c.req.param('group_id');
+    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, groupId);
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+
+    const parsed = await parseJsonBody(c.req.raw);
+    if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
+      return jsonError(c, 400, 'bad_request', 'Invalid JSON body');
+    }
+    const body = parsed.data as Record<string, unknown>;
+    const mode = body.mode;
+    if (mode !== 'equal' && mode !== 'custom') {
+      return jsonError(c, 400, 'bad_request', 'mode must be equal or custom');
+    }
+
+    const membersRes = await c.env.DB.prepare(
+      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
+       FROM members
+       WHERE group_id = ?
+       ORDER BY joined_at ASC, user_id ASC`,
+    )
+      .bind(groupId)
+      .all<MemberDbRow>();
+    const allMembers = membersRes.results ?? [];
+    const activeMembers = allMembers.filter((m) => m.status === 'active');
+
+    const nextWeights = new Map<string, number>();
+
+    if (mode === 'equal') {
+      for (const m of allMembers) {
+        nextWeights.set(m.user_id, m.status === 'active' ? 1.0 : 0.0);
+      }
+    } else {
+      if (!Array.isArray(body.shares)) {
+        return jsonError(c, 400, 'bad_request', 'shares array is required in custom mode');
+      }
+      const inputMap = new Map<string, number>();
+      for (const item of body.shares) {
+        if (!item || typeof item !== 'object') {
+          return jsonError(c, 400, 'bad_request', 'Each share entry must be an object');
+        }
+        const entry = item as Record<string, unknown>;
+        const uid = typeof entry.user_id === 'string' ? entry.user_id : '';
+        const pct = Number(entry.percent);
+        if (!uid || !Number.isFinite(pct) || pct < 0 || pct > 100) {
+          return jsonError(c, 400, 'bad_request', 'Each share percent must be in [0, 100]');
+        }
+        inputMap.set(uid, pct);
+      }
+
+      if (activeMembers.length > 0) {
+        let sumPct = 0;
+        let positiveCount = 0;
+        for (const m of activeMembers) {
+          const pct = inputMap.get(m.user_id);
+          if (pct === undefined) {
+            return jsonError(c, 400, 'bad_request', `Missing share percent for active member '${m.user_id}'`);
+          }
+          sumPct += pct;
+          if (pct > 0) positiveCount += 1;
+        }
+        if (positiveCount === 0) {
+          return jsonError(c, 400, 'bad_request', 'At least one active member must have share > 0%');
+        }
+        if (Math.abs(sumPct - 100) > 0.15) {
+          return jsonError(
+            c,
+            400,
+            'bad_request',
+            `Active member shares must sum to 100% (got ${round2(sumPct)}%)`,
+          );
+        }
+        for (const m of allMembers) {
+          if (m.status !== 'active') {
+            nextWeights.set(m.user_id, 0);
+          } else {
+            const pct = inputMap.get(m.user_id) ?? 0;
+            nextWeights.set(m.user_id, round4(pct / sumPct));
+          }
+        }
+      }
+    }
+
+    const currentCfg = await getGroupConfig(c.env.DB, groupId);
+    const nextCfg: GroupConfig = { ...currentCfg, share_mode: mode };
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         SELECT ?, 'group_config', ?, ?
+         FROM (SELECT 1)
+         WHERE 1 = 1${sessionGuard.sql}
+         ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      ).bind(groupId, JSON.stringify(nextCfg), nowIso, ...sessionGuard.binds),
+    );
+
+    for (const [uid, weight] of nextWeights.entries()) {
+      stmts.push(
+        c.env.DB.prepare(
+          `UPDATE members SET share_weight = ? WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
+        ).bind(weight, groupId, uid, ...sessionGuard.binds),
+      );
+    }
+
+    stmts.push(
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
+        groupId,
+        nowIso,
+        true,
+        sessionGuard.sql,
+        sessionGuard.binds,
+      ),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+
+    const updatedRes = await c.env.DB.prepare(
+      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
+       FROM members
+       WHERE group_id = ?
+       ORDER BY joined_at ASC, user_id ASC`,
+    )
+      .bind(groupId)
+      .all<MemberDbRow>();
+
+    return c.json({
+      share_mode: mode,
+      members: toMemberRecordsWithNormalizedShares(updatedRes.results ?? []),
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -1539,9 +2049,15 @@ export function createApp(options: AppOptions = {}) {
     }
     const groupId = groupRes.groupId;
 
-    if (typeof body.user_id !== 'string' || !USER_ID_RE.test(body.user_id)) {
+    let userId: string;
+    if (body.user_id === undefined || body.user_id === null || String(body.user_id).trim() === '') {
+      userId = generateUserId();
+    } else if (typeof body.user_id === 'string' && USER_ID_RE.test(body.user_id)) {
+      userId = body.user_id;
+    } else {
       return jsonError(c, 400, 'bad_request', 'Invalid user_id');
     }
+
     if (
       typeof body.display_name !== 'string' ||
       body.display_name.trim().length < 1 ||
@@ -1549,25 +2065,40 @@ export function createApp(options: AppOptions = {}) {
     ) {
       return jsonError(c, 400, 'bad_request', 'display_name must be 1..32 chars');
     }
-    if (!VALID_ROLES.has(body.role as MemberRole)) {
+    const emailCheck = normalizeGoogleEmail(body.google_email);
+    if (!emailCheck.ok) {
+      return jsonError(c, 400, 'bad_request', emailCheck.message);
+    }
+    const googleEmail = emailCheck.value;
+
+    const role = (body.role === undefined ? 'member' : body.role) as MemberRole;
+    if (!VALID_ROLES.has(role)) {
       return jsonError(c, 400, 'bad_request', 'Invalid role');
     }
-    if (!VALID_STATUSES.has(body.status as MemberStatus)) {
+    const status = (body.status === undefined ? 'active' : body.status) as MemberStatus;
+    if (!VALID_STATUSES.has(status)) {
       return jsonError(c, 400, 'bad_request', 'Invalid status');
     }
+    const shareWeight = body.share_weight === undefined ? (status === 'active' ? 1.0 : 0.0) : body.share_weight;
     if (
-      typeof body.share_weight !== 'number' ||
-      !Number.isFinite(body.share_weight) ||
-      body.share_weight < 0 ||
-      body.share_weight > 1
+      typeof shareWeight !== 'number' ||
+      !Number.isFinite(shareWeight) ||
+      shareWeight < 0 ||
+      shareWeight > 1
     ) {
       return jsonError(c, 400, 'bad_request', 'share_weight must be in [0, 1]');
     }
 
-    const userId = body.user_id;
-    const role = body.role as MemberRole;
-    const status = body.status as MemberStatus;
-    const shareWeight = body.share_weight;
+    if (googleEmail && status !== 'removed') {
+      const dupEmail = await c.env.DB.prepare(
+        `SELECT user_id FROM members WHERE group_id = ? AND google_email = ? AND user_id != ? AND status != 'removed'`,
+      )
+        .bind(groupId, googleEmail, userId)
+        .first<{ user_id: string }>();
+      if (dupEmail) {
+        return jsonError(c, 409, 'conflict', `Google email '${googleEmail}' is already assigned to another member in this group`);
+      }
+    }
 
     const validActiveInvariant = await assertAtLeastOneActiveWeightedMember(c.env.DB, groupId, {
       user_id: userId,
@@ -1584,12 +2115,14 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const existing = await c.env.DB.prepare(
-      `SELECT group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at
+      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
        FROM members
        WHERE group_id = ? AND user_id = ?`,
     )
       .bind(groupId, userId)
       .first<MemberDbRow>();
+
+    const finalGoogleEmail = body.google_email !== undefined ? googleEmail : (existing?.google_email ?? null);
 
     let webTokenHash = existing?.web_token_hash ?? null;
     let webLoginUrl: string | null = null;
@@ -1659,13 +2192,14 @@ export function createApp(options: AppOptions = {}) {
     stmts.push(
       c.env.DB.prepare(
         `INSERT INTO members (
-           group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at
+           group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
          )
-         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
          FROM (SELECT 1)
          WHERE 1 = 1${combinedGuardSql}
          ON CONFLICT(group_id, user_id) DO UPDATE SET
            display_name = excluded.display_name,
+           google_email = excluded.google_email,
            role = excluded.role,
            status = excluded.status,
            share_weight = excluded.share_weight,
@@ -1674,6 +2208,7 @@ export function createApp(options: AppOptions = {}) {
         groupId,
         userId,
         body.display_name,
+        finalGoogleEmail,
         role,
         status,
         shareWeight,
@@ -1718,16 +2253,18 @@ export function createApp(options: AppOptions = {}) {
       );
     }
 
-    const saved = await c.env.DB.prepare(
-      `SELECT group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at
+    const allAfterRes = await c.env.DB.prepare(
+      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
        FROM members
-       WHERE group_id = ? AND user_id = ?`,
+       WHERE group_id = ?`,
     )
-      .bind(groupId, userId)
-      .first<MemberDbRow>();
+      .bind(groupId)
+      .all<MemberDbRow>();
+    const normalizedAll = toMemberRecordsWithNormalizedShares(allAfterRes.results ?? []);
+    const savedMember = normalizedAll.find((m) => m.user_id === userId)!;
 
     return c.json({
-      member: toMemberRecord(saved!),
+      member: savedMember,
       enroll_code: enrollCode,
       enroll_code_expires_at: enrollCodeExpiresAt,
       web_login_url: webLoginUrl,
@@ -1760,7 +2297,7 @@ export function createApp(options: AppOptions = {}) {
     const groupId = groupRes.groupId;
 
     const existing = await c.env.DB.prepare(
-      `SELECT group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at
+      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
        FROM members
        WHERE group_id = ? AND user_id = ?`,
     )
@@ -1771,7 +2308,15 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const displayName =
-      body.display_name !== undefined ? String(body.display_name) : existing.display_name;
+      body.display_name !== undefined ? String(body.display_name).trim() : existing.display_name;
+    let googleEmail = existing.google_email ?? null;
+    if (body.google_email !== undefined) {
+      const emailCheck = normalizeGoogleEmail(body.google_email);
+      if (!emailCheck.ok) {
+        return jsonError(c, 400, 'bad_request', emailCheck.message);
+      }
+      googleEmail = emailCheck.value;
+    }
     const role = (body.role !== undefined ? body.role : existing.role) as MemberRole;
     const status = (body.status !== undefined ? body.status : existing.status) as MemberStatus;
     const shareWeight =
@@ -1784,6 +2329,17 @@ export function createApp(options: AppOptions = {}) {
     if (!VALID_STATUSES.has(status)) return jsonError(c, 400, 'bad_request', 'Invalid status');
     if (!Number.isFinite(shareWeight) || shareWeight < 0 || shareWeight > 1) {
       return jsonError(c, 400, 'bad_request', 'share_weight must be in [0, 1]');
+    }
+
+    if (googleEmail && status !== 'removed') {
+      const dupEmail = await c.env.DB.prepare(
+        `SELECT user_id FROM members WHERE group_id = ? AND google_email = ? AND user_id != ? AND status != 'removed'`,
+      )
+        .bind(groupId, googleEmail, userId)
+        .first<{ user_id: string }>();
+      if (dupEmail) {
+        return jsonError(c, 409, 'conflict', `Google email '${googleEmail}' is already assigned to another member in this group`);
+      }
     }
 
     const validActiveInvariant = await assertAtLeastOneActiveWeightedMember(c.env.DB, groupId, {
@@ -1834,10 +2390,11 @@ export function createApp(options: AppOptions = {}) {
     stmts.push(
       c.env.DB.prepare(
         `UPDATE members
-         SET display_name = ?, role = ?, status = ?, share_weight = ?
+         SET display_name = ?, google_email = ?, role = ?, status = ?, share_weight = ?
          WHERE group_id = ? AND user_id = ?${sessionGuard.sql}${activeGuardSql}`,
       ).bind(
         displayName,
+        googleEmail,
         role,
         status,
         shareWeight,
@@ -1871,24 +2428,113 @@ export function createApp(options: AppOptions = {}) {
       );
     }
 
+    const allAfterRes = await c.env.DB.prepare(
+      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
+       FROM members
+       WHERE group_id = ?`,
+    )
+      .bind(groupId)
+      .all<MemberDbRow>();
+    const savedMember = toMemberRecordsWithNormalizedShares(allAfterRes.results ?? []).find(
+      (m) => m.user_id === userId,
+    )!;
+
     return c.json({
-      member: {
-        user_id: userId,
-        display_name: displayName,
-        role,
-        status,
-        share_weight: shareWeight,
-        joined_at: existing.joined_at,
-      } satisfies MemberRecord,
+      member: savedMember,
     });
   });
 
   // -------------------------------------------------------------------------
-  // POST /v1/admin/members/:user_id/enroll-code
+  // DELETE /v1/admin/members/:user_id (hard-delete if no usage history, else soft-remove & revoke)
   // -------------------------------------------------------------------------
-  app.post('/v1/admin/members/:user_id/enroll-code', async (c) => {
-    const nowMs = getNow().getTime();
-    const nowIso = toUtcIso(nowMs);
+  app.delete('/v1/admin/members/:user_id', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const userId = c.req.param('user_id');
+    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+    const groupId = groupRes.groupId;
+
+    const existing = await c.env.DB.prepare(
+      `SELECT user_id FROM members WHERE group_id = ? AND user_id = ?`,
+    )
+      .bind(groupId, userId)
+      .first<{ user_id: string }>();
+    if (!existing) {
+      return jsonError(c, 404, 'not_found', `Member '${userId}' not found`);
+    }
+
+    const hasUsage = await c.env.DB.prepare(
+      `SELECT 1 AS ok FROM usage_events WHERE group_id = ? AND user_id = ? LIMIT 1`,
+    )
+      .bind(groupId, userId)
+      .first<{ ok: number }>();
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE web_sessions SET group_id = NULL, user_id = NULL WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'`,
+      ).bind(groupId, userId),
+      c.env.DB.prepare(`DELETE FROM web_sessions WHERE group_id = ? AND user_id = ?`).bind(groupId, userId),
+    );
+
+    if (hasUsage) {
+      stmts.push(
+        c.env.DB.prepare(
+          `UPDATE devices SET status = 'revoked' WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
+        ).bind(groupId, userId, ...sessionGuard.binds),
+        c.env.DB.prepare(
+          `UPDATE members SET status = 'removed', share_weight = 0, web_token_hash = NULL
+           WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
+        ).bind(groupId, userId, ...sessionGuard.binds),
+      );
+    } else {
+      stmts.push(
+        c.env.DB.prepare(`DELETE FROM devices WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`).bind(
+          groupId,
+          userId,
+          ...sessionGuard.binds,
+        ),
+        c.env.DB.prepare(`DELETE FROM members WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`).bind(
+          groupId,
+          userId,
+          ...sessionGuard.binds,
+        ),
+      );
+    }
+
+    stmts.push(
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
+        groupId,
+        nowIso,
+        true,
+        sessionGuard.sql,
+        sessionGuard.binds,
+      ),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+
+    return c.json({ deleted: !hasUsage, status: hasUsage ? 'removed' : 'deleted' });
+  });
+
+  // -------------------------------------------------------------------------
+  // POST & DELETE /v1/admin/members/:user_id/web-link (rotate or revoke member login link)
+  // -------------------------------------------------------------------------
+  app.post('/v1/admin/members/:user_id/web-link', async (c) => {
+    const nowIso = toUtcIso(getNow());
     const guard = await requireAdmin(c, nowIso, true);
     if (!guard.ok) return guard.response;
 
@@ -1908,11 +2554,107 @@ export function createApp(options: AppOptions = {}) {
       return jsonError(c, 404, 'not_found', `Member '${userId}' not found`);
     }
     if (member.status === 'removed') {
+      return jsonError(c, 400, 'bad_request', 'Cannot generate web link for a removed member');
+    }
+
+    const rawWebToken = `agy_web_${randomTokenHex(24)}`;
+    const webTokenHash = await sha256Hex(rawWebToken);
+    const origin = new URL(c.req.url).origin;
+    const webLoginUrl = `${origin}/#token=${rawWebToken}`;
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE members SET web_token_hash = ? WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
+      ).bind(webTokenHash, groupId, userId, ...sessionGuard.binds),
+      c.env.DB.prepare(
+        `DELETE FROM web_sessions WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'`,
+      ).bind(groupId, userId),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+
+    return c.json({ user_id: userId, web_login_url: webLoginUrl });
+  });
+
+  app.delete('/v1/admin/members/:user_id/web-link', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const userId = c.req.param('user_id');
+    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+    const groupId = groupRes.groupId;
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE members SET web_token_hash = NULL WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
+      ).bind(groupId, userId, ...sessionGuard.binds),
+      c.env.DB.prepare(
+        `DELETE FROM web_sessions WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'`,
+      ).bind(groupId, userId),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+
+    return c.body(null, 204);
+  });
+
+  // -------------------------------------------------------------------------
+  // POST /v1/admin/members/:user_id/enroll-code
+  // -------------------------------------------------------------------------
+  app.post('/v1/admin/members/:user_id/enroll-code', async (c) => {
+    const nowMs = getNow().getTime();
+    const nowIso = toUtcIso(nowMs);
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const userId = c.req.param('user_id');
+    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+    const groupId = groupRes.groupId;
+
+    const member = await c.env.DB.prepare(
+      `SELECT user_id, google_email, status FROM members WHERE group_id = ? AND user_id = ?`,
+    )
+      .bind(groupId, userId)
+      .first<{ user_id: string; google_email: string | null; status: MemberStatus }>();
+    if (!member) {
+      return jsonError(c, 404, 'not_found', `Member '${userId}' not found`);
+    }
+    if (member.status === 'removed') {
       return jsonError(c, 400, 'bad_request', 'Cannot issue enroll code for a removed member');
     }
 
+    let ttlSeconds = ENROLL_TTL_SECONDS;
+    const rawBody = await parseJsonBody(c.req.raw);
+    if (rawBody.ok && rawBody.data && typeof rawBody.data === 'object' && !Array.isArray(rawBody.data)) {
+      const ttlMin = Number((rawBody.data as Record<string, unknown>).ttl_minutes);
+      if (Number.isFinite(ttlMin) && ttlMin >= 1 && ttlMin <= 1440) {
+        ttlSeconds = Math.round(ttlMin * 60);
+      }
+    }
+
     const enrollCode = `agy_enr_${randomTokenHex(20)}`;
-    const enrollCodeExpiresAt = toUtcIso(nowMs + ENROLL_TTL_SECONDS * 1000);
+    const enrollCodeExpiresAt = toUtcIso(nowMs + ttlSeconds * 1000);
     const enrollHash = await sha256Hex(enrollCode);
 
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
@@ -1956,9 +2698,163 @@ export function createApp(options: AppOptions = {}) {
     return c.json({
       group_id: groupId,
       user_id: userId,
+      google_email: member.google_email ?? null,
       enroll_code: enrollCode,
       enroll_code_expires_at: enrollCodeExpiresAt,
     });
+  });
+
+  // -------------------------------------------------------------------------
+  // Member self-service device endpoints (/v1/me/devices, /v1/me/enroll-code)
+  // -------------------------------------------------------------------------
+  app.get('/v1/me/devices', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const auth = await authenticateAny(c.req.raw, c.env, nowIso);
+    if (!auth) {
+      return jsonError(c, 401, 'unauthorized', 'Authentication required');
+    }
+    if (!auth.groupId || !auth.userId) {
+      return c.json({ devices: [], google_email: null });
+    }
+
+    const [devRes, memberRow] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT device_id, device_name, user_id, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms
+         FROM devices
+         WHERE group_id = ? AND user_id = ?
+         ORDER BY last_seen_at DESC`,
+      )
+        .bind(auth.groupId, auth.userId)
+        .all<DeviceRecord>(),
+      c.env.DB.prepare(`SELECT google_email FROM members WHERE group_id = ? AND user_id = ?`)
+        .bind(auth.groupId, auth.userId)
+        .first<{ google_email: string | null }>(),
+    ]);
+
+    return c.json({
+      devices: devRes.results ?? [],
+      google_email: memberRow?.google_email ?? null,
+    });
+  });
+
+  app.post('/v1/me/enroll-code', async (c) => {
+    const nowMs = getNow().getTime();
+    const nowIso = toUtcIso(nowMs);
+    const auth = await authenticateAny(c.req.raw, c.env, nowIso);
+    if (!auth) {
+      return jsonError(c, 401, 'unauthorized', 'Authentication required');
+    }
+    if (auth.kind === 'web_session' && !verifyCsrf(c.req.raw)) {
+      return jsonError(c, 403, 'csrf_rejected', 'Same-origin CSRF check failed');
+    }
+    if (!auth.groupId || !auth.userId) {
+      return jsonError(c, 400, 'bad_request', 'No member profile bound to current session');
+    }
+
+    const member = await c.env.DB.prepare(
+      `SELECT m.user_id, m.google_email, m.status, g.status AS group_status
+       FROM members m
+       JOIN groups g ON g.group_id = m.group_id
+       WHERE m.group_id = ? AND m.user_id = ?`,
+    )
+      .bind(auth.groupId, auth.userId)
+      .first<{ user_id: string; google_email: string | null; status: MemberStatus; group_status: GroupStatus }>();
+
+    if (!member || member.status === 'removed' || member.group_status !== 'active') {
+      return jsonError(c, 403, 'forbidden', 'Member is inactive or group archived');
+    }
+
+    const enrollCode = `agy_enr_${randomTokenHex(20)}`;
+    const enrollCodeExpiresAt = toUtcIso(nowMs + 10 * 60 * 1000); // 10 minutes single-use
+    const enrollHash = await sha256Hex(enrollCode);
+
+    await c.env.DB.prepare(
+      `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+       VALUES (?, ?, ?, ?)`,
+    )
+      .bind(
+        auth.groupId,
+        `enroll:${enrollHash}`,
+        JSON.stringify({
+          user_id: auth.userId,
+          expires_at: enrollCodeExpiresAt,
+          created_at: nowIso,
+        }),
+        nowIso,
+      )
+      .run();
+
+    return c.json({
+      group_id: auth.groupId,
+      user_id: auth.userId,
+      google_email: member.google_email ?? null,
+      enroll_code: enrollCode,
+      enroll_code_expires_at: enrollCodeExpiresAt,
+    });
+  });
+
+  app.patch('/v1/me/devices/:device_id', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const auth = await authenticateAny(c.req.raw, c.env, nowIso);
+    if (!auth) {
+      return jsonError(c, 401, 'unauthorized', 'Authentication required');
+    }
+    if (auth.kind === 'web_session' && !verifyCsrf(c.req.raw)) {
+      return jsonError(c, 403, 'csrf_rejected', 'Same-origin CSRF check failed');
+    }
+    if (!auth.groupId || !auth.userId) {
+      return jsonError(c, 403, 'forbidden', 'No member profile bound to current session');
+    }
+
+    const parsed = await parseJsonBody(c.req.raw);
+    if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
+      return jsonError(c, 400, 'bad_request', 'Invalid JSON body');
+    }
+    const deviceName = String((parsed.data as Record<string, unknown>).device_name ?? '').trim();
+    if (deviceName.length < 1 || deviceName.length > 64) {
+      return jsonError(c, 400, 'bad_request', 'device_name must be 1..64 chars');
+    }
+
+    const deviceId = c.req.param('device_id');
+    const res = await c.env.DB.prepare(
+      `UPDATE devices SET device_name = ? WHERE group_id = ? AND user_id = ? AND device_id = ?`,
+    )
+      .bind(deviceName, auth.groupId, auth.userId, deviceId)
+      .run();
+
+    if ((res.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 404, 'not_found', `Device '${deviceId}' not found`);
+    }
+
+    return c.json({ device_id: deviceId, device_name: deviceName });
+  });
+
+  app.delete('/v1/me/devices/:device_id', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const auth = await authenticateAny(c.req.raw, c.env, nowIso);
+    if (!auth) {
+      return jsonError(c, 401, 'unauthorized', 'Authentication required');
+    }
+    if (auth.kind === 'web_session' && !verifyCsrf(c.req.raw)) {
+      return jsonError(c, 403, 'csrf_rejected', 'Same-origin CSRF check failed');
+    }
+    if (!auth.groupId || !auth.userId) {
+      return jsonError(c, 403, 'forbidden', 'No member profile bound to current session');
+    }
+
+    const deviceId = c.req.param('device_id');
+    const batchRes = await c.env.DB.batch([
+      c.env.DB.prepare(
+        `UPDATE devices SET status = 'revoked' WHERE group_id = ? AND user_id = ? AND device_id = ?`,
+      ).bind(auth.groupId, auth.userId, deviceId),
+      ...buildBumpStateVersionStatements(c.env.DB, auth.groupId, nowIso, true),
+    ]);
+
+    if ((batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 404, 'not_found', `Device '${deviceId}' not found`);
+    }
+
+    return c.json({ device_id: deviceId, status: 'revoked', revoked_at: nowIso });
   });
 
   // -------------------------------------------------------------------------
@@ -2014,6 +2910,49 @@ export function createApp(options: AppOptions = {}) {
       revoked_at: nowIso,
     });
   }
+
+  app.patch('/v1/admin/devices/:device_id', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const deviceId = c.req.param('device_id');
+    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+    const groupId = groupRes.groupId;
+
+    const parsed = await parseJsonBody(c.req.raw);
+    if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
+      return jsonError(c, 400, 'bad_request', 'Invalid JSON body');
+    }
+    const deviceName = String((parsed.data as Record<string, unknown>).device_name ?? '').trim();
+    if (deviceName.length < 1 || deviceName.length > 64) {
+      return jsonError(c, 400, 'bad_request', 'device_name must be 1..64 chars');
+    }
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+    const updateIdx = stmts.length;
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE devices SET device_name = ? WHERE group_id = ? AND device_id = ?${sessionGuard.sql}`,
+      ).bind(deviceName, groupId, deviceId, ...sessionGuard.binds),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    if ((batchRes[updateIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 404, 'not_found', `Device '${deviceId}' not found`);
+    }
+
+    return c.json({ device_id: deviceId, device_name: deviceName });
+  });
 
   app.post('/v1/admin/devices/:device_id/revoke', handleRevokeDevice);
   app.delete('/v1/admin/devices/:device_id', handleRevokeDevice);
@@ -2116,6 +3055,25 @@ export function createApp(options: AppOptions = {}) {
     });
   });
 
+  app.get('/v1/admin/rates', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const guard = await requireAdmin(c, nowIso, false);
+    if (!guard.ok) return guard.response;
+
+    const requestedGroupId = c.req.query('group_id')?.trim();
+    if (requestedGroupId) {
+      const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, requestedGroupId);
+      if (!groupRes.ok) {
+        return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+      }
+      const rates = await getModelRates(c.env.DB, groupRes.groupId);
+      return c.json({ model_rates: rates });
+    }
+
+    const rates = await getGlobalModelRates(c.env.DB);
+    return c.json({ model_rates: rates });
+  });
+
   app.put('/v1/admin/rates', async (c) => {
     const nowIso = toUtcIso(getNow());
     const guard = await requireAdmin(c, nowIso, true);
@@ -2132,7 +3090,65 @@ export function createApp(options: AppOptions = {}) {
       return jsonError(c, 400, 'bad_request', check.message);
     }
 
-    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
+    const requestedGroupId = c.req.query('group_id')?.trim();
+    const isWorkerOperator =
+      guard.auth.kind === 'admin_bearer' ||
+      (guard.auth.kind === 'web_session' && guard.auth.authMethod === 'admin_token');
+
+    // Global Hub-wide model_rates mode when operator omits ?group_id=
+    if (!requestedGroupId && isWorkerOperator) {
+      const activeGroupsRes = await c.env.DB.prepare(
+        `SELECT group_id FROM groups WHERE status = 'active'`,
+      ).all<{ group_id: string }>();
+      const groupIds = (activeGroupsRes.results ?? []).map((r) => r.group_id);
+
+      const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+      const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+      const ratesJson = JSON.stringify({ ...check.value, updated_at: nowIso });
+      const stmts: D1PreparedStatement[] = [];
+      if (sessionVerify) stmts.push(sessionVerify);
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO global_kv (key, value_json, updated_at)
+           SELECT 'model_rates', ?, ?
+           FROM (SELECT 1)
+           WHERE 1 = 1${sessionGuard.sql}
+           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        ).bind(ratesJson, nowIso, ...sessionGuard.binds),
+      );
+      for (const gid of groupIds) {
+        stmts.push(
+          c.env.DB.prepare(
+            `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+             SELECT ?, 'model_rates', ?, ?
+             FROM (SELECT 1)
+             WHERE 1 = 1${sessionGuard.sql}
+             ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+          ).bind(gid, ratesJson, nowIso, ...sessionGuard.binds),
+          ...buildBumpStateVersionStatements(
+            c.env.DB,
+            gid,
+            nowIso,
+            true,
+            sessionGuard.sql,
+            sessionGuard.binds,
+          ),
+        );
+      }
+
+      const batchRes = await c.env.DB.batch(stmts);
+      if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+        return rejectRevokedAdminSession(c, nowIso);
+      }
+
+      return c.json({
+        updated_at: nowIso,
+        updated_groups: groupIds.length,
+        state_version: 1,
+      });
+    }
+
+    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, requestedGroupId);
     if (!groupRes.ok) {
       return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
     }
@@ -2140,6 +3156,7 @@ export function createApp(options: AppOptions = {}) {
 
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const ratesJson = JSON.stringify({ ...check.value, updated_at: nowIso });
     const stmts: D1PreparedStatement[] = [];
     if (sessionVerify) stmts.push(sessionVerify);
     stmts.push(
@@ -2149,7 +3166,7 @@ export function createApp(options: AppOptions = {}) {
          FROM (SELECT 1)
          WHERE 1 = 1${sessionGuard.sql}
          ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      ).bind(groupId, JSON.stringify(check.value), nowIso, ...sessionGuard.binds),
+      ).bind(groupId, ratesJson, nowIso, ...sessionGuard.binds),
       ...buildBumpStateVersionStatements(
         c.env.DB,
         groupId,

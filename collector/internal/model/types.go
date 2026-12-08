@@ -88,7 +88,9 @@ type EnrollRequest struct {
 // EnrollResponse matches POST /v1/enroll 200 response in hub-api.v1.yaml.
 type EnrollResponse struct {
 	GroupID     string `json:"group_id"`
+	GroupName   string `json:"group_name,omitempty"`
 	UserID      string `json:"user_id"`
+	GoogleEmail string `json:"google_email,omitempty"`
 	DeviceID    string `json:"device_id"`
 	DeviceToken string `json:"device_token"`
 	EnrolledAt  string `json:"enrolled_at"`

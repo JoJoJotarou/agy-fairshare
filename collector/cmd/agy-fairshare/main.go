@@ -70,7 +70,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "agy-fairshare — Zero-CGO Antigravity Family Fairshare Collector & CLI")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  agy-fairshare enroll   --hub <url> --code <code> [--group <id>] [--device-id <id>] [--email <e1,e2>] [--t3-instance <i1>] [--config <path>]")
+	fmt.Fprintln(w, "  agy-fairshare enroll   --hub <url> --code <code> [--device-id <id>] [--config <path>]")
 	fmt.Fprintln(w, "  agy-fairshare run      [--config <path>] [--once]")
 	fmt.Fprintln(w, "  agy-fairshare status   [--config <path>] [--group <id>] [--json]")
 	fmt.Fprintln(w, "  agy-fairshare backfill --since <RFC3339> [--group <id>] [--dry-run] [--config <path>]")
@@ -185,9 +185,30 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	// P1-14: Quarantine old spool if re-enrollment changes hub_url or user_id for this group_id.
+	// Automatically include member's Google email returned by Hub (no manual --email needed!)
+	if strings.TrimSpace(resp.GoogleEmail) != "" {
+		emails = append(emails, strings.TrimSpace(resp.GoogleEmail))
+	}
+
+	// Reject binding the same Google account email to two different family groups / Hubs.
+	for _, em := range emails {
+		if conflict := cfg.FindEmailConflict(cleanHubURL, resp.GroupID, em); conflict != nil {
+			fmt.Fprintf(
+				stderr,
+				"error: Google email %q is already bound to group %q (%s); a single Google account can only belong to one family group\n",
+				strings.ToLower(strings.TrimSpace(em)),
+				conflict.GroupID,
+				conflict.HubURL,
+			)
+			return 1
+		}
+	}
+
+	storageKey := config.BindingKey(cleanHubURL, resp.GroupID)
+
+	// P1-14: Quarantine old spool if re-enrollment changes hub_url or user_id for this binding.
 	var prevHubURL, prevUserID string
-	if existing := cfg.FindGroup(resp.GroupID); existing != nil {
+	if existing := cfg.FindGroupByHub(cleanHubURL, resp.GroupID); existing != nil {
 		prevHubURL = existing.HubURL
 		prevUserID = existing.UserID
 	}
@@ -196,7 +217,7 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "init spool failed: %v\n", err)
 		return 1
 	}
-	if qPath, err := sp.QuarantineIfEnrollmentChanged(resp.GroupID, prevHubURL, prevUserID, cleanHubURL, resp.UserID); err != nil {
+	if qPath, err := sp.QuarantineIfEnrollmentChanged(storageKey, prevHubURL, prevUserID, cleanHubURL, resp.UserID); err != nil {
 		fmt.Fprintf(stderr, "quarantine old spool failed: %v\n", err)
 		return 1
 	} else if qPath != "" {
@@ -209,7 +230,7 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		UserID:         resp.UserID,
 		DeviceID:       resp.DeviceID,
 		EnrolledAt:     resp.EnrolledAt,
-		StateCachePath: config.DefaultStateCachePath(configDir, resp.GroupID),
+		StateCachePath: config.DefaultStateCachePathForBinding(configDir, cleanHubURL, resp.GroupID),
 		AccountFilter:  config.DefaultAccountFilter(homeDir, runtime.GOOS, emails, t3Instances),
 	}
 	cfg.UpsertGroup(binding)
@@ -225,7 +246,7 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "load tokens failed: %v\n", err)
 		return 1
 	}
-	tokens.Set(resp.GroupID, resp.DeviceToken)
+	tokens.SetForBinding(cleanHubURL, resp.GroupID, resp.DeviceToken)
 	if err := config.SaveTokens(tokensPath, tokens); err != nil {
 		fmt.Fprintf(stderr, "save tokens failed: %v\n", err)
 		return 1
@@ -233,10 +254,18 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 
 	// P1-17: Clear any prior persistent 401 revocation entry now that a new token is saved.
 	if revStore, err := spool.NewRevocationStore(configDir); err == nil {
+		_ = revStore.Clear(storageKey)
 		_ = revStore.Clear(resp.GroupID)
 	}
 
-	fmt.Fprintf(stdout, "Enrolled device %q for user %q in group %q\n", resp.DeviceID, resp.UserID, resp.GroupID)
+	groupLabel := resp.GroupID
+	if strings.TrimSpace(resp.GroupName) != "" {
+		groupLabel = fmt.Sprintf("%s (%s)", resp.GroupName, resp.GroupID)
+	}
+	fmt.Fprintf(stdout, "Enrolled device %q for user %q in group %s\n", resp.DeviceID, resp.UserID, groupLabel)
+	if len(binding.AccountFilter.FamilyEmails) > 0 {
+		fmt.Fprintf(stdout, "Matched Google email(s): %s\n", strings.Join(binding.AccountFilter.FamilyEmails, ", "))
+	}
 	fmt.Fprintf(stdout, "Config: %s\n", cfgPath)
 	fmt.Fprintf(stdout, "State cache: %s\n", binding.StateCachePath)
 	return 0

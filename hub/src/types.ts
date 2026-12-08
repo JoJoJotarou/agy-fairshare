@@ -1,6 +1,7 @@
 export type PoolId = 'gemini' | '3p';
 export type WindowType = '5h' | '7d';
 export type PlanTier = 'pro_1x' | 'ultra_5x' | 'ultra_20x' | 'custom';
+export type ShareMode = 'equal' | 'custom';
 export type GroupStatus = 'active' | 'archived';
 export type MemberRole = 'admin' | 'member';
 export type MemberStatus = 'active' | 'paused' | 'removed';
@@ -123,6 +124,7 @@ export interface GroupConfig {
   group_name: string;
   group_timezone: string;
   plan_tier: PlanTier;
+  share_mode?: ShareMode;
   fairness: FairnessConfig;
   calibration: CalibrationConfig;
   retention_days: number;
@@ -140,9 +142,12 @@ export interface GroupRow {
 export interface MemberRecord {
   user_id: string;
   display_name: string;
+  google_email?: string | null;
   role: MemberRole;
   status: MemberStatus;
   share_weight: number;
+  effective_share_pct?: number;
+  has_web_link?: boolean;
   joined_at: string;
 }
 
@@ -154,6 +159,7 @@ export interface MemberDbRow extends MemberRecord {
 
 export interface DeviceRecord {
   device_id: string;
+  device_name?: string | null;
   user_id: string;
   status: DeviceStatus;
   os: DeviceOS;
@@ -180,7 +186,11 @@ export interface GroupSummary {
   group_id: string;
   group_name: string;
   plan_tier: PlanTier;
+  status?: GroupStatus;
+  group_timezone?: string;
+  share_mode?: ShareMode;
   member_count: number;
+  device_count?: number;
   role: MemberRole;
 }
 

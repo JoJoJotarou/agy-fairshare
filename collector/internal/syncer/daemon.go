@@ -99,9 +99,10 @@ type Daemon struct {
 	nowFunc          func() time.Time
 
 	mu              sync.Mutex
-	groups          map[string]*groupRuntime
-	groupOrder      []string
-	anchorCacheSeen map[string]time.Time // cachePath -> last modtime submitted
+	groups                  map[string]*groupRuntime
+	groupOrder              []string
+	bindingKeyByOriginGroup map[string]string
+	anchorCacheSeen         map[string]time.Time // cachePath -> last modtime submitted
 }
 
 // DaemonOption customizes Daemon construction.
@@ -179,9 +180,10 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 		logger:          log.New(os.Stderr, "[agy-fairshare] ", log.LstdFlags),
 		cmdRunner:       defaultCommandRunner,
 		nowFunc:         func() time.Time { return time.Now().UTC() },
-		groups:          make(map[string]*groupRuntime, len(cfg.Groups)),
-		groupOrder:      make([]string, 0, len(cfg.Groups)),
-		anchorCacheSeen: make(map[string]time.Time),
+		groups:                  make(map[string]*groupRuntime, len(cfg.Groups)),
+		groupOrder:              make([]string, 0, len(cfg.Groups)),
+		bindingKeyByOriginGroup: make(map[string]string, len(cfg.Groups)),
+		anchorCacheSeen:         make(map[string]time.Time),
 	}
 
 	for _, opt := range opts {
@@ -190,45 +192,70 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 		}
 	}
 
+	groupIDCounts := make(map[string]int, len(cfg.Groups))
 	for _, g := range cfg.Groups {
+		groupIDCounts[g.GroupID]++
+	}
+
+	for _, g := range cfg.Groups {
+		compositeKey := config.BindingKey(g.HubURL, g.GroupID)
+		allowLegacyBare := groupIDCounts[g.GroupID] == 1
+		storageKey := g.GroupID
+		if !allowLegacyBare {
+			storageKey = compositeKey
+		} else if _, ok := tokens.Get(compositeKey); ok {
+			storageKey = compositeKey
+		}
+
 		// Isolate spool per enrollment identity (hub_origin | group_id | user_id).
-		if qPath, err := sp.EnsureEnrollment(g.GroupID, g.HubURL, g.UserID); err != nil {
+		if qPath, err := sp.EnsureEnrollment(storageKey, g.HubURL, g.UserID); err != nil {
 			return nil, fmt.Errorf("ensure spool enrollment for group %q: %w", g.GroupID, err)
 		} else if qPath != "" {
 			d.logger.Printf("quarantined previous spool for group %s after enrollment change", g.GroupID)
 		}
 
-		tok, _ := tokens.Get(g.GroupID)
+		tok, _ := tokens.GetForBinding(g.HubURL, g.GroupID, allowLegacyBare)
 		isRevoked := false
 		if tok != "" {
-			if revStore.IsRevoked(g.GroupID, tok) {
+			if revStore.IsRevoked(storageKey, tok) {
 				isRevoked = true
 				// Ensure stale state cache is removed for already-revoked group.
 				if g.StateCachePath != "" {
 					_ = os.Remove(g.StateCachePath)
 				}
-			} else if revStore.HasEntry(g.GroupID) {
+			} else if revStore.HasEntry(storageKey) {
 				// Re-enrollment replaced the token -> automatically clear stale revocation!
-				_ = revStore.Clear(g.GroupID)
+				_ = revStore.Clear(storageKey)
 			}
 		}
 
-		confirmedWM := initialGroupWatermark(g, wmStore)
-		d.groups[g.GroupID] = &groupRuntime{
+		confirmedWM := initialGroupWatermark(storageKey, g, wmStore)
+		d.groups[storageKey] = &groupRuntime{
 			binding:                   g,
 			token:                     tok,
 			revoked:                   isRevoked,
 			lastConfirmedFlushedUntil: confirmedWM,
 		}
-		d.groupOrder = append(d.groupOrder, g.GroupID)
+		d.bindingKeyByOriginGroup[config.NormalizeHubOrigin(g.HubURL)+"|"+g.GroupID] = storageKey
+		d.groupOrder = append(d.groupOrder, storageKey)
 	}
 
 	return d, nil
 }
 
-func initialGroupWatermark(g config.GroupBinding, wmStore *spool.WatermarkStore) time.Time {
+func (d *Daemon) keyForBinding(b *config.GroupBinding) string {
+	if b == nil {
+		return ""
+	}
+	if key, ok := d.bindingKeyByOriginGroup[config.NormalizeHubOrigin(b.HubURL)+"|"+b.GroupID]; ok {
+		return key
+	}
+	return b.GroupID
+}
+
+func initialGroupWatermark(storageKey string, g config.GroupBinding, wmStore *spool.WatermarkStore) time.Time {
 	if wmStore != nil {
-		if ts, ok := wmStore.Get(g.GroupID); ok {
+		if ts, ok := wmStore.Get(storageKey); ok {
 			return ts
 		}
 	}
@@ -252,12 +279,19 @@ func (d *Daemon) Spool() *spool.Spool {
 	return d.spool
 }
 
-// IsGroupRevoked returns true if Hub returned HTTP 401 for groupID (persisted across restarts).
+// IsGroupRevoked returns true if Hub returned HTTP 401 for groupID or storageKey (persisted across restarts).
 func (d *Daemon) IsGroupRevoked(groupID string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	gr, ok := d.groups[groupID]
-	return ok && gr.revoked
+	if gr, ok := d.groups[groupID]; ok {
+		return gr.revoked
+	}
+	for _, gr := range d.groups {
+		if gr.binding.GroupID == groupID && gr.revoked {
+			return true
+		}
+	}
+	return false
 }
 
 // GroupETag returns the currently cached ETag for groupID.
@@ -438,14 +472,16 @@ func (d *Daemon) ScanLogs() int {
 				continue
 			}
 
+			targetKey := d.keyForBinding(target)
+
 			// P0-2: Enforce conversation ownership conflict suppression.
-			if hasOwner && ownerConflicts(owner, target.GroupID, normHintEmail) {
+			if hasOwner && ownerConflicts(owner, targetKey, normHintEmail) {
 				eofInfo, err := parser.InspectTranscriptEOF(filePath)
 				if err != nil {
 					continue
 				}
 				if !hasCP || eofInfo.Offset != cp.Offset || eofInfo.Size != cp.Size || eofInfo.FileID != cp.FileID || eofInfo.TailFingerprint != cp.TailFingerprint {
-					d.logger.Printf("suppressing conflicting conversation usage for group %s (owner mismatch)", target.GroupID)
+					d.logger.Printf("suppressing conflicting conversation usage for group %s (owner mismatch)", targetKey)
 					d.checkpoints.Set(filePath, spool.FileCheckpoint{
 						Offset:          eofInfo.Offset,
 						Size:            eofInfo.Size,
@@ -459,7 +495,7 @@ func (d *Daemon) ScanLogs() int {
 				continue
 			}
 
-			if d.IsGroupRevoked(target.GroupID) {
+			if d.IsGroupRevoked(targetKey) {
 				continue
 			}
 
@@ -488,25 +524,25 @@ func (d *Daemon) ScanLogs() int {
 			}
 
 			if len(res.Events) > 0 {
-				if err := d.spool.Enqueue(target.GroupID, res.Events); err != nil {
+				if err := d.spool.Enqueue(targetKey, res.Events); err != nil {
 					var corruptErr *spool.CorruptSpoolError
 					if errors.As(err, &corruptErr) {
-						d.logger.Printf("spool corruption quarantined for group %s: %v", target.GroupID, corruptErr)
+						d.logger.Printf("spool corruption quarantined for group %s: %v", targetKey, corruptErr)
 					} else {
-						d.logger.Printf("spool enqueue error for group %s: %v", target.GroupID, err)
+						d.logger.Printf("spool enqueue error for group %s: %v", targetKey, err)
 						continue
 					}
 				}
 				if !hasOwner && verified {
 					d.owners.Set(convKey, spool.ConversationOwner{
 						Email:      normHintEmail,
-						GroupID:    target.GroupID,
+						GroupID:    targetKey,
 						VerifiedAt: now.Format("2006-01-02T15:04:05Z"),
 					})
 					ownersDirty = true
 				}
 				totalEnqueued += len(res.Events)
-				d.markGroupQueued(target.GroupID, now)
+				d.markGroupQueued(targetKey, now)
 			}
 
 			lastTS := cp.LastEventTS
@@ -912,8 +948,10 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
 			continue
 		}
 
+		targetKey := d.keyForBinding(target)
+
 		d.mu.Lock()
-		gr := d.groups[target.GroupID]
+		gr := d.groups[targetKey]
 		if gr == nil || gr.revoked || gr.token == "" {
 			d.mu.Unlock()
 			continue
@@ -935,17 +973,17 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
 
 		if _, err := d.client.Anchor(ctx, hubURL, token, *batch); err != nil {
 			if errors.Is(err, ErrUnauthorized) {
-				d.markGroupRevoked(target.GroupID)
+				d.markGroupRevoked(targetKey)
 			} else {
-				d.logger.Printf("anchor submit error for group %s: %v", target.GroupID, err)
-				errs = append(errs, fmt.Errorf("anchor %s: %w", target.GroupID, err))
+				d.logger.Printf("anchor submit error for group %s: %v", targetKey, err)
+				errs = append(errs, fmt.Errorf("anchor %s: %w", targetKey, err))
 			}
 			continue
 		}
 
 		d.mu.Lock()
 		d.anchorCacheSeen[cachePath] = info.ModTime()
-		if gr := d.groups[target.GroupID]; gr != nil {
+		if gr := d.groups[targetKey]; gr != nil {
 			gr.lastAnchorSent = now
 			if snap.ObservedAt.After(gr.lastObservedAt) {
 				gr.lastObservedAt = snap.ObservedAt
@@ -995,8 +1033,10 @@ func (d *Daemon) ProbeCLIQuotaAnchors(ctx context.Context, force bool) error {
 		groupSkip = 10 * time.Minute
 	}
 
+	targetKey := d.keyForBinding(target)
+
 	d.mu.Lock()
-	gr := d.groups[target.GroupID]
+	gr := d.groups[targetKey]
 	if gr == nil || gr.revoked || gr.token == "" {
 		d.mu.Unlock()
 		return nil
@@ -1036,14 +1076,14 @@ func (d *Daemon) ProbeCLIQuotaAnchors(ctx context.Context, force bool) error {
 
 	out, err := d.cmdRunner(probeCtx, binPath, "usage", "--json")
 	if err != nil {
-		d.logger.Printf("agy usage fallback probe error for group %s: %v", target.GroupID, err)
-		return fmt.Errorf("agy usage probe %s: %w", target.GroupID, err)
+		d.logger.Printf("agy usage fallback probe error for group %s: %v", targetKey, err)
+		return fmt.Errorf("agy usage probe %s: %w", targetKey, err)
 	}
 
 	snap, err := parser.ParseAgyUsageJSON(out, now)
 	if err != nil {
-		d.logger.Printf("agy usage fallback parse error for group %s: %v", target.GroupID, err)
-		return fmt.Errorf("parse agy usage %s: %w", target.GroupID, err)
+		d.logger.Printf("agy usage fallback parse error for group %s: %v", targetKey, err)
+		return fmt.Errorf("parse agy usage %s: %w", targetKey, err)
 	}
 
 	// Re-verify account identity using both local CLI credential hint and probe output.
@@ -1056,7 +1096,7 @@ func (d *Daemon) ProbeCLIQuotaAnchors(ctx context.Context, force bool) error {
 	}
 	finalGcpTos := hint.IsGcpTos || snap.IsGcpTos
 	finalTarget, finalVerified := d.router.RouteVerified("antigravity-cli", finalEmail, "", finalGcpTos)
-	if finalTarget == nil || !finalVerified || finalTarget.GroupID != target.GroupID {
+	if finalTarget == nil || !finalVerified || d.keyForBinding(finalTarget) != targetKey {
 		return nil
 	}
 
@@ -1068,16 +1108,16 @@ func (d *Daemon) ProbeCLIQuotaAnchors(ctx context.Context, force bool) error {
 
 	if _, err := d.client.Anchor(ctx, hubURL, token, *batch); err != nil {
 		if errors.Is(err, ErrUnauthorized) {
-			d.markGroupRevoked(target.GroupID)
+			d.markGroupRevoked(targetKey)
 			return nil
 		}
-		d.recordGroupFailure(target.GroupID, now)
-		d.logger.Printf("agy usage anchor submit error for group %s: %v", target.GroupID, err)
-		return fmt.Errorf("cli anchor %s: %w", target.GroupID, err)
+		d.recordGroupFailure(targetKey, now)
+		d.logger.Printf("agy usage anchor submit error for group %s: %v", targetKey, err)
+		return fmt.Errorf("cli anchor %s: %w", targetKey, err)
 	}
 
 	d.mu.Lock()
-	if gr := d.groups[target.GroupID]; gr != nil {
+	if gr := d.groups[targetKey]; gr != nil {
 		gr.lastCLIProbe = now
 		gr.lastAnchorSent = now
 		if snap.ObservedAt.After(gr.lastObservedAt) {
@@ -1261,13 +1301,14 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 		if target == nil || !verified {
 			continue
 		}
-		if opts.GroupID != "" && target.GroupID != opts.GroupID {
+		targetKey := d.keyForBinding(target)
+		if opts.GroupID != "" && target.GroupID != opts.GroupID && targetKey != opts.GroupID {
 			continue
 		}
 		normHintEmail := strings.ToLower(strings.TrimSpace(hint.AccountEmail))
 
-		if seenIDs[target.GroupID] == nil {
-			seenIDs[target.GroupID] = make(map[string]struct{})
+		if seenIDs[targetKey] == nil {
+			seenIDs[targetKey] = make(map[string]struct{})
 		}
 
 		for _, filePath := range files {
@@ -1276,7 +1317,7 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 			convID := parser.ExtractConversationID(filePath)
 			convKey := conversationOwnerKey(src.rootID, convID)
 			owner, hasOwner := d.owners.Get(convKey)
-			if !hasOwner || owner.VerifiedAt == "" || ownerConflicts(owner, target.GroupID, normHintEmail) {
+			if !hasOwner || owner.VerifiedAt == "" || ownerConflicts(owner, targetKey, normHintEmail) {
 				continue
 			}
 
@@ -1292,11 +1333,11 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 				continue
 			}
 			for _, ev := range events {
-				if _, dup := seenIDs[target.GroupID][ev.EventID]; dup {
+				if _, dup := seenIDs[targetKey][ev.EventID]; dup {
 					continue
 				}
-				seenIDs[target.GroupID][ev.EventID] = struct{}{}
-				grouped[target.GroupID] = append(grouped[target.GroupID], ev)
+				seenIDs[targetKey][ev.EventID] = struct{}{}
+				grouped[targetKey] = append(grouped[targetKey], ev)
 			}
 		}
 	}
