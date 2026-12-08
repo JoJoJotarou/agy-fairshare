@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -46,6 +47,8 @@ func ParseT3CacheFile(path string) (*ParsedQuotaSnapshot, error) {
 
 // ParseT3CacheBytes parses T3 Code cache JSON bytes into unverified quota anchor items,
 // preserving full IEEE-754 float64 precision (e.g., 100 - 4.474377632141113 = 95.52562236785889).
+// Malformed non-null timestamps, out-of-range percentages (<0 or >100), and conflicting
+// duplicate window observations are strictly rejected with errors.
 func ParseT3CacheBytes(data []byte, fallbackInstanceID string, fallbackObservedAt time.Time) (*ParsedQuotaSnapshot, error) {
 	var root map[string]any
 	if err := json.Unmarshal(data, &root); err != nil {
@@ -72,26 +75,31 @@ func ParseT3CacheBytes(data []byte, fallbackInstanceID string, fallbackObservedA
 		if snap.AccountEmail == "" {
 			for _, k := range []string{"accountEmail", "account_email", "email", "userEmail", "user_email"} {
 				if s, ok := asNonEmptyString(m[k]); ok {
-					snap.AccountEmail = s
+					snap.AccountEmail = strings.ToLower(s)
 					break
 				}
 			}
 		}
-		if b, ok := extractBool(m, "isGcpTos", "is_gcp_tos", "lastLoginIsGcpTos"); ok && b {
+		if b, ok := extractBool(m, "isGcpTos", "is_gcp_tos", "lastLoginIsGcpTos", "gcpTos", "gcp_tos"); ok && b {
 			snap.IsGcpTos = true
 		}
 		for _, k := range []string{"observedAt", "observed_at", "fetchedAt", "fetched_at", "updatedAt", "updated_at", "timestamp", "cachedAt", "cached_at"} {
 			if v, exists := m[k]; exists && v != nil {
-				if ts, ok := parseFlexibleTime(v); ok {
-					snap.ObservedAt = ts.UTC()
-					break
+				ts, ok := parseFlexibleTime(v)
+				if !ok {
+					return nil, fmt.Errorf("malformed %s timestamp in t3 cache: %v", k, v)
 				}
+				snap.ObservedAt = ts.UTC()
+				break
 			}
 		}
 	}
 
 	observedStr := snap.ObservedAt.UTC().Format("2006-01-02T15:04:05Z")
-	anchors := extractAnchorItems(containers, "t3_cache", observedStr)
+	anchors, err := extractAnchorItems(containers, "t3_cache", observedStr)
+	if err != nil {
+		return nil, err
+	}
 	if len(anchors) == 0 {
 		return nil, errors.New("no valid quota windows found in t3 cache")
 	}
@@ -100,6 +108,8 @@ func ParseT3CacheBytes(data []byte, fallbackInstanceID string, fallbackObservedA
 }
 
 // ParseAgyUsageJSON parses stdout from `agy usage --json` into unverified quota anchor items.
+// Malformed non-null timestamps, out-of-range percentages (<0 or >100), and conflicting
+// duplicate window observations are strictly rejected with errors.
 func ParseAgyUsageJSON(data []byte, observedAt time.Time) (*ParsedQuotaSnapshot, error) {
 	var root map[string]any
 	if err := json.Unmarshal(data, &root); err != nil {
@@ -119,26 +129,31 @@ func ParseAgyUsageJSON(data []byte, observedAt time.Time) (*ParsedQuotaSnapshot,
 		if snap.AccountEmail == "" {
 			for _, k := range []string{"email", "accountEmail", "account_email", "user_email", "userEmail"} {
 				if s, ok := asNonEmptyString(m[k]); ok {
-					snap.AccountEmail = s
+					snap.AccountEmail = strings.ToLower(s)
 					break
 				}
 			}
 		}
-		if b, ok := extractBool(m, "isGcpTos", "is_gcp_tos", "lastLoginIsGcpTos"); ok && b {
+		if b, ok := extractBool(m, "isGcpTos", "is_gcp_tos", "lastLoginIsGcpTos", "gcpTos", "gcp_tos"); ok && b {
 			snap.IsGcpTos = true
 		}
 		for _, k := range []string{"observed_at", "observedAt", "timestamp", "fetched_at", "fetchedAt"} {
 			if v, exists := m[k]; exists && v != nil {
-				if ts, ok := parseFlexibleTime(v); ok {
-					snap.ObservedAt = ts.UTC()
-					break
+				ts, ok := parseFlexibleTime(v)
+				if !ok {
+					return nil, fmt.Errorf("malformed %s timestamp in agy usage json: %v", k, v)
 				}
+				snap.ObservedAt = ts.UTC()
+				break
 			}
 		}
 	}
 
 	observedStr := snap.ObservedAt.UTC().Format("2006-01-02T15:04:05Z")
-	anchors := extractAnchorItems(containers, "agy_cli", observedStr)
+	anchors, err := extractAnchorItems(containers, "agy_cli", observedStr)
+	if err != nil {
+		return nil, err
+	}
 	if len(anchors) == 0 {
 		return nil, errors.New("no valid quota windows found in agy usage json")
 	}
@@ -164,12 +179,20 @@ func BuildVerifiedAnchorBatch(snap *ParsedQuotaSnapshot, verified bool, logsFlus
 		if (item.PoolID != "gemini" && item.PoolID != "3p") || (item.WindowType != "5h" && item.WindowType != "7d") {
 			continue
 		}
-		item.RemainingPct = clampPct(item.RemainingPct)
+		if !isValidPct(item.RemainingPct) {
+			return nil, fmt.Errorf("anchor %s:%s remaining_pct %.6f out of [0, 100] range", item.PoolID, item.WindowType, item.RemainingPct)
+		}
 		item.AccountVerified = true
 		if item.Source != "t3_cache" && item.Source != "agy_cli" {
 			item.Source = snap.Source
 		}
 		key := item.PoolID + ":" + item.WindowType
+		if prev, exists := dedup[key]; exists {
+			if anchorsConflict(prev, item) {
+				return nil, fmt.Errorf("conflicting duplicate anchor for %s", key)
+			}
+			continue
+		}
 		dedup[key] = item
 	}
 
@@ -197,10 +220,14 @@ type T3Instance struct {
 	BrainDir       string
 	OAuthTokenPath string
 	CacheFilePath  string
+	AccountEmail   string
+	IsGcpTos       bool
 }
 
-// DiscoverT3Instances reads <userdataDir>/settings.json and discovers Antigravity provider
-// instances, automatically excluding proxy and API-key instances when skipProxyAndAPIKey is true.
+// DiscoverT3Instances reads <userdataDir>/settings.json and discovers eligible Antigravity
+// provider instances, automatically excluding disabled, proxy, and API-key instances when
+// skipProxyAndAPIKey is true. A disabled/proxy/API-key default "antigravity" entry in
+// settings.json is NEVER re-added via directory fallback.
 func DiscoverT3Instances(userdataDir, cachesDir string, skipProxyAndAPIKey bool) ([]T3Instance, error) {
 	settingsPath := filepath.Join(userdataDir, "settings.json")
 	raw, err := os.ReadFile(settingsPath)
@@ -219,8 +246,10 @@ func DiscoverT3Instances(userdataDir, cachesDir string, skipProxyAndAPIKey bool)
 	}
 
 	var instances []T3Instance
-	seen := make(map[string]struct{})
-	for id, cfg := range parsed.ProviderInstances {
+	configured := make(map[string]struct{}, len(parsed.ProviderInstances))
+	for _, id := range sortedMapKeysAny(parsed.ProviderInstances) {
+		configured[id] = struct{}{}
+		cfg := parsed.ProviderInstances[id]
 		if cfg == nil {
 			continue
 		}
@@ -234,18 +263,31 @@ func DiscoverT3Instances(userdataDir, cachesDir string, skipProxyAndAPIKey bool)
 		if skipProxyAndAPIKey && isProxyOrAPIKeyInstance(cfg) {
 			continue
 		}
-		seen[id] = struct{}{}
-		instances = append(instances, buildT3Instance(userdataDir, cachesDir, id))
+		inst := buildT3Instance(userdataDir, cachesDir, id)
+		for _, k := range []string{"accountEmail", "account_email", "email", "userEmail", "user_email"} {
+			if s, ok := asNonEmptyString(cfg[k]); ok && strings.Contains(s, "@") {
+				inst.AccountEmail = strings.ToLower(s)
+				break
+			}
+		}
+		if b, ok := extractBool(cfg, "isGcpTos", "is_gcp_tos", "lastLoginIsGcpTos", "gcpTos", "gcp_tos"); ok && b {
+			inst.IsGcpTos = true
+		}
+		instances = append(instances, inst)
 	}
 
-	// Also check the built-in default "antigravity" instance directory if present.
-	if _, ok := seen["antigravity"]; !ok {
+	// Only check the built-in default "antigravity" instance directory if it was NOT
+	// explicitly configured (and potentially disabled/proxy/API-key) in settings.json.
+	if _, explicitlyConfigured := configured["antigravity"]; !explicitlyConfigured {
 		def := buildT3Instance(userdataDir, cachesDir, "antigravity")
 		if _, err := os.Stat(def.BrainDir); err == nil {
 			instances = append(instances, def)
 		}
 	}
 
+	sort.Slice(instances, func(i, j int) bool {
+		return instances[i].InstanceID < instances[j].InstanceID
+	})
 	return instances, nil
 }
 
@@ -286,40 +328,51 @@ func unwrapAnchorContainers(root map[string]any) []map[string]any {
 	return out
 }
 
-func extractAnchorItems(containers []map[string]any, source, defaultObservedAt string) []model.QuotaAnchorItem {
+func extractAnchorItems(containers []map[string]any, source, defaultObservedAt string) ([]model.QuotaAnchorItem, error) {
 	found := make(map[string]model.QuotaAnchorItem, 4)
 
-	put := func(item model.QuotaAnchorItem) {
+	put := func(item model.QuotaAnchorItem) error {
 		key := item.PoolID + ":" + item.WindowType
-		if _, exists := found[key]; !exists {
-			found[key] = item
+		if existing, exists := found[key]; exists {
+			if anchorsConflict(existing, item) {
+				return fmt.Errorf("conflicting duplicate quota observation for %s", key)
+			}
+			return nil
 		}
+		found[key] = item
+		return nil
 	}
 
 	for _, c := range containers {
 		// Pattern A: nested pools map: pools.{gemini|3p}.{5h|7d|w5h|w7d}
 		for _, mapKey := range []string{"pools", "limits", "quotas", "rateLimits", "rate_limits"} {
 			if poolsMap, ok := asMap(c[mapKey]); ok {
-				for poolKey, poolVal := range poolsMap {
+				for _, poolKey := range sortedMapKeys(poolsMap) {
 					poolID := normalizePoolID(poolKey)
 					if poolID == "" {
 						continue
 					}
-					pm, ok := asMap(poolVal)
+					pm, ok := asMap(poolsMap[poolKey])
 					if !ok {
 						continue
 					}
-					for winKey, winVal := range pm {
+					for _, winKey := range sortedMapKeys(pm) {
 						winType := normalizeWindowType(winKey)
 						if winType == "" {
 							continue
 						}
-						wm, ok := asMap(winVal)
+						wm, ok := asMap(pm[winKey])
 						if !ok {
 							continue
 						}
-						if item, ok := parseWindowObject(wm, poolID, winType, source, defaultObservedAt); ok {
-							put(item)
+						item, present, err := parseWindowObject(wm, poolID, winType, source, defaultObservedAt)
+						if err != nil {
+							return nil, err
+						}
+						if present {
+							if err := put(item); err != nil {
+								return nil, err
+							}
 						}
 					}
 				}
@@ -327,26 +380,32 @@ func extractAnchorItems(containers []map[string]any, source, defaultObservedAt s
 		}
 
 		// Pattern B: direct pool keys at container level (e.g., {"gemini": {"5h": ...}, "3p": {"5h": ...}})
-		for poolKey, poolVal := range c {
+		for _, poolKey := range sortedMapKeys(c) {
 			poolID := normalizePoolID(poolKey)
 			if poolID == "" {
 				continue
 			}
-			pm, ok := asMap(poolVal)
+			pm, ok := asMap(c[poolKey])
 			if !ok {
 				continue
 			}
-			for winKey, winVal := range pm {
+			for _, winKey := range sortedMapKeys(pm) {
 				winType := normalizeWindowType(winKey)
 				if winType == "" {
 					continue
 				}
-				wm, ok := asMap(winVal)
+				wm, ok := asMap(pm[winKey])
 				if !ok {
 					continue
 				}
-				if item, ok := parseWindowObject(wm, poolID, winType, source, defaultObservedAt); ok {
-					put(item)
+				item, present, err := parseWindowObject(wm, poolID, winType, source, defaultObservedAt)
+				if err != nil {
+					return nil, err
+				}
+				if present {
+					if err := put(item); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -367,8 +426,14 @@ func extractAnchorItems(containers []map[string]any, source, defaultObservedAt s
 				if poolID == "" || winType == "" {
 					continue
 				}
-				if item, ok := parseWindowObject(wm, poolID, winType, source, defaultObservedAt); ok {
-					put(item)
+				item, present, err := parseWindowObject(wm, poolID, winType, source, defaultObservedAt)
+				if err != nil {
+					return nil, err
+				}
+				if present {
+					if err := put(item); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -381,73 +446,137 @@ func extractAnchorItems(containers []map[string]any, source, defaultObservedAt s
 			out = append(out, item)
 		}
 	}
-	return out
+	return out, nil
 }
 
-func parseWindowObject(wm map[string]any, poolID, winType, source, defaultObservedAt string) (model.QuotaAnchorItem, bool) {
-	remPct, ok := extractRemainingPct(wm)
-	if !ok {
-		return model.QuotaAnchorItem{}, false
+func parseWindowObject(wm map[string]any, poolID, winType, source, defaultObservedAt string) (model.QuotaAnchorItem, bool, error) {
+	remPct, present, err := extractRemainingPct(wm)
+	if err != nil {
+		return model.QuotaAnchorItem{}, false, fmt.Errorf("window %s:%s: %w", poolID, winType, err)
+	}
+	if !present {
+		return model.QuotaAnchorItem{}, false, nil
+	}
+	if !isValidPct(remPct) {
+		return model.QuotaAnchorItem{}, false, fmt.Errorf("window %s:%s remaining_pct %.6f out of [0, 100] range", poolID, winType, remPct)
 	}
 
 	var resetAt *string
 	for _, k := range []string{"reset_at", "resetAt", "resets_at", "resetsAt", "reset_time", "resetTime"} {
 		if v, exists := wm[k]; exists && v != nil {
-			if ts, ok := parseFlexibleTime(v); ok {
-				formatted := ts.UTC().Format("2006-01-02T15:04:05Z")
-				resetAt = &formatted
-				break
+			ts, ok := parseFlexibleTime(v)
+			if !ok {
+				return model.QuotaAnchorItem{}, false, fmt.Errorf("window %s:%s malformed %s timestamp: %v", poolID, winType, k, v)
 			}
+			formatted := ts.UTC().Format("2006-01-02T15:04:05Z")
+			resetAt = &formatted
+			break
 		}
 	}
 
 	observedAt := defaultObservedAt
 	for _, k := range []string{"observed_at", "observedAt", "updated_at", "updatedAt", "fetched_at", "fetchedAt"} {
 		if v, exists := wm[k]; exists && v != nil {
-			if ts, ok := parseFlexibleTime(v); ok {
-				observedAt = ts.UTC().Format("2006-01-02T15:04:05Z")
-				break
+			ts, ok := parseFlexibleTime(v)
+			if !ok {
+				return model.QuotaAnchorItem{}, false, fmt.Errorf("window %s:%s malformed %s timestamp: %v", poolID, winType, k, v)
 			}
+			observedAt = ts.UTC().Format("2006-01-02T15:04:05Z")
+			break
 		}
 	}
 
 	return model.QuotaAnchorItem{
 		PoolID:          poolID,
 		WindowType:      winType,
-		RemainingPct:    clampPct(remPct),
+		RemainingPct:    remPct,
 		ResetAt:         resetAt,
 		ObservedAt:      observedAt,
 		Source:          source,
 		AccountVerified: false, // Must be explicitly verified via BuildVerifiedAnchorBatch.
-	}, true
+	}, true, nil
 }
 
-func extractRemainingPct(wm map[string]any) (float64, bool) {
+func extractRemainingPct(wm map[string]any) (float64, bool, error) {
 	// 1. usedPercent / used_percent -> 100.0 - usedPercent (full float64 precision)
 	for _, k := range []string{"usedPercent", "used_percent", "usedPct", "used_pct"} {
-		if f, ok := toFloat64(wm[k]); ok {
-			return 100.0 - f, true
+		if v, exists := wm[k]; exists && v != nil {
+			f, ok := toFloat64(v)
+			if !ok {
+				return 0, false, fmt.Errorf("invalid numeric value for %s: %v", k, v)
+			}
+			return 100.0 - f, true, nil
 		}
 	}
 	// 2. remainingPercent / remaining_pct -> direct float64
 	for _, k := range []string{"remaining_pct", "remainingPct", "remainingPercent", "remaining_percent"} {
-		if f, ok := toFloat64(wm[k]); ok {
-			return f, true
+		if v, exists := wm[k]; exists && v != nil {
+			f, ok := toFloat64(v)
+			if !ok {
+				return 0, false, fmt.Errorf("invalid numeric value for %s: %v", k, v)
+			}
+			return f, true, nil
 		}
 	}
 	// 3. remaining_fraction / remainingFraction -> fraction * 100.0
 	for _, k := range []string{"remaining_fraction", "remainingFraction"} {
-		if f, ok := toFloat64(wm[k]); ok {
-			return f * 100.0, true
+		if v, exists := wm[k]; exists && v != nil {
+			f, ok := toFloat64(v)
+			if !ok {
+				return 0, false, fmt.Errorf("invalid numeric value for %s: %v", k, v)
+			}
+			return f * 100.0, true, nil
 		}
 	}
 	// 4. used_fraction / usedFraction -> (1.0 - fraction) * 100.0
 	for _, k := range []string{"used_fraction", "usedFraction"} {
-		if f, ok := toFloat64(wm[k]); ok {
-			return (1.0 - f) * 100.0, true
+		if v, exists := wm[k]; exists && v != nil {
+			f, ok := toFloat64(v)
+			if !ok {
+				return 0, false, fmt.Errorf("invalid numeric value for %s: %v", k, v)
+			}
+			return (1.0 - f) * 100.0, true, nil
 		}
 	}
-	return 0, false
+	return 0, false, nil
+}
+
+func isValidPct(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0.0 && v <= 100.0
+}
+
+func anchorsConflict(a, b model.QuotaAnchorItem) bool {
+	if math.Abs(a.RemainingPct-b.RemainingPct) > 1e-9 {
+		return true
+	}
+	if (a.ResetAt == nil) != (b.ResetAt == nil) {
+		return true
+	}
+	if a.ResetAt != nil && b.ResetAt != nil && *a.ResetAt != *b.ResetAt {
+		return true
+	}
+	if a.ObservedAt != b.ObservedAt {
+		return true
+	}
+	return false
+}
+
+func sortedMapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func sortedMapKeysAny(m map[string]map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func extractPoolIDFromMap(wm map[string]any) string {
@@ -547,14 +676,4 @@ func extractBool(m map[string]any, keys ...string) (bool, bool) {
 		}
 	}
 	return false, false
-}
-
-func clampPct(v float64) float64 {
-	if math.IsNaN(v) || v < 0 {
-		return 0
-	}
-	if v > 100 {
-		return 100
-	}
-	return v
 }

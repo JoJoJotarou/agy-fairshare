@@ -42,6 +42,7 @@ func TestParseUsageFile_FilteringAndDeterminism(t *testing.T) {
 
 	opts := ParseUsageOptions{
 		ClientApp: "t3-code",
+		RootID:    "t3:china0001-20x",
 		OS:        "macos",
 	}
 	events, nextOffset, err := ParseUsageFile(logPath, opts)
@@ -114,6 +115,186 @@ func TestParseUsageFile_FilteringAndDeterminism(t *testing.T) {
 	}
 }
 
+func TestParseUsageFile_FrozenEventIDTupleAndModelSlugValidation(t *testing.T) {
+	// P1-15: event_id MUST depend ONLY on (root_id | conversation_id | step_index | step_type),
+	// independent of mutable absolute file path or corrected token counts!
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	pathA := filepath.Join(dirA, "conv-42", ".system_generated", "logs", "transcript.jsonl")
+	pathB := filepath.Join(dirB, "conv-42", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(pathA), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(pathB), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	lineA := `{"step_index":7,"step_type":"planner_response","source":"MODEL","status":"DONE","model":"gemini-4-carbon-high","input_tokens":100,"output_tokens":20,"event_ts":"2026-12-07T14:00:00Z"}` + "\n"
+	// Different path AND different corrected token count AND different timestamp -> SAME event_id!
+	lineB := `{"step_index":7,"step_type":"planner_response","source":"MODEL","status":"DONE","model":"gemini-4-carbon-high","input_tokens":999,"output_tokens":88,"event_ts":"2026-12-07T14:00:05Z"}` + "\n"
+	if err := os.WriteFile(pathA, []byte(lineA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pathB, []byte(lineB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	evA, _, err := ParseUsageFile(pathA, ParseUsageOptions{ClientApp: "antigravity-app", RootID: "agy_app", OS: "macos"})
+	if err != nil || len(evA) != 1 {
+		t.Fatalf("parse A failed: len=%d err=%v", len(evA), err)
+	}
+	evB, _, err := ParseUsageFile(pathB, ParseUsageOptions{ClientApp: "antigravity-app", RootID: "agy_app", OS: "macos"})
+	if err != nil || len(evB) != 1 {
+		t.Fatalf("parse B failed: len=%d err=%v", len(evB), err)
+	}
+
+	wantID := ComputeEventID("agy_app", "conv-42", "7", "planner_response")
+	if evA[0].EventID != wantID || evB[0].EventID != wantID {
+		t.Fatalf("event_id did not match frozen tuple: gotA=%s gotB=%s want=%s", evA[0].EventID, evB[0].EventID, wantID)
+	}
+
+	// P1-15: strict model slug validation MUST reject '@', whitespace, '..', raw paths, and uppercase.
+	invalidModels := []string{
+		"alice@gmail.com",
+		"gemini 4 carbon",
+		"../etc/passwd",
+		"gemini/../evil",
+		"/usr/local/bin/model",
+		"users/alice/secret/model",
+		"https://evil.example/model",
+		"c:/windows/system32",
+		"Gemini-Uppercase",
+		"",
+	}
+	for _, bad := range invalidModels {
+		if IsValidModelSlug(bad) {
+			t.Fatalf("expected invalid model slug %q to be rejected", bad)
+		}
+		line := `{"step_index":1,"source":"MODEL","status":"DONE","model":` + mustJSON(t, bad) + `,"input_tokens":100,"output_tokens":50,"event_ts":"2026-12-07T14:00:00Z"}`
+		if _, ok := ParseUsageLine([]byte(line), "antigravity-app", "macos", "agy_app", "conv-1", 0, nil); ok {
+			t.Fatalf("expected ParseUsageLine to reject invalid model %q", bad)
+		}
+	}
+
+	validModels := []string{
+		"gemini-4-carbon-high",
+		"claude-sonnet-5-5",
+		"google/gemini-2.5-pro",
+		"gemini:2.5-flash_001",
+	}
+	for _, good := range validModels {
+		if !IsValidModelSlug(good) {
+			t.Fatalf("expected valid model slug %q to be accepted", good)
+		}
+	}
+}
+
+func TestParseUsageFileDetailed_RotationTruncationAndInPlaceOverwriteRewind(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "conv-rot", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	line1 := `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":111,"output_tokens":11,"event_ts":"2026-12-07T10:00:00Z"}` + "\n"
+	if err := os.WriteFile(logPath, []byte(line1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res1, err := ParseUsageFileDetailed(logPath, ParseUsageOptions{
+		ClientApp: "antigravity-app",
+		RootID:    "agy_app",
+		OS:        "macos",
+	})
+	if err != nil || len(res1.Events) != 1 || res1.FileID == "" || res1.TailFingerprint == "" {
+		t.Fatalf("initial detailed parse failed: res=%+v err=%v", res1, err)
+	}
+
+	// 1. Same-size in-place overwrite (same inode, same byte length, different content!) -> MUST rewind via TailFingerprint!
+	lineOverwrite := `{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":222,"output_tokens":22,"event_ts":"2026-12-07T10:05:00Z"}` + "\n"
+	if len(lineOverwrite) != len(line1) {
+		t.Fatalf("test setup error: overwrite length mismatch %d != %d", len(lineOverwrite), len(line1))
+	}
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(lineOverwrite); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	res2, err := ParseUsageFileDetailed(logPath, ParseUsageOptions{
+		ClientApp:               "antigravity-app",
+		RootID:                  "agy_app",
+		OS:                      "macos",
+		Offset:                  res1.NextOffset,
+		ExpectedFileID:          res1.FileID,
+		ExpectedTailFingerprint: res1.TailFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("overwrite parse failed: %v", err)
+	}
+	if !res2.Rewound || len(res2.Events) != 1 || res2.Events[0].InputTokens != 222 {
+		t.Fatalf("expected rewind on same-size in-place overwrite, got rewound=%v events=%+v", res2.Rewound, res2.Events)
+	}
+
+	// 2. Rotation via rename (new FileID, LARGER file so size >= offset!) -> MUST rewind via FileID!
+	// Hold old fd open so the OS cannot reuse the old inode.
+	oldFD, err := os.Open(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldFD.Close()
+
+	rotated := filepath.Join(filepath.Dir(logPath), "transcript.rotated.jsonl")
+	line3 := `{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":333,"output_tokens":33,"event_ts":"2026-12-07T10:10:00Z"}` + "\n" +
+		`{"step_index":4,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":444,"output_tokens":44,"event_ts":"2026-12-07T10:11:00Z"}` + "\n"
+	if err := os.WriteFile(rotated, []byte(line3), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(rotated, logPath); err != nil {
+		t.Fatal(err)
+	}
+
+	res3, err := ParseUsageFileDetailed(logPath, ParseUsageOptions{
+		ClientApp:               "antigravity-app",
+		RootID:                  "agy_app",
+		OS:                      "macos",
+		Offset:                  res2.NextOffset,
+		ExpectedFileID:          res2.FileID,
+		ExpectedTailFingerprint: res2.TailFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("rotated parse failed: %v", err)
+	}
+	if !res3.Rewound || len(res3.Events) != 2 || res3.Events[0].InputTokens != 333 || res3.Events[1].InputTokens != 444 {
+		t.Fatalf("expected rewind on file rotation (new inode), got rewound=%v events=%+v", res3.Rewound, res3.Events)
+	}
+}
+
+func TestInspectTranscriptEOF_StopsAtLastCompleteNewline(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "transcript.jsonl")
+	line1 := `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":50,"event_ts":"2026-12-07T10:00:00Z"}` + "\n"
+	partial := `{"step_index":2,"source":"MODEL"`
+	if err := os.WriteFile(logPath, []byte(line1+partial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := InspectTranscriptEOF(logPath)
+	if err != nil {
+		t.Fatalf("InspectTranscriptEOF failed: %v", err)
+	}
+	if info.Offset != int64(len(line1)) {
+		t.Fatalf("expected EOF checkpoint offset=%d (before partial line), got %d", len(line1), info.Offset)
+	}
+	if info.FileID == "" || info.TailFingerprint == "" {
+		t.Fatalf("expected FileID and TailFingerprint populated: %+v", info)
+	}
+}
+
 func TestParseUsageFile_IncrementalOffsetResume(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "transcript.jsonl")
@@ -125,7 +306,7 @@ func TestParseUsageFile_IncrementalOffsetResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opts := ParseUsageOptions{ClientApp: "antigravity-app", OS: "macos"}
+	opts := ParseUsageOptions{ClientApp: "antigravity-app", RootID: "agy_app", OS: "macos"}
 	evs1, off1, err := ParseUsageFile(logPath, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -163,7 +344,7 @@ func TestParseUsageFile_IncrementalOffsetResume(t *testing.T) {
 	}
 
 	// Verify event_ids match a full parse from offset 0 (even for line 3 which has no step_index and uses byte offset!).
-	optsFull := ParseUsageOptions{ClientApp: "antigravity-app", OS: "macos", Offset: 0}
+	optsFull := ParseUsageOptions{ClientApp: "antigravity-app", RootID: "agy_app", OS: "macos", Offset: 0}
 	allEvs, _, err := ParseUsageFile(logPath, optsFull)
 	if err != nil {
 		t.Fatal(err)
@@ -210,4 +391,13 @@ func TestDiscoverTranscriptFiles_SkipsFullAndChunks(t *testing.T) {
 	if len(found) != 1 || found[0] != keep {
 		t.Fatalf("expected only %q, got %v", keep, found)
 	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

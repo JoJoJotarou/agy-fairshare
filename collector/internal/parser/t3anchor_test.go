@@ -96,6 +96,61 @@ func TestParseT3Cache_15DecimalFloat64Precision(t *testing.T) {
 	}
 }
 
+func TestParseT3Cache_StrictRejectionOfMalformedTimestampOutOfRangeAndConflicts(t *testing.T) {
+	now := time.Date(2026, 12, 7, 14, 30, 0, 0, time.UTC)
+
+	// 1. P2-4: Malformed non-null resetAt MUST be rejected (NOT coerced to null!).
+	badReset := `{
+	  "instanceId": "china0001-20x",
+	  "fetchedAt": "2026-12-07T14:30:00Z",
+	  "pools": { "gemini": { "5h": { "usedPercent": 10.0, "resetAt": "not-a-timestamp" } } }
+	}`
+	if _, err := ParseT3CacheBytes([]byte(badReset), "china0001-20x", now); err == nil {
+		t.Fatalf("expected error for malformed non-null resetAt, got nil")
+	}
+
+	// 2. P2-4: Out-of-range percentages (<0 or >100) MUST be rejected (NOT silently clamped!).
+	over100 := `{
+	  "instanceId": "china0001-20x",
+	  "fetchedAt": "2026-12-07T14:30:00Z",
+	  "pools": { "gemini": { "5h": { "usedPercent": 105.0, "resetAt": null } } }
+	}`
+	if _, err := ParseT3CacheBytes([]byte(over100), "china0001-20x", now); err == nil {
+		t.Fatalf("expected error for usedPercent=105 (remaining_pct=-5), got nil")
+	}
+
+	under0 := `{
+	  "instanceId": "china0001-20x",
+	  "fetchedAt": "2026-12-07T14:30:00Z",
+	  "pools": { "gemini": { "5h": { "usedPercent": -2.0, "resetAt": null } } }
+	}`
+	if _, err := ParseT3CacheBytes([]byte(under0), "china0001-20x", now); err == nil {
+		t.Fatalf("expected error for usedPercent=-2 (remaining_pct=102), got nil")
+	}
+
+	remOver := `{
+	  "windows": [{ "pool_id": "gemini", "window_type": "5h", "remaining_pct": 120.0 }]
+	}`
+	if _, err := ParseAgyUsageJSON([]byte(remOver), now); err == nil {
+		t.Fatalf("expected error for remaining_pct=120, got nil")
+	}
+
+	// 3. P2-4: Conflicting duplicate window observations MUST be rejected deterministically!
+	conflicting := `{
+	  "instanceId": "china0001-20x",
+	  "fetchedAt": "2026-12-07T14:30:00Z",
+	  "pools": {
+	    "gemini": {
+	      "5h": { "usedPercent": 10.0, "resetAt": "2026-12-07T17:00:00Z" },
+	      "w5h": { "usedPercent": 25.0, "resetAt": "2026-12-07T17:00:00Z" }
+	    }
+	  }
+	}`
+	if _, err := ParseT3CacheBytes([]byte(conflicting), "china0001-20x", now); err == nil {
+		t.Fatalf("expected error for conflicting duplicate (gemini, 5h) observations, got nil")
+	}
+}
+
 func TestParseAgyUsageJSON(t *testing.T) {
 	stdout := `{
 	  "email": "alice@gmail.com",
@@ -129,7 +184,7 @@ func TestParseAgyUsageJSON(t *testing.T) {
 	if snap.Source != "agy_cli" {
 		t.Fatalf("expected source agy_cli, got %q", snap.Source)
 	}
-	// Duplicate (gemini, 5h) must be deduplicated!
+	// Identical duplicate (gemini, 5h) deduplicates cleanly!
 	if len(snap.Anchors) != 2 {
 		t.Fatalf("expected 2 deduplicated anchors, got %d: %+v", len(snap.Anchors), snap.Anchors)
 	}
@@ -141,7 +196,7 @@ func TestParseAgyUsageJSON(t *testing.T) {
 	}
 }
 
-func TestDiscoverT3Instances_SkipsProxyAndAPIKey(t *testing.T) {
+func TestDiscoverT3Instances_SkipsProxyAndAPIKeyAndNeverReaddsDisabledDefault(t *testing.T) {
 	dir := t.TempDir()
 	userdata := filepath.Join(dir, "userdata")
 	caches := filepath.Join(dir, "caches")
@@ -149,24 +204,39 @@ func TestDiscoverT3Instances_SkipsProxyAndAPIKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	settings := `{
-	  "providerInstances": {
-	    "china0001-20x": { "driver": "antigravity", "enabled": true },
-	    "disabled-inst": { "driver": "antigravity", "enabled": false },
-	    "proxy-inst": { "driver": "antigravity", "enabled": true, "proxyUrl": "http://127.0.0.1:8080" },
-	    "apikey-inst": { "driver": "antigravity", "enabled": true, "apiKey": "sk-test" },
-	    "other-driver": { "driver": "codex", "enabled": true }
-	  }
-	}`
-	if err := os.WriteFile(filepath.Join(userdata, "settings.json"), []byte(settings), 0o600); err != nil {
+	// Create the default "antigravity" brain directory on disk!
+	def := buildT3Instance(userdata, caches, "antigravity")
+	if err := os.MkdirAll(def.BrainDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	instances, err := DiscoverT3Instances(userdata, caches, true)
-	if err != nil {
-		t.Fatalf("DiscoverT3Instances failed: %v", err)
-	}
-	if len(instances) != 1 || instances[0].InstanceID != "china0001-20x" {
-		t.Fatalf("expected only china0001-20x, got %+v", instances)
+	// P1-12: Default "antigravity" is explicitly configured as proxy/disabled in settings.json;
+	// directory fallback MUST NOT re-add it!
+	for _, defCfg := range []string{
+		`{ "driver": "antigravity", "enabled": false }`,
+		`{ "driver": "antigravity", "enabled": true, "proxyUrl": "http://127.0.0.1:9000" }`,
+		`{ "driver": "antigravity", "enabled": true, "apiKey": "sk-default-apikey" }`,
+	} {
+		settings := `{
+		  "providerInstances": {
+		    "antigravity": ` + defCfg + `,
+		    "china0001-20x": { "driver": "antigravity", "enabled": true },
+		    "disabled-inst": { "driver": "antigravity", "enabled": false },
+		    "proxy-inst": { "driver": "antigravity", "enabled": true, "proxyUrl": "http://127.0.0.1:8080" },
+		    "apikey-inst": { "driver": "antigravity", "enabled": true, "apiKey": "sk-test" },
+		    "other-driver": { "driver": "codex", "enabled": true }
+		  }
+		}`
+		if err := os.WriteFile(filepath.Join(userdata, "settings.json"), []byte(settings), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		instances, err := DiscoverT3Instances(userdata, caches, true)
+		if err != nil {
+			t.Fatalf("DiscoverT3Instances failed: %v", err)
+		}
+		if len(instances) != 1 || instances[0].InstanceID != "china0001-20x" {
+			t.Fatalf("expected ONLY china0001-20x (default antigravity must NOT be re-added for %s), got %+v", defCfg, instances)
+		}
 	}
 }

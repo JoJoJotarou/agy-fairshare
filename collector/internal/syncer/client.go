@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -27,6 +28,15 @@ var (
 
 	// ErrPayloadTooLarge indicates HTTP 413 from Hub.
 	ErrPayloadTooLarge = errors.New("payload too large")
+
+	// ErrInsecureHubURL indicates a Hub URL does not use https:// (or disallowed http://).
+	ErrInsecureHubURL = errors.New("insecure hub_url: https:// scheme is required")
+
+	// ErrRedirectBlocked indicates a redirect attempted a cross-origin hop or HTTPS->HTTP downgrade.
+	ErrRedirectBlocked = errors.New("blocked unsafe HTTP redirect")
+
+	// ErrInvalidIngestResponse indicates a malformed or inconsistent HTTP 200 IngestBatchResponse.
+	ErrInvalidIngestResponse = errors.New("invalid ingest batch response from hub")
 )
 
 // HTTPStatusError represents an unexpected non-2xx HTTP response from Hub.
@@ -61,28 +71,141 @@ type StateFetchResult struct {
 
 // Client communicates with one or more agy-fairshare Hub endpoints.
 type Client struct {
-	HTTPClient   *http.Client
-	AgentVersion string
-	NowFunc      func() time.Time
+	HTTPClient            *http.Client
+	AgentVersion          string
+	NowFunc               func() time.Time
+	AllowInsecureLoopback bool // Strictly for unit tests against local httptest.Server.
 }
 
-// NewClient creates a Hub HTTP client with sensible timeouts.
+// NewClient creates a Hub HTTP client with sensible timeouts and strict same-origin redirect policy.
 func NewClient(agentVersion string) *Client {
 	if agentVersion == "" {
 		agentVersion = model.DefaultAgentVersion
 	}
 	return &Client{
-		HTTPClient:   &http.Client{Timeout: 30 * time.Second},
+		HTTPClient: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: sameOriginRedirectPolicy,
+		},
 		AgentVersion: agentVersion,
 		NowFunc:      func() time.Time { return time.Now().UTC() },
 	}
 }
 
+// ValidateHubURL validates that rawURL uses https:// (or http:// on loopback ONLY when
+// allowInsecureLoopback is explicitly enabled in unit tests) and contains no userinfo.
+func ValidateHubURL(rawURL string, allowInsecureLoopback bool) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: empty URL", ErrInsecureHubURL)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("%w: parse error: %v", ErrInsecureHubURL, err)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("%w: missing host", ErrInsecureHubURL)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: embedded userinfo is not allowed", ErrInsecureHubURL)
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return u, nil
+	case "http":
+		if allowInsecureLoopback && isLoopbackHost(u.Hostname()) {
+			return u, nil
+		}
+		return nil, fmt.Errorf("%w: got scheme %q", ErrInsecureHubURL, u.Scheme)
+	default:
+		return nil, fmt.Errorf("%w: unsupported scheme %q", ErrInsecureHubURL, u.Scheme)
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "127.0.0.1" || h == "::1" || h == "localhost"
+}
+
+func canonicalOrigin(u *url.URL) string {
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return fmt.Sprintf("%s://%s:%s", scheme, host, port)
+}
+
+func sameOriginRedirectPolicy(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	orig := via[0].URL
+	next := req.URL
+	if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(next.Scheme, "https") {
+		return fmt.Errorf("%w: HTTPS downgrade from %s to %s", ErrRedirectBlocked, orig.Scheme, next.Scheme)
+	}
+	if canonicalOrigin(orig) != canonicalOrigin(next) {
+		return fmt.Errorf("%w: cross-origin redirect from %s to %s", ErrRedirectBlocked, canonicalOrigin(orig), canonicalOrigin(next))
+	}
+	return nil
+}
+
+// ValidateIngestBatchResponse verifies that an HTTP 200 IngestBatchResponse accounts for
+// every single event in the sent chunk and contains valid, unique rejected[].index entries.
+func ValidateIngestBatchResponse(resp *model.IngestBatchResponse, sentCount int) error {
+	if resp == nil {
+		return fmt.Errorf("%w: nil response", ErrInvalidIngestResponse)
+	}
+	if sentCount == 0 {
+		return nil
+	}
+	if resp.AcceptedCount < 0 || resp.DuplicateCount < 0 || resp.IgnoredCount < 0 {
+		return fmt.Errorf("%w: negative counts (accepted=%d dup=%d ignored=%d)",
+			ErrInvalidIngestResponse, resp.AcceptedCount, resp.DuplicateCount, resp.IgnoredCount)
+	}
+	total := resp.AcceptedCount + resp.DuplicateCount + resp.IgnoredCount + len(resp.Rejected)
+	if total != sentCount {
+		return fmt.Errorf("%w: response accounts for %d events (accepted=%d dup=%d ignored=%d rejected=%d), sent %d",
+			ErrInvalidIngestResponse, total, resp.AcceptedCount, resp.DuplicateCount, resp.IgnoredCount, len(resp.Rejected), sentCount)
+	}
+	seenIdx := make(map[int]struct{}, len(resp.Rejected))
+	for _, r := range resp.Rejected {
+		if r.Index < 0 || r.Index >= sentCount {
+			return fmt.Errorf("%w: rejected index %d out of range [0, %d)", ErrInvalidIngestResponse, r.Index, sentCount)
+		}
+		if _, dup := seenIdx[r.Index]; dup {
+			return fmt.Errorf("%w: duplicate rejected index %d", ErrInvalidIngestResponse, r.Index)
+		}
+		seenIdx[r.Index] = struct{}{}
+	}
+	return nil
+}
+
 func (c *Client) httpClient() *http.Client {
 	if c != nil && c.HTTPClient != nil {
+		if c.HTTPClient.CheckRedirect == nil {
+			cloned := *c.HTTPClient
+			cloned.CheckRedirect = sameOriginRedirectPolicy
+			return &cloned
+		}
 		return c.HTTPClient
 	}
-	return http.DefaultClient
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: sameOriginRedirectPolicy,
+	}
 }
 
 func (c *Client) now() time.Time {
@@ -99,8 +222,15 @@ func (c *Client) agentVersion() string {
 	return model.DefaultAgentVersion
 }
 
+func (c *Client) allowInsecureLoopback() bool {
+	return c != nil && c.AllowInsecureLoopback
+}
+
 // Enroll exchanges a single-use enroll code for a scoped device bearer token via POST /v1/enroll.
 func (c *Client) Enroll(ctx context.Context, hubURL string, req model.EnrollRequest) (*model.EnrollResponse, error) {
+	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
+		return nil, err
+	}
 	if req.AgentVersion == "" {
 		req.AgentVersion = c.agentVersion()
 	}
@@ -109,7 +239,7 @@ func (c *Client) Enroll(ctx context.Context, hubURL string, req model.EnrollRequ
 		return nil, fmt.Errorf("marshal enroll request: %w", err)
 	}
 
-	endpoint := strings.TrimRight(hubURL, "/") + "/v1/enroll"
+	endpoint := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/v1/enroll"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -187,8 +317,11 @@ func ChunkEvents(events []model.UsageEvent, template model.IngestBatch) ([][]mod
 	return chunks, nil
 }
 
-// IngestBatch sends a single POST /v1/ingest request.
+// IngestBatch sends a single POST /v1/ingest request and strictly validates HTTP 200 accounting.
 func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch model.IngestBatch) (*model.IngestBatchResponse, error) {
+	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
+		return nil, err
+	}
 	if len(batch.Events) == 0 {
 		return &model.IngestBatchResponse{}, nil
 	}
@@ -213,7 +346,7 @@ func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch mo
 		return nil, ErrPayloadTooLarge
 	}
 
-	endpoint := strings.TrimRight(hubURL, "/") + "/v1/ingest"
+	endpoint := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/v1/ingest"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -239,6 +372,9 @@ func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch mo
 		if err := json.Unmarshal(respBytes, &out); err != nil {
 			return nil, fmt.Errorf("decode ingest response: %w", err)
 		}
+		if err := ValidateIngestBatchResponse(&out, len(batch.Events)); err != nil {
+			return nil, err
+		}
 		return &out, nil
 	case http.StatusUnauthorized:
 		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
@@ -250,11 +386,15 @@ func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch mo
 }
 
 // IngestEvents chunks events at <=200 items and <=256KB per request and uploads all chunks.
+// Automatically halves chunks on HTTP 413 down to 1 event.
 // Partial HTTP 200 rejected[] items are collected into IngestSummary without aborting valid chunks.
 func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events []model.UsageEvent, logsFlushedUntil time.Time, isBackfill bool) (*IngestSummary, error) {
 	summary := &IngestSummary{}
 	if len(events) == 0 {
 		return summary, nil
+	}
+	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
+		return summary, err
 	}
 	if logsFlushedUntil.IsZero() {
 		logsFlushedUntil = c.now()
@@ -273,14 +413,22 @@ func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events 
 		return summary, err
 	}
 
-	for _, chunk := range chunks {
+	var sendChunk func(chunk []model.UsageEvent) error
+	sendChunk = func(chunk []model.UsageEvent) error {
 		batch := template
 		batch.ClientSentAt = c.now().Format("2006-01-02T15:04:05Z")
 		batch.Events = chunk
 
 		resp, err := c.IngestBatch(ctx, hubURL, token, batch)
 		if err != nil {
-			return summary, err
+			if errors.Is(err, ErrPayloadTooLarge) && len(chunk) > 1 {
+				mid := len(chunk) / 2
+				if err := sendChunk(chunk[:mid]); err != nil {
+					return err
+				}
+				return sendChunk(chunk[mid:])
+			}
+			return err
 		}
 		summary.BatchesSent++
 		summary.EventsSent += len(chunk)
@@ -290,6 +438,13 @@ func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events 
 		summary.Rejected = append(summary.Rejected, resp.Rejected...)
 		summary.ServerTimeUTC = resp.ServerTimeUTC
 		summary.ClockSkewMs = resp.ClockSkewMs
+		return nil
+	}
+
+	for _, chunk := range chunks {
+		if err := sendChunk(chunk); err != nil {
+			return summary, err
+		}
 	}
 
 	return summary, nil
@@ -297,6 +452,9 @@ func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events 
 
 // Anchor submits account-verified official quota window snapshots to POST /v1/anchor.
 func (c *Client) Anchor(ctx context.Context, hubURL, token string, batch model.QuotaAnchorBatch) (*model.AnchorResponse, error) {
+	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
+		return nil, err
+	}
 	if len(batch.Anchors) < 1 || len(batch.Anchors) > 4 {
 		return nil, fmt.Errorf("anchor batch must have 1..4 items, got %d", len(batch.Anchors))
 	}
@@ -320,7 +478,7 @@ func (c *Client) Anchor(ctx context.Context, hubURL, token string, batch model.Q
 		return nil, fmt.Errorf("marshal anchor batch: %w", err)
 	}
 
-	endpoint := strings.TrimRight(hubURL, "/") + "/v1/anchor"
+	endpoint := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/v1/anchor"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -356,7 +514,10 @@ func (c *Client) Anchor(ctx context.Context, hubURL, token string, batch model.Q
 
 // FetchState polls GET /v1/state with optional If-None-Match ETag caching.
 func (c *Client) FetchState(ctx context.Context, hubURL, token, etag string) (*StateFetchResult, error) {
-	endpoint := strings.TrimRight(hubURL, "/") + "/v1/state"
+	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/v1/state"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err

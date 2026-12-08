@@ -2,7 +2,10 @@ package syncer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -21,6 +24,12 @@ import (
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
 )
+
+func newTestClient(agentVersion string) *Client {
+	c := NewClient(agentVersion)
+	c.AllowInsecureLoopback = true
+	return c
+}
 
 func TestClient_EnrollAndIngestChunkingWithRejected(t *testing.T) {
 	var mu sync.Mutex
@@ -100,7 +109,7 @@ func TestClient_EnrollAndIngestChunkingWithRejected(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewClient("0.1.0-test")
+	client := newTestClient("0.1.0-test")
 	ctx := context.Background()
 
 	// 1. Test enroll.
@@ -120,18 +129,7 @@ func TestClient_EnrollAndIngestChunkingWithRejected(t *testing.T) {
 	// 2. Test ingest chunking over 450 events (must chunk into 200 + 200 + 50, all <=256KB).
 	events := make([]model.UsageEvent, 450)
 	for i := range events {
-		events[i] = model.UsageEvent{
-			SchemaVersion:       model.SchemaVersion,
-			EventID:             fmt.Sprintf("%064x", i+1),
-			OS:                  "macos",
-			ClientApp:           "antigravity-app",
-			Model:               "gemini-4-carbon-high",
-			InputTokens:         1000 + int64(i),
-			CacheReadTokens:     5000,
-			CacheCreationTokens: 0,
-			OutputTokens:        300,
-			EventTS:             "2026-12-07T14:20:00Z",
-		}
+		events[i] = makeSampleUsageEvent(i + 1)
 	}
 
 	summary, err := client.IngestEvents(ctx, srv.URL, enr.DeviceToken, events, time.Date(2026, 12, 7, 14, 30, 0, 0, time.UTC), false)
@@ -146,6 +144,104 @@ func TestClient_EnrollAndIngestChunkingWithRejected(t *testing.T) {
 	}
 	if maxBodySeen > MaxIngestBatchBytes {
 		t.Fatalf("batch body exceeded 256KB: %d", maxBodySeen)
+	}
+}
+
+func TestClient_HTTPSEnforcementAndRedirectProtection(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Default production client MUST reject http:// including loopback!
+	prodClient := NewClient("0.1.0")
+	for _, bad := range []string{
+		"http://hub.example.com",
+		"http://127.0.0.1:8080",
+		"http://localhost:8080",
+		"http://[::1]:8080",
+		"ftp://hub.example.com",
+		"https://user:pass@hub.example.com",
+	} {
+		if _, err := prodClient.FetchState(ctx, bad, "tok", ""); !errors.Is(err, ErrInsecureHubURL) {
+			t.Fatalf("expected ErrInsecureHubURL for %q, got %v", bad, err)
+		}
+	}
+
+	// Even with AllowInsecureLoopback=true, non-loopback http:// MUST still be rejected!
+	loopbackClient := newTestClient("0.1.0")
+	if _, err := loopbackClient.FetchState(ctx, "http://evil.example.com", "tok", ""); !errors.Is(err, ErrInsecureHubURL) {
+		t.Fatalf("expected ErrInsecureHubURL for non-loopback http even when AllowInsecureLoopback=true, got %v", err)
+	}
+
+	// 2. Cross-origin redirect MUST be blocked before leaking Authorization Bearer token!
+	var attackerReceivedToken atomic.Bool
+	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			attackerReceivedToken.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attackerSrv.Close()
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attackerSrv.URL+"/steal", http.StatusFound)
+	}))
+	defer hubSrv.Close()
+
+	_, err := loopbackClient.FetchState(ctx, hubSrv.URL, "secret-bearer-token", "")
+	if !errors.Is(err, ErrRedirectBlocked) {
+		t.Fatalf("expected ErrRedirectBlocked on cross-origin redirect, got %v", err)
+	}
+	if attackerReceivedToken.Load() {
+		t.Fatalf("Bearer token leaked to cross-origin redirect target!")
+	}
+
+	// 3. HTTPS -> HTTP downgrade redirect MUST be blocked!
+	tlsHub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attackerSrv.URL+"/downgrade", http.StatusFound)
+	}))
+	defer tlsHub.Close()
+
+	tlsClient := NewClient("0.1.0")
+	tlsClient.HTTPClient = tlsHub.Client()
+	tlsClient.HTTPClient.CheckRedirect = nil // verify Client enforces sameOriginRedirectPolicy even if caller clears it!
+
+	_, err = tlsClient.FetchState(ctx, tlsHub.URL, "secret-tls-token", "")
+	if !errors.Is(err, ErrRedirectBlocked) {
+		t.Fatalf("expected ErrRedirectBlocked on HTTPS->HTTP downgrade, got %v", err)
+	}
+	if attackerReceivedToken.Load() {
+		t.Fatalf("Bearer token leaked on HTTPS->HTTP downgrade!")
+	}
+}
+
+func TestClient_StrictIngestResponseValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"empty_object", `{}`},
+		{"short_count", `{"accepted_count":1,"duplicate_count":0,"ignored_count":0,"rejected":[]}`},
+		{"over_count", `{"accepted_count":3,"duplicate_count":0,"ignored_count":0,"rejected":[]}`},
+		{"negative_count", `{"accepted_count":3,"duplicate_count":-1,"ignored_count":0,"rejected":[]}`},
+		{"out_of_range_index", `{"accepted_count":1,"duplicate_count":0,"ignored_count":0,"rejected":[{"index":5,"error_code":"invalid_schema","message":"bad"}]}`},
+		{"duplicate_index", `{"accepted_count":0,"duplicate_count":0,"ignored_count":0,"rejected":[{"index":0,"error_code":"invalid_schema","message":"a"},{"index":0,"error_code":"invalid_schema","message":"b"}]}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			c := newTestClient("0.1.0")
+			_, err := c.IngestBatch(context.Background(), srv.URL, "tok", model.IngestBatch{
+				Events: []model.UsageEvent{makeSampleUsageEvent(1), makeSampleUsageEvent(2)},
+			})
+			if !errors.Is(err, ErrInvalidIngestResponse) {
+				t.Fatalf("case %s: expected ErrInvalidIngestResponse, got %v", tc.name, err)
+			}
+		})
 	}
 }
 
@@ -220,30 +316,7 @@ func TestDaemon_ETag304_AtomicStateWrite_And401GroupIsolation(t *testing.T) {
 			}
 			w.Header().Set("ETag", healthyETag)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{
-			  "schema_version": "2.1.0",
-			  "group_id": "home-ultra",
-			  "group_name": "Home Ultra",
-			  "state_version": 7,
-			  "synced_at": "2026-12-07T14:30:00Z",
-			  "valid_until": "2026-12-07T14:35:00Z",
-			  "user_id": "alice",
-			  "status": "OK",
-			  "advisory_markdown": "All good",
-			  "members_online": [],
-			  "pools": {
-			    "gemini": {
-			      "member_7d_exhausted": false,
-			      "w5h": {"idle":false,"cap_usd":150,"cap_source":"preset","official_remaining_pct":95.5,"logged_group_used_pct":4.5,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":null,"observed_at":"2026-12-07T14:30:00Z","user_api_usd":1,"user_quota_usd":3,"user_pool_pct":2,"user_fair_share_pct":33.33,"user_share_progress_pct":6,"user_remaining_quota_usd":47,"remaining_reason":"normal","status":"OK"},
-			      "w7d": {"idle":false,"cap_usd":600,"cap_source":"preset","official_remaining_pct":98,"logged_group_used_pct":2,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":null,"observed_at":"2026-12-07T14:30:00Z","user_api_usd":1,"user_quota_usd":3,"user_pool_pct":0.5,"user_fair_share_pct":33.33,"user_share_progress_pct":1.5,"user_remaining_quota_usd":197,"remaining_reason":"normal","status":"OK"}
-			    },
-			    "3p": {
-			      "member_7d_exhausted": false,
-			      "w5h": {"idle":true,"cap_usd":12.5,"cap_source":"preset","official_remaining_pct":100,"logged_group_used_pct":0,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":null,"observed_at":"2026-12-07T14:30:00Z","user_api_usd":0,"user_quota_usd":0,"user_pool_pct":0,"user_fair_share_pct":33.33,"user_share_progress_pct":0,"user_remaining_quota_usd":4.17,"remaining_reason":"normal","status":"OK"},
-			      "w7d": {"idle":true,"cap_usd":25,"cap_source":"preset","official_remaining_pct":100,"logged_group_used_pct":0,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":null,"observed_at":"2026-12-07T14:30:00Z","user_api_usd":0,"user_quota_usd":0,"user_pool_pct":0,"user_fair_share_pct":33.33,"user_share_progress_pct":0,"user_remaining_quota_usd":8.33,"remaining_reason":"normal","status":"OK"}
-			    }
-			  }
-			}`))
+			_, _ = w.Write([]byte(sampleStateJSON("home-ultra", 95.5, "2026-12-07T14:30:00Z")))
 		default:
 			http.NotFound(w, r)
 		}
@@ -253,16 +326,32 @@ func TestDaemon_ETag304_AtomicStateWrite_And401GroupIsolation(t *testing.T) {
 	dir := t.TempDir()
 	brainHealthy := filepath.Join(dir, "brain-healthy")
 	brainRevoked := filepath.Join(dir, "brain-revoked")
+	userdataDir := filepath.Join(dir, "t3-userdata")
 	cachesDir := filepath.Join(dir, "t3-caches")
 	dataDir := filepath.Join(dir, "data")
 	stateHealthy := filepath.Join(dataDir, "state-home-ultra.json")
 	stateRevoked := filepath.Join(dataDir, "state-friends-pro.json")
 
-	// Write usage logs for both groups.
-	writeTranscript(t, filepath.Join(brainHealthy, "c1", ".system_generated", "logs", "transcript.jsonl"),
-		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":500,"output_tokens":100,"event_ts":"2026-12-07T14:00:00Z"}`+"\n")
-	writeTranscript(t, filepath.Join(brainRevoked, "c2", ".system_generated", "logs", "transcript.jsonl"),
-		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":300,"output_tokens":80,"event_ts":"2026-12-07T14:01:00Z"}`+"\n")
+	// Seed a stale state file for friends-pro so we can assert it gets removed on 401!
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stateRevoked, []byte(`{"stale":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write T3 settings.json listing eligible china0001-20x and personal-t3.
+	if err := os.MkdirAll(userdataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userdataDir, "settings.json"), []byte(`{
+	  "providerInstances": {
+	    "china0001-20x": { "driver": "antigravity", "enabled": true },
+	    "personal-t3": { "driver": "antigravity", "enabled": true }
+	  }
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	// Write a verified T3 cache (china0001-20x) and an unverified personal T3 cache (personal-t3).
 	if err := os.MkdirAll(cachesDir, 0o755); err != nil {
@@ -291,6 +380,7 @@ func TestDaemon_ETag304_AtomicStateWrite_And401GroupIsolation(t *testing.T) {
 		QuotaProbe:    config.QuotaProbeConfig{NormalPollMinutes: 15, LowPoolPollMinutes: 5, T3CacheMinIntervalSeconds: 60, GroupSkipMinutes: 10},
 		T3AutoDiscovery: config.T3AutoDiscoveryConfig{
 			Enabled:                     true,
+			UserdataDir:                 userdataDir,
 			CachesDir:                   cachesDir,
 			SkipProxyAndAPIKeyInstances: true,
 			ReadT3LimitsCache:           true,
@@ -335,6 +425,7 @@ func TestDaemon_ETag304_AtomicStateWrite_And401GroupIsolation(t *testing.T) {
 	}}
 
 	d, err := NewDaemon(cfg, tokens, dataDir,
+		WithClient(newTestClient("0.1.0-test")),
 		WithLogger(log.New(io.Discard, "", 0)),
 		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
 			if rootPath == brainHealthy {
@@ -347,15 +438,27 @@ func TestDaemon_ETag304_AtomicStateWrite_And401GroupIsolation(t *testing.T) {
 		t.Fatalf("NewDaemon failed: %v", err)
 	}
 
+	// Baseline first scan (empty roots initialized).
+	d.ScanLogs()
+
+	// Write live usage logs after baseline initialization.
+	writeTranscript(t, filepath.Join(brainHealthy, "c1", ".system_generated", "logs", "transcript.jsonl"),
+		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":500,"output_tokens":100,"event_ts":"2026-12-07T14:00:00Z"}`+"\n")
+	writeTranscript(t, filepath.Join(brainRevoked, "c2", ".system_generated", "logs", "transcript.jsonl"),
+		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":300,"output_tokens":80,"event_ts":"2026-12-07T14:01:00Z"}`+"\n")
+
 	ctx := context.Background()
 
 	// Pass 1: healthy group ingests + submits verified anchor + fetches state (200);
-	// revoked group hits 401 once and immediately halts!
+	// revoked group hits 401 once, deletes stale state cache, and immediately halts!
 	if err := d.RunOnce(ctx); err != nil {
 		t.Fatalf("RunOnce pass 1 failed: %v", err)
 	}
 	if !d.IsGroupRevoked("friends-pro") {
 		t.Fatalf("expected friends-pro to be marked revoked after 401")
+	}
+	if _, err := os.Stat(stateRevoked); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale state cache for revoked group to be removed, stat err=%v", err)
 	}
 	if d.IsGroupRevoked("home-ultra") {
 		t.Fatalf("healthy group home-ultra must NOT be marked revoked")
@@ -407,9 +510,176 @@ func TestDaemon_ETag304_AtomicStateWrite_And401GroupIsolation(t *testing.T) {
 	}
 }
 
-func TestDaemon_BackfillDryRunVsRealBackfill(t *testing.T) {
+func TestDaemon_IDE_PersonalAccountNonLeak_NoAppFallback(t *testing.T) {
+	// P0-2: App is logged into family account (alice@gmail.com), while IDE has either:
+	// (a) a personal account in ide_vscdb_path, or (b) missing/unreadable ide_vscdb_path.
+	// IDE transcripts MUST NEVER borrow App or CLI credentials!
+	dir := t.TempDir()
+	brainApp := filepath.Join(dir, "brain-app")
+	brainIDE := filepath.Join(dir, "brain-ide")
+	dataDir := filepath.Join(dir, "data")
+
+	appStoragePath := filepath.Join(dir, "app_storage.json")
+	if err := os.WriteFile(appStoragePath, []byte(`{"lastLoginEmail":"alice@gmail.com","lastLoginIsGcpTos":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ideVSCDBPath := filepath.Join(dir, "state.vscdb")
+	// Case A: IDE logged into personal account (JSON vscdb).
+	if err := os.WriteFile(ideVSCDBPath, []byte(`{"antigravityAuthStatus":"{\"email\":\"personal-work@company.com\",\"isGcpTos\":false}"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots: []config.WatchRoot{
+			{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainApp, Enabled: true},
+			{SourceRootID: "agy_ide", ClientApp: "antigravity-ide", Path: brainIDE, Enabled: true},
+		},
+		Groups: []config.GroupBinding{
+			{
+				GroupID:        "home-ultra",
+				HubURL:         "https://hub.example.com",
+				UserID:         "alice",
+				DeviceID:       "alice-mbp",
+				EnrolledAt:     "2026-12-07T04:00:00Z",
+				StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+				AccountFilter: config.AccountFilter{
+					Enabled:              true,
+					FamilyEmails:         []string{"alice@gmail.com"},
+					IgnoreGcpTosAccounts: true,
+					AppStoragePath:       &appStoragePath,
+					IDEVSCDBPath:         &ideVSCDBPath,
+				},
+			},
+		},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+
+	d, err := NewDaemon(cfg, tokens, dataDir, WithLogger(log.New(io.Discard, "", 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Baseline roots first.
+	d.ScanLogs()
+
+	// Write a live IDE transcript under personal account -> MUST be dropped!
+	ideLog := filepath.Join(brainIDE, "ide-conv-1", ".system_generated", "logs", "transcript.jsonl")
+	writeTranscript(t, ideLog,
+		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":500,"output_tokens":100,"event_ts":"2026-12-07T14:00:00Z"}`+"\n")
+
+	if n := d.ScanLogs(); n != 0 {
+		t.Fatalf("expected 0 enqueued events for personal IDE account, got %d", n)
+	}
+
+	// Case B: Delete ide_vscdb_path -> IDE MUST still return unknown and NOT borrow App's alice@gmail.com!
+	_ = os.Remove(ideVSCDBPath)
+	appendTranscript(t, ideLog,
+		`{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":600,"output_tokens":100,"event_ts":"2026-12-07T14:05:00Z"}`+"\n")
+	if n := d.ScanLogs(); n != 0 {
+		t.Fatalf("expected 0 enqueued events when ide_vscdb_path is missing (must NOT fall back to App!), got %d", n)
+	}
+
+	// Meanwhile App transcript IS enqueued using app_storage.json!
+	appLog := filepath.Join(brainApp, "app-conv-1", ".system_generated", "logs", "transcript.jsonl")
+	writeTranscript(t, appLog,
+		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":400,"output_tokens":50,"event_ts":"2026-12-07T14:06:00Z"}`+"\n")
+	if n := d.ScanLogs(); n != 1 {
+		t.Fatalf("expected 1 enqueued event for family App account, got %d", n)
+	}
+}
+
+func TestDaemon_FirstInstallEOFInit_AndConversationOwnerConflictSuppression(t *testing.T) {
+	dir := t.TempDir()
+	brainDir := filepath.Join(dir, "brain")
+	dataDir := filepath.Join(dir, "data")
+
+	// Pre-existing historical transcript with 1 complete line + 1 partial line BEFORE first install.
+	logFile := filepath.Join(brainDir, "conv-hist", ".system_generated", "logs", "transcript.jsonl")
+	histLine := `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":50,"event_ts":"2026-12-01T10:00:00Z"}` + "\n"
+	partialLine := `{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":200`
+	writeTranscript(t, logFile, histLine+partialLine)
+
+	currentEmail := "alice@gmail.com"
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots: []config.WatchRoot{
+			{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainDir, Enabled: true},
+		},
+		Groups: []config.GroupBinding{
+			{
+				GroupID:        "home-ultra",
+				HubURL:         "https://hub.example.com",
+				UserID:         "alice",
+				DeviceID:       "alice-mbp",
+				EnrolledAt:     "2026-12-07T04:00:00Z",
+				StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+				AccountFilter: config.AccountFilter{
+					Enabled:              true,
+					FamilyEmails:         []string{"alice@gmail.com", "bob@gmail.com"},
+					IgnoreGcpTosAccounts: true,
+				},
+			},
+		},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+
+	d, err := NewDaemon(cfg, tokens, dataDir,
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: currentEmail}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First live scan MUST initialize checkpoint at last complete newline boundary and enqueue 0 historical events!
+	if n := d.ScanLogs(); n != 0 {
+		t.Fatalf("first live scan MUST NOT upload historical lines, got %d enqueued", n)
+	}
+	cp, ok := d.checkpoints.Get(logFile)
+	if !ok || cp.Offset != int64(len(histLine)) {
+		t.Fatalf("expected checkpoint initialized at last newline boundary (%d), got ok=%v cp=%+v", len(histLine), ok, cp)
+	}
+
+	// 2. Complete the partial line while alice@gmail.com is signed in -> enqueues 1 event AND records alice as owner!
+	appendTranscript(t, logFile, `,"output_tokens":60,"event_ts":"2026-12-07T14:00:00Z"}`+"\n")
+	if n := d.ScanLogs(); n != 1 {
+		t.Fatalf("expected 1 enqueued event after completing partial line, got %d", n)
+	}
+	owner, hasOwner := d.ConversationOwner("agy_app", "conv-hist")
+	if !hasOwner || owner.Email != "alice@gmail.com" || owner.GroupID != "home-ultra" {
+		t.Fatalf("expected owner alice@gmail.com persisted, got hasOwner=%v owner=%+v", hasOwner, owner)
+	}
+
+	// 3. Switch signed-in account to bob@gmail.com (different owner in same family group!) ->
+	//    new lines in alice's conversation MUST be suppressed!
+	currentEmail = "bob@gmail.com"
+	appendTranscript(t, logFile,
+		`{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":999,"output_tokens":100,"event_ts":"2026-12-07T14:05:00Z"}`+"\n")
+	if n := d.ScanLogs(); n != 0 {
+		t.Fatalf("expected conflicting owner usage to be suppressed, got %d enqueued", n)
+	}
+
+	// 4. Switch back to alice@gmail.com -> step 3 MUST STILL stay suppressed (checkpoint advanced past it!),
+	//    while step 4 written now IS enqueued!
+	currentEmail = "alice@gmail.com"
+	if n := d.ScanLogs(); n != 0 {
+		t.Fatalf("expected previously suppressed step 3 to remain skipped, got %d", n)
+	}
+	appendTranscript(t, logFile,
+		`{"step_index":4,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":333,"output_tokens":50,"event_ts":"2026-12-07T14:10:00Z"}`+"\n")
+	if n := d.ScanLogs(); n != 1 {
+		t.Fatalf("expected step 4 under matching owner alice to be enqueued, got %d", n)
+	}
+}
+
+func TestDaemon_BackfillDryRunVsRealBackfill_AndOwnershipEnforcement(t *testing.T) {
 	var ingestCalls atomic.Int32
 	var receivedBackfillFlag atomic.Bool
+	var receivedWatermark string
 	var receivedEvents []model.UsageEvent
 	var mu sync.Mutex
 
@@ -426,6 +696,7 @@ func TestDaemon_BackfillDryRunVsRealBackfill(t *testing.T) {
 		}
 		receivedBackfillFlag.Store(batch.IsBackfill)
 		mu.Lock()
+		receivedWatermark = batch.LogsFlushedUntil
 		receivedEvents = append(receivedEvents, batch.Events...)
 		mu.Unlock()
 
@@ -441,12 +712,22 @@ func TestDaemon_BackfillDryRunVsRealBackfill(t *testing.T) {
 	brainDir := filepath.Join(dir, "brain")
 	dataDir := filepath.Join(dir, "data")
 
-	// Write 3 events: 1 before --since, 2 on/after --since.
-	logFile := filepath.Join(brainDir, "conv", ".system_generated", "logs", "transcript.jsonl")
-	writeTranscript(t, logFile,
+	// Owned conversation (3 events: 1 before --since, 2 on/after --since).
+	ownedFile := filepath.Join(brainDir, "conv-owned", ".system_generated", "logs", "transcript.jsonl")
+	writeTranscript(t, ownedFile,
 		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":50,"event_ts":"2026-12-06T09:00:00Z"}`+"\n"+
 			`{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":200,"output_tokens":60,"event_ts":"2026-12-07T10:00:00Z"}`+"\n"+
 			`{"step_index":3,"source":"MODEL","status":"DONE","model":"claude-sonnet-5-5","input_tokens":300,"output_tokens":70,"event_ts":"2026-12-07T12:00:00Z"}`+"\n")
+
+	// Unowned historical conversation -> MUST NOT be blindly attributed during backfill!
+	unownedFile := filepath.Join(brainDir, "conv-unowned", ".system_generated", "logs", "transcript.jsonl")
+	writeTranscript(t, unownedFile,
+		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":777,"output_tokens":77,"event_ts":"2026-12-07T11:00:00Z"}`+"\n")
+
+	// Conflicting-owner conversation (owned by bob@gmail.com) -> MUST NOT be uploaded by alice!
+	conflictFile := filepath.Join(brainDir, "conv-bob", ".system_generated", "logs", "transcript.jsonl")
+	writeTranscript(t, conflictFile,
+		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":888,"output_tokens":88,"event_ts":"2026-12-07T11:30:00Z"}`+"\n")
 
 	cfg := &config.DeviceConfig{
 		SchemaVersion: model.SchemaVersion,
@@ -464,7 +745,7 @@ func TestDaemon_BackfillDryRunVsRealBackfill(t *testing.T) {
 				StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
 				AccountFilter: config.AccountFilter{
 					Enabled:              true,
-					FamilyEmails:         []string{"alice@gmail.com"},
+					FamilyEmails:         []string{"alice@gmail.com", "bob@gmail.com"},
 					IgnoreGcpTosAccounts: true,
 				},
 			},
@@ -472,8 +753,11 @@ func TestDaemon_BackfillDryRunVsRealBackfill(t *testing.T) {
 	}
 	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok-123"}}
 
+	fixedNow := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
 	d, err := NewDaemon(cfg, tokens, dataDir,
+		WithClient(newTestClient("0.1.0-test")),
 		WithLogger(log.New(io.Discard, "", 0)),
+		WithNowFunc(func() time.Time { return fixedNow }),
 		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
 			return IdentityHint{AccountEmail: "alice@gmail.com"}
 		}),
@@ -482,9 +766,17 @@ func TestDaemon_BackfillDryRunVsRealBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Register verified owners for conv-owned (alice) and conv-bob (bob); leave conv-unowned unowned!
+	if err := d.RecordConversationOwner("agy_app", "conv-owned", "alice@gmail.com", "home-ultra", fixedNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordConversationOwner("agy_app", "conv-bob", "bob@gmail.com", "home-ultra", fixedNow); err != nil {
+		t.Fatal(err)
+	}
+
 	since := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 
-	// 1. Dry-run MUST make zero HTTP calls and report 2 matched events.
+	// 1. Dry-run MUST make zero HTTP calls and match ONLY the 2 owned events (skipping unowned & bob!).
 	dryRes, err := d.Backfill(context.Background(), BackfillOptions{
 		Since:   since,
 		GroupID: "home-ultra",
@@ -500,7 +792,9 @@ func TestDaemon_BackfillDryRunVsRealBackfill(t *testing.T) {
 		t.Fatalf("unexpected dry-run result: %+v", g)
 	}
 
-	// 2. Real backfill MUST send is_backfill=true with the 2 matching events.
+	// 2. Real backfill MUST send is_backfill=true, send last confirmed live watermark (NOT d.now()!),
+	//    and NOT advance LastConfirmedFlushedUntil!
+	wmBefore := d.LastConfirmedFlushedUntil("home-ultra")
 	realRes, err := d.Backfill(context.Background(), BackfillOptions{
 		Since:   since,
 		GroupID: "home-ultra",
@@ -515,12 +809,733 @@ func TestDaemon_BackfillDryRunVsRealBackfill(t *testing.T) {
 	if !receivedBackfillFlag.Load() {
 		t.Fatalf("expected is_backfill=true on real backfill batch")
 	}
+	if receivedWatermark != "2026-12-07T04:00:00Z" {
+		t.Fatalf("backfill must send last confirmed watermark (2026-12-07T04:00:00Z), got %q", receivedWatermark)
+	}
+	if !d.LastConfirmedFlushedUntil("home-ultra").Equal(wmBefore) {
+		t.Fatalf("backfill must NOT advance live logs_flushed_until")
+	}
 	if len(receivedEvents) != 2 {
 		t.Fatalf("expected 2 uploaded events, got %d", len(receivedEvents))
 	}
 	if g := realRes.Groups["home-ultra"]; g == nil || g.AcceptedCount != 2 || g.UploadedEvents != 2 {
 		t.Fatalf("unexpected real backfill result: %+v", g)
 	}
+}
+
+func TestDaemon_TranscriptRotationAndInPlaceOverwriteRewind(t *testing.T) {
+	dir := t.TempDir()
+	brainDir := filepath.Join(dir, "brain")
+	dataDir := filepath.Join(dir, "data")
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots:    []config.WatchRoot{{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainDir, Enabled: true}},
+		Groups: []config.GroupBinding{{
+			GroupID: "home-ultra", HubURL: "https://hub.example.com", UserID: "alice", DeviceID: "mbp", EnrolledAt: "2026-12-07T04:00:00Z",
+			AccountFilter: config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+	d, err := NewDaemon(cfg, tokens, dataDir,
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ScanLogs() // baseline
+
+	logFile := filepath.Join(brainDir, "conv-rot", ".system_generated", "logs", "transcript.jsonl")
+	line1 := `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":10,"event_ts":"2026-12-07T14:00:00Z"}` + "\n"
+	writeTranscript(t, logFile, line1)
+	if n := d.ScanLogs(); n != 1 {
+		t.Fatalf("expected 1 initial live event, got %d", n)
+	}
+
+	// 1. Same-size in-place overwrite -> daemon MUST detect TailFingerprint mismatch and rewind!
+	lineOverwrite := `{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":200,"output_tokens":20,"event_ts":"2026-12-07T14:05:00Z"}` + "\n"
+	if len(lineOverwrite) != len(line1) {
+		t.Fatalf("length mismatch in test")
+	}
+	f, err := os.OpenFile(logFile, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(lineOverwrite)
+	f.Close()
+
+	if n := d.ScanLogs(); n != 1 {
+		t.Fatalf("expected 1 event after same-size in-place overwrite rewind, got %d", n)
+	}
+
+	// 2. Rotate via rename with a larger file (keep old fd open to guarantee new inode) -> MUST rewind!
+	oldFD, err := os.Open(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldFD.Close()
+
+	tmp := filepath.Join(filepath.Dir(logFile), "transcript.new.jsonl")
+	writeTranscript(t, tmp,
+		`{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":300,"output_tokens":30,"event_ts":"2026-12-07T14:10:00Z"}`+"\n"+
+			`{"step_index":4,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":400,"output_tokens":40,"event_ts":"2026-12-07T14:11:00Z"}`+"\n")
+	if err := os.Rename(tmp, logFile); err != nil {
+		t.Fatal(err)
+	}
+	if n := d.ScanLogs(); n != 2 {
+		t.Fatalf("expected 2 events after rotated file rewind, got %d", n)
+	}
+}
+
+func TestDaemon_LogsFlushedUntilWatermark_MultiChunkAnchorAndFailure(t *testing.T) {
+	var mu sync.Mutex
+	var ingestWatermarks []string
+	var anchorWatermarks []string
+	var failNextIngest atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/ingest":
+			if failNextIngest.Load() {
+				http.Error(w, "temporary outage", http.StatusServiceUnavailable)
+				return
+			}
+			var batch model.IngestBatch
+			_ = json.NewDecoder(r.Body).Decode(&batch)
+			mu.Lock()
+			ingestWatermarks = append(ingestWatermarks, batch.LogsFlushedUntil)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount: len(batch.Events),
+				Rejected:      []model.IngestRejectedItem{},
+				ServerTimeUTC: "2026-12-07T14:30:00Z",
+			})
+		case "/v1/anchor":
+			var batch model.QuotaAnchorBatch
+			_ = json.NewDecoder(r.Body).Decode(&batch)
+			mu.Lock()
+			anchorWatermarks = append(anchorWatermarks, batch.LogsFlushedUntil)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(model.AnchorResponse{UpdatedWindows: len(batch.Anchors), ServerTimeUTC: "2026-12-07T14:30:00Z"})
+		case "/v1/state":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(sampleStateJSON("home-ultra", 90.0, "2026-12-07T14:30:00Z")))
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	brainDir := filepath.Join(dir, "brain")
+	userdataDir := filepath.Join(dir, "userdata")
+	cachesDir := filepath.Join(dir, "caches")
+	dataDir := filepath.Join(dir, "data")
+
+	_ = os.MkdirAll(userdataDir, 0o755)
+	_ = os.MkdirAll(cachesDir, 0o755)
+	_ = os.WriteFile(filepath.Join(userdataDir, "settings.json"), []byte(`{"providerInstances":{"china0001-20x":{"driver":"antigravity","enabled":true}}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(cachesDir, "china0001-20x.json"), []byte(`{"instanceId":"china0001-20x","fetchedAt":"2026-12-07T14:15:00Z","pools":{"gemini":{"5h":{"usedPercent":5.0,"resetAt":"2026-12-07T18:00:00Z"}}}}`), 0o600)
+
+	curTime := time.Date(2026, 12, 7, 14, 15, 0, 0, time.UTC)
+	cfg := &config.DeviceConfig{
+		SchemaVersion:   model.SchemaVersion,
+		OS:              "macos",
+		Upload:          config.UploadConfig{DebounceSeconds: 1, MaxBatchSeconds: 5, StatePollSeconds: 60},
+		QuotaProbe:      config.QuotaProbeConfig{NormalPollMinutes: 15, LowPoolPollMinutes: 5, T3CacheMinIntervalSeconds: 60, GroupSkipMinutes: 10},
+		T3AutoDiscovery: config.T3AutoDiscoveryConfig{Enabled: true, UserdataDir: userdataDir, CachesDir: cachesDir, SkipProxyAndAPIKeyInstances: true, ReadT3LimitsCache: true},
+		WatchRoots:      []config.WatchRoot{{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainDir, Enabled: true}},
+		Groups: []config.GroupBinding{{
+			GroupID: "home-ultra", HubURL: srv.URL, UserID: "alice", DeviceID: "mbp", EnrolledAt: "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, T3Instances: []string{"china0001-20x"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+
+	d, err := NewDaemon(cfg, tokens, dataDir,
+		WithClient(newTestClient("0.1.0")),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithNowFunc(func() time.Time { return curTime }),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ScanLogs() // baseline
+
+	// 1. Anchor-only upload BEFORE any live flush MUST send enrolled watermark (04:00:00Z) and NOT advance it!
+	if err := d.ScanAndSubmitT3Anchors(context.Background(), true); err != nil {
+		t.Fatalf("anchor upload failed: %v", err)
+	}
+	if len(anchorWatermarks) != 1 || anchorWatermarks[0] != "2026-12-07T04:00:00Z" {
+		t.Fatalf("expected anchor watermark 2026-12-07T04:00:00Z, got %v", anchorWatermarks)
+	}
+	if got := d.LastConfirmedFlushedUntil("home-ultra").Format("2006-01-02T15:04:05Z"); got != "2026-12-07T04:00:00Z" {
+		t.Fatalf("anchor upload must NOT advance live watermark, got %s", got)
+	}
+
+	// 2. Write 250 events (> 200 max batch size -> 2 chunks: 200 + 50!).
+	curTime = time.Date(2026, 12, 7, 14, 20, 0, 0, time.UTC)
+	var sb strings.Builder
+	for i := 1; i <= 250; i++ {
+		fmt.Fprintf(&sb, `{"step_index":%d,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":%d,"output_tokens":10,"event_ts":"2026-12-07T14:19:00Z"}`+"\n", i, 100+i)
+	}
+	writeTranscript(t, filepath.Join(brainDir, "conv-big", ".system_generated", "logs", "transcript.jsonl"), sb.String())
+	if n := d.ScanLogs(); n != 250 {
+		t.Fatalf("expected 250 scanned events, got %d", n)
+	}
+
+	// 3. First attempt fails (503) -> watermark MUST NOT advance and FlushDueGroups MUST return error!
+	failNextIngest.Store(true)
+	curTime = time.Date(2026, 12, 7, 14, 25, 0, 0, time.UTC) // advance clock AFTER scan!
+	if err := d.FlushDueGroups(context.Background(), true); err == nil {
+		t.Fatalf("expected error on 503 flush failure")
+	}
+	if got := d.LastConfirmedFlushedUntil("home-ultra").Format("2006-01-02T15:04:05Z"); got != "2026-12-07T04:00:00Z" {
+		t.Fatalf("failed flush must NOT advance watermark, got %s", got)
+	}
+
+	// 4. Retry succeeds: chunk 1 (200 events) MUST send old confirmed watermark (04:00:00Z),
+	//    chunk 2 (final 50 events) MUST send scannedAt (14:20:00Z, NOT upload time 14:25:00Z!)
+	failNextIngest.Store(false)
+	if err := d.FlushDueGroups(context.Background(), true); err != nil {
+		t.Fatalf("flush retry failed: %v", err)
+	}
+	if len(ingestWatermarks) != 2 {
+		t.Fatalf("expected 2 ingest chunks, got %d (%v)", len(ingestWatermarks), ingestWatermarks)
+	}
+	if ingestWatermarks[0] != "2026-12-07T04:00:00Z" {
+		t.Fatalf("intermediate chunk 1 must send last confirmed watermark 04:00:00Z, got %s", ingestWatermarks[0])
+	}
+	if ingestWatermarks[1] != "2026-12-07T14:20:00Z" {
+		t.Fatalf("final chunk 2 must send scannedAt 14:20:00Z (NOT 14:25:00Z), got %s", ingestWatermarks[1])
+	}
+	if got := d.LastConfirmedFlushedUntil("home-ultra").Format("2006-01-02T15:04:05Z"); got != "2026-12-07T14:20:00Z" {
+		t.Fatalf("confirmed watermark should advance to 14:20:00Z after full flush, got %s", got)
+	}
+}
+
+func TestDaemon_T3AnchorIgnoresProxyAndUnlistedCaches_PreservesGcpTos(t *testing.T) {
+	var submittedCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/anchor" {
+			submittedCount.Add(1)
+			_ = json.NewEncoder(w).Encode(model.AnchorResponse{UpdatedWindows: 1, ServerTimeUTC: "2026-12-07T14:30:00Z"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	userdataDir := filepath.Join(dir, "userdata")
+	cachesDir := filepath.Join(dir, "caches")
+	dataDir := filepath.Join(dir, "data")
+	_ = os.MkdirAll(userdataDir, 0o755)
+	_ = os.MkdirAll(cachesDir, 0o755)
+
+	// Configure settings.json with:
+	// - proxy-inst (proxyUrl -> EXCLUDED even though cache file exists & is in t3_instances!)
+	// - gcp-inst (eligible driver, but its OAuth token has isGcpTos=true -> DROPPED!)
+	// - unlisted-rogue (NOT in settings.json at all, even though cache file exists -> IGNORED!)
+	// - eligible-ok (eligible + family email -> SUBMITTED!)
+	_ = os.WriteFile(filepath.Join(userdataDir, "settings.json"), []byte(`{
+	  "providerInstances": {
+	    "proxy-inst": { "driver": "antigravity", "enabled": true, "proxyUrl": "http://127.0.0.1:8080" },
+	    "gcp-inst": { "driver": "antigravity", "enabled": true },
+	    "eligible-ok": { "driver": "antigravity", "enabled": true }
+	  }
+	}`), 0o600)
+
+	// Write OAuth token with isGcpTos=true for gcp-inst!
+	gcpHash := sha256Hex("gcp-inst")
+	gcpTokPath := filepath.Join(userdataDir, "providers", "antigravity", gcpHash, "antigravity-acp", "antigravity-oauth-token")
+	_ = os.MkdirAll(filepath.Dir(gcpTokPath), 0o755)
+	_ = os.WriteFile(gcpTokPath, []byte(`{"id_token_email":"alice@gmail.com","is_gcp_tos":true}`), 0o600)
+
+	// Write cache files for all 4 instances!
+	for _, id := range []string{"proxy-inst", "gcp-inst", "unlisted-rogue", "eligible-ok"} {
+		body := fmt.Sprintf(`{"instanceId":%q,"fetchedAt":"2026-12-07T14:30:00Z","pools":{"gemini":{"5h":{"usedPercent":10.0,"resetAt":"2026-12-07T18:00:00Z"}}}}`, id)
+		_ = os.WriteFile(filepath.Join(cachesDir, id+".json"), []byte(body), 0o600)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion:   model.SchemaVersion,
+		OS:              "macos",
+		QuotaProbe:      config.QuotaProbeConfig{NormalPollMinutes: 15, LowPoolPollMinutes: 5, T3CacheMinIntervalSeconds: 60, GroupSkipMinutes: 10},
+		T3AutoDiscovery: config.T3AutoDiscoveryConfig{Enabled: true, UserdataDir: userdataDir, CachesDir: cachesDir, SkipProxyAndAPIKeyInstances: true, ReadT3LimitsCache: true},
+		Groups: []config.GroupBinding{{
+			GroupID: "home-ultra", HubURL: srv.URL, UserID: "alice", DeviceID: "mbp", EnrolledAt: "2026-12-07T04:00:00Z",
+			AccountFilter: config.AccountFilter{
+				Enabled:              true,
+				FamilyEmails:         []string{"alice@gmail.com"},
+				T3Instances:          []string{"proxy-inst", "gcp-inst", "unlisted-rogue", "eligible-ok"},
+				IgnoreGcpTosAccounts: true,
+			},
+		}},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+
+	d, err := NewDaemon(cfg, tokens, dataDir,
+		WithClient(newTestClient("0.1.0")),
+		WithLogger(log.New(io.Discard, "", 0)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.ScanAndSubmitT3Anchors(context.Background(), true); err != nil {
+		t.Fatalf("ScanAndSubmitT3Anchors failed: %v", err)
+	}
+	if submittedCount.Load() != 1 {
+		t.Fatalf("expected ONLY 1 anchor (eligible-ok), got %d", submittedCount.Load())
+	}
+}
+
+func TestDaemon_Ingest413Split_FutureTimestampRetention_PermanentQuarantine_Malformed200NoAck(t *testing.T) {
+	var mode atomic.Int32 // 0=malformed200, 1=413-split-gt2, 2=partial-rejects
+	var mu sync.Mutex
+	var batchSizes []int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/state" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(sampleStateJSON("home-ultra", 85.0, "2026-12-07T14:30:00Z")))
+			return
+		}
+		if r.URL.Path != "/v1/ingest" {
+			http.NotFound(w, r)
+			return
+		}
+		var batch model.IngestBatch
+		_ = json.NewDecoder(r.Body).Decode(&batch)
+		mu.Lock()
+		batchSizes = append(batchSizes, len(batch.Events))
+		mu.Unlock()
+
+		switch mode.Load() {
+		case 0:
+			// Malformed empty 200 `{}` -> MUST fail and NOT ack!
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		case 1:
+			// Simulate HTTP 413 whenever len(events) > 2, AND also reject event #4 as 413 even at size 1!
+			if len(batch.Events) > 2 {
+				http.Error(w, "too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if len(batch.Events) == 1 && batch.Events[0].EventID == fmt.Sprintf("%064x", 4) {
+				http.Error(w, "single oversized event", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if len(batch.Events) == 2 && (batch.Events[0].EventID == fmt.Sprintf("%064x", 4) || batch.Events[1].EventID == fmt.Sprintf("%064x", 4)) {
+				http.Error(w, "contains oversized event", http.StatusRequestEntityTooLarge)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount: len(batch.Events),
+				Rejected:      []model.IngestRejectedItem{},
+				ServerTimeUTC: "2026-12-07T14:30:00Z",
+			})
+		case 2:
+			// Event 0: accepted, Event 1: future_timestamp (retryable!), Event 2: invalid_event (quarantine!)
+			var rej []model.IngestRejectedItem
+			accepted := 0
+			for i, ev := range batch.Events {
+				id := ev.EventID
+				switch ev.EventID {
+				case fmt.Sprintf("%064x", 102):
+					rej = append(rej, model.IngestRejectedItem{Index: i, EventID: &id, ErrorCode: "future_timestamp", Message: "clock ahead"})
+				case fmt.Sprintf("%064x", 103):
+					rej = append(rej, model.IngestRejectedItem{Index: i, EventID: &id, ErrorCode: "invalid_event", Message: "bad schema"})
+				default:
+					accepted++
+				}
+			}
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount: accepted,
+				Rejected:      rej,
+				ServerTimeUTC: "2026-12-07T14:30:00Z",
+			})
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		Upload:        config.UploadConfig{DebounceSeconds: 1, MaxBatchSeconds: 5, StatePollSeconds: 60},
+		Groups: []config.GroupBinding{{
+			GroupID: "home-ultra", HubURL: srv.URL, UserID: "alice", DeviceID: "mbp", EnrolledAt: "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+	d, err := NewDaemon(cfg, tokens, dataDir,
+		WithClient(newTestClient("0.1.0")),
+		WithLogger(log.New(io.Discard, "", 0)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Enqueue 4 events directly into spool.
+	evs := []model.UsageEvent{makeSampleUsageEvent(1), makeSampleUsageEvent(2), makeSampleUsageEvent(3), makeSampleUsageEvent(4)}
+	if err := d.Spool().Enqueue("home-ultra", evs); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Malformed HTTP 200 `{}` -> RunOnce MUST return error and spool MUST still have all 4 events!
+	mode.Store(0)
+	if err := d.RunOnce(context.Background()); err == nil {
+		t.Fatalf("expected RunOnce to fail on malformed HTTP 200 {}")
+	}
+	if n, _ := d.Spool().Len("home-ultra"); n != 4 {
+		t.Fatalf("expected all 4 events preserved on malformed 200, got %d", n)
+	}
+
+	// 2. HTTP 413 split -> 4 splits to 2 + 2; second half splits to 1 (accepted) + 1 (oversized event #4 quarantined)!
+	mode.Store(1)
+	if err := d.FlushDueGroups(context.Background(), true); err != nil {
+		t.Fatalf("413 split flush failed: %v", err)
+	}
+	if n, _ := d.Spool().Len("home-ultra"); n != 0 {
+		t.Fatalf("expected spool drained after 413 split + oversized quarantine, got %d", n)
+	}
+	qPath, _ := d.Spool().QuarantinePath("home-ultra")
+	qRaw, err := os.ReadFile(qPath)
+	if err != nil || !strings.Contains(string(qRaw), "payload_too_large") || !strings.Contains(string(qRaw), fmt.Sprintf("%064x", 4)) {
+		t.Fatalf("expected oversized event #4 quarantined, err=%v raw=%s", err, string(qRaw))
+	}
+
+	// 3. Partial rejections: 101 accepted, 102 future_timestamp (retained in spool!), 103 invalid_event (quarantined & acked!).
+	mode.Store(2)
+	if err := d.Spool().Enqueue("home-ultra", []model.UsageEvent{
+		makeSampleUsageEvent(101),
+		makeSampleUsageEvent(102),
+		makeSampleUsageEvent(103),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.FlushDueGroups(context.Background(), true); err != nil {
+		t.Fatalf("partial rejection flush failed: %v", err)
+	}
+	rem, err := d.Spool().Peek("home-ultra", 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rem) != 1 || rem[0].EventID != fmt.Sprintf("%064x", 102) {
+		t.Fatalf("expected ONLY future_timestamp event 102 retained in spool, got %+v", rem)
+	}
+	qRaw, err = os.ReadFile(qPath)
+	if err != nil || !strings.Contains(string(qRaw), "invalid_event") || !strings.Contains(string(qRaw), fmt.Sprintf("%064x", 103)) {
+		t.Fatalf("expected permanently invalid event 103 quarantined, err=%v raw=%s", err, string(qRaw))
+	}
+}
+
+func TestDaemon_Persistent401HaltAcrossRestart_AutoClearsOnNewToken_AndPostWriteETagCommit(t *testing.T) {
+	var oldTokenCalls atomic.Int32
+	var newTokenCalls atomic.Int32
+	var stateCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if auth == "Bearer tok-revoked-v1" {
+			oldTokenCalls.Add(1)
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		if auth == "Bearer tok-reenrolled-v2" {
+			newTokenCalls.Add(1)
+			stateCalls.Add(1)
+			w.Header().Set("ETag", `W/"v2-etag"`)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(sampleStateJSON("home-ultra", 92.0, "2026-12-07T14:30:00Z")))
+			return
+		}
+		http.Error(w, "unknown", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	statePath := filepath.Join(dataDir, "state-home-ultra.json")
+	_ = os.MkdirAll(dataDir, 0o755)
+	_ = os.WriteFile(statePath, []byte(`{"stale":true}`), 0o600)
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		Upload:        config.UploadConfig{DebounceSeconds: 1, MaxBatchSeconds: 5, StatePollSeconds: 30},
+		Groups: []config.GroupBinding{{
+			GroupID: "home-ultra", HubURL: srv.URL, UserID: "alice", DeviceID: "mbp", EnrolledAt: "2026-12-07T04:00:00Z",
+			StateCachePath: statePath,
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+
+	// 1. First daemon hits 401 -> persists revoked.json AND deletes stale state cache!
+	d1, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok-revoked-v1"}}, dataDir,
+		WithClient(newTestClient("0.1.0")),
+		WithLogger(log.New(io.Discard, "", 0)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = d1.RunOnce(context.Background())
+	if !d1.IsGroupRevoked("home-ultra") || oldTokenCalls.Load() != 1 {
+		t.Fatalf("expected 1 call + revoked, got revoked=%v calls=%d", d1.IsGroupRevoked("home-ultra"), oldTokenCalls.Load())
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale state cache deleted on 401")
+	}
+
+	// 2. Restart daemon with SAME revoked token -> MUST make ZERO network calls!
+	d2, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok-revoked-v1"}}, dataDir,
+		WithClient(newTestClient("0.1.0")),
+		WithLogger(log.New(io.Discard, "", 0)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d2.IsGroupRevoked("home-ultra") {
+		t.Fatalf("expected revoked state loaded from revoked.json on restart")
+	}
+	_ = d2.RunOnce(context.Background())
+	if oldTokenCalls.Load() != 1 {
+		t.Fatalf("restarted daemon made network call for persistently revoked token! calls=%d", oldTokenCalls.Load())
+	}
+
+	// 3. Re-enroll with a NEW token -> revocation MUST auto-clear!
+	//    Also test post-write ETag commit: point StateCachePath to an existing directory so WriteFileAtomic FAILS!
+	unwritableStatePath := filepath.Join(dataDir, "is-a-directory")
+	_ = os.MkdirAll(unwritableStatePath, 0o755)
+	cfgBadWrite := *cfg
+	cfgBadWrite.Groups = append([]config.GroupBinding(nil), cfg.Groups...)
+	cfgBadWrite.Groups[0].StateCachePath = unwritableStatePath
+
+	d3, err := NewDaemon(&cfgBadWrite, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok-reenrolled-v2"}}, dataDir,
+		WithClient(newTestClient("0.1.0")),
+		WithLogger(log.New(io.Discard, "", 0)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d3.IsGroupRevoked("home-ultra") {
+		t.Fatalf("expected revocation auto-cleared when new token is provided")
+	}
+	d3.PollStates(context.Background(), true)
+	if newTokenCalls.Load() != 1 {
+		t.Fatalf("expected state poll call with new token, got %d", newTokenCalls.Load())
+	}
+	// Because WriteStateAtomic failed on directory path, ETag MUST NOT have been committed!
+	if gotETag := d3.GroupETag("home-ultra"); gotETag != "" {
+		t.Fatalf("ETag MUST NOT be committed when WriteStateAtomic fails, got %q", gotETag)
+	}
+
+	// Now fix StateCachePath to a writable file -> ETag commits after write succeeds!
+	d4, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok-reenrolled-v2"}}, dataDir,
+		WithClient(newTestClient("0.1.0")),
+		WithLogger(log.New(io.Discard, "", 0)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d4.PollStates(context.Background(), true)
+	if gotETag := d4.GroupETag("home-ultra"); gotETag != `W/"v2-etag"` {
+		t.Fatalf("expected ETag committed after successful WriteStateAtomic, got %q", gotETag)
+	}
+}
+
+func TestDaemon_AgyUsageFallbackProbeSchedulingAndVerification(t *testing.T) {
+	var anchorCalls atomic.Int32
+	var probeCalls atomic.Int32
+	var sawDeadline atomic.Bool
+	var remainingPctToReturn float64 = 80.0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/anchor" {
+			var batch model.QuotaAnchorBatch
+			_ = json.NewDecoder(r.Body).Decode(&batch)
+			for _, a := range batch.Anchors {
+				if !a.AccountVerified || a.Source != "agy_cli" {
+					http.Error(w, "invalid cli anchor", http.StatusBadRequest)
+					return
+				}
+			}
+			anchorCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(model.AnchorResponse{UpdatedWindows: len(batch.Anchors), ServerTimeUTC: "2026-12-07T14:30:00Z"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	agyBin := "/usr/local/bin/agy"
+	curEmail := "personal@gmail.com"
+	curTime := time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		QuotaProbe: config.QuotaProbeConfig{
+			NormalPollMinutes:         15,
+			LowPoolPollMinutes:        5,
+			T3CacheMinIntervalSeconds: 120,
+			GroupSkipMinutes:          10,
+		},
+		WatchRoots: []config.WatchRoot{
+			{SourceRootID: "agy_cli", ClientApp: "antigravity-cli", Path: filepath.Join(dir, "cli-brain"), Enabled: true, AgyBinaryPath: &agyBin},
+		},
+		Groups: []config.GroupBinding{{
+			GroupID: "home-ultra", HubURL: srv.URL, UserID: "alice", DeviceID: "mbp", EnrolledAt: "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+
+	d, err := NewDaemon(cfg, tokens, dataDir,
+		WithClient(newTestClient("0.1.0")),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithNowFunc(func() time.Time { return curTime }),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: curEmail}
+		}),
+		WithCommandRunner(func(ctx context.Context, binaryPath string, args ...string) ([]byte, error) {
+			if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 16*time.Second {
+				sawDeadline.Store(true)
+			}
+			probeCalls.Add(1)
+			return []byte(fmt.Sprintf(`{"email":"alice@gmail.com","windows":[{"pool_id":"gemini","window_type":"5h","remaining_pct":%.1f,"reset_at":"2026-12-07T18:00:00Z"}]}`, remainingPctToReturn)), nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Personal account -> MUST NOT run subprocess or submit anchor!
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if probeCalls.Load() != 0 || anchorCalls.Load() != 0 {
+		t.Fatalf("expected 0 probe/anchor calls for personal account, got probe=%d anchor=%d", probeCalls.Load(), anchorCalls.Load())
+	}
+
+	// 2. Switch to verified family account -> first probe runs with 15s timeout and submits verified anchor!
+	curEmail = "alice@gmail.com"
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if probeCalls.Load() != 1 || anchorCalls.Load() != 1 || !sawDeadline.Load() {
+		t.Fatalf("expected 1 probe + 1 anchor + 15s timeout, got probe=%d anchor=%d deadline=%v", probeCalls.Load(), anchorCalls.Load(), sawDeadline.Load())
+	}
+
+	// 3. 5 minutes later (within group_skip_minutes=10 and normal_poll_minutes=15) -> SKIPPED!
+	curTime = curTime.Add(5 * time.Minute)
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected skip within group_skip_minutes/normal_poll_minutes, got %d probes", probeCalls.Load())
+	}
+
+	// 4. 12 minutes after probe 1 (past group_skip_minutes=10, still < normal_poll_minutes=15 at 80% remaining) -> STILL SKIPPED!
+	curTime = curTime.Add(7 * time.Minute) // t + 12m
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected skip before normal_poll_minutes=15 when pool is 80%%, got %d probes", probeCalls.Load())
+	}
+
+	// 5. 16 minutes after probe 1 -> runs probe 2, which reports LOW POOL (15% <= 20%)!
+	remainingPctToReturn = 15.0
+	curTime = curTime.Add(4 * time.Minute) // t + 16m
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if probeCalls.Load() != 2 || anchorCalls.Load() != 2 {
+		t.Fatalf("expected probe 2 at t+16m, got probe=%d anchor=%d", probeCalls.Load(), anchorCalls.Load())
+	}
+
+	// 6. Now lower group_skip_minutes to 3 so we can observe low_pool_poll_minutes=5 directly!
+	d.cfg.QuotaProbe.GroupSkipMinutes = 3
+	// At +4m (< low_pool_poll_minutes=5) -> skipped!
+	curTime = curTime.Add(4 * time.Minute)
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if probeCalls.Load() != 2 {
+		t.Fatalf("expected skip at +4m (< low_pool_poll_minutes=5), got %d", probeCalls.Load())
+	}
+	// At +5m (== low_pool_poll_minutes=5, well under normal_poll_minutes=15!) -> MUST RUN!
+	curTime = curTime.Add(1 * time.Minute)
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if probeCalls.Load() != 3 || anchorCalls.Load() != 3 {
+		t.Fatalf("expected low-pool probe 3 at +5m, got probe=%d anchor=%d", probeCalls.Load(), anchorCalls.Load())
+	}
+}
+
+func makeSampleUsageEvent(idx int) model.UsageEvent {
+	return model.UsageEvent{
+		SchemaVersion:       model.SchemaVersion,
+		EventID:             fmt.Sprintf("%064x", idx),
+		OS:                  "macos",
+		ClientApp:           "antigravity-app",
+		Model:               "gemini-4-carbon-high",
+		InputTokens:         1000 + int64(idx),
+		CacheReadTokens:     5000,
+		CacheCreationTokens: 0,
+		OutputTokens:        300,
+		EventTS:             "2026-12-07T14:20:00Z",
+	}
+}
+
+func sampleStateJSON(groupID string, remPct float64, obsAt string) string {
+	return fmt.Sprintf(`{
+	  "schema_version": "2.1.0",
+	  "group_id": %q,
+	  "group_name": "Home Ultra",
+	  "state_version": 7,
+	  "synced_at": %q,
+	  "valid_until": "2026-12-07T14:35:00Z",
+	  "user_id": "alice",
+	  "status": "OK",
+	  "advisory_markdown": "All good",
+	  "members_online": [],
+	  "pools": {
+	    "gemini": {
+	      "member_7d_exhausted": false,
+	      "w5h": {"idle":false,"cap_usd":150,"cap_source":"preset","official_remaining_pct":%.1f,"logged_group_used_pct":4.5,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":null,"observed_at":%q,"user_api_usd":1,"user_quota_usd":3,"user_pool_pct":2,"user_fair_share_pct":33.33,"user_share_progress_pct":6,"user_remaining_quota_usd":47,"remaining_reason":"normal","status":"OK"},
+	      "w7d": {"idle":false,"cap_usd":600,"cap_source":"preset","official_remaining_pct":98,"logged_group_used_pct":2,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":null,"observed_at":%q,"user_api_usd":1,"user_quota_usd":3,"user_pool_pct":0.5,"user_fair_share_pct":33.33,"user_share_progress_pct":1.5,"user_remaining_quota_usd":197,"remaining_reason":"normal","status":"OK"}
+	    },
+	    "3p": {
+	      "member_7d_exhausted": false,
+	      "w5h": {"idle":true,"cap_usd":12.5,"cap_source":"preset","official_remaining_pct":100,"logged_group_used_pct":0,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":null,"observed_at":%q,"user_api_usd":0,"user_quota_usd":0,"user_pool_pct":0,"user_fair_share_pct":33.33,"user_share_progress_pct":0,"user_remaining_quota_usd":4.17,"remaining_reason":"normal","status":"OK"},
+	      "w7d": {"idle":true,"cap_usd":25,"cap_source":"preset","official_remaining_pct":100,"logged_group_used_pct":0,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":null,"observed_at":%q,"user_api_usd":0,"user_quota_usd":0,"user_pool_pct":0,"user_fair_share_pct":33.33,"user_share_progress_pct":0,"user_remaining_quota_usd":8.33,"remaining_reason":"normal","status":"OK"}
+	    }
+	  }
+	}`, groupID, obsAt, remPct, obsAt, obsAt, obsAt, obsAt)
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
 
 func writeTranscript(t *testing.T, path, content string) {

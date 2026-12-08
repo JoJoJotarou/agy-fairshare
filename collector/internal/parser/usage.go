@@ -11,22 +11,52 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
 )
 
+const tailFingerprintWindowBytes int64 = 256
+
+var validModelSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,127}$`)
+
 // ParseUsageOptions configures incremental JSONL parsing for a single transcript file.
 type ParseUsageOptions struct {
-	ClientApp  string
-	OS         string
-	Offset     int64
-	Since      *time.Time
-	SourcePath string // Optional override for deterministic event_id hashing; defaults to filepath.Clean(path).
+	ClientApp               string
+	OS                      string
+	RootID                  string // Stable root identifier (e.g. WatchRoot.SourceRootID or "t3:<instance>").
+	ConversationID          string // Optional override; defaults to record/path conversation ID.
+	Offset                  int64
+	ExpectedFileID          string // If non-empty and differs from opened handle's FileID, rewind to 0.
+	ExpectedTailFingerprint string // If non-empty and differs from pre-offset fingerprint, rewind to 0.
+	Since                   *time.Time
+}
+
+// ParseUsageResult returns parsed events along with verified handle-scoped checkpoint metadata.
+type ParseUsageResult struct {
+	Events          []model.UsageEvent
+	NextOffset      int64
+	Size            int64
+	ModTimeUnix     int64
+	FileID          string
+	TailFingerprint string
+	Rewound         bool
+}
+
+// EOFCheckpointInfo describes the last complete newline boundary at/near EOF for an opened file.
+type EOFCheckpointInfo struct {
+	Offset          int64
+	Size            int64
+	ModTimeUnix     int64
+	FileID          string
+	TailFingerprint string
 }
 
 // DiscoverTranscriptFiles recursively finds Antigravity transcript.jsonl files under rootDir,
@@ -67,32 +97,205 @@ func DiscoverTranscriptFiles(rootDir string) ([]string, error) {
 		files = append(files, path)
 		return nil
 	})
+	sort.Strings(files)
 	return files, err
+}
+
+// ExtractConversationID derives a stable, path-prefix-independent conversation identifier
+// from a transcript path such as <brain>/<conv-id>/.system_generated/logs/transcript.jsonl.
+func ExtractConversationID(path string) string {
+	dir := filepath.Dir(filepath.Clean(path))
+	for i := 0; i < 4; i++ {
+		base := filepath.Base(dir)
+		if base == "" || base == "." || base == string(filepath.Separator) {
+			break
+		}
+		lower := strings.ToLower(base)
+		if lower == "logs" || lower == ".system_generated" || lower == "transcripts" {
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+			continue
+		}
+		return base
+	}
+	return filepath.Base(filepath.Dir(filepath.Clean(path)))
+}
+
+// IsValidModelSlug validates an extracted model slug against the strict allowlist regex,
+// rejecting '@', whitespace, path traversal ('..'), URI schemes, or raw filesystem paths.
+func IsValidModelSlug(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	if !validModelSlugRe.MatchString(s) {
+		return false
+	}
+	if strings.Contains(s, "..") || strings.Contains(s, "//") || strings.Contains(s, ":/") {
+		return false
+	}
+	if strings.HasSuffix(s, "/") || strings.Count(s, "/") > 1 {
+		return false
+	}
+	return true
+}
+
+// ComputeTailFingerprint computes the SHA-256 hex digest of the last min(offset, 256) bytes
+// immediately preceding offset on the already-opened file handle.
+func ComputeTailFingerprint(f *os.File, offset int64) (string, error) {
+	if offset <= 0 {
+		return "", nil
+	}
+	window := offset
+	if window > tailFingerprintWindowBytes {
+		window = tailFingerprintWindowBytes
+	}
+	start := offset - window
+	buf := make([]byte, window)
+	n, err := f.ReadAt(buf, start)
+	if err != nil && err != io.EOF {
+		return "", fmt.Errorf("read tail fingerprint at %d: %w", start, err)
+	}
+	if int64(n) != window {
+		return "", fmt.Errorf("short read for tail fingerprint: got %d want %d", n, window)
+	}
+	sum := sha256.Sum256(buf)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// InspectTranscriptEOF opens path once and returns the offset of the last complete
+// newline-terminated boundary at/near EOF along with its FileID and TailFingerprint.
+// Used on first-install live scans and conflict suppression so historical or conflicting
+// lines are never emitted while partial trailing lines remain safely resumable.
+func InspectTranscriptEOF(path string) (EOFCheckpointInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return EOFCheckpointInfo{}, fmt.Errorf("open usage log %q: %w", path, err)
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return EOFCheckpointInfo{}, fmt.Errorf("stat usage log %q: %w", path, err)
+	}
+	fileID := fsutil.FileIDFromFile(f, st)
+	size := st.Size()
+
+	eofOffset, err := findLastNewlineBoundary(f, size)
+	if err != nil {
+		return EOFCheckpointInfo{}, err
+	}
+	tailFP, err := ComputeTailFingerprint(f, eofOffset)
+	if err != nil {
+		return EOFCheckpointInfo{}, err
+	}
+
+	return EOFCheckpointInfo{
+		Offset:          eofOffset,
+		Size:            size,
+		ModTimeUnix:     st.ModTime().UnixNano(),
+		FileID:          fileID,
+		TailFingerprint: tailFP,
+	}, nil
+}
+
+func findLastNewlineBoundary(f *os.File, size int64) (int64, error) {
+	if size <= 0 {
+		return 0, nil
+	}
+	const chunkSize int64 = 64 * 1024
+	buf := make([]byte, chunkSize)
+	pos := size
+	for pos > 0 {
+		readLen := chunkSize
+		if pos < readLen {
+			readLen = pos
+		}
+		start := pos - readLen
+		n, err := f.ReadAt(buf[:readLen], start)
+		if err != nil && err != io.EOF {
+			return 0, fmt.Errorf("scan newline boundary at %d: %w", start, err)
+		}
+		if idx := bytes.LastIndexByte(buf[:n], '\n'); idx >= 0 {
+			return start + int64(idx) + 1, nil
+		}
+		pos = start
+	}
+	return 0, nil
 }
 
 // ParseUsageFile parses finalized MODEL usage records starting from opts.Offset.
 // It only advances nextOffset past complete newline-terminated lines so partially written
 // streaming lines are cleanly picked up on the next read.
 func ParseUsageFile(path string, opts ParseUsageOptions) ([]model.UsageEvent, int64, error) {
+	res, err := ParseUsageFileDetailed(path, opts)
+	if err != nil {
+		return res.Events, res.NextOffset, err
+	}
+	return res.Events, res.NextOffset, nil
+}
+
+// ParseUsageFileDetailed opens path once, verifies file identity and pre-offset tail fingerprint
+// on the already-opened handle (rewinding to 0 on rotation, truncation, or in-place overwrite),
+// and parses finalized MODEL usage records from the verified offset.
+func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, opts.Offset, fmt.Errorf("open usage log %q: %w", path, err)
+		return ParseUsageResult{NextOffset: opts.Offset}, fmt.Errorf("open usage log %q: %w", path, err)
 	}
 	defer f.Close()
 
 	st, err := f.Stat()
 	if err != nil {
-		return nil, opts.Offset, fmt.Errorf("stat usage log %q: %w", path, err)
+		return ParseUsageResult{NextOffset: opts.Offset}, fmt.Errorf("stat usage log %q: %w", path, err)
 	}
 
+	size := st.Size()
+	actualFileID := fsutil.FileIDFromFile(f, st)
+
 	startOffset := opts.Offset
-	if startOffset < 0 || startOffset > st.Size() {
-		// File was rotated or truncated; restart from beginning.
+	rewound := false
+	if startOffset < 0 || startOffset > size {
 		startOffset = 0
+		rewound = true
+	} else if startOffset > 0 {
+		if opts.ExpectedFileID != "" && actualFileID != "" && opts.ExpectedFileID != actualFileID {
+			startOffset = 0
+			rewound = true
+		} else if opts.ExpectedTailFingerprint != "" {
+			actualFP, fpErr := ComputeTailFingerprint(f, startOffset)
+			if fpErr != nil || actualFP != opts.ExpectedTailFingerprint {
+				startOffset = 0
+				rewound = true
+			}
+		}
 	}
+
+	// Fast path: if file has not grown past startOffset and did not rewind, nothing new to read.
+	if !rewound && startOffset == size {
+		tailFP := opts.ExpectedTailFingerprint
+		if startOffset > 0 && tailFP == "" {
+			tailFP, _ = ComputeTailFingerprint(f, startOffset)
+		}
+		return ParseUsageResult{
+			NextOffset:      startOffset,
+			Size:            size,
+			ModTimeUnix:     st.ModTime().UnixNano(),
+			FileID:          actualFileID,
+			TailFingerprint: tailFP,
+			Rewound:         false,
+		}, nil
+	}
+
 	if startOffset > 0 {
 		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
-			return nil, opts.Offset, fmt.Errorf("seek usage log %q to %d: %w", path, startOffset, err)
+			return ParseUsageResult{NextOffset: opts.Offset}, fmt.Errorf("seek usage log %q to %d: %w", path, startOffset, err)
+		}
+	} else {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return ParseUsageResult{NextOffset: opts.Offset}, fmt.Errorf("seek usage log %q to 0: %w", path, err)
 		}
 	}
 
@@ -103,9 +306,17 @@ func ParseUsageFile(path string, opts ParseUsageOptions) ([]model.UsageEvent, in
 		normOS = config.NormalizeOS(normOS)
 	}
 
-	sourcePath := opts.SourcePath
-	if sourcePath == "" {
-		sourcePath = filepath.ToSlash(filepath.Clean(path))
+	rootID := strings.TrimSpace(opts.RootID)
+	if rootID == "" {
+		rootID = strings.TrimSpace(opts.ClientApp)
+	}
+	if rootID == "" {
+		rootID = "default"
+	}
+
+	fallbackConvID := strings.TrimSpace(opts.ConversationID)
+	if fallbackConvID == "" {
+		fallbackConvID = ExtractConversationID(path)
 	}
 
 	reader := bufio.NewReaderSize(f, 64*1024)
@@ -123,7 +334,7 @@ func ParseUsageFile(path string, opts ParseUsageOptions) ([]model.UsageEvent, in
 			curOffset += int64(len(lineBytes))
 			trimmed := bytes.TrimSpace(lineBytes)
 			if len(trimmed) > 0 {
-				if ev, ok := ParseUsageLine(trimmed, opts.ClientApp, normOS, sourcePath, lineStart, opts.Since); ok {
+				if ev, ok := ParseUsageLine(trimmed, opts.ClientApp, normOS, rootID, fallbackConvID, lineStart, opts.Since); ok {
 					events = append(events, ev)
 				}
 			}
@@ -132,16 +343,44 @@ func ParseUsageFile(path string, opts ParseUsageOptions) ([]model.UsageEvent, in
 			if err == io.EOF {
 				break
 			}
-			return events, curOffset, fmt.Errorf("read usage log %q: %w", path, err)
+			return ParseUsageResult{
+				Events:      events,
+				NextOffset:  curOffset,
+				Size:        size,
+				ModTimeUnix: st.ModTime().UnixNano(),
+				FileID:      actualFileID,
+				Rewound:     rewound,
+			}, fmt.Errorf("read usage log %q: %w", path, err)
 		}
 	}
 
-	return events, curOffset, nil
+	tailFP, err := ComputeTailFingerprint(f, curOffset)
+	if err != nil {
+		return ParseUsageResult{
+			Events:      events,
+			NextOffset:  curOffset,
+			Size:        size,
+			ModTimeUnix: st.ModTime().UnixNano(),
+			FileID:      actualFileID,
+			Rewound:     rewound,
+		}, err
+	}
+
+	return ParseUsageResult{
+		Events:          events,
+		NextOffset:      curOffset,
+		Size:            size,
+		ModTimeUnix:     st.ModTime().UnixNano(),
+		FileID:          actualFileID,
+		TailFingerprint: tailFP,
+		Rewound:         rewound,
+	}, nil
 }
 
 // ParseUsageLine parses a single finalized JSONL record into a strictly anonymized UsageEvent.
-// Returns (event, true) only for finalized MODEL/DONE entries with tokens > 0 and non-BYOM models.
-func ParseUsageLine(line []byte, clientApp, normOS, sourcePath string, lineByteOffset int64, since *time.Time) (model.UsageEvent, bool) {
+// Returns (event, true) only for finalized MODEL/DONE entries with tokens > 0, valid model slug,
+// and non-BYOM models.
+func ParseUsageLine(line []byte, clientApp, normOS, rootID, fallbackConversationID string, lineByteOffset int64, since *time.Time) (model.UsageEvent, bool) {
 	var raw map[string]any
 	if err := json.Unmarshal(line, &raw); err != nil {
 		return model.UsageEvent{}, false
@@ -163,12 +402,15 @@ func ParseUsageLine(line []byte, clientApp, normOS, sourcePath string, lineByteO
 		return model.UsageEvent{}, false
 	}
 
-	// 3. Extract model name and skip *byom* models.
+	// 3. Extract model name, skip *byom* models, and enforce strict slug validation.
 	modelName := extractModel(rec)
-	if modelName == "" || len(modelName) > 128 {
+	if modelName == "" {
 		return model.UsageEvent{}, false
 	}
 	if strings.Contains(strings.ToLower(modelName), "byom") {
+		return model.UsageEvent{}, false
+	}
+	if !IsValidModelSlug(modelName) {
 		return model.UsageEvent{}, false
 	}
 
@@ -192,9 +434,12 @@ func ParseUsageLine(line []byte, clientApp, normOS, sourcePath string, lineByteO
 	}
 	eventTS := tsUTC.Format("2006-01-02T15:04:05Z")
 
-	// 6. Compute deterministic 64-hex SHA-256 event_id.
-	stepOrLineID := extractStepID(rec, lineByteOffset)
-	eventID := ComputeEventID(clientApp, sourcePath, stepOrLineID, eventTS, modelName, inTok, cacheReadTok, cacheCreateTok, outTok)
+	// 6. Compute deterministic 64-hex SHA-256 event_id from frozen contract tuple:
+	//    sha256(root_id | conversation_id | step_index | step_type)
+	convID := extractConversationIDFromRecord(rec, fallbackConversationID)
+	stepIndex := extractStepID(rec, lineByteOffset)
+	stepType := extractStepType(rec)
+	eventID := ComputeEventID(rootID, convID, stepIndex, stepType)
 
 	if clientApp == "" {
 		clientApp = "acp-other"
@@ -218,21 +463,48 @@ func ParseUsageLine(line []byte, clientApp, normOS, sourcePath string, lineByteO
 }
 
 // ComputeEventID computes a deterministic 32-byte (64 lowercase hex chars) SHA-256 digest
+// from the frozen v2.1 contract tuple (root_id | conversation_id | step_index | step_type),
 // matching usage-event.schema.json (^[0-9a-f]{64}$).
-func ComputeEventID(clientApp, sourcePath, lineOrStepID, eventTS, modelName string, inputTokens, cacheReadTokens, cacheCreationTokens, outputTokens int64) string {
-	payload := fmt.Sprintf("%s|%s|%s|%s|%s|%d:%d:%d:%d",
-		clientApp,
-		filepath.ToSlash(sourcePath),
-		lineOrStepID,
-		eventTS,
-		modelName,
-		inputTokens,
-		cacheReadTokens,
-		cacheCreationTokens,
-		outputTokens,
+func ComputeEventID(rootID, conversationID, stepIndex, stepType string) string {
+	payload := fmt.Sprintf("%s|%s|%s|%s",
+		strings.TrimSpace(rootID),
+		strings.TrimSpace(conversationID),
+		strings.TrimSpace(stepIndex),
+		strings.TrimSpace(stepType),
 	)
 	sum := sha256.Sum256([]byte(payload))
 	return hex.EncodeToString(sum[:32])
+}
+
+func extractConversationIDFromRecord(rec map[string]any, fallback string) string {
+	for _, k := range []string{"conversation_id", "conversationId", "trajectory_id", "trajectoryId", "cascade_id", "cascadeId", "session_id", "sessionId"} {
+		if s, ok := asNonEmptyString(rec[k]); ok {
+			return s
+		}
+	}
+	if meta, ok := asMap(rec["metadata"]); ok {
+		for _, k := range []string{"conversation_id", "conversationId", "trajectory_id", "trajectoryId", "cascade_id", "cascadeId", "session_id", "sessionId"} {
+			if s, ok := asNonEmptyString(meta[k]); ok {
+				return s
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "unknown"
+}
+
+func extractStepType(rec map[string]any) string {
+	for _, k := range []string{"step_type", "stepType", "type", "event_type", "eventType", "kind"} {
+		if v, exists := rec[k]; exists && v != nil {
+			s := strings.ToLower(strings.TrimSpace(fmt.Sprint(v)))
+			if s != "" {
+				return s
+			}
+		}
+	}
+	return "model"
 }
 
 func isModelSource(rec map[string]any) bool {
@@ -365,7 +637,7 @@ func extractTimestamp(rec map[string]any) (time.Time, bool) {
 }
 
 func extractStepID(rec map[string]any, lineByteOffset int64) string {
-	for _, k := range []string{"step_id", "stepId", "step_index", "stepIndex", "id", "seq"} {
+	for _, k := range []string{"step_index", "stepIndex", "step_id", "stepId", "id", "seq"} {
 		if v, exists := rec[k]; exists && v != nil {
 			switch t := v.(type) {
 			case string:
@@ -398,7 +670,7 @@ func parseFlexibleTime(v any) (time.Time, bool) {
 		if parsed, err := time.Parse(time.RFC3339, s); err == nil {
 			return parsed.UTC(), true
 		}
-		if num, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if num, err := strconv.ParseInt(s, 10, 64); err == nil && num > 0 {
 			return unixTimestampToTime(num), true
 		}
 		return time.Time{}, false

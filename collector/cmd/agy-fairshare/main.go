@@ -19,12 +19,20 @@ import (
 	"time"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/syncer"
 )
 
 // Version can be overridden via -ldflags "-X main.Version=x.y.z".
 var Version = model.DefaultAgentVersion
+
+// newClientFunc constructs the Hub client (production strictly enforces https://;
+// unit tests in package main may override this to attach a test TLS/loopback client).
+var newClientFunc = func() *syncer.Client {
+	return syncer.NewClient(Version)
+}
 
 func main() {
 	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
@@ -119,6 +127,12 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	client := newClientFunc()
+	if _, err := syncer.ValidateHubURL(hubURL, client.AllowInsecureLoopback); err != nil {
+		fmt.Fprintf(stderr, "error: invalid --hub URL: %v\n", err)
+		return 2
+	}
+
 	if strings.TrimSpace(deviceID) == "" {
 		deviceID = defaultDeviceID()
 	}
@@ -129,16 +143,25 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	configDir := filepath.Dir(cfgPath)
+	// P0-3: Acquire cross-process exclusive lock before loading or mutating shared data dir.
+	lock, err := fsutil.TryAcquireLock(fsutil.DataDirLockPath(configDir))
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = lock.Release() }()
+
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
-		homeDir = filepath.Dir(cfgPath)
+		homeDir = configDir
 	}
 
-	client := syncer.NewClient(Version)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	resp, err := client.Enroll(ctx, hubURL, model.EnrollRequest{
+	cleanHubURL := strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	resp, err := client.Enroll(ctx, cleanHubURL, model.EnrollRequest{
 		GroupID:      strings.TrimSpace(groupID),
 		EnrollCode:   strings.TrimSpace(enrollCode),
 		DeviceID:     strings.TrimSpace(deviceID),
@@ -162,10 +185,27 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	configDir := filepath.Dir(cfgPath)
+	// P1-14: Quarantine old spool if re-enrollment changes hub_url or user_id for this group_id.
+	var prevHubURL, prevUserID string
+	if existing := cfg.FindGroup(resp.GroupID); existing != nil {
+		prevHubURL = existing.HubURL
+		prevUserID = existing.UserID
+	}
+	sp, err := spool.NewSpool(configDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "init spool failed: %v\n", err)
+		return 1
+	}
+	if qPath, err := sp.QuarantineIfEnrollmentChanged(resp.GroupID, prevHubURL, prevUserID, cleanHubURL, resp.UserID); err != nil {
+		fmt.Fprintf(stderr, "quarantine old spool failed: %v\n", err)
+		return 1
+	} else if qPath != "" {
+		fmt.Fprintf(stdout, "Quarantined previous spool for group %q to %s\n", resp.GroupID, qPath)
+	}
+
 	binding := config.GroupBinding{
 		GroupID:        resp.GroupID,
-		HubURL:         strings.TrimRight(strings.TrimSpace(hubURL), "/"),
+		HubURL:         cleanHubURL,
 		UserID:         resp.UserID,
 		DeviceID:       resp.DeviceID,
 		EnrolledAt:     resp.EnrolledAt,
@@ -189,6 +229,11 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 	if err := config.SaveTokens(tokensPath, tokens); err != nil {
 		fmt.Fprintf(stderr, "save tokens failed: %v\n", err)
 		return 1
+	}
+
+	// P1-17: Clear any prior persistent 401 revocation entry now that a new token is saved.
+	if revStore, err := spool.NewRevocationStore(configDir); err == nil {
+		_ = revStore.Clear(resp.GroupID)
 	}
 
 	fmt.Fprintf(stdout, "Enrolled device %q for user %q in group %q\n", resp.DeviceID, resp.UserID, resp.GroupID)
@@ -217,6 +262,16 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
+
+	dataDir := filepath.Dir(cfgPath)
+	// P0-3: Acquire cross-process exclusive lock before loading or mutating shared data dir.
+	lock, err := fsutil.TryAcquireLock(fsutil.DataDirLockPath(dataDir))
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = lock.Release() }()
+
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "load config failed: %v\n", err)
@@ -232,10 +287,9 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	dataDir := filepath.Dir(cfgPath)
 	logger := log.New(stderr, "[agy-fairshare] ", log.LstdFlags)
 	daemon, err := syncer.NewDaemon(cfg, tokens, dataDir,
-		syncer.WithClient(syncer.NewClient(Version)),
+		syncer.WithClient(newClientFunc()),
 		syncer.WithLogger(logger),
 	)
 	if err != nil {
@@ -426,6 +480,16 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
+
+	dataDir := filepath.Dir(cfgPath)
+	// P0-3: Acquire cross-process exclusive lock before loading or mutating shared data dir.
+	lock, err := fsutil.TryAcquireLock(fsutil.DataDirLockPath(dataDir))
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	defer func() { _ = lock.Release() }()
+
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "load config failed: %v\n", err)
@@ -437,9 +501,8 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	dataDir := filepath.Dir(cfgPath)
 	daemon, err := syncer.NewDaemon(cfg, tokens, dataDir,
-		syncer.WithClient(syncer.NewClient(Version)),
+		syncer.WithClient(newClientFunc()),
 		syncer.WithLogger(log.New(stderr, "[agy-fairshare] ", log.LstdFlags)),
 	)
 	if err != nil {

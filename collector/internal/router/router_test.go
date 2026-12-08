@@ -62,14 +62,14 @@ func TestMultiGroupRouting(t *testing.T) {
 		t.Fatalf("expected friends-pro via t3 instance, got=%v verified=%v", got, verified)
 	}
 
-	// T3 instance not in allowlist, falls back to email match
+	// T3 instance not in allowlist, matches by family email
 	got, verified = r.RouteVerified("t3-code", "bob@gmail.com", "unlisted-instance", false)
 	if got == nil || got.GroupID != "home-ultra" || !verified {
-		t.Fatalf("expected email fallback to home-ultra, got=%v verified=%v", got, verified)
+		t.Fatalf("expected email match to home-ultra, got=%v verified=%v", got, verified)
 	}
 }
 
-func TestPersonalAccountDropped(t *testing.T) {
+func TestPersonalAccountDropped_EvenWhenT3InstanceAllowlisted(t *testing.T) {
 	r := New(testGroups())
 
 	if got := r.Route("antigravity-app", "personal-work@company.com", "", false); got != nil {
@@ -77,6 +77,10 @@ func TestPersonalAccountDropped(t *testing.T) {
 	}
 	if got := r.Route("t3-code", "personal@gmail.com", "my-personal-t3", false); got != nil {
 		t.Fatalf("expected unmatched T3 account to be dropped, got %s", got.GroupID)
+	}
+	// P1-12: Known personal email MUST NOT be overridden by an allowlisted T3 instance ID!
+	if got, verified := r.RouteVerified("t3-code", "personal@gmail.com", "china0001-20x", false); got != nil || verified {
+		t.Fatalf("expected personal email to override allowlisted t3_instance and be dropped, got=%v verified=%v", got, verified)
 	}
 	if got := r.Route("antigravity-cli", "", "", false); got != nil {
 		t.Fatalf("expected empty identity to be dropped, got %s", got.GroupID)

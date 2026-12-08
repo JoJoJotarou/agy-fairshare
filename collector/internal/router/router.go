@@ -54,6 +54,11 @@ func (r *Router) Route(clientApp, accountEmail, t3InstanceID string, isGcpTos bo
 // RouteVerified returns both the matched GroupBinding and whether the account was
 // explicitly verified against a group's local allowlist (family_emails or t3_instances).
 // Calibration anchors MUST only be submitted when verified == true.
+//
+// Security invariant (P1-12):
+//   - When accountEmail is known (non-empty), it MUST match a group's family_emails allowlist.
+//     A known non-family/personal email is NEVER overridden by t3_instances!
+//   - Instance-only routing via t3_instances applies ONLY when accountEmail is unknown ("").
 func (r *Router) RouteVerified(clientApp, accountEmail, t3InstanceID string, isGcpTos bool) (*config.GroupBinding, bool) {
 	if r == nil || len(r.groups) == 0 {
 		return nil, false
@@ -63,28 +68,7 @@ func (r *Router) RouteVerified(clientApp, accountEmail, t3InstanceID string, isG
 	normInst := strings.TrimSpace(t3InstanceID)
 	_ = clientApp // reserved for future per-client rules; routing is driven by local account/instance allowlists.
 
-	// 1. Explicit T3 instance allowlist match (highest specificity for T3 Code instances).
-	if normInst != "" {
-		for i := range r.groups {
-			cg := &r.groups[i]
-			if !cg.binding.AccountFilter.Enabled {
-				continue
-			}
-			if _, ok := cg.t3Instances[normInst]; ok {
-				if isGcpTos && cg.binding.AccountFilter.IgnoreGcpTosAccounts {
-					return nil, false
-				}
-				// Prevent cross-group leakage if a known email explicitly belongs to another group.
-				if normEmail != "" && !cg.hasEmail(normEmail) && r.emailBelongsToOtherGroup(normEmail, i) {
-					return nil, false
-				}
-				b := cg.binding
-				return &b, true
-			}
-		}
-	}
-
-	// 2. Case-insensitive local family_emails allowlist match.
+	// 1. When an explicit account email is known, it takes strict precedence over t3_instances.
 	if normEmail != "" {
 		for i := range r.groups {
 			cg := &r.groups[i]
@@ -92,6 +76,38 @@ func (r *Router) RouteVerified(clientApp, accountEmail, t3InstanceID string, isG
 				continue
 			}
 			if cg.hasEmail(normEmail) {
+				if isGcpTos && cg.binding.AccountFilter.IgnoreGcpTosAccounts {
+					return nil, false
+				}
+				// Prevent cross-group leakage if the T3 instance explicitly belongs to a different group.
+				if normInst != "" && !cg.hasInstance(normInst) && r.instanceBelongsToOtherGroup(normInst, i) {
+					return nil, false
+				}
+				b := cg.binding
+				return &b, true
+			}
+		}
+		// Known email did NOT match any enabled group's family_emails -> reject unless a single
+		// group explicitly disabled account filtering altogether.
+		if len(r.groups) == 1 && !r.groups[0].binding.AccountFilter.Enabled {
+			cg := &r.groups[0]
+			if isGcpTos && cg.binding.AccountFilter.IgnoreGcpTosAccounts {
+				return nil, false
+			}
+			b := cg.binding
+			return &b, false
+		}
+		return nil, false
+	}
+
+	// 2. Instance-only routing applies ONLY when accountEmail is unknown ("").
+	if normInst != "" {
+		for i := range r.groups {
+			cg := &r.groups[i]
+			if !cg.binding.AccountFilter.Enabled {
+				continue
+			}
+			if cg.hasInstance(normInst) {
 				if isGcpTos && cg.binding.AccountFilter.IgnoreGcpTosAccounts {
 					return nil, false
 				}
@@ -120,12 +136,17 @@ func (cg *compiledGroup) hasEmail(normEmail string) bool {
 	return ok
 }
 
-func (r *Router) emailBelongsToOtherGroup(normEmail string, excludeIdx int) bool {
+func (cg *compiledGroup) hasInstance(normInst string) bool {
+	_, ok := cg.t3Instances[normInst]
+	return ok
+}
+
+func (r *Router) instanceBelongsToOtherGroup(normInst string, excludeIdx int) bool {
 	for i := range r.groups {
 		if i == excludeIdx {
 			continue
 		}
-		if r.groups[i].hasEmail(normEmail) {
+		if r.groups[i].hasInstance(normInst) {
 			return true
 		}
 	}

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +20,8 @@ import (
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
 )
 
+const cliProbeTimeout = 15 * time.Second
+
 // IdentityHint represents the strictly in-memory local account identity for a watch source.
 type IdentityHint struct {
 	AccountEmail string
@@ -27,6 +31,10 @@ type IdentityHint struct {
 
 // IdentityResolver optionally overrides how local account hints are resolved (useful for testing).
 type IdentityResolver func(clientApp, rootPath, t3InstanceID string) IdentityHint
+
+// CommandRunner executes an external command (e.g. `agy usage --json`) under ctx and returns stdout.
+// Injectable for deterministic testing without spawning real subprocesses.
+type CommandRunner func(ctx context.Context, binaryPath string, args ...string) ([]byte, error)
 
 // BackfillOptions controls manual historical backfill (`agy-fairshare backfill`).
 type BackfillOptions struct {
@@ -56,29 +64,38 @@ type BackfillResult struct {
 }
 
 type groupRuntime struct {
-	binding          config.GroupBinding
-	token            string
-	revoked          bool
-	etag             string
-	lastStatePoll    time.Time
-	lastAnchorSent   time.Time
-	firstQueuedAt    time.Time
-	lastQueuedAt     time.Time
-	consecutiveFails int
-	nextRetryAfter   time.Time
+	binding                   config.GroupBinding
+	token                     string
+	revoked                   bool
+	etag                      string
+	lastStatePoll             time.Time
+	lastAnchorSent            time.Time
+	lastCLIProbe              time.Time
+	lastObservedAt            time.Time
+	latestMinRemainingPct     *float64
+	lastConfirmedFlushedUntil time.Time
+	pendingScannedAt          time.Time
+	firstQueuedAt             time.Time
+	lastQueuedAt              time.Time
+	consecutiveFails          int
+	nextRetryAfter            time.Time
 }
 
-// Daemon coordinates multi-group log scanning, durable spooling, T3 cache anchor submission,
-// ETag state caching, and strict 401 revocation isolation.
+// Daemon coordinates multi-group log scanning, durable spooling, T3 cache & CLI quota anchor
+// submission, ETag state caching, conversation ownership isolation, and persistent 401 revocation.
 type Daemon struct {
 	cfg              *config.DeviceConfig
 	tokens           *config.TokenStore
 	router           *router.Router
 	spool            *spool.Spool
 	checkpoints      *spool.CheckpointStore
+	owners           *spool.ConversationOwnerStore
+	revokedStore     *spool.RevocationStore
+	watermarks       *spool.WatermarkStore
 	client           *Client
 	logger           *log.Logger
 	identityResolver IdentityResolver
+	cmdRunner        CommandRunner
 	nowFunc          func() time.Time
 
 	mu              sync.Mutex
@@ -105,12 +122,22 @@ func WithIdentityResolver(fn IdentityResolver) DaemonOption {
 	return func(d *Daemon) { d.identityResolver = fn }
 }
 
+// WithCommandRunner overrides subprocess execution for `agy usage --json` fallback probes.
+func WithCommandRunner(fn CommandRunner) DaemonOption {
+	return func(d *Daemon) { d.cmdRunner = fn }
+}
+
 // WithNowFunc overrides the clock for deterministic testing.
 func WithNowFunc(fn func() time.Time) DaemonOption {
 	return func(d *Daemon) { d.nowFunc = fn }
 }
 
-// NewDaemon initializes a multi-group collector daemon backed by durable spool and checkpoints under dataDir.
+func defaultCommandRunner(ctx context.Context, binaryPath string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, binaryPath, args...).Output()
+}
+
+// NewDaemon initializes a multi-group collector daemon backed by durable spool, checkpoints,
+// conversation ownership, persistent revocation, and confirmed watermark stores under dataDir.
 func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir string, opts ...DaemonOption) (*Daemon, error) {
 	if cfg == nil {
 		return nil, errors.New("nil DeviceConfig")
@@ -126,6 +153,18 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 	if err != nil {
 		return nil, err
 	}
+	owners, err := spool.NewConversationOwnerStore(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	revStore, err := spool.NewRevocationStore(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	wmStore, err := spool.NewWatermarkStore(dataDir)
+	if err != nil {
+		return nil, err
+	}
 
 	d := &Daemon{
 		cfg:             cfg,
@@ -133,21 +172,16 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 		router:          router.New(cfg.Groups),
 		spool:           sp,
 		checkpoints:     cp,
+		owners:          owners,
+		revokedStore:    revStore,
+		watermarks:      wmStore,
 		client:          NewClient(model.DefaultAgentVersion),
 		logger:          log.New(os.Stderr, "[agy-fairshare] ", log.LstdFlags),
+		cmdRunner:       defaultCommandRunner,
 		nowFunc:         func() time.Time { return time.Now().UTC() },
 		groups:          make(map[string]*groupRuntime, len(cfg.Groups)),
 		groupOrder:      make([]string, 0, len(cfg.Groups)),
 		anchorCacheSeen: make(map[string]time.Time),
-	}
-
-	for _, g := range cfg.Groups {
-		tok, _ := tokens.Get(g.GroupID)
-		d.groups[g.GroupID] = &groupRuntime{
-			binding: g,
-			token:   tok,
-		}
-		d.groupOrder = append(d.groupOrder, g.GroupID)
 	}
 
 	for _, opt := range opts {
@@ -155,7 +189,55 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 			opt(d)
 		}
 	}
+
+	for _, g := range cfg.Groups {
+		// Isolate spool per enrollment identity (hub_origin | group_id | user_id).
+		if qPath, err := sp.EnsureEnrollment(g.GroupID, g.HubURL, g.UserID); err != nil {
+			return nil, fmt.Errorf("ensure spool enrollment for group %q: %w", g.GroupID, err)
+		} else if qPath != "" {
+			d.logger.Printf("quarantined previous spool for group %s after enrollment change", g.GroupID)
+		}
+
+		tok, _ := tokens.Get(g.GroupID)
+		isRevoked := false
+		if tok != "" {
+			if revStore.IsRevoked(g.GroupID, tok) {
+				isRevoked = true
+				// Ensure stale state cache is removed for already-revoked group.
+				if g.StateCachePath != "" {
+					_ = os.Remove(g.StateCachePath)
+				}
+			} else if revStore.HasEntry(g.GroupID) {
+				// Re-enrollment replaced the token -> automatically clear stale revocation!
+				_ = revStore.Clear(g.GroupID)
+			}
+		}
+
+		confirmedWM := initialGroupWatermark(g, wmStore)
+		d.groups[g.GroupID] = &groupRuntime{
+			binding:                   g,
+			token:                     tok,
+			revoked:                   isRevoked,
+			lastConfirmedFlushedUntil: confirmedWM,
+		}
+		d.groupOrder = append(d.groupOrder, g.GroupID)
+	}
+
 	return d, nil
+}
+
+func initialGroupWatermark(g config.GroupBinding, wmStore *spool.WatermarkStore) time.Time {
+	if wmStore != nil {
+		if ts, ok := wmStore.Get(g.GroupID); ok {
+			return ts
+		}
+	}
+	if strings.TrimSpace(g.EnrolledAt) != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(g.EnrolledAt)); err == nil {
+			return ts.UTC()
+		}
+	}
+	return time.Unix(0, 0).UTC()
 }
 
 func (d *Daemon) now() time.Time {
@@ -165,7 +247,12 @@ func (d *Daemon) now() time.Time {
 	return time.Now().UTC()
 }
 
-// IsGroupRevoked returns true if Hub returned HTTP 401 for groupID and polling was halted.
+// Spool returns the underlying durable Spool (useful for inspection and testing).
+func (d *Daemon) Spool() *spool.Spool {
+	return d.spool
+}
+
+// IsGroupRevoked returns true if Hub returned HTTP 401 for groupID (persisted across restarts).
 func (d *Daemon) IsGroupRevoked(groupID string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -184,88 +271,191 @@ func (d *Daemon) GroupETag(groupID string) string {
 	return gr.etag
 }
 
-// Run starts the lightweight multi-group collector loop with 2s debounce upload,
-// periodic watch-root/T3 cache scanning, and ETag state polling until ctx is cancelled.
+// LastConfirmedFlushedUntil returns the last Hub-acknowledged live logs_flushed_until watermark for groupID.
+func (d *Daemon) LastConfirmedFlushedUntil(groupID string) time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	gr, ok := d.groups[groupID]
+	if !ok {
+		return time.Time{}
+	}
+	return gr.lastConfirmedFlushedUntil
+}
+
+// RecordConversationOwner records verified ownership of a conversation in local conversation_owners.json.
+func (d *Daemon) RecordConversationOwner(rootID, conversationID, email, groupID string, verifiedAt time.Time) error {
+	if verifiedAt.IsZero() {
+		verifiedAt = d.now()
+	}
+	key := conversationOwnerKey(rootID, conversationID)
+	d.owners.Set(key, spool.ConversationOwner{
+		Email:      strings.ToLower(strings.TrimSpace(email)),
+		GroupID:    strings.TrimSpace(groupID),
+		VerifiedAt: verifiedAt.UTC().Format("2006-01-02T15:04:05Z"),
+	})
+	return d.owners.Save()
+}
+
+// ConversationOwner returns the persisted owner for (rootID, conversationID).
+func (d *Daemon) ConversationOwner(rootID, conversationID string) (spool.ConversationOwner, bool) {
+	return d.owners.Get(conversationOwnerKey(rootID, conversationID))
+}
+
+func conversationOwnerKey(rootID, conversationID string) string {
+	return strings.TrimSpace(rootID) + "|" + strings.TrimSpace(conversationID)
+}
+
+// Run starts the lightweight multi-group collector loop with debounce upload,
+// periodic watch-root/T3 cache scanning, CLI quota fallback probing, and ETag state polling.
 func (d *Daemon) Run(ctx context.Context) error {
+	if d.allGroupsRevoked() {
+		return errors.New("all configured groups have been revoked (HTTP 401); halting daemon")
+	}
+
 	scanInterval := 1 * time.Second
 	ticker := time.NewTicker(scanInterval)
 	defer ticker.Stop()
 
 	// Perform an immediate initial scan & state sync on startup.
 	d.ScanLogs()
-	d.FlushDueGroups(ctx, true)
-	d.ScanAndSubmitT3Anchors(ctx, false)
+	_ = d.FlushDueGroups(ctx, true)
+	_ = d.ScanAndSubmitT3Anchors(ctx, false)
 	d.PollStates(ctx, true)
+	_ = d.ProbeCLIQuotaAnchors(ctx, false)
 
 	for {
 		select {
 		case <-ctx.Done():
 			// Best-effort checkpoint flush on shutdown.
 			_ = d.checkpoints.Save()
+			_ = d.owners.Save()
 			return ctx.Err()
 		case <-ticker.C:
 			if d.allGroupsRevoked() {
 				return errors.New("all configured groups have been revoked (HTTP 401); halting daemon")
 			}
 			d.ScanLogs()
-			d.FlushDueGroups(ctx, false)
-			d.ScanAndSubmitT3Anchors(ctx, false)
+			_ = d.FlushDueGroups(ctx, false)
+			_ = d.ScanAndSubmitT3Anchors(ctx, false)
 			d.PollStates(ctx, false)
+			_ = d.ProbeCLIQuotaAnchors(ctx, false)
 		}
 	}
 }
 
-// RunOnce executes a single synchronous scan -> flush -> anchor -> state poll cycle across all active groups.
+// RunOnce executes a single synchronous scan -> flush -> anchor -> state poll -> CLI fallback cycle.
+// Returns a non-nil error whenever any upload or spool acknowledgement fails.
 func (d *Daemon) RunOnce(ctx context.Context) error {
 	d.ScanLogs()
-	d.FlushDueGroups(ctx, true)
-	d.ScanAndSubmitT3Anchors(ctx, true)
+	var errs []error
+	if err := d.FlushDueGroups(ctx, true); err != nil {
+		errs = append(errs, err)
+	}
+	if err := d.ScanAndSubmitT3Anchors(ctx, true); err != nil {
+		errs = append(errs, err)
+	}
 	d.PollStates(ctx, true)
-	return nil
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // ScanLogs incrementally reads all enabled watch roots and auto-discovered T3 instances,
 // routes finalized events to their matching group's durable spool, and silently drops unmatched events.
+//
+// Invariants:
+//   - On first live scan of a root (no existing checkpoint yet), initializes checkpoints at the last
+//     complete newline boundary at/near EOF rather than scanning historical lines from byte 0.
+//   - Enforces conversation ownership from conversation_owners.json: conflicting accounts are suppressed.
+//   - Verifies handle-scoped FileID and TailFingerprint on the already-opened file before reading,
+//     rewinding to 0 on rotation, truncation, or in-place overwrite.
 func (d *Daemon) ScanLogs() int {
 	sources := d.collectLogSources()
 	totalEnqueued := 0
 	checkpointsDirty := false
+	ownersDirty := false
 	now := d.now()
 
 	for _, src := range sources {
+		rootKey := src.rootID + "|" + filepath.Clean(src.rootPath)
+		rootInitialized := d.checkpoints.IsRootInitialized(rootKey)
+
 		files, err := parser.DiscoverTranscriptFiles(src.rootPath)
-		if err != nil || len(files) == 0 {
+		if err != nil {
 			continue
 		}
 
-		// Resolve local account identity strictly in memory and route to target group (or drop).
-		hint := d.resolveIdentity(src.clientApp, src.rootPath, src.t3InstanceID, src.oauthTokenPath)
-		target := d.router.Route(src.clientApp, hint.AccountEmail, hint.T3InstanceID, hint.IsGcpTos)
+		// Resolve local account identity strictly from this client's own configured profile.
+		hint := d.resolveIdentity(src)
+		target, verified := d.router.RouteVerified(src.clientApp, hint.AccountEmail, hint.T3InstanceID, hint.IsGcpTos)
+		normHintEmail := strings.ToLower(strings.TrimSpace(hint.AccountEmail))
 
 		for _, filePath := range files {
-			st, err := os.Stat(filePath)
-			if err != nil {
-				continue
-			}
-
 			cp, hasCP := d.checkpoints.Get(filePath)
-			if hasCP && cp.Offset == st.Size() && cp.Size == st.Size() && cp.ModTimeUnix == st.ModTime().UnixNano() {
-				continue
-			}
 
-			startOffset := int64(0)
-			if hasCP {
-				startOffset = cp.Offset
-			}
-
-			// If account is unmatched (personal or GCP ToS), advance checkpoint to EOF and silently drop!
-			if target == nil {
+			// P0-2: On first live scan (no existing checkpoint yet and root not yet baselined),
+			// initialize checkpoint at the last complete newline boundary at/near EOF.
+			// Do NOT scan historical lines from byte 0 on first install!
+			if !hasCP && !rootInitialized {
+				eofInfo, err := parser.InspectTranscriptEOF(filePath)
+				if err != nil {
+					continue
+				}
 				d.checkpoints.Set(filePath, spool.FileCheckpoint{
-					Offset:      st.Size(),
-					Size:        st.Size(),
-					ModTimeUnix: st.ModTime().UnixNano(),
+					Offset:          eofInfo.Offset,
+					Size:            eofInfo.Size,
+					ModTimeUnix:     eofInfo.ModTimeUnix,
+					FileID:          eofInfo.FileID,
+					TailFingerprint: eofInfo.TailFingerprint,
 				})
 				checkpointsDirty = true
+				continue
+			}
+
+			convID := parser.ExtractConversationID(filePath)
+			convKey := conversationOwnerKey(src.rootID, convID)
+			owner, hasOwner := d.owners.Get(convKey)
+
+			// If account is unmatched (personal, GCP ToS, or unknown), advance checkpoint to
+			// last complete newline boundary and silently drop!
+			if target == nil {
+				eofInfo, err := parser.InspectTranscriptEOF(filePath)
+				if err != nil {
+					continue
+				}
+				if !hasCP || eofInfo.Offset != cp.Offset || eofInfo.Size != cp.Size || eofInfo.FileID != cp.FileID || eofInfo.TailFingerprint != cp.TailFingerprint {
+					d.checkpoints.Set(filePath, spool.FileCheckpoint{
+						Offset:          eofInfo.Offset,
+						Size:            eofInfo.Size,
+						ModTimeUnix:     eofInfo.ModTimeUnix,
+						FileID:          eofInfo.FileID,
+						TailFingerprint: eofInfo.TailFingerprint,
+						LastEventTS:     cp.LastEventTS,
+					})
+					checkpointsDirty = true
+				}
+				continue
+			}
+
+			// P0-2: Enforce conversation ownership conflict suppression.
+			if hasOwner && ownerConflicts(owner, target.GroupID, normHintEmail) {
+				eofInfo, err := parser.InspectTranscriptEOF(filePath)
+				if err != nil {
+					continue
+				}
+				if !hasCP || eofInfo.Offset != cp.Offset || eofInfo.Size != cp.Size || eofInfo.FileID != cp.FileID || eofInfo.TailFingerprint != cp.TailFingerprint {
+					d.logger.Printf("suppressing conflicting conversation usage for group %s (owner mismatch)", target.GroupID)
+					d.checkpoints.Set(filePath, spool.FileCheckpoint{
+						Offset:          eofInfo.Offset,
+						Size:            eofInfo.Size,
+						ModTimeUnix:     eofInfo.ModTimeUnix,
+						FileID:          eofInfo.FileID,
+						TailFingerprint: eofInfo.TailFingerprint,
+						LastEventTS:     cp.LastEventTS,
+					})
+					checkpointsDirty = true
+				}
 				continue
 			}
 
@@ -273,50 +463,112 @@ func (d *Daemon) ScanLogs() int {
 				continue
 			}
 
-			events, nextOffset, err := parser.ParseUsageFile(filePath, parser.ParseUsageOptions{
-				ClientApp: src.clientApp,
-				OS:        d.cfg.OS,
-				Offset:    startOffset,
+			startOffset := int64(0)
+			expectedFileID := ""
+			expectedTailFP := ""
+			if hasCP {
+				startOffset = cp.Offset
+				expectedFileID = cp.FileID
+				expectedTailFP = cp.TailFingerprint
+			}
+
+			// P0-4: Verify FileID, fileSize, and TailFingerprint on the ALREADY-OPENED *os.File,
+			// automatically rewinding to 0 on rotation, truncation, or in-place overwrite.
+			res, err := parser.ParseUsageFileDetailed(filePath, parser.ParseUsageOptions{
+				ClientApp:               src.clientApp,
+				OS:                      d.cfg.OS,
+				RootID:                  src.rootID,
+				ConversationID:          convID,
+				Offset:                  startOffset,
+				ExpectedFileID:          expectedFileID,
+				ExpectedTailFingerprint: expectedTailFP,
 			})
 			if err != nil {
 				continue
 			}
 
-			if len(events) > 0 {
-				if err := d.spool.Enqueue(target.GroupID, events); err != nil {
-					d.logger.Printf("spool enqueue error for group %s: %v", target.GroupID, err)
-					continue
+			if len(res.Events) > 0 {
+				if err := d.spool.Enqueue(target.GroupID, res.Events); err != nil {
+					var corruptErr *spool.CorruptSpoolError
+					if errors.As(err, &corruptErr) {
+						d.logger.Printf("spool corruption quarantined for group %s: %v", target.GroupID, corruptErr)
+					} else {
+						d.logger.Printf("spool enqueue error for group %s: %v", target.GroupID, err)
+						continue
+					}
 				}
-				totalEnqueued += len(events)
+				if !hasOwner && verified {
+					d.owners.Set(convKey, spool.ConversationOwner{
+						Email:      normHintEmail,
+						GroupID:    target.GroupID,
+						VerifiedAt: now.Format("2006-01-02T15:04:05Z"),
+					})
+					ownersDirty = true
+				}
+				totalEnqueued += len(res.Events)
 				d.markGroupQueued(target.GroupID, now)
 			}
 
 			lastTS := cp.LastEventTS
-			if len(events) > 0 {
-				lastTS = events[len(events)-1].EventTS
+			if len(res.Events) > 0 {
+				lastTS = res.Events[len(res.Events)-1].EventTS
 			}
-			if !hasCP || nextOffset != cp.Offset || st.Size() != cp.Size {
+			if !hasCP || res.Rewound || res.NextOffset != cp.Offset || res.Size != cp.Size || res.FileID != cp.FileID || res.TailFingerprint != cp.TailFingerprint {
 				d.checkpoints.Set(filePath, spool.FileCheckpoint{
-					Offset:      nextOffset,
-					Size:        st.Size(),
-					ModTimeUnix: st.ModTime().UnixNano(),
-					LastEventTS: lastTS,
+					Offset:          res.NextOffset,
+					Size:            res.Size,
+					ModTimeUnix:     res.ModTimeUnix,
+					FileID:          res.FileID,
+					TailFingerprint: res.TailFingerprint,
+					LastEventTS:     lastTS,
 				})
 				checkpointsDirty = true
 			}
 		}
+
+		if !rootInitialized {
+			d.checkpoints.MarkRootInitialized(rootKey, now)
+			checkpointsDirty = true
+		}
 	}
 
+	if ownersDirty {
+		if err := d.owners.Save(); err != nil {
+			d.logger.Printf("conversation owners save error: %v", err)
+		}
+	}
 	if checkpointsDirty {
 		if err := d.checkpoints.Save(); err != nil {
 			d.logger.Printf("checkpoint save error: %v", err)
 		}
 	}
+
+	// P1-6: Record scan completion timestamp BEFORE uploading.
+	scannedAt := d.now()
+	d.mu.Lock()
+	for _, gr := range d.groups {
+		if gr != nil && !gr.revoked {
+			gr.pendingScannedAt = scannedAt
+		}
+	}
+	d.mu.Unlock()
+
 	return totalEnqueued
 }
 
+func ownerConflicts(owner spool.ConversationOwner, targetGroupID, normHintEmail string) bool {
+	if owner.GroupID != "" && owner.GroupID != targetGroupID {
+		return true
+	}
+	if owner.Email != "" && owner.Email != normHintEmail {
+		return true
+	}
+	return false
+}
+
 // FlushDueGroups uploads spooled events for groups whose debounce/max-batch window has elapsed (or all if force=true).
-func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) {
+// Returns an aggregated error if any upload, malformed HTTP 200 response, or spool acknowledgement fails.
+func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
 	now := d.now()
 	debounce := time.Duration(d.cfg.Upload.DebounceSeconds) * time.Second
 	if debounce <= 0 {
@@ -326,6 +578,8 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) {
 	if maxBatchWait <= 0 {
 		maxBatchWait = 15 * time.Second
 	}
+
+	var errs []error
 
 	for _, groupID := range d.groupOrder {
 		d.mu.Lock()
@@ -342,10 +596,23 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) {
 		lastQ := gr.lastQueuedAt
 		hubURL := gr.binding.HubURL
 		token := gr.token
+		confirmedWM := gr.lastConfirmedFlushedUntil
+		scannedAt := gr.pendingScannedAt
 		d.mu.Unlock()
 
 		pendingCount, err := d.spool.Len(groupID)
-		if err != nil || pendingCount == 0 {
+		if err != nil {
+			var corruptErr *spool.CorruptSpoolError
+			if errors.As(err, &corruptErr) {
+				d.logger.Printf("spool corruption quarantined for group %s: %v", groupID, corruptErr)
+				errs = append(errs, corruptErr)
+			} else {
+				d.logger.Printf("spool len error for group %s: %v", groupID, err)
+				errs = append(errs, fmt.Errorf("spool len %s: %w", groupID, err))
+				continue
+			}
+		}
+		if pendingCount == 0 {
 			continue
 		}
 
@@ -357,40 +624,79 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) {
 			}
 		}
 
+		// Target watermark is scannedAt (recorded before upload); never use time.Now() if no scan occurred.
+		targetWM := confirmedWM
+		if !scannedAt.IsZero() && scannedAt.After(targetWM) {
+			targetWM = scannedAt
+		}
+
 		flushedAny := false
+		hadFailure := false
+		deferredIDs := make(map[string]struct{})
+
 		for {
-			events, err := d.spool.Peek(groupID, MaxIngestBatchEvents, MaxIngestBatchBytes-1024)
-			if err != nil || len(events) == 0 {
+			remAll, lenErr := d.spool.Len(groupID)
+			if lenErr != nil {
+				var corruptErr *spool.CorruptSpoolError
+				if errors.As(lenErr, &corruptErr) {
+					d.logger.Printf("spool corruption quarantined for group %s: %v", groupID, corruptErr)
+					errs = append(errs, corruptErr)
+				} else {
+					errs = append(errs, fmt.Errorf("spool len %s: %w", groupID, lenErr))
+					hadFailure = true
+					break
+				}
+			}
+			if remAll == 0 {
 				break
 			}
 
-			summary, err := d.client.IngestEvents(ctx, hubURL, token, events, now, false)
-			if err != nil {
-				if errors.Is(err, ErrUnauthorized) {
+			events, peekErr := d.spool.PeekExcluding(groupID, MaxIngestBatchEvents, MaxIngestBatchBytes-1024, deferredIDs)
+			if peekErr != nil {
+				var corruptErr *spool.CorruptSpoolError
+				if errors.As(peekErr, &corruptErr) {
+					d.logger.Printf("spool corruption quarantined for group %s: %v", groupID, corruptErr)
+					errs = append(errs, corruptErr)
+				} else {
+					errs = append(errs, fmt.Errorf("spool peek %s: %w", groupID, peekErr))
+					hadFailure = true
+					break
+				}
+			}
+			if len(events) == 0 {
+				break
+			}
+
+			// P1-6: Only the final chunk that drains the entire queue may carry targetWM (scannedAt).
+			// Intermediate chunks carry lastConfirmedFlushedUntil!
+			isFinalChunk := len(deferredIDs) == 0 && len(events) == remAll
+			sentAny, chunkErr := d.sendLiveChunkWithSplit(ctx, groupID, hubURL, token, events, confirmedWM, targetWM, isFinalChunk, deferredIDs)
+			if sentAny {
+				flushedAny = true
+			}
+			if chunkErr != nil {
+				if errors.Is(chunkErr, ErrUnauthorized) {
 					d.markGroupRevoked(groupID)
 				} else {
-					d.recordGroupFailure(groupID, now)
-					d.logger.Printf("ingest error for group %s: %v", groupID, err)
+					d.recordGroupFailure(groupID, d.now())
+					d.logger.Printf("ingest error for group %s: %v", groupID, chunkErr)
+					errs = append(errs, fmt.Errorf("group %s: %w", groupID, chunkErr))
 				}
+				hadFailure = true
 				break
 			}
+		}
 
-			if err := d.spool.Ack(groupID, len(events)); err != nil {
-				d.logger.Printf("spool ack error for group %s: %v", groupID, err)
-				break
-			}
-			flushedAny = true
-			if len(summary.Rejected) > 0 {
-				d.logger.Printf("group %s ingest partial rejected=%d accepted=%d dup=%d",
-					groupID, len(summary.Rejected), summary.AcceptedCount, summary.DuplicateCount)
-			}
-			d.recordGroupSuccess(groupID)
-
-			// If fewer than a full batch were peeked, check if more remain.
-			rem, _ := d.spool.Len(groupID)
-			if rem == 0 {
+		// P1-6: Advance logs_flushed_until ONLY after ALL scanned/spooled live events up to
+		// scannedAt have been acknowledged (no failures and no retryable events remaining in spool).
+		if !hadFailure && !d.IsGroupRevoked(groupID) {
+			rem, remErr := d.spool.Len(groupID)
+			if remErr == nil && rem == 0 && len(deferredIDs) == 0 {
+				d.commitConfirmedWatermark(groupID, targetWM)
 				d.clearGroupQueued(groupID)
-				break
+			} else if len(deferredIDs) > 0 {
+				// Retryable future_timestamp items remain; back off briefly before retrying.
+				d.recordGroupFailure(groupID, d.now())
 			}
 		}
 
@@ -399,21 +705,154 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) {
 			d.pollGroupState(ctx, groupID)
 		}
 	}
+
+	return errors.Join(errs...)
 }
 
-// ScanAndSubmitT3Anchors reads ~/.t3/caches/*.json (zero-subprocess) and uploads verified
-// quota snapshots to the matching group's POST /v1/anchor endpoint.
-func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) {
-	if !d.cfg.T3AutoDiscovery.Enabled || !d.cfg.T3AutoDiscovery.ReadT3LimitsCache {
-		return
+// sendLiveChunkWithSplit sends a live spool chunk, recursively halving on HTTP 413 down to 1 event
+// (quarantining a single oversized event), validating HTTP 200 accounting, quarantining permanently
+// invalid rejections, retaining retryable future_timestamp rejections, and acking by explicit event_id set.
+func (d *Daemon) sendLiveChunkWithSplit(
+	ctx context.Context,
+	groupID, hubURL, token string,
+	chunk []model.UsageEvent,
+	confirmedWM, targetWM time.Time,
+	isFinal bool,
+	deferredIDs map[string]struct{},
+) (bool, error) {
+	if len(chunk) == 0 {
+		return false, nil
 	}
-	cachesDir := d.cfg.T3AutoDiscovery.CachesDir
-	if cachesDir == "" {
-		return
+
+	wm := confirmedWM
+	if isFinal && len(deferredIDs) == 0 && targetWM.After(wm) {
+		wm = targetWM
 	}
-	entries, err := os.ReadDir(cachesDir)
+
+	batch := model.IngestBatch{
+		SchemaVersion:    model.SchemaVersion,
+		ClientSentAt:     d.now().Format("2006-01-02T15:04:05Z"),
+		LogsFlushedUntil: wm.UTC().Format("2006-01-02T15:04:05Z"),
+		AgentVersion:     d.client.agentVersion(),
+		IsBackfill:       false,
+		Events:           chunk,
+	}
+
+	resp, err := d.client.IngestBatch(ctx, hubURL, token, batch)
 	if err != nil {
-		return
+		if errors.Is(err, ErrPayloadTooLarge) {
+			if len(chunk) == 1 {
+				// Single oversized event: quarantine it and ack out of the live queue so it doesn't wedge forever.
+				qItem := spool.QuarantinedEvent{
+					Event:         chunk[0],
+					ErrorCode:     "payload_too_large",
+					Message:       "single event exceeded HTTP 413 payload limit",
+					QuarantinedAt: d.now().Format("2006-01-02T15:04:05Z"),
+				}
+				if qErr := d.spool.QuarantineEvents(groupID, []spool.QuarantinedEvent{qItem}); qErr != nil {
+					return false, fmt.Errorf("quarantine oversized event: %w", qErr)
+				}
+				ackSet := map[string]struct{}{chunk[0].EventID: {}}
+				if ackErr := d.spool.AckIDs(groupID, ackSet); ackErr != nil {
+					var corruptErr *spool.CorruptSpoolError
+					if !errors.As(ackErr, &corruptErr) {
+						return false, fmt.Errorf("ack quarantined oversized event: %w", ackErr)
+					}
+				}
+				d.logger.Printf("group %s quarantined single oversized event (HTTP 413)", groupID)
+				return false, nil
+			}
+
+			// Split chunk in half and retry recursively!
+			// Left half is NEVER the final chunk, so it always carries confirmedWM.
+			mid := len(chunk) / 2
+			leftSent, leftErr := d.sendLiveChunkWithSplit(ctx, groupID, hubURL, token, chunk[:mid], confirmedWM, targetWM, false, deferredIDs)
+			if leftErr != nil {
+				return leftSent, leftErr
+			}
+			rightSent, rightErr := d.sendLiveChunkWithSplit(ctx, groupID, hubURL, token, chunk[mid:], confirmedWM, targetWM, isFinal, deferredIDs)
+			return leftSent || rightSent, rightErr
+		}
+		return false, err
+	}
+
+	// Separate rejected[] items into retryable (future_timestamp) vs permanently invalid (quarantine).
+	retryableIdx := make(map[int]struct{})
+	var permanentQuarantine []spool.QuarantinedEvent
+	nowStr := d.now().Format("2006-01-02T15:04:05Z")
+
+	for _, rej := range resp.Rejected {
+		if isRetryableRejectCode(rej.ErrorCode) {
+			retryableIdx[rej.Index] = struct{}{}
+			deferredIDs[chunk[rej.Index].EventID] = struct{}{}
+		} else {
+			permanentQuarantine = append(permanentQuarantine, spool.QuarantinedEvent{
+				Event:         chunk[rej.Index],
+				ErrorCode:     rej.ErrorCode,
+				Message:       rej.Message,
+				QuarantinedAt: nowStr,
+			})
+		}
+	}
+
+	if len(permanentQuarantine) > 0 {
+		if err := d.spool.QuarantineEvents(groupID, permanentQuarantine); err != nil {
+			return false, fmt.Errorf("quarantine permanently rejected events: %w", err)
+		}
+	}
+
+	// P0-3: Ack strictly by explicit event_id set (only non-retryable events from THIS chunk).
+	ackIDs := make(map[string]struct{}, len(chunk))
+	for i, ev := range chunk {
+		if _, retryable := retryableIdx[i]; retryable {
+			continue
+		}
+		ackIDs[ev.EventID] = struct{}{}
+	}
+
+	if len(ackIDs) > 0 {
+		if err := d.spool.AckIDs(groupID, ackIDs); err != nil {
+			var corruptErr *spool.CorruptSpoolError
+			if !errors.As(err, &corruptErr) {
+				return false, fmt.Errorf("spool ack_ids error: %w", err)
+			}
+			d.logger.Printf("spool corruption quarantined during ack for group %s: %v", groupID, corruptErr)
+		}
+	}
+
+	if len(resp.Rejected) > 0 {
+		d.logger.Printf("group %s ingest partial rejected=%d retryable=%d quarantined=%d accepted=%d dup=%d",
+			groupID, len(resp.Rejected), len(retryableIdx), len(permanentQuarantine), resp.AcceptedCount, resp.DuplicateCount)
+	}
+	d.recordGroupSuccess(groupID)
+	return true, nil
+}
+
+func isRetryableRejectCode(code string) bool {
+	return strings.EqualFold(strings.TrimSpace(code), "future_timestamp")
+}
+
+// ScanAndSubmitT3Anchors reads cache JSONs belonging strictly to eligible T3 instances returned
+// by DiscoverT3Instances (never blindly scanning caches_dir) and uploads verified quota snapshots
+// using each group's last confirmed live logs_flushed_until watermark.
+func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
+	if !d.cfg.T3AutoDiscovery.Enabled || !d.cfg.T3AutoDiscovery.ReadT3LimitsCache {
+		return nil
+	}
+	userdataDir := d.cfg.T3AutoDiscovery.UserdataDir
+	cachesDir := d.cfg.T3AutoDiscovery.CachesDir
+	if userdataDir == "" || cachesDir == "" {
+		return nil
+	}
+
+	// P1-12: Strictly enumerate eligible instances from settings.json; NEVER blindly scan caches_dir!
+	instances, err := parser.DiscoverT3Instances(
+		userdataDir,
+		cachesDir,
+		d.cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
+	)
+	if err != nil || len(instances) == 0 {
+		return nil
 	}
 
 	minInterval := time.Duration(d.cfg.QuotaProbe.T3CacheMinIntervalSeconds) * time.Second
@@ -421,14 +860,12 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) {
 		minInterval = 120 * time.Second
 	}
 	now := d.now()
+	var errs []error
 
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
-		cachePath := filepath.Join(cachesDir, e.Name())
-		info, err := e.Info()
-		if err != nil {
+	for _, inst := range instances {
+		cachePath := inst.CacheFilePath
+		info, err := os.Stat(cachePath)
+		if err != nil || info.IsDir() {
 			continue
 		}
 
@@ -443,28 +880,34 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) {
 		if err != nil {
 			continue
 		}
+		if snap.InstanceID != "" && snap.InstanceID != inst.InstanceID {
+			continue
+		}
+		snap.InstanceID = inst.InstanceID
 
-		// Enrich email hint from T3 instance oauth token if cache file didn't include email.
-		emailHint := snap.AccountEmail
-		if emailHint == "" && d.cfg.T3AutoDiscovery.UserdataDir != "" {
-			if instances, err := parser.DiscoverT3Instances(
-				d.cfg.T3AutoDiscovery.UserdataDir,
-				cachesDir,
-				d.cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
-			); err == nil {
-				for _, inst := range instances {
-					if inst.InstanceID == snap.InstanceID {
-						if em, err := parser.ReadOAuthTokenEmail(inst.OAuthTokenPath); err == nil && em != "" {
-							emailHint = em
-						}
-						break
-					}
-				}
+		// Resolve T3 instance identity strictly from this instance's OAuth token + metadata + cache.
+		var oauthHint parser.LocalAccountHint
+		if inst.OAuthTokenPath != "" {
+			if h, err := parser.ReadOAuthTokenHint(inst.OAuthTokenPath); err == nil {
+				oauthHint = h
 			}
 		}
 
+		// Reject if OAuth token email and cache email explicitly disagree.
+		if oauthHint.Email != "" && snap.AccountEmail != "" && !strings.EqualFold(oauthHint.Email, snap.AccountEmail) {
+			continue
+		}
+		emailHint := oauthHint.Email
+		if emailHint == "" {
+			emailHint = inst.AccountEmail
+		}
+		if emailHint == "" {
+			emailHint = snap.AccountEmail
+		}
+		isGcpTos := snap.IsGcpTos || inst.IsGcpTos || oauthHint.IsGcpTos
+
 		// Strict verification gate: anchors MUST ONLY be uploaded when verified == true!
-		target, verified := d.router.RouteVerified("t3-code", emailHint, snap.InstanceID, snap.IsGcpTos)
+		target, verified := d.router.RouteVerified("t3-code", emailHint, inst.InstanceID, isGcpTos)
 		if target == nil || !verified {
 			continue
 		}
@@ -481,9 +924,11 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) {
 		}
 		hubURL := gr.binding.HubURL
 		token := gr.token
+		confirmedWM := gr.lastConfirmedFlushedUntil
 		d.mu.Unlock()
 
-		batch, err := parser.BuildVerifiedAnchorBatch(snap, verified, now)
+		// P1-6: Anchor-only uploads send last confirmed live flush watermark (never time.Now(), never advance).
+		batch, err := parser.BuildVerifiedAnchorBatch(snap, verified, confirmedWM)
 		if err != nil {
 			continue
 		}
@@ -493,6 +938,7 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) {
 				d.markGroupRevoked(target.GroupID)
 			} else {
 				d.logger.Printf("anchor submit error for group %s: %v", target.GroupID, err)
+				errs = append(errs, fmt.Errorf("anchor %s: %w", target.GroupID, err))
 			}
 			continue
 		}
@@ -501,8 +947,212 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) {
 		d.anchorCacheSeen[cachePath] = info.ModTime()
 		if gr := d.groups[target.GroupID]; gr != nil {
 			gr.lastAnchorSent = now
+			if snap.ObservedAt.After(gr.lastObservedAt) {
+				gr.lastObservedAt = snap.ObservedAt
+			}
+			updateMinRemainingPctLocked(gr, batch.Anchors)
 		}
 		d.mu.Unlock()
+	}
+
+	return errors.Join(errs...)
+}
+
+// ProbeCLIQuotaAnchors executes the `agy usage --json` subprocess fallback (15s timeout)
+// when no fresh T3 cache anchor or recent group observation arrived within group_skip_minutes,
+// honoring normal_poll_minutes vs low_pool_poll_minutes (<= 20% remaining) and strict account verification.
+func (d *Daemon) ProbeCLIQuotaAnchors(ctx context.Context, force bool) error {
+	if d.cmdRunner == nil {
+		return nil
+	}
+	binPath, rootPath := d.findAgyBinaryRoot()
+	if binPath == "" {
+		return nil
+	}
+
+	// Verify local CLI account identity BEFORE spawning any subprocess.
+	hint := d.resolveIdentity(logSource{
+		rootID:    "agy_cli",
+		clientApp: "antigravity-cli",
+		rootPath:  rootPath,
+	})
+	target, verified := d.router.RouteVerified("antigravity-cli", hint.AccountEmail, "", hint.IsGcpTos)
+	if target == nil || !verified {
+		return nil
+	}
+
+	now := d.now()
+	normalPoll := time.Duration(d.cfg.QuotaProbe.NormalPollMinutes) * time.Minute
+	if normalPoll <= 0 {
+		normalPoll = 15 * time.Minute
+	}
+	lowPoolPoll := time.Duration(d.cfg.QuotaProbe.LowPoolPollMinutes) * time.Minute
+	if lowPoolPoll <= 0 {
+		lowPoolPoll = 5 * time.Minute
+	}
+	groupSkip := time.Duration(d.cfg.QuotaProbe.GroupSkipMinutes) * time.Minute
+	if groupSkip <= 0 {
+		groupSkip = 10 * time.Minute
+	}
+
+	d.mu.Lock()
+	gr := d.groups[target.GroupID]
+	if gr == nil || gr.revoked || gr.token == "" {
+		d.mu.Unlock()
+		return nil
+	}
+	if !force && now.Before(gr.nextRetryAfter) {
+		d.mu.Unlock()
+		return nil
+	}
+
+	// Respect group_skip_minutes: skip if a fresh T3 cache anchor or recent group observation arrived.
+	mostRecentObs := gr.lastAnchorSent
+	if gr.lastObservedAt.After(mostRecentObs) {
+		mostRecentObs = gr.lastObservedAt
+	}
+	if !force && !mostRecentObs.IsZero() && now.Sub(mostRecentObs) < groupSkip {
+		d.mu.Unlock()
+		return nil
+	}
+
+	// Respect low_pool_poll_minutes when latest known remaining % <= 20%, else normal_poll_minutes.
+	pollInterval := normalPoll
+	if gr.latestMinRemainingPct != nil && *gr.latestMinRemainingPct <= 20.0 {
+		pollInterval = lowPoolPoll
+	}
+	if !force && !gr.lastCLIProbe.IsZero() && now.Sub(gr.lastCLIProbe) < pollInterval {
+		d.mu.Unlock()
+		return nil
+	}
+
+	hubURL := gr.binding.HubURL
+	token := gr.token
+	confirmedWM := gr.lastConfirmedFlushedUntil
+	d.mu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, cliProbeTimeout)
+	defer cancel()
+
+	out, err := d.cmdRunner(probeCtx, binPath, "usage", "--json")
+	if err != nil {
+		d.logger.Printf("agy usage fallback probe error for group %s: %v", target.GroupID, err)
+		return fmt.Errorf("agy usage probe %s: %w", target.GroupID, err)
+	}
+
+	snap, err := parser.ParseAgyUsageJSON(out, now)
+	if err != nil {
+		d.logger.Printf("agy usage fallback parse error for group %s: %v", target.GroupID, err)
+		return fmt.Errorf("parse agy usage %s: %w", target.GroupID, err)
+	}
+
+	// Re-verify account identity using both local CLI credential hint and probe output.
+	if hint.AccountEmail != "" && snap.AccountEmail != "" && !strings.EqualFold(hint.AccountEmail, snap.AccountEmail) {
+		return nil
+	}
+	finalEmail := hint.AccountEmail
+	if finalEmail == "" {
+		finalEmail = snap.AccountEmail
+	}
+	finalGcpTos := hint.IsGcpTos || snap.IsGcpTos
+	finalTarget, finalVerified := d.router.RouteVerified("antigravity-cli", finalEmail, "", finalGcpTos)
+	if finalTarget == nil || !finalVerified || finalTarget.GroupID != target.GroupID {
+		return nil
+	}
+
+	// P1-6: Anchor-only upload carries last confirmed live flush watermark.
+	batch, err := parser.BuildVerifiedAnchorBatch(snap, finalVerified, confirmedWM)
+	if err != nil {
+		return nil
+	}
+
+	if _, err := d.client.Anchor(ctx, hubURL, token, *batch); err != nil {
+		if errors.Is(err, ErrUnauthorized) {
+			d.markGroupRevoked(target.GroupID)
+			return nil
+		}
+		d.recordGroupFailure(target.GroupID, now)
+		d.logger.Printf("agy usage anchor submit error for group %s: %v", target.GroupID, err)
+		return fmt.Errorf("cli anchor %s: %w", target.GroupID, err)
+	}
+
+	d.mu.Lock()
+	if gr := d.groups[target.GroupID]; gr != nil {
+		gr.lastCLIProbe = now
+		gr.lastAnchorSent = now
+		if snap.ObservedAt.After(gr.lastObservedAt) {
+			gr.lastObservedAt = snap.ObservedAt
+		}
+		updateMinRemainingPctLocked(gr, batch.Anchors)
+	}
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *Daemon) findAgyBinaryRoot() (binPath, rootPath string) {
+	for _, wr := range d.cfg.WatchRoots {
+		if !wr.Enabled || wr.AgyBinaryPath == nil {
+			continue
+		}
+		p := strings.TrimSpace(*wr.AgyBinaryPath)
+		if p != "" && wr.ClientApp == "antigravity-cli" {
+			return p, wr.Path
+		}
+	}
+	for _, wr := range d.cfg.WatchRoots {
+		if !wr.Enabled || wr.AgyBinaryPath == nil {
+			continue
+		}
+		p := strings.TrimSpace(*wr.AgyBinaryPath)
+		if p != "" {
+			return p, wr.Path
+		}
+	}
+	return "", ""
+}
+
+func updateMinRemainingPctLocked(gr *groupRuntime, anchors []model.QuotaAnchorItem) {
+	if gr == nil || len(anchors) == 0 {
+		return
+	}
+	minVal := anchors[0].RemainingPct
+	for _, a := range anchors[1:] {
+		if a.RemainingPct < minVal {
+			minVal = a.RemainingPct
+		}
+	}
+	gr.latestMinRemainingPct = &minVal
+}
+
+func updateStateObservationsLocked(gr *groupRuntime, st *model.LocalStateCache) {
+	if gr == nil || st == nil {
+		return
+	}
+	windows := []model.WindowSnapshot{
+		st.Pools.Gemini.W5h,
+		st.Pools.Gemini.W7d,
+		st.Pools.ThirdP.W5h,
+		st.Pools.ThirdP.W7d,
+	}
+	var minPct *float64
+	for _, w := range windows {
+		if w.OfficialRemainingPct != nil {
+			v := *w.OfficialRemainingPct
+			if minPct == nil || v < *minPct {
+				copyV := v
+				minPct = &copyV
+			}
+		}
+		if w.ObservedAt != nil && *w.ObservedAt != "" {
+			if ts, err := time.Parse(time.RFC3339Nano, *w.ObservedAt); err == nil {
+				if ts.UTC().After(gr.lastObservedAt) {
+					gr.lastObservedAt = ts.UTC()
+				}
+			}
+		}
+	}
+	if minPct != nil {
+		gr.latestMinRemainingPct = minPct
 	}
 }
 
@@ -557,9 +1207,12 @@ func (d *Daemon) pollGroupState(ctx context.Context, groupID string) {
 		return
 	}
 
+	// P1-17: Commit updated ETag in memory ONLY AFTER WriteStateAtomic succeeds!
 	if !res.NotModified && len(res.RawJSON) > 0 && statePath != "" {
 		if err := WriteStateAtomic(statePath, res.RawJSON); err != nil {
 			d.logger.Printf("write state cache error for group %s: %v", groupID, err)
+			d.recordGroupFailure(groupID, now)
+			return
 		}
 	}
 
@@ -569,13 +1222,18 @@ func (d *Daemon) pollGroupState(ctx context.Context, groupID string) {
 		gr.lastStatePoll = now
 		gr.consecutiveFails = 0
 		gr.nextRetryAfter = time.Time{}
+		if res.State != nil {
+			updateStateObservationsLocked(gr, res.State)
+		}
 	}
 	d.mu.Unlock()
 }
 
 // Backfill implements manual `agy-fairshare backfill --since <rfc3339> [--group <id>] [--dry-run]`.
-// It scans local logs from offset 0 without altering live checkpoints, filters events >= opts.Since,
-// and either previews counts (DryRun=true, zero HTTP calls) or uploads chunks with is_backfill=true.
+// It scans local logs from offset 0 without altering live checkpoints or live logs_flushed_until,
+// strictly requires verified conversation ownership in conversation_owners.json (skipping unowned
+// or conflicting-owner historical files), filters events >= opts.Since, and either previews counts
+// (DryRun=true, zero HTTP calls) or uploads chunks with is_backfill=true.
 func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillResult, error) {
 	if opts.Since.IsZero() {
 		return nil, errors.New("backfill requires non-zero Since timestamp")
@@ -598,25 +1256,37 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 			continue
 		}
 
-		hint := d.resolveIdentity(src.clientApp, src.rootPath, src.t3InstanceID, src.oauthTokenPath)
-		target := d.router.Route(src.clientApp, hint.AccountEmail, hint.T3InstanceID, hint.IsGcpTos)
-		if target == nil {
+		hint := d.resolveIdentity(src)
+		target, verified := d.router.RouteVerified(src.clientApp, hint.AccountEmail, hint.T3InstanceID, hint.IsGcpTos)
+		if target == nil || !verified {
 			continue
 		}
 		if opts.GroupID != "" && target.GroupID != opts.GroupID {
 			continue
 		}
+		normHintEmail := strings.ToLower(strings.TrimSpace(hint.AccountEmail))
 
 		if seenIDs[target.GroupID] == nil {
 			seenIDs[target.GroupID] = make(map[string]struct{})
 		}
 
 		for _, filePath := range files {
+			// P0-2: Backfill requires verified conversation ownership — never blindly attribute
+			// unowned or conflicting-owner historical files to whichever account happens to be logged in!
+			convID := parser.ExtractConversationID(filePath)
+			convKey := conversationOwnerKey(src.rootID, convID)
+			owner, hasOwner := d.owners.Get(convKey)
+			if !hasOwner || owner.VerifiedAt == "" || ownerConflicts(owner, target.GroupID, normHintEmail) {
+				continue
+			}
+
 			events, _, err := parser.ParseUsageFile(filePath, parser.ParseUsageOptions{
-				ClientApp: src.clientApp,
-				OS:        d.cfg.OS,
-				Offset:    0,
-				Since:     &sinceUTC,
+				ClientApp:      src.clientApp,
+				OS:             d.cfg.OS,
+				RootID:         src.rootID,
+				ConversationID: convID,
+				Offset:         0,
+				Since:          &sinceUTC,
 			})
 			if err != nil {
 				continue
@@ -667,9 +1337,11 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 		revoked := gr == nil || gr.revoked
 		hubURL := ""
 		token := ""
+		confirmedWM := time.Unix(0, 0).UTC()
 		if gr != nil {
 			hubURL = gr.binding.HubURL
 			token = gr.token
+			confirmedWM = gr.lastConfirmedFlushedUntil
 		}
 		d.mu.Unlock()
 
@@ -681,7 +1353,8 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 			return result, fmt.Errorf("missing device token for group %q", gid)
 		}
 
-		summary, err := d.client.IngestEvents(ctx, hubURL, token, events, d.now(), true)
+		// P1-6: Backfill uploads send last confirmed live flush watermark (NEVER advance live watermark).
+		summary, err := d.client.IngestEvents(ctx, hubURL, token, events, confirmedWM, true)
 		if err != nil {
 			if errors.Is(err, ErrUnauthorized) {
 				d.markGroupRevoked(gid)
@@ -703,10 +1376,13 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 }
 
 type logSource struct {
+	rootID         string
 	clientApp      string
 	rootPath       string
 	t3InstanceID   string
 	oauthTokenPath string
+	accountEmail   string
+	isGcpTos       bool
 }
 
 func (d *Daemon) collectLogSources() []logSource {
@@ -715,7 +1391,12 @@ func (d *Daemon) collectLogSources() []logSource {
 		if !wr.Enabled || wr.Path == "" {
 			continue
 		}
+		rootID := strings.TrimSpace(wr.SourceRootID)
+		if rootID == "" {
+			rootID = wr.ClientApp
+		}
 		sources = append(sources, logSource{
+			rootID:    rootID,
 			clientApp: wr.ClientApp,
 			rootPath:  wr.Path,
 		})
@@ -730,10 +1411,13 @@ func (d *Daemon) collectLogSources() []logSource {
 		if err == nil {
 			for _, inst := range instances {
 				sources = append(sources, logSource{
+					rootID:         "t3:" + inst.InstanceID,
 					clientApp:      "t3-code",
 					rootPath:       inst.BrainDir,
 					t3InstanceID:   inst.InstanceID,
 					oauthTokenPath: inst.OAuthTokenPath,
+					accountEmail:   inst.AccountEmail,
+					isGcpTos:       inst.IsGcpTos,
 				})
 			}
 		}
@@ -741,59 +1425,92 @@ func (d *Daemon) collectLogSources() []logSource {
 	return sources
 }
 
-func (d *Daemon) resolveIdentity(clientApp, rootPath, t3InstanceID, oauthTokenPath string) IdentityHint {
+// resolveIdentity strictly resolves each client's identity ONLY from its own configured profile
+// (NEVER falling back IDE -> App/CLI OAuth, and preserving IsGcpTos across all resolvers).
+func (d *Daemon) resolveIdentity(src logSource) IdentityHint {
 	if d.identityResolver != nil {
-		return d.identityResolver(clientApp, rootPath, t3InstanceID)
+		return d.identityResolver(src.clientApp, src.rootPath, src.t3InstanceID)
 	}
 
-	hint := IdentityHint{T3InstanceID: t3InstanceID}
+	hint := IdentityHint{T3InstanceID: src.t3InstanceID}
 
-	switch clientApp {
+	switch src.clientApp {
 	case "t3-code":
-		if oauthTokenPath != "" {
-			if email, err := parser.ReadOAuthTokenEmail(oauthTokenPath); err == nil && email != "" {
-				hint.AccountEmail = email
+		hint.AccountEmail = src.accountEmail
+		hint.IsGcpTos = src.isGcpTos
+		if src.oauthTokenPath != "" {
+			if h, err := parser.ReadOAuthTokenHint(src.oauthTokenPath); err == nil {
+				if h.Email != "" {
+					hint.AccountEmail = h.Email
+				}
+				if h.IsGcpTos {
+					hint.IsGcpTos = true
+				}
 			}
 		}
+		return hint
+
 	case "antigravity-app":
 		for _, g := range d.cfg.Groups {
 			if g.AccountFilter.AppStoragePath != nil && *g.AccountFilter.AppStoragePath != "" {
-				if h, err := parser.ReadAppStorageHint(*g.AccountFilter.AppStoragePath); err == nil && h.Email != "" {
+				if h, err := parser.ReadAppStorageHint(*g.AccountFilter.AppStoragePath); err == nil && (h.Email != "" || h.IsGcpTos) {
 					hint.AccountEmail = h.Email
 					hint.IsGcpTos = h.IsGcpTos
 					return hint
 				}
 			}
 		}
+		return hint
+
+	case "antigravity-ide":
+		// Strictly read ide_vscdb_path ONLY; NEVER fall back to App or CLI OAuth!
+		for _, g := range d.cfg.Groups {
+			if g.AccountFilter.IDEVSCDBPath != nil && *g.AccountFilter.IDEVSCDBPath != "" {
+				if h, err := parser.ReadIDEVSCDBHint(*g.AccountFilter.IDEVSCDBPath); err == nil && (h.Email != "" || h.IsGcpTos) {
+					hint.AccountEmail = h.Email
+					hint.IsGcpTos = h.IsGcpTos
+					return hint
+				}
+			}
+		}
+		return hint
+
 	case "antigravity-cli":
+		// Strictly read cli_oauth_token_paths ONLY, preserving IsGcpTos!
 		for _, g := range d.cfg.Groups {
 			for _, p := range g.AccountFilter.CLIOAuthTokenPaths {
-				if email, err := parser.ReadOAuthTokenEmail(p); err == nil && email != "" {
-					hint.AccountEmail = email
-					return hint
-				}
-			}
-		}
-	default:
-		// Try app storage or OAuth token hints for IDE / other ACP clients.
-		for _, g := range d.cfg.Groups {
-			if g.AccountFilter.AppStoragePath != nil && *g.AccountFilter.AppStoragePath != "" {
-				if h, err := parser.ReadAppStorageHint(*g.AccountFilter.AppStoragePath); err == nil && h.Email != "" {
+				if h, err := parser.ReadOAuthTokenHint(p); err == nil && (h.Email != "" || h.IsGcpTos) {
 					hint.AccountEmail = h.Email
 					hint.IsGcpTos = h.IsGcpTos
 					return hint
 				}
 			}
-			for _, p := range g.AccountFilter.CLIOAuthTokenPaths {
-				if email, err := parser.ReadOAuthTokenEmail(p); err == nil && email != "" {
-					hint.AccountEmail = email
-					return hint
-				}
-			}
+		}
+		return hint
+
+	default:
+		// Unknown / acp-other client: do NOT borrow App, IDE, or CLI credentials.
+		return hint
+	}
+}
+
+func (d *Daemon) commitConfirmedWatermark(groupID string, ts time.Time) {
+	if ts.IsZero() {
+		return
+	}
+	d.mu.Lock()
+	gr := d.groups[groupID]
+	changed := false
+	if gr != nil && ts.After(gr.lastConfirmedFlushedUntil) {
+		gr.lastConfirmedFlushedUntil = ts.UTC()
+		changed = true
+	}
+	d.mu.Unlock()
+	if changed && d.watermarks != nil {
+		if err := d.watermarks.Set(groupID, ts); err != nil {
+			d.logger.Printf("watermark save error for group %s: %v", groupID, err)
 		}
 	}
-
-	return hint
 }
 
 func (d *Daemon) markGroupQueued(groupID string, now time.Time) {
@@ -818,9 +1535,29 @@ func (d *Daemon) clearGroupQueued(groupID string) {
 
 func (d *Daemon) markGroupRevoked(groupID string) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if gr := d.groups[groupID]; gr != nil && !gr.revoked {
-		gr.revoked = true
+	gr := d.groups[groupID]
+	if gr == nil {
+		d.mu.Unlock()
+		return
+	}
+	alreadyRevoked := gr.revoked
+	gr.revoked = true
+	token := gr.token
+	statePath := gr.binding.StateCachePath
+	d.mu.Unlock()
+
+	// P1-17: Persist revoked enrollment state (group_id, sha256(token)) and remove stale state cache!
+	if d.revokedStore != nil && token != "" {
+		if err := d.revokedStore.MarkRevoked(groupID, token, d.now()); err != nil {
+			d.logger.Printf("persist revoked state error for group %s: %v", groupID, err)
+		}
+	}
+	if statePath != "" {
+		if err := os.Remove(statePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			d.logger.Printf("remove stale state cache error for group %s: %v", groupID, err)
+		}
+	}
+	if !alreadyRevoked {
 		d.logger.Printf("group %s returned HTTP 401 (revoked/removed); halting all polling for this group", groupID)
 	}
 }
