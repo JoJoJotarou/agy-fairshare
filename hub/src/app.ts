@@ -837,6 +837,11 @@ export function createApp(options: AppOptions = {}) {
     }
     const duplicateCount = validRows.length - acceptedCount;
 
+    // Bust group caches immediately after manual backfill batches so Web Dashboard updates right away
+    if (bodyObj.is_backfill && acceptedCount > 0) {
+      await c.env.DB.batch(buildBumpStateVersionStatements(c.env.DB, auth.groupId, nowIso, true));
+    }
+
     // Instant per-user strict alert evaluation via Q3 (decoupled from 5-min group cache)
     if (acceptedCount > 0 && touchedPools.size > 0) {
       await runInstantUserAlerts(

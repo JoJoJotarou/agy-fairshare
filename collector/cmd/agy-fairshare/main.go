@@ -485,14 +485,16 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var (
-		sinceStr   string
-		groupID    string
-		dryRun     bool
-		configFlag string
+		sinceStr       string
+		groupID        string
+		dryRun         bool
+		includeUnowned bool
+		configFlag     string
 	)
 	fs.StringVar(&sinceStr, "since", "", "Start timestamp in RFC3339 (e.g. 2026-12-07T10:00:00+08:00 or 2026-12-07T02:00:00Z)")
 	fs.StringVar(&groupID, "group", "", "Optional target group_id")
 	fs.BoolVar(&dryRun, "dry-run", false, "Preview matched events locally without uploading")
+	fs.BoolVar(&includeUnowned, "include-unowned", false, "Also backfill pre-enrollment unowned App/IDE/CLI transcripts for the currently logged-in verified account")
 	fs.StringVar(&configFlag, "config", "", "Path to device-config.json")
 
 	if err := fs.Parse(args); err != nil {
@@ -547,9 +549,10 @@ func cmdBackfill(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 
 	res, err := daemon.Backfill(ctx, syncer.BackfillOptions{
-		Since:   since.UTC(),
-		GroupID: strings.TrimSpace(groupID),
-		DryRun:  dryRun,
+		Since:          since.UTC(),
+		GroupID:        strings.TrimSpace(groupID),
+		DryRun:         dryRun,
+		IncludeUnowned: includeUnowned,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "backfill failed: %v\n", err)

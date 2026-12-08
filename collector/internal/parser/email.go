@@ -40,7 +40,18 @@ func ParseAppStorageHintBytes(raw []byte) LocalAccountHint {
 
 	for _, m := range containers {
 		if hint.Email == "" {
-			for _, k := range []string{"lastLoginEmail", "last_login_email", "email", "userEmail", "user_email", "accountEmail", "account_email"} {
+			for _, k := range []string{
+				"agy.onboarding.lastLoginUsername",
+				"lastLoginEmail",
+				"last_login_email",
+				"lastLoginUsername",
+				"last_login_username",
+				"email",
+				"userEmail",
+				"user_email",
+				"accountEmail",
+				"account_email",
+			} {
 				if s, ok := asNonEmptyString(m[k]); ok && strings.Contains(s, "@") {
 					hint.Email = strings.ToLower(s)
 					break
@@ -48,7 +59,16 @@ func ParseAppStorageHintBytes(raw []byte) LocalAccountHint {
 			}
 		}
 		if !hint.IsGcpTos {
-			if b, ok := extractBool(m, "lastLoginIsGcpTos", "last_login_is_gcp_tos", "isGcpTos", "is_gcp_tos", "gcpTos", "gcp_tos"); ok && b {
+			if b, ok := extractBool(
+				m,
+				"agy.onboarding.lastLoginIsGcpTos",
+				"lastLoginIsGcpTos",
+				"last_login_is_gcp_tos",
+				"isGcpTos",
+				"is_gcp_tos",
+				"gcpTos",
+				"gcp_tos",
+			); ok && b {
 				hint.IsGcpTos = true
 			}
 		}

@@ -673,6 +673,14 @@ func extractBool(m map[string]any, keys ...string) (bool, bool) {
 			if b, ok := v.(bool); ok {
 				return b, true
 			}
+			if s, ok := v.(string); ok {
+				switch strings.ToLower(strings.TrimSpace(s)) {
+				case "true":
+					return true, true
+				case "false":
+					return false, true
+				}
+			}
 		}
 	}
 	return false, false

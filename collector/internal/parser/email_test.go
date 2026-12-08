@@ -156,3 +156,17 @@ func TestReadIDEVSCDBHint_PureGoSQLite3AndJSON(t *testing.T) {
 		t.Fatalf("expected ide-json@gmail.com from JSON vscdb, got %+v", h)
 	}
 }
+
+func TestParseAppStorageHint_RealOnboardingKeysAndStringBool(t *testing.T) {
+	raw := `{"agy.onboarding.lastLoginUsername": "Alice@Gmail.com", "agy.onboarding.lastLoginIsGcpTos": "false"}`
+	h1 := ParseAppStorageHintBytes([]byte(raw))
+	if h1.Email != "alice@gmail.com" || h1.IsGcpTos {
+		t.Fatalf("unexpected hint for real app_storage.json: %+v", h1)
+	}
+
+	rawGcp := `{"agy.onboarding.lastLoginUsername": "Corp@Company.com", "agy.onboarding.lastLoginIsGcpTos": "true"}`
+	h2 := ParseAppStorageHintBytes([]byte(rawGcp))
+	if h2.Email != "corp@company.com" || !h2.IsGcpTos {
+		t.Fatalf("expected string true for agy.onboarding.lastLoginIsGcpTos, got %+v", h2)
+	}
+}

@@ -38,9 +38,10 @@ type CommandRunner func(ctx context.Context, binaryPath string, args ...string) 
 
 // BackfillOptions controls manual historical backfill (`agy-fairshare backfill`).
 type BackfillOptions struct {
-	Since   time.Time
-	GroupID string
-	DryRun  bool
+	Since          time.Time
+	GroupID        string
+	DryRun         bool
+	IncludeUnowned bool
 }
 
 // GroupBackfillResult summarizes backfill results for one family group.
@@ -1368,7 +1369,7 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 			convID := parser.ExtractConversationID(filePath)
 			convKey := conversationOwnerKey(src.rootID, convID)
 			owner, hasOwner := d.owners.Get(convKey)
-			if src.clientApp == "t3-code" {
+			if src.clientApp == "t3-code" || opts.IncludeUnowned {
 				if hasOwner && ownerConflicts(owner, targetKey, normHintEmail) {
 					continue
 				}
