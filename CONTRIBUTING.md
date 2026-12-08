@@ -9,7 +9,7 @@
 2. **字段、接口或表结构变更，先更新 `schema/`**：
    - JSON 结构定义在 `schema/json/`，示例在 `schema/examples/`；
    - Hub API 接口定义在 [`schema/openapi/hub-api.v1.yaml`](./schema/openapi/hub-api.v1.yaml)；
-   - Cloudflare D1 表结构与查询清单定义在 [`schema/d1/0001_initial.sql`](./schema/d1/0001_initial.sql) 与 [`schema/d1/queries.sql`](./schema/d1/queries.sql)。
+   - Cloudflare D1 表结构与查询清单定义在 [`hub/migrations/0001_initial.sql`](./hub/migrations/0001_initial.sql) 与 [`schema/d1/queries.sql`](./schema/d1/queries.sql)。
 3. **红线原则（PR 必拒项）**：
    - ❌ 引入付费 **AI Credits** 追踪、**借用区（Borrowing Zone）** 或跨周欠债；
    - ❌ 将成员人数写死为固定人数（必须支持 **2~6 人**与 `weight >= 0`）；

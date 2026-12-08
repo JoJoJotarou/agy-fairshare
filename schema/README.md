@@ -6,7 +6,7 @@
 
 | 文件 | 格式 | 干什么用的 | 核心规则 |
 | :--- | :--- | :--- | :--- |
-| [`d1/0001_initial.sql`](./d1/0001_initial.sql) | SQLite / D1 | 6 张数据库表（0 触发器） | `members`、`devices`、`web_sessions`、`usage_events`、`quota_windows`、`config_kv` |
+| [`hub/migrations/0001_initial.sql`](../hub/migrations/0001_initial.sql) | SQLite / D1 | 7 张数据库表（0 触发器，支持多家庭组） | `groups`、`members`、`devices`、`web_sessions`、`usage_events`、`quota_windows`、`config_kv` |
 | [`d1/queries.sql`](./d1/queries.sql) | SQL | 9 条常用查询 | 单条覆盖索引 SQL 同时算出 7d 与 5h，全部零全表扫描（0 `SCAN`） |
 | [`openapi/hub-api.v1.yaml`](./openapi/hub-api.v1.yaml) | OpenAPI 3.1 | 后端接口定义 | 看板 `GET /`、注册、上报、水位快照、状态拉取、会话与管理接口 |
 | [`json/usage-event.schema.json`](./json/usage-event.schema.json) | JSON Schema | 单条模型消耗记录 | 只含 10 个纯数值/标签字段，绝不含聊天内容、代码或文件路径 |

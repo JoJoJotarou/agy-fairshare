@@ -1416,4 +1416,56 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
     expect(payload.created_at).toBe('2026-12-07T14:30:00Z'); // UTC on wire
     expect(payload.summary_markdown).toContain('2026-12-07 22:30:00 (Asia/Shanghai)'); // Local time formatted in group_timezone
   });
+
+  it('Empty D1 cold-start: operator logs in via Web UI with ADMIN_TOKENS (0 groups/members) and creates first group + member without curl', async () => {
+    // 1. Fresh empty DB: login with ADMIN_TOKENS succeeds (200) instead of failing with "No active group member"
+    const loginRes = await req('/v1/auth/session', {
+      method: 'POST',
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ token: ADMIN_TOKEN }),
+    });
+    expect(loginRes.status).toBe(200);
+    const cookie = loginRes.headers.get('set-cookie')?.split(';')[0] ?? '';
+    expect(cookie).toContain('agy_session=');
+
+    // 2. GET /v1/groups reports empty groups + is_operator=true so Web UI shows onboarding wizard
+    const g0 = await req('/v1/groups', { cookie });
+    expect(g0.status).toBe(200);
+    const g0Body = (await g0.json()) as { groups: unknown[]; is_operator: boolean };
+    expect(g0Body.groups).toEqual([]);
+    expect(g0Body.is_operator).toBe(true);
+
+    // 3. Operator creates first family group & admin member purely with Web session cookie
+    const createG = await req('/v1/admin/groups', {
+      method: 'POST',
+      cookie,
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ group_id: 'my-family', name: '我的家庭组', plan_tier: 'ultra_20x' }),
+    });
+    expect(createG.status).toBe(201);
+
+    const createM = await req('/v1/admin/members?group_id=my-family', {
+      method: 'POST',
+      cookie,
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({
+        user_id: 'me',
+        display_name: 'Me',
+        role: 'admin',
+        status: 'active',
+        share_weight: 1.0,
+        issue_enroll_code: true,
+        rotate_web_token: true,
+      }),
+    });
+    expect(createM.status).toBe(200);
+    const mBody = (await createM.json()) as { enroll_code: string | null; web_login_url: string | null };
+    expect(mBody.enroll_code).toBeTruthy();
+    expect(mBody.web_login_url).toContain('/#token=');
+
+    // 4. Removing ADMIN_TOKENS from env STILL immediately revokes the operator session!
+    env.ADMIN_TOKENS = 'different_admin_token_1234567890';
+    const afterRotate = await req('/v1/groups', { cookie });
+    expect(afterRotate.status).toBe(401);
+  });
 });

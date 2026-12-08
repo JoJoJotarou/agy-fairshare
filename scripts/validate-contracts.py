@@ -556,7 +556,7 @@ def validate_markdown_links():
 
 
 def validate_sqlite():
-    ddl = open("schema/d1/0001_initial.sql", "r", encoding="utf-8").read()
+    ddl = open("hub/migrations/0001_initial.sql", "r", encoding="utf-8").read()
     qsql = open("schema/d1/queries.sql", "r", encoding="utf-8").read()
     conn = sqlite3.connect(":memory:")
     conn.executescript(ddl)

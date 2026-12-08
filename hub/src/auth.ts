@@ -210,49 +210,59 @@ export async function authenticateWebSession(
   const row = await db
     .prepare(
       `SELECT s.group_id, s.user_id, s.auth_method, s.credential_hash, s.expires_at,
-              m.status AS member_status, m.role, m.web_token_hash, g.name AS group_name
+              m.status AS member_status, m.role, m.web_token_hash, g.status AS group_status
        FROM web_sessions s
-       JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id
-       JOIN groups g  ON g.group_id = s.group_id
+       LEFT JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id
+       LEFT JOIN groups g  ON g.group_id = s.group_id
        WHERE s.session_hash = ?
-         AND s.expires_at > ?
-         AND m.status != 'removed'
-         AND g.status = 'active'
-         AND (s.auth_method != 'member_link' OR (m.web_token_hash IS NOT NULL AND s.credential_hash = m.web_token_hash))`,
+         AND s.expires_at > ?`,
     )
     .bind(sessionHash, nowIso)
     .first<{
-      group_id: string;
-      user_id: string;
+      group_id: string | null;
+      user_id: string | null;
       auth_method: 'admin_token' | 'member_link';
       credential_hash: string;
       expires_at: string;
-      member_status: MemberStatus;
-      role: MemberRole;
+      member_status: MemberStatus | null;
+      role: MemberRole | null;
       web_token_hash: string | null;
-      group_name: string;
+      group_status: string | null;
     }>();
 
   if (!row) return null;
   if (row.auth_method === 'member_link') {
-    if (!row.credential_hash || !row.web_token_hash || row.credential_hash !== row.web_token_hash) {
+    if (
+      !row.group_id ||
+      !row.user_id ||
+      !row.member_status ||
+      row.member_status === 'removed' ||
+      row.group_status !== 'active' ||
+      !row.credential_hash ||
+      !row.web_token_hash ||
+      row.credential_hash !== row.web_token_hash
+    ) {
       return null;
     }
   } else if (row.auth_method === 'admin_token') {
     if (!env || !(await isAdminTokenHash(env, row.credential_hash))) {
       return null;
     }
+    // If bound to a specific member, still require that member not be removed when non-null
+    if (row.group_id && row.user_id && (row.member_status === 'removed' || row.group_status === 'archived')) {
+      return null;
+    }
   }
 
   return {
     kind: 'web_session',
-    role: row.auth_method === 'admin_token' ? 'admin' : row.role,
+    role: row.auth_method === 'admin_token' ? 'admin' : (row.role ?? 'member'),
     groupId: row.group_id,
     userId: row.user_id,
     sessionHash,
     credentialHash: row.credential_hash,
     authMethod: row.auth_method,
-    memberStatus: row.member_status,
+    memberStatus: row.member_status ?? undefined,
   };
 }
 

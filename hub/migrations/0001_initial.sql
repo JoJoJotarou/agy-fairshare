@@ -63,15 +63,16 @@ CREATE INDEX IF NOT EXISTS idx_devices_group_user_seen
 CREATE INDEX IF NOT EXISTS idx_devices_group_status_seen
     ON devices (group_id, status, last_seen_at DESC, user_id, logs_flushed_until);
 
--- 4. Built-in Web Dashboard browser sessions (scoped to a group + user; CSRF-protected)
+-- 4. Built-in Web Dashboard browser sessions (member_link scoped to group+user; admin_token may be Worker-wide before first group exists)
 CREATE TABLE IF NOT EXISTS web_sessions (
     session_hash    TEXT PRIMARY KEY,
-    group_id        TEXT NOT NULL,
-    user_id         TEXT NOT NULL,
+    group_id        TEXT,
+    user_id         TEXT,
     auth_method     TEXT NOT NULL CHECK (auth_method IN ('admin_token', 'member_link')),
     credential_hash TEXT NOT NULL DEFAULT '',
     expires_at      TEXT NOT NULL,
     created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    CHECK (auth_method = 'admin_token' OR (group_id IS NOT NULL AND user_id IS NOT NULL)),
     FOREIGN KEY (group_id, user_id) REFERENCES members(group_id, user_id) ON DELETE RESTRICT
 );
 

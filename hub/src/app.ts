@@ -262,13 +262,20 @@ function buildAdminSessionGuardClause(
   return {
     sql: ` AND EXISTS (
       SELECT 1 FROM web_sessions s
-      JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id
-      JOIN groups g ON g.group_id = s.group_id
+      LEFT JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id
+      LEFT JOIN groups g ON g.group_id = s.group_id
       WHERE s.session_hash = ?
         AND s.expires_at > ?
-        AND m.status != 'removed'
-        AND g.status = 'active'
-        AND (s.auth_method = 'admin_token' OR (m.role = 'admin' AND m.web_token_hash IS NOT NULL AND s.credential_hash = m.web_token_hash))
+        AND (
+          s.auth_method = 'admin_token'
+          OR (
+            m.status IS NOT NULL AND m.status != 'removed'
+            AND g.status = 'active'
+            AND m.role = 'admin'
+            AND m.web_token_hash IS NOT NULL
+            AND s.credential_hash = m.web_token_hash
+          )
+        )
     )`,
     binds: [auth.sessionHash, nowIso],
   };
@@ -288,14 +295,19 @@ function buildAdminSessionVerifyStmt(
        SET expires_at = expires_at
        WHERE session_hash = ?
          AND expires_at > ?
-         AND EXISTS (
-           SELECT 1 FROM members m
-           JOIN groups g ON g.group_id = m.group_id
-           WHERE m.group_id = web_sessions.group_id
-             AND m.user_id = web_sessions.user_id
-             AND m.status != 'removed'
-             AND g.status = 'active'
-             AND (web_sessions.auth_method = 'admin_token' OR (m.role = 'admin' AND m.web_token_hash IS NOT NULL AND web_sessions.credential_hash = m.web_token_hash))
+         AND (
+           auth_method = 'admin_token'
+           OR EXISTS (
+             SELECT 1 FROM members m
+             JOIN groups g ON g.group_id = m.group_id
+             WHERE m.group_id = web_sessions.group_id
+               AND m.user_id = web_sessions.user_id
+               AND m.status != 'removed'
+               AND g.status = 'active'
+               AND m.role = 'admin'
+               AND m.web_token_hash IS NOT NULL
+               AND web_sessions.credential_hash = m.web_token_hash
+           )
          )`,
     )
     .bind(auth.sessionHash, nowIso);
@@ -1068,7 +1080,10 @@ export function createApp(options: AppOptions = {}) {
       }
     }
 
-    return c.json({ groups });
+    const isOperator =
+      auth.kind === 'admin_bearer' || (auth.kind === 'web_session' && auth.authMethod === 'admin_token');
+
+    return c.json({ groups, is_operator: isOperator });
   });
 
   // -------------------------------------------------------------------------
@@ -1263,8 +1278,8 @@ export function createApp(options: AppOptions = {}) {
     const requestedGroupId = typeof body.group_id === 'string' ? body.group_id.trim() : null;
     const credentialHash = await sha256Hex(body.token);
 
-    let sessionGroupId: string;
-    let sessionUserId: string;
+    let sessionGroupId: string | null;
+    let sessionUserId: string | null;
     let sessionRole: MemberRole;
     let authMethod: 'admin_token' | 'member_link';
 
@@ -1289,11 +1304,9 @@ export function createApp(options: AppOptions = {}) {
              LIMIT 1`,
           ).first<{ group_id: string; user_id: string }>();
 
-      if (!adminMember) {
-        return jsonError(c, 401, 'unauthorized', 'No active group member available for admin session');
-      }
-      sessionGroupId = adminMember.group_id;
-      sessionUserId = adminMember.user_id;
+      // Allow Worker-wide operator login even on a brand-new empty D1 database (0 groups / 0 members)!
+      sessionGroupId = adminMember?.group_id ?? null;
+      sessionUserId = adminMember?.user_id ?? null;
       sessionRole = 'admin';
       authMethod = 'admin_token';
     } else {

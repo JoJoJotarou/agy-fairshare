@@ -4,7 +4,7 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const SCHEMA_SQL_PATH = resolve(__dirname, '../../schema/d1/0001_initial.sql');
+const SCHEMA_SQL_PATH = resolve(__dirname, '../migrations/0001_initial.sql');
 const INITIAL_DDL = readFileSync(SCHEMA_SQL_PATH, 'utf-8');
 
 function normalizeParams(values: unknown[]): SQLInputValue[] {

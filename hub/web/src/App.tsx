@@ -260,7 +260,7 @@ function MultiSelectDropdown({
 }
 
 export function App() {
-  const [mode, setMode] = useState<'boot' | 'auth' | 'live' | 'demo'>(() => {
+  const [mode, setMode] = useState<'boot' | 'auth' | 'setup' | 'live' | 'demo'>(() => {
     if (typeof window !== 'undefined') {
       const p = new URLSearchParams(window.location.search);
       if (p.get('demo') === '1') return 'demo';
@@ -270,6 +270,16 @@ export function App() {
   const [loginToken, setLoginToken] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [isOperator, setIsOperator] = useState(false);
+
+  // Web onboarding / new family group form state (zero curl needed!)
+  const [setupGroupName, setSetupGroupName] = useState('我的家庭组');
+  const [setupGroupId, setSetupGroupId] = useState('my-family');
+  const [setupPlanTier, setSetupPlanTier] = useState<GroupSummary['plan_tier']>('ultra_20x');
+  const [setupUserId, setSetupUserId] = useState('me');
+  const [setupDisplayName, setSetupDisplayName] = useState('Me');
+  const [setupBusy, setSetupBusy] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
 
   const [liveGroups, setLiveGroups] = useState<GroupSummary[]>([]);
   const [liveDashboard, setLiveDashboard] = useState<DashboardResponse | null>(null);
@@ -366,10 +376,11 @@ export function App() {
           const nextUrl = window.location.pathname + (cleanQ ? `?${cleanQ}` : '') + (cleanH ? `#${cleanH}` : '');
           window.history.replaceState({}, '', nextUrl);
         }
-        const { groups } = await hubApi.listGroups();
+        const { groups, is_operator } = await hubApi.listGroups();
         if (cancelled) return;
+        setIsOperator(Boolean(is_operator));
         if (groups.length === 0) {
-          setMode('auth');
+          setMode(is_operator ? 'setup' : 'auth');
           return;
         }
         setLiveGroups(groups);
@@ -412,18 +423,78 @@ export function App() {
     setLoginError(null);
     try {
       await hubApi.loginWithToken(tok);
-      const { groups } = await hubApi.listGroups();
+      const { groups, is_operator } = await hubApi.listGroups();
+      setIsOperator(Boolean(is_operator));
       setLiveGroups(groups);
       if (groups.length > 0) {
         setGroupId(groups[0].group_id);
         setMode('live');
         await loadLiveGroup(groups[0].group_id, groups[0].role);
+      } else if (is_operator) {
+        setMode('setup');
+      } else {
+        setLoginError('当前账号尚未加入任何活跃家庭组');
       }
       setLoginToken('');
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : '登录失败，请检查凭证');
     } finally {
       setLoginBusy(false);
+    }
+  };
+
+  const handleCreateGroupSetup = async (e: Event) => {
+    e.preventDefault();
+    const gid = setupGroupId.trim().toLowerCase();
+    const gname = setupGroupName.trim();
+    const uid = setupUserId.trim().toLowerCase();
+    const uname = setupDisplayName.trim() || uid;
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(gid)) {
+      setSetupError('家庭组 ID 需为小写字母或数字开头（仅限 a-z、0-9、-、_）');
+      return;
+    }
+    if (!gname) {
+      setSetupError('请填写家庭组名称');
+      return;
+    }
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(uid)) {
+      setSetupError('成员 ID 需为小写字母或数字开头（仅限 a-z、0-9、-、_）');
+      return;
+    }
+    setSetupBusy(true);
+    setSetupError(null);
+    try {
+      await hubApi.createGroup({ group_id: gid, name: gname, plan_tier: setupPlanTier });
+      const memberRes = await hubApi.createMember(gid, {
+        user_id: uid,
+        display_name: uname,
+        role: 'admin',
+        status: 'active',
+        share_weight: 1.0,
+        issue_enroll_code: true,
+        rotate_web_token: true,
+      });
+      const { groups, is_operator } = await hubApi.listGroups();
+      setIsOperator(Boolean(is_operator));
+      setLiveGroups(groups);
+      setGroupId(gid);
+      if (memberRes.enroll_code) {
+        setIssuedCode({
+          name: uname,
+          userId: uid,
+          code: memberRes.enroll_code,
+          link: memberRes.web_login_url || window.location.origin,
+        });
+      }
+      setMode('live');
+      setTab('settings');
+      setSettingsSection('members');
+      await loadLiveGroup(gid, 'admin');
+      notify(`已创建家庭组「${gname}」并生成本机接入命令`);
+    } catch (err) {
+      setSetupError(err instanceof Error ? err.message : '创建家庭组失败');
+    } finally {
+      setSetupBusy(false);
     }
   };
 
@@ -631,6 +702,102 @@ export function App() {
     );
   }
 
+  if (mode === 'setup') {
+    return (
+      <main class="page">
+        <form class="auth-gate" style={{ maxWidth: '460px' }} onSubmit={handleCreateGroupSetup}>
+          <div class="brand-mark">
+            <svg width="22" height="22" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="2.2" stroke-opacity="0.18" />
+              <path d="M10 2.5A7.5 7.5 0 0 1 17.5 10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+              <path d="M10 17.5A7.5 7.5 0 0 1 2.5 10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+              <circle cx="10" cy="10" r="2.2" fill="currentColor" />
+            </svg>
+            <span>FairShare</span>
+          </div>
+          <div>
+            <h1 class="section-title" style={{ fontSize: '18px' }}>
+              {liveGroups.length === 0 ? '创建你的第一个家庭组' : '新建家庭组'}
+            </h1>
+            <p class="section-hint" style={{ marginTop: '4px' }}>
+              直接在网页完成初始化，无需任何 curl 命令；创建后立刻生成本机采集接入命令。
+            </p>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '12px', color: 'var(--ink-2)' }}>
+              <span>家庭组名称</span>
+              <input
+                class="auth-input"
+                value={setupGroupName}
+                onInput={(e) => setSetupGroupName((e.target as HTMLInputElement).value)}
+              />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '12px', color: 'var(--ink-2)' }}>
+              <span>组 ID（英文/数字）</span>
+              <input
+                class="auth-input mono"
+                value={setupGroupId}
+                onInput={(e) => setSetupGroupId((e.target as HTMLInputElement).value)}
+              />
+            </label>
+          </div>
+
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '12px', color: 'var(--ink-2)' }}>
+            <span>订阅套餐档位</span>
+            <select
+              class="auth-input"
+              value={setupPlanTier}
+              onChange={(e) => setSetupPlanTier((e.target as HTMLSelectElement).value as GroupSummary['plan_tier'])}
+            >
+              <option value="ultra_20x">Ultra 20×（默认 Gemini 5h=$600 / 7d=$2400）</option>
+              <option value="ultra_5x">Ultra 5×（默认 Gemini 5h=$150 / 7d=$600）</option>
+              <option value="pro_1x">Pro 1×（默认 Gemini 5h=$30 / 7d=$120）</option>
+              <option value="custom">自定义档位</option>
+            </select>
+          </label>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '12px', color: 'var(--ink-2)' }}>
+              <span>你的成员 ID</span>
+              <input
+                class="auth-input mono"
+                value={setupUserId}
+                onInput={(e) => setSetupUserId((e.target as HTMLInputElement).value)}
+              />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '12px', color: 'var(--ink-2)' }}>
+              <span>显示名称</span>
+              <input
+                class="auth-input"
+                value={setupDisplayName}
+                onInput={(e) => setSetupDisplayName((e.target as HTMLInputElement).value)}
+              />
+            </label>
+          </div>
+
+          {setupError && <p style={{ fontSize: '12.5px', color: 'var(--danger)' }}>{setupError}</p>}
+
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginTop: '4px' }}>
+            <button type="submit" class="btn-ink" disabled={setupBusy} style={{ flex: 1, padding: '10px 16px' }}>
+              {setupBusy ? '创建中...' : '创建并生成本机接入命令'}
+            </button>
+            {liveGroups.length > 0 && (
+              <button
+                type="button"
+                class="btn-soft"
+                style={{ padding: '10px 14px' }}
+                onClick={() => setMode('live')}
+              >
+                返回
+              </button>
+            )}
+          </div>
+        </form>
+      </main>
+    );
+  }
+
   return (
     <>
       {/* ── Sticky Left-Anchored Mobbin Header ────────────────────────────── */}
@@ -694,10 +861,25 @@ export function App() {
                       )}
                     </button>
                   ))}
-                  {isLive && (
+                  {isLive && isOperator && (
                     <button
                       class="popover-item"
                       style={{ marginTop: '4px', borderTop: '1px solid var(--line)', borderRadius: '8px' }}
+                      onClick={() => {
+                        setGroupMenuOpen(false);
+                        setSetupGroupName('');
+                        setSetupGroupId('');
+                        setSetupError(null);
+                        setMode('setup');
+                      }}
+                    >
+                      <span class="popover-item-title" style={{ fontSize: '12.5px' }}>+ 新建家庭组</span>
+                    </button>
+                  )}
+                  {isLive && (
+                    <button
+                      class="popover-item"
+                      style={{ marginTop: isOperator ? '2px' : '4px', borderTop: isOperator ? 'none' : '1px solid var(--line)', borderRadius: '8px' }}
                       onClick={async () => {
                         setGroupMenuOpen(false);
                         await hubApi.logout().catch(() => {});

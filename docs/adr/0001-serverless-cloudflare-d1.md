@@ -12,7 +12,7 @@
 ## 决策
 采用 **TypeScript + Hono on Cloudflare Workers + D1 (SQLite)**，并在同一个 Worker 内打包托管 **Preact + Vite** 响应式看板（`GET /`）：
 
-1. **6 张表、0 触发器**（详见 [`schema/d1/0001_initial.sql`](../../schema/d1/0001_initial.sql)）：
+1. **7 张表、0 触发器**（详见 [`hub/migrations/0001_initial.sql`](../../hub/migrations/0001_initial.sql)）：
    - `members`、`devices`（含每台设备的日志同步水位 `logs_flushed_until`）、`web_sessions`：管成员、设备与看板登录会话；认证查询一律联查 `members` 确保 `status != 'removed'`（管理路由再验 `role == 'admin'`）；
    - `usage_events`：按 `group_config.retention_days`（默认 30 天，允许 7~90 天）保留原始终态事件，入库即冻结 `api_usd`、`quota_multiplier`、`quota_usd`，按每句 ≤5 行（80 参数 ≤ 100）切块进单次 `db.batch()` 幂等写入；
    - `quota_windows`：固定 4 行（2 池 × 2 窗），存官方最新 15 位浮点 `remaining_pct`、`reset_at`、解耦的 `accounting_started_at` 以及满池容量 `cap_usd`；

@@ -47,7 +47,13 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const hubApi = {
-  listGroups: () => requestJson<{ groups: GroupSummary[] }>('/v1/groups'),
+  listGroups: () => requestJson<{ groups: GroupSummary[]; is_operator?: boolean }>('/v1/groups'),
+
+  createGroup: (payload: { group_id: string; name: string; plan_tier: GroupSummary['plan_tier'] }) =>
+    requestJson<{ group: { group_id: string; name: string; plan_tier: GroupSummary['plan_tier'] } }>(
+      '/v1/admin/groups',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
 
   getDashboard: (groupId: string) =>
     requestJson<DashboardResponse>(`/v1/dashboard?group_id=${encodeURIComponent(groupId)}`),
