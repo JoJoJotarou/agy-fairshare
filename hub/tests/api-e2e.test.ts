@@ -24,8 +24,8 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     env = {
       DB: db,
       ADMIN_TOKENS: ADMIN_TOKEN,
-      WECOM_WEBHOOK_URL: 'https://wecom.example.test/hook',
-      GENERIC_WEBHOOK_URL: 'https://generic.example.test/hook',
+      GROUP_HOME_ULTRA_WECOM_WEBHOOK_URL: 'https://wecom.example.test/hook',
+      GROUP_HOME_ULTRA_GENERIC_WEBHOOK_URL: 'https://generic.example.test/hook',
     };
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -296,9 +296,12 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
   it('handles ingest batch, dedup, BYOM ignore, per-item rejection, 413 limit, backfill vs live instant alert', async () => {
     const { aliceEnroll } = await seedTwoGroups();
 
-    // Enable WeCom webhook on home-ultra
-    const cfg = createDefaultGroupConfig('主家庭组', 'ultra_5x');
-    cfg.notifiers.wecom_webhook = { enabled: true, webhook_url_env: 'WECOM_WEBHOOK_URL' };
+    // Enable WeCom webhook on home-ultra using strictly group-scoped env var
+    const cfg = createDefaultGroupConfig('主家庭组', 'ultra_5x', 'home-ultra');
+    cfg.notifiers.wecom_webhook = {
+      enabled: true,
+      webhook_url_env: 'GROUP_HOME_ULTRA_WECOM_WEBHOOK_URL',
+    };
     const cfgRes = await req('/v1/admin/config?group_id=home-ultra', {
       method: 'PUT',
       bearer: ADMIN_TOKEN,
@@ -610,7 +613,7 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     const s1 = await req('/v1/state', { bearer: bDev.device_token });
     expect(s1.status).toBe(200);
     const etag = s1.headers.get('etag');
-    expect(etag).toMatch(/^W\/"bob-/);
+    expect(etag).toMatch(/^W\/"home-ultra-bob-v\d+-/);
     expect(s1.headers.get('cache-control')).toBe('private, no-cache');
 
     const s2 = await req('/v1/state', {
@@ -675,17 +678,19 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
       })
     ).json()) as { device_token: string };
 
-    // Bob logs in via passwordless web token -> gets session cookie
+    // Bob logs in via passwordless web token (with same-origin CSRF headers) -> gets session cookie
     const bobLogin = await req('/v1/auth/session', {
       method: 'POST',
+      headers: { Origin: 'https://hub.example.test', 'Sec-Fetch-Site': 'same-origin' },
       body: JSON.stringify({ token: bobWebToken }),
     });
     expect(bobLogin.status).toBe(200);
     const bobCookie = bobLogin.headers.get('set-cookie')!.split(';')[0];
 
-    // Alice (admin) logs in via web token
+    // Alice (admin) logs in via web token (with same-origin CSRF headers)
     const aliceLogin = await req('/v1/auth/session', {
       method: 'POST',
+      headers: { Origin: 'https://hub.example.test', 'Sec-Fetch-Site': 'same-origin' },
       body: JSON.stringify({ token: aliceWebToken }),
     });
     expect(aliceLogin.status).toBe(200);
@@ -900,25 +905,26 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     });
     expect(ratesRes.status).toBe(200);
 
-    // Enable all 4 webhook channels and test via POST /v1/admin/notify-test
-    env.FEISHU_WEBHOOK_URL = 'https://feishu.example.test/hook';
-    env.FEISHU_SIGNING_SECRET = 'feishu-secret-key';
-    env.TELEGRAM_BOT_TOKEN = '123456:TEST_BOT_TOKEN';
+    // Enable all 4 webhook channels (group-scoped env vars + allowed Telegram chat_ids) and test via POST /v1/admin/notify-test
+    env.GROUP_HOME_ULTRA_FEISHU_WEBHOOK_URL = 'https://feishu.example.test/hook';
+    env.GROUP_HOME_ULTRA_FEISHU_SIGNING_SECRET = 'feishu-secret-key';
+    env.GROUP_HOME_ULTRA_TELEGRAM_BOT_TOKEN = '123456:TEST_BOT_TOKEN';
+    env.GROUP_HOME_ULTRA_TELEGRAM_CHAT_IDS = '-100999';
 
-    const cfg = createDefaultGroupConfig('主家庭组', 'ultra_5x');
+    const cfg = createDefaultGroupConfig('主家庭组', 'ultra_5x', 'home-ultra');
     cfg.notifiers = {
-      wecom_webhook: { enabled: true, webhook_url_env: 'WECOM_WEBHOOK_URL' },
+      wecom_webhook: { enabled: true, webhook_url_env: 'GROUP_HOME_ULTRA_WECOM_WEBHOOK_URL' },
       feishu_webhook: {
         enabled: true,
-        webhook_url_env: 'FEISHU_WEBHOOK_URL',
-        signing_secret_env: 'FEISHU_SIGNING_SECRET',
+        webhook_url_env: 'GROUP_HOME_ULTRA_FEISHU_WEBHOOK_URL',
+        signing_secret_env: 'GROUP_HOME_ULTRA_FEISHU_SIGNING_SECRET',
       },
       telegram_bot: {
         enabled: true,
-        bot_token_env: 'TELEGRAM_BOT_TOKEN',
+        bot_token_env: 'GROUP_HOME_ULTRA_TELEGRAM_BOT_TOKEN',
         chat_id: '-100999',
       },
-      generic_webhook: { enabled: true, url_env: 'GENERIC_WEBHOOK_URL' },
+      generic_webhook: { enabled: true, url_env: 'GROUP_HOME_ULTRA_GENERIC_WEBHOOK_URL' },
     };
     expect(
       (
@@ -945,6 +951,7 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     // DELETE /v1/auth/session enforces CSRF and invalidates cookie
     const loginRes = await req('/v1/auth/session', {
       method: 'POST',
+      headers: { Origin: 'https://hub.example.test', 'Sec-Fetch-Site': 'same-origin' },
       body: JSON.stringify({ token: aliceWebToken }),
     });
     const cookie = loginRes.headers.get('set-cookie')!.split(';')[0];

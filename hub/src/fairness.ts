@@ -66,12 +66,35 @@ export function waterFillRemaining(
     alloc[m] = 0.0;
   }
 
-  const eligible = memberIds.filter((m) => (weights[m] ?? 0) > 0 && (maxAdd[m] ?? 0) > 0);
-  if (eligible.length === 0 || poolRem <= 1e-12) {
+  const eligibleInitial = memberIds.filter(
+    (m) =>
+      Number.isFinite(weights[m]) &&
+      (weights[m] ?? 0) > 0 &&
+      Number.isFinite(maxAdd[m]) &&
+      (maxAdd[m] ?? 0) > 0,
+  );
+  if (eligibleInitial.length === 0 || !Number.isFinite(poolRem) || poolRem <= 1e-12) {
     return alloc;
   }
 
   let wSum = 0;
+  for (const m of eligibleInitial) {
+    wSum += weights[m];
+  }
+  if (!Number.isFinite(wSum) || wSum <= 0) {
+    return alloc;
+  }
+
+  // Filter out weights that underflow normalized wHat to 0 or non-finite
+  const eligible = eligibleInitial.filter((m) => {
+    const ratio = weights[m] / wSum;
+    return Number.isFinite(ratio) && ratio > 0;
+  });
+  if (eligible.length === 0) {
+    return alloc;
+  }
+
+  wSum = 0;
   let maxAddSum = 0;
   for (const m of eligible) {
     wSum += weights[m];
@@ -83,23 +106,27 @@ export function waterFillRemaining(
   }
 
   const target = Math.min(poolRem, maxAddSum);
-  if (target <= 1e-12) {
+  if (!Number.isFinite(target) || target <= 1e-12) {
     return alloc;
   }
 
   const evalSum = (lam: number): number => {
     let total = 0;
     for (const m of eligible) {
-      total += Math.min(maxAdd[m], Math.max(0.0, lam * wHat[m] - (spent[m] ?? 0)));
+      const prod = lam * wHat[m];
+      const val = Number.isFinite(prod) ? prod - (spent[m] ?? 0) : maxAdd[m];
+      total += Math.min(maxAdd[m], Math.max(0.0, val));
     }
     return total;
   };
 
   const ptSet = new Set<number>([0.0]);
   for (const m of eligible) {
-    const s = spent[m] ?? 0;
-    ptSet.add(s / wHat[m]);
-    ptSet.add((s + maxAdd[m]) / wHat[m]);
+    const s = Number.isFinite(spent[m]) ? (spent[m] ?? 0) : 0;
+    const p1 = s / wHat[m];
+    const p2 = (s + maxAdd[m]) / wHat[m];
+    if (Number.isFinite(p1)) ptSet.add(p1);
+    if (Number.isFinite(p2)) ptSet.add(p2);
   }
   const pts = Array.from(ptSet).sort((a, b) => a - b);
 
@@ -116,10 +143,96 @@ export function waterFillRemaining(
     }
   }
 
+  if (!Number.isFinite(lam)) {
+    // Fallback proportional distribution bounded by maxAdd when tiny weights overflow breakpoints
+    let rem = target;
+    for (const m of eligible) {
+      const share = Math.min(maxAdd[m], rem);
+      alloc[m] = share;
+      rem = Math.max(0, rem - share);
+    }
+    return alloc;
+  }
+
   for (const m of eligible) {
-    alloc[m] = Math.min(maxAdd[m], Math.max(0.0, lam * wHat[m] - (spent[m] ?? 0)));
+    const prod = lam * wHat[m];
+    const raw = Number.isFinite(prod) ? prod - (spent[m] ?? 0) : maxAdd[m];
+    alloc[m] = Number.isFinite(raw) ? Math.min(maxAdd[m], Math.max(0.0, raw)) : 0.0;
   }
   return alloc;
+}
+
+/**
+ * Conserving fixed-decimal rounding (largest-remainder distribution) so
+ * sum(rounded) NEVER exceeds capTotal and every member respects perMemberMax.
+ */
+export function conserveRoundAllocations(
+  values: Record<string, number>,
+  capTotal: number,
+  decimals = 4,
+  perMemberMax?: Record<string, number>,
+): Record<string, number> {
+  const scale = 10 ** decimals;
+  const ids = Object.keys(values).sort();
+  const out: Record<string, number> = {};
+  if (ids.length === 0) return out;
+
+  const safeCap = Number.isFinite(capTotal) && capTotal > 0 ? capTotal : 0;
+  const capUnits = Math.floor(safeCap * scale + 1e-9);
+
+  let rawSum = 0;
+  const floorUnits: Record<string, number> = {};
+  const maxUnitsMap: Record<string, number> = {};
+  const fracMap: Record<string, number> = {};
+  let floorSum = 0;
+
+  for (const id of ids) {
+    const raw = Number.isFinite(values[id]) && values[id] > 0 ? values[id] : 0;
+    const cappedRaw =
+      perMemberMax && Number.isFinite(perMemberMax[id])
+        ? Math.min(raw, Math.max(0, perMemberMax[id]))
+        : raw;
+    rawSum += cappedRaw;
+    const scaled = cappedRaw * scale;
+    const maxU =
+      perMemberMax && Number.isFinite(perMemberMax[id])
+        ? Math.floor(Math.max(0, perMemberMax[id]) * scale + 1e-9)
+        : Number.MAX_SAFE_INTEGER;
+    const f = Math.min(maxU, Math.floor(scaled + 1e-9));
+    floorUnits[id] = f;
+    maxUnitsMap[id] = maxU;
+    fracMap[id] = Math.max(0, scaled - f);
+    floorSum += f;
+  }
+
+  // Clamp if floorSum exceeded capUnits due to +1e-9 nudge
+  const targetUnits = Math.min(capUnits, Math.floor(rawSum * scale + 1e-9));
+  let delta = targetUnits - floorSum;
+
+  if (delta > 0) {
+    const candidates = ids
+      .filter((id) => floorUnits[id] < maxUnitsMap[id] && fracMap[id] > 1e-12)
+      .sort((a, b) => (fracMap[b] !== fracMap[a] ? fracMap[b] - fracMap[a] : a.localeCompare(b)));
+    for (const id of candidates) {
+      if (delta <= 0) break;
+      floorUnits[id] += 1;
+      delta -= 1;
+    }
+  } else if (delta < 0) {
+    const candidates = ids
+      .filter((id) => floorUnits[id] > 0)
+      .sort((a, b) => (fracMap[a] !== fracMap[b] ? fracMap[a] - fracMap[b] : b.localeCompare(a)));
+    for (const id of candidates) {
+      if (delta >= 0) break;
+      floorUnits[id] -= 1;
+      delta += 1;
+    }
+  }
+
+  for (const id of ids) {
+    out[id] = floorUnits[id] / scale;
+  }
+  return out;
 }
 
 /**
@@ -131,6 +244,9 @@ export function computePhysicalRemaining(
   officialRemPct: number | null | undefined,
   spentAfterObs = 0.0,
 ): { physicalRemaining: number; unexplainedPct: number | null } {
+  if (!Number.isFinite(capUsd) || capUsd <= 0) {
+    return { physicalRemaining: 0.0, unexplainedPct: null };
+  }
   const bLog = Math.max(0.0, capUsd - totalSpentAll);
   if (officialRemPct === null || officialRemPct === undefined) {
     return { physicalRemaining: bLog, unexplainedPct: null };
@@ -152,10 +268,11 @@ export function evalPersonalAlertStatus(
   warnPct = 80.0,
   nearPct = 95.0,
 ): { progressPct: number | null; status: AlertStatus } {
-  if (!memberActiveWeight || fairCap <= 0) {
+  if (!memberActiveWeight || !Number.isFinite(fairCap) || fairCap <= 0) {
     return { progressPct: null, status: 'N_A' };
   }
-  const progress = (spent / fairCap) * 100.0;
+  const rawProgress = (spent / fairCap) * 100.0;
+  const progress = Number.isFinite(rawProgress) ? rawProgress : spent > 0 ? 1e9 : 0.0;
   if (tailOpen) {
     return { progressPct: progress, status: 'OK' };
   }

@@ -46,19 +46,24 @@ export function stripEffortSuffix(slug: string, effortSuffixRegex: string): stri
   return out;
 }
 
+export const MAX_TOKENS_PER_EVENT = 1_000_000_000;
+
 export function resolveModelAlias(
   normalizedSlug: string,
   rates: ModelRates,
 ): { canonicalModel: string; entry: ModelRateEntry | null } {
-  // 1. Direct exact match in models
-  if (rates.models[normalizedSlug]) {
+  // 1. Direct exact own-property match in models (immune to Object.prototype keys like 'constructor')
+  if (Object.hasOwn(rates.models, normalizedSlug)) {
     return { canonicalModel: normalizedSlug, entry: rates.models[normalizedSlug] };
   }
 
-  // 2. Exact match in aliases
-  if (rates.aliases[normalizedSlug]) {
+  // 2. Exact own-property match in aliases
+  if (Object.hasOwn(rates.aliases, normalizedSlug)) {
     const target = rates.aliases[normalizedSlug];
-    return { canonicalModel: target, entry: rates.models[target] ?? null };
+    return {
+      canonicalModel: target,
+      entry: Object.hasOwn(rates.models, target) ? rates.models[target] : null,
+    };
   }
 
   // 3. Longest-prefix match in aliases (so 'gemini-pro-orchestrator-neon' matches before 'gemini-pro-orchestrator')
@@ -66,7 +71,10 @@ export function resolveModelAlias(
   for (const key of aliasKeys) {
     if (normalizedSlug === key || normalizedSlug.startsWith(`${key}-`)) {
       const target = rates.aliases[key];
-      return { canonicalModel: target, entry: rates.models[target] ?? null };
+      return {
+        canonicalModel: target,
+        entry: Object.hasOwn(rates.models, target) ? rates.models[target] : null,
+      };
     }
   }
 

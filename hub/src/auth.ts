@@ -1,11 +1,17 @@
 import type { AuthContext, DeviceOS, Env, MemberRole, MemberStatus } from './types.js';
 
 export const SESSION_COOKIE_NAME = 'agy_session';
+export const MIN_ADMIN_TOKEN_LENGTH = 16;
 
-export async function sha256Hex(input: string): Promise<string> {
+async function sha256Bytes(input: string): Promise<Uint8Array> {
   const bytes = new TextEncoder().encode(input);
   const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest))
+  return new Uint8Array(digest);
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  const bytes = await sha256Bytes(input);
+  return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
 }
@@ -18,30 +24,50 @@ export function randomTokenHex(byteLength = 32): string {
     .join('');
 }
 
+export function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
+}
+
 export function constantTimeEqual(a: string, b: string): boolean {
   const ab = new TextEncoder().encode(a);
   const bb = new TextEncoder().encode(b);
-  const maxLen = Math.max(ab.length, bb.length);
-  let diff = ab.length ^ bb.length;
-  for (let i = 0; i < maxLen; i++) {
-    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
-  }
-  return diff === 0;
+  return constantTimeEqualBytes(ab, bb);
 }
 
 export function parseAdminTokens(env: Env): string[] {
   if (!env.ADMIN_TOKENS || typeof env.ADMIN_TOKENS !== 'string') return [];
   return env.ADMIN_TOKENS.split(',')
     .map((t) => t.trim())
-    .filter((t) => t.length > 0);
+    .filter((t) => t.length >= MIN_ADMIN_TOKEN_LENGTH);
 }
 
-export function isAdminBearerToken(env: Env, token: string): boolean {
+export async function isAdminBearerToken(env: Env, token: string): Promise<boolean> {
   const tokens = parseAdminTokens(env);
-  if (tokens.length === 0 || token.length === 0) return false;
+  if (tokens.length === 0 || token.length < MIN_ADMIN_TOKEN_LENGTH) return false;
+  const tokenDigest = await sha256Bytes(token);
   let matched = false;
   for (const candidate of tokens) {
-    if (constantTimeEqual(token, candidate)) {
+    const candidateDigest = await sha256Bytes(candidate);
+    if (constantTimeEqualBytes(tokenDigest, candidateDigest)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+export async function isAdminTokenHash(env: Env, tokenHashHex: string): Promise<boolean> {
+  const tokens = parseAdminTokens(env);
+  if (tokens.length === 0 || !/^[0-9a-f]{64}$/.test(tokenHashHex)) return false;
+  const targetBytes = new TextEncoder().encode(tokenHashHex);
+  let matched = false;
+  for (const candidate of tokens) {
+    const candidateHex = await sha256Hex(candidate);
+    if (constantTimeEqualBytes(targetBytes, new TextEncoder().encode(candidateHex))) {
       matched = true;
     }
   }
@@ -62,7 +88,11 @@ export function parseCookie(cookieHeader: string | null, name: string): string |
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     if (key === name) {
-      return decodeURIComponent(part.slice(idx + 1).trim());
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
     }
   }
   return null;
@@ -161,47 +191,66 @@ export async function authenticateDevice(
     groupId: row.group_id,
     userId: row.user_id,
     deviceId: row.device_id,
+    tokenHash,
     memberStatus: row.member_status,
   };
 }
 
 /**
- * Q6: Authenticate WebSessionCookieAuth cookie AND verify member is not removed AND group is active.
+ * Q6: Authenticate WebSessionCookieAuth cookie, verify member/group active,
+ * AND bind session to its issuing credential hash (member web_token_hash or current ADMIN_TOKENS).
  */
 export async function authenticateWebSession(
   db: D1Database,
   sessionToken: string,
   nowIso: string,
+  env?: Env,
 ): Promise<AuthContext | null> {
   const sessionHash = await sha256Hex(sessionToken);
   const row = await db
     .prepare(
-      `SELECT s.group_id, s.user_id, s.auth_method, s.expires_at, m.status AS member_status, m.role, g.name AS group_name
+      `SELECT s.group_id, s.user_id, s.auth_method, s.credential_hash, s.expires_at,
+              m.status AS member_status, m.role, m.web_token_hash, g.name AS group_name
        FROM web_sessions s
        JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id
        JOIN groups g  ON g.group_id = s.group_id
        WHERE s.session_hash = ?
          AND s.expires_at > ?
          AND m.status != 'removed'
-         AND g.status = 'active'`,
+         AND g.status = 'active'
+         AND (s.auth_method != 'member_link' OR (m.web_token_hash IS NOT NULL AND s.credential_hash = m.web_token_hash))`,
     )
     .bind(sessionHash, nowIso)
     .first<{
       group_id: string;
       user_id: string;
       auth_method: 'admin_token' | 'member_link';
+      credential_hash: string;
       expires_at: string;
       member_status: MemberStatus;
       role: MemberRole;
+      web_token_hash: string | null;
       group_name: string;
     }>();
 
   if (!row) return null;
+  if (row.auth_method === 'member_link') {
+    if (!row.credential_hash || !row.web_token_hash || row.credential_hash !== row.web_token_hash) {
+      return null;
+    }
+  } else if (row.auth_method === 'admin_token') {
+    if (!env || !(await isAdminTokenHash(env, row.credential_hash))) {
+      return null;
+    }
+  }
+
   return {
     kind: 'web_session',
     role: row.auth_method === 'admin_token' ? 'admin' : row.role,
     groupId: row.group_id,
     userId: row.user_id,
+    sessionHash,
+    credentialHash: row.credential_hash,
     authMethod: row.auth_method,
     memberStatus: row.member_status,
   };
@@ -217,7 +266,7 @@ export async function authenticateAny(
 ): Promise<AuthContext | null> {
   const bearer = extractBearerToken(req);
   if (bearer) {
-    if (isAdminBearerToken(env, bearer)) {
+    if (await isAdminBearerToken(env, bearer)) {
       return {
         kind: 'admin_bearer',
         role: 'admin',
@@ -230,7 +279,7 @@ export async function authenticateAny(
 
   const cookieToken = parseCookie(req.headers.get('cookie'), SESSION_COOKIE_NAME);
   if (cookieToken) {
-    return authenticateWebSession(env.DB, cookieToken, nowIso);
+    return authenticateWebSession(env.DB, cookieToken, nowIso, env);
   }
 
   return null;

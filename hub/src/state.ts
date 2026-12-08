@@ -3,6 +3,7 @@ import {
   DEFAULT_MODEL_RATES,
   POOLS,
   round2,
+  roundPositiveCapUsd,
   SCHEMA_VERSION,
   TIER_PRESETS,
   toUtcIso,
@@ -10,6 +11,7 @@ import {
 } from './defaults.js';
 import {
   computeWindowEffectiveTiming,
+  conserveRoundAllocations,
   dualWindowAllocate,
   formatAdvisoryMarkdown,
   mostSevereStatus,
@@ -77,6 +79,7 @@ export async function getGroupConfig(
   return createDefaultGroupConfig(
     groupRow?.name ?? groupId,
     groupRow?.plan_tier ?? 'ultra_5x',
+    groupId,
   );
 }
 
@@ -90,34 +93,58 @@ export async function getStateVersion(db: D1Database, groupId: string): Promise<
   return typeof kv?.value === 'number' ? kv.value : 0;
 }
 
+export function buildBumpStateVersionStatements(
+  db: D1Database,
+  groupId: string,
+  nowIso: string,
+  invalidateCaches = false,
+  guardSql = '',
+  guardBinds: unknown[] = [],
+): D1PreparedStatement[] {
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         SELECT ?, 'state_version', '1', ?
+         FROM (SELECT 1)
+         WHERE 1 = 1${guardSql}
+         ON CONFLICT(group_id, key) DO UPDATE
+         SET value_json = CAST(CAST(config_kv.value_json AS INTEGER) + 1 AS TEXT),
+             updated_at = excluded.updated_at`,
+      )
+      .bind(groupId, nowIso, ...guardBinds),
+  ];
+  if (invalidateCaches) {
+    stmts.push(
+      db
+        .prepare(
+          `DELETE FROM config_kv
+           WHERE group_id = ? AND key IN ('state_cache', 'breakdown_cache')${guardSql}`,
+        )
+        .bind(groupId, ...guardBinds),
+    );
+  }
+  return stmts;
+}
+
 export async function bumpStateVersion(
   db: D1Database,
   groupId: string,
   nowIso: string,
   invalidateCaches = false,
 ): Promise<number> {
-  const current = await getStateVersion(db, groupId);
-  const next = current + 1;
-  const stmts: D1PreparedStatement[] = [
+  const stmts = [
+    ...buildBumpStateVersionStatements(db, groupId, nowIso, invalidateCaches),
     db
       .prepare(
-        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-         VALUES (?, 'state_version', ?, ?)
-         ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        `SELECT CAST(value_json AS INTEGER) AS v FROM config_kv WHERE group_id = ? AND key = 'state_version'`,
       )
-      .bind(groupId, JSON.stringify(next), nowIso),
+      .bind(groupId),
   ];
-  if (invalidateCaches) {
-    stmts.push(
-      db
-        .prepare(
-          `DELETE FROM config_kv WHERE group_id = ? AND key IN ('state_cache', 'breakdown_cache')`,
-        )
-        .bind(groupId),
-    );
-  }
-  await db.batch(stmts);
-  return next;
+  const results = await db.batch(stmts);
+  const last = results[results.length - 1];
+  const row = (last?.results?.[0] as { v?: number } | undefined) ?? undefined;
+  return Number(row?.v ?? 1);
 }
 
 export async function invalidateStateCache(db: D1Database, groupId: string): Promise<void> {
@@ -134,18 +161,22 @@ export function buildInitGroupStatements(
   planTier: PlanTier,
   nowIso: string,
   groupTimezone = 'Asia/Shanghai',
+  guardSql = '',
+  guardBinds: unknown[] = [],
 ): D1PreparedStatement[] {
   const preset = TIER_PRESETS[planTier] ?? TIER_PRESETS.ultra_5x;
-  const groupConfig = createDefaultGroupConfig(groupName, planTier);
+  const groupConfig = createDefaultGroupConfig(groupName, planTier, groupId);
   groupConfig.group_timezone = groupTimezone;
 
   const stmts: D1PreparedStatement[] = [
     db
       .prepare(
         `INSERT INTO groups (group_id, name, plan_tier, status, created_at)
-         VALUES (?, ?, ?, 'active', ?)`,
+         SELECT ?, ?, ?, 'active', ?
+         FROM (SELECT 1)
+         WHERE 1 = 1${guardSql}`,
       )
-      .bind(groupId, groupName, planTier, nowIso),
+      .bind(groupId, groupName, planTier, nowIso, ...guardBinds),
   ];
 
   for (const pool of POOLS) {
@@ -156,9 +187,12 @@ export function buildInitGroupStatements(
             `INSERT INTO quota_windows (
                group_id, pool_id, window_type, cap_usd, cap_source, remaining_pct,
                reset_at, accounting_started_at, source, observed_at, updated_at
-             ) VALUES (?, ?, ?, ?, 'preset', NULL, NULL, NULL, NULL, NULL, ?)`,
+             )
+             SELECT ?, ?, ?, ?, 'preset', NULL, NULL, NULL, NULL, NULL, ?
+             FROM (SELECT 1)
+             WHERE 1 = 1${guardSql}`,
           )
-          .bind(groupId, pool, win, preset[pool][win], nowIso),
+          .bind(groupId, pool, win, preset[pool][win], nowIso, ...guardBinds),
       );
     }
   }
@@ -167,21 +201,27 @@ export function buildInitGroupStatements(
     db
       .prepare(
         `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-         VALUES (?, 'group_config', ?, ?)`,
+         SELECT ?, 'group_config', ?, ?
+         FROM (SELECT 1)
+         WHERE 1 = 1${guardSql}`,
       )
-      .bind(groupId, JSON.stringify(groupConfig), nowIso),
+      .bind(groupId, JSON.stringify(groupConfig), nowIso, ...guardBinds),
     db
       .prepare(
         `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-         VALUES (?, 'model_rates', ?, ?)`,
+         SELECT ?, 'model_rates', ?, ?
+         FROM (SELECT 1)
+         WHERE 1 = 1${guardSql}`,
       )
-      .bind(groupId, JSON.stringify(DEFAULT_MODEL_RATES), nowIso),
+      .bind(groupId, JSON.stringify(DEFAULT_MODEL_RATES), nowIso, ...guardBinds),
     db
       .prepare(
         `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-         VALUES (?, 'state_version', '1', ?)`,
+         SELECT ?, 'state_version', '1', ?
+         FROM (SELECT 1)
+         WHERE 1 = 1${guardSql}`,
       )
-      .bind(groupId, nowIso),
+      .bind(groupId, nowIso, ...guardBinds),
   );
 
   return stmts;
@@ -224,371 +264,401 @@ export async function getOrComputeGroupState(
     }
   }
 
-  const groupRow = await db
-    .prepare(`SELECT group_id, name, plan_tier, status, created_at FROM groups WHERE group_id = ? AND status = 'active'`)
-    .bind(groupId)
-    .first<GroupRow>();
-  if (!groupRow) return null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // Read state_version strictly BEFORE data queries so CAS catches any concurrent mutation
+    const [groupRow, stateVersion] = await Promise.all([
+      db
+        .prepare(
+          `SELECT group_id, name, plan_tier, status, created_at FROM groups WHERE group_id = ? AND status = 'active'`,
+        )
+        .bind(groupId)
+        .first<GroupRow>(),
+      getStateVersion(db, groupId),
+    ]);
+    if (!groupRow) return null;
 
-  const [membersRes, devicesRes, windowsRes, groupConfig, stateVersion] = await Promise.all([
-    db
-      .prepare(
-        `SELECT group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at
-         FROM members
-         WHERE group_id = ?
-         ORDER BY joined_at ASC, user_id ASC`,
-      )
-      .bind(groupId)
-      .all<MemberDbRow>(),
-    // Q7: covering index active_devices_health
-    db
-      .prepare(
-        `SELECT user_id, last_seen_at, logs_flushed_until
-         FROM devices
-         WHERE group_id = ? AND status = 'active'
-         ORDER BY last_seen_at DESC`,
-      )
-      .bind(groupId)
-      .all<{ user_id: string; last_seen_at: string; logs_flushed_until: string }>(),
-    db
-      .prepare(
-        `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
-         FROM quota_windows
-         WHERE group_id = ?`,
-      )
-      .bind(groupId)
-      .all<QuotaWindowRecord>(),
-    getGroupConfig(db, groupId, groupRow),
-    getStateVersion(db, groupId),
-  ]);
+    const [membersRes, devicesRes, windowsRes, groupConfig] = await Promise.all([
+      db
+        .prepare(
+          `SELECT group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at
+           FROM members
+           WHERE group_id = ?
+           ORDER BY joined_at ASC, user_id ASC`,
+        )
+        .bind(groupId)
+        .all<MemberDbRow>(),
+      // Q7: covering index active_devices_health
+      db
+        .prepare(
+          `SELECT user_id, last_seen_at, logs_flushed_until
+           FROM devices
+           WHERE group_id = ? AND status = 'active'
+           ORDER BY last_seen_at DESC`,
+        )
+        .bind(groupId)
+        .all<{ user_id: string; last_seen_at: string; logs_flushed_until: string }>(),
+      db
+        .prepare(
+          `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+           FROM quota_windows
+           WHERE group_id = ?`,
+        )
+        .bind(groupId)
+        .all<QuotaWindowRecord>(),
+      getGroupConfig(db, groupId, groupRow),
+    ]);
 
-  const members = membersRes.results ?? [];
-  const devices = devicesRes.results ?? [];
-  const winMap = new Map<string, QuotaWindowRecord>();
-  for (const w of windowsRes.results ?? []) {
-    winMap.set(`${w.pool_id}:${w.window_type}`, w);
-  }
-
-  // Latest active device watermark per user
-  const userLatestSeen = new Map<string, { last_seen_at: string; logs_flushed_until: string }>();
-  for (const d of devices) {
-    const cur = userLatestSeen.get(d.user_id);
-    if (!cur) {
-      userLatestSeen.set(d.user_id, {
-        last_seen_at: d.last_seen_at,
-        logs_flushed_until: d.logs_flushed_until,
-      });
-    } else {
-      if (d.last_seen_at > cur.last_seen_at) cur.last_seen_at = d.last_seen_at;
-      if (d.logs_flushed_until > cur.logs_flushed_until) cur.logs_flushed_until = d.logs_flushed_until;
-    }
-  }
-
-  const membersOnline: MemberOnline[] = members.map((m) => {
-    const dev = userLatestSeen.get(m.user_id);
-    return {
-      user_id: m.user_id,
-      display_name: m.display_name,
-      status: m.status,
-      last_seen_at: dev?.last_seen_at ?? null,
-      logs_flushed_until: dev?.logs_flushed_until ?? null,
-    };
-  });
-
-  const memberMeta: Record<string, { status: MemberDbRow['status']; weight: number }> = {};
-  for (const m of members) {
-    memberMeta[m.user_id] = { status: m.status, weight: m.share_weight };
-  }
-
-  const cacheDeadlineMs = nowMs + groupConfig.fairness.state_cache_seconds * 1000;
-  let validUntilMs = cacheDeadlineMs;
-
-  const perUserPools: Record<string, Record<PoolId, PoolSnapshot>> = {};
-  for (const m of members) {
-    perUserPools[m.user_id] = {} as Record<PoolId, PoolSnapshot>;
-  }
-
-  const preset = TIER_PRESETS[groupRow.plan_tier] ?? TIER_PRESETS.ultra_5x;
-
-  for (const poolId of POOLS) {
-    const w7: QuotaWindowRecord = winMap.get(`${poolId}:7d`) ?? {
-      pool_id: poolId,
-      window_type: '7d',
-      cap_usd: preset[poolId]['7d'],
-      cap_source: 'preset',
-      remaining_pct: null,
-      reset_at: null,
-      accounting_started_at: null,
-      source: null,
-      observed_at: null,
-    };
-    const w5: QuotaWindowRecord = winMap.get(`${poolId}:5h`) ?? {
-      pool_id: poolId,
-      window_type: '5h',
-      cap_usd: preset[poolId]['5h'],
-      cap_source: 'preset',
-      remaining_pct: null,
-      reset_at: null,
-      accounting_started_at: null,
-      source: null,
-      observed_at: null,
-    };
-
-    const t7 = computeWindowEffectiveTiming(
-      w7,
-      '7d',
-      nowMs,
-      groupConfig.fairness.tail_7d_hours * 3600,
-    );
-    const t5 = computeWindowEffectiveTiming(
-      w5,
-      '5h',
-      nowMs,
-      groupConfig.fairness.tail_5h_minutes * 60,
-    );
-
-    if (t7.nextBoundaryMs !== null && t7.nextBoundaryMs > nowMs && t7.nextBoundaryMs < validUntilMs) {
-      validUntilMs = t7.nextBoundaryMs;
-    }
-    if (t5.nextBoundaryMs !== null && t5.nextBoundaryMs > nowMs && t5.nextBoundaryMs < validUntilMs) {
-      validUntilMs = t5.nextBoundaryMs;
+    const members = membersRes.results ?? [];
+    const devices = devicesRes.results ?? [];
+    const winMap = new Map<string, QuotaWindowRecord>();
+    for (const w of windowsRes.results ?? []) {
+      winMap.set(`${w.pool_id}:${w.window_type}`, w);
     }
 
-    const minStartIso =
-      t7.effectiveStartIso <= t5.effectiveStartIso ? t7.effectiveStartIso : t5.effectiveStartIso;
-    const obs7Cutoff = t7.observedAtIso ?? '9999-12-31T23:59:59Z';
-    const obs5Cutoff = t5.observedAtIso ?? '9999-12-31T23:59:59Z';
+    // Latest active device watermark per user
+    const userLatestSeen = new Map<string, { last_seen_at: string; logs_flushed_until: string }>();
+    for (const d of devices) {
+      const cur = userLatestSeen.get(d.user_id);
+      if (!cur) {
+        userLatestSeen.set(d.user_id, {
+          last_seen_at: d.last_seen_at,
+          logs_flushed_until: d.logs_flushed_until,
+        });
+      } else {
+        if (d.last_seen_at > cur.last_seen_at) cur.last_seen_at = d.last_seen_at;
+        if (d.logs_flushed_until > cur.logs_flushed_until) cur.logs_flushed_until = d.logs_flushed_until;
+      }
+    }
 
-    // Q1: Single-pass dual-window aggregation + post-snapshot spend + 4-bucket tokens
-    const q1Res = await db
-      .prepare(
-        `SELECT user_id,
-                SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_7d,
-                SUM(CASE WHEN event_ts >= ? THEN api_usd ELSE 0 END)   AS api_usd_7d,
-                SUM(CASE WHEN event_ts >  ? AND event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_after_7d_obs,
-                SUM(CASE WHEN event_ts >= ? THEN input_tokens ELSE 0 END)          AS input_tokens_7d,
-                SUM(CASE WHEN event_ts >= ? THEN cache_read_tokens ELSE 0 END)     AS cache_read_tokens_7d,
-                SUM(CASE WHEN event_ts >= ? THEN cache_creation_tokens ELSE 0 END) AS cache_creation_tokens_7d,
-                SUM(CASE WHEN event_ts >= ? THEN output_tokens ELSE 0 END)         AS output_tokens_7d,
-                SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_5h,
-                SUM(CASE WHEN event_ts >= ? THEN api_usd ELSE 0 END)   AS api_usd_5h,
-                SUM(CASE WHEN event_ts >  ? AND event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_after_5h_obs,
-                SUM(CASE WHEN event_ts >= ? THEN input_tokens ELSE 0 END)          AS input_tokens_5h,
-                SUM(CASE WHEN event_ts >= ? THEN cache_read_tokens ELSE 0 END)     AS cache_read_tokens_5h,
-                SUM(CASE WHEN event_ts >= ? THEN cache_creation_tokens ELSE 0 END) AS cache_creation_tokens_5h,
-                SUM(CASE WHEN event_ts >= ? THEN output_tokens ELSE 0 END)         AS output_tokens_5h
-         FROM usage_events
-         WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
-         GROUP BY user_id`,
-      )
-      .bind(
-        t7.effectiveStartIso,
-        t7.effectiveStartIso,
-        obs7Cutoff,
-        t7.effectiveStartIso,
-        t7.effectiveStartIso,
-        t7.effectiveStartIso,
-        t7.effectiveStartIso,
-        t7.effectiveStartIso,
-        t5.effectiveStartIso,
-        t5.effectiveStartIso,
-        obs5Cutoff,
-        t5.effectiveStartIso,
-        t5.effectiveStartIso,
-        t5.effectiveStartIso,
-        t5.effectiveStartIso,
-        t5.effectiveStartIso,
-        groupId,
-        poolId,
-        minStartIso,
-      )
-      .all<Q1Row>();
-
-    const spent7d: Record<string, number> = {};
-    const spent5h: Record<string, number> = {};
-    const api7d: Record<string, number> = {};
-    const api5h: Record<string, number> = {};
-    const tokens7d: Record<string, TokenStats> = {};
-    const tokens5h: Record<string, TokenStats> = {};
-
-    for (const m of members) {
-      spent7d[m.user_id] = 0;
-      spent5h[m.user_id] = 0;
-      api7d[m.user_id] = 0;
-      api5h[m.user_id] = 0;
-      tokens7d[m.user_id] = {
-        input_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        output_tokens: 0,
+    const membersOnline: MemberOnline[] = members.map((m) => {
+      const dev = userLatestSeen.get(m.user_id);
+      return {
+        user_id: m.user_id,
+        display_name: m.display_name,
+        status: m.status,
+        last_seen_at: dev?.last_seen_at ?? null,
+        logs_flushed_until: dev?.logs_flushed_until ?? null,
       };
-      tokens5h[m.user_id] = {
-        input_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        output_tokens: 0,
-      };
-    }
-
-    let totalQuota7d = 0;
-    let totalQuota5h = 0;
-    let spentAfter7dObs = 0;
-    let spentAfter5hObs = 0;
-
-    for (const row of q1Res.results ?? []) {
-      const q7 = Number(row.quota_usd_7d ?? 0);
-      const q5 = Number(row.quota_usd_5h ?? 0);
-      spent7d[row.user_id] = q7;
-      spent5h[row.user_id] = q5;
-      api7d[row.user_id] = Number(row.api_usd_7d ?? 0);
-      api5h[row.user_id] = Number(row.api_usd_5h ?? 0);
-      tokens7d[row.user_id] = {
-        input_tokens: Number(row.input_tokens_7d ?? 0),
-        cache_read_tokens: Number(row.cache_read_tokens_7d ?? 0),
-        cache_creation_tokens: Number(row.cache_creation_tokens_7d ?? 0),
-        output_tokens: Number(row.output_tokens_7d ?? 0),
-      };
-      tokens5h[row.user_id] = {
-        input_tokens: Number(row.input_tokens_5h ?? 0),
-        cache_read_tokens: Number(row.cache_read_tokens_5h ?? 0),
-        cache_creation_tokens: Number(row.cache_creation_tokens_5h ?? 0),
-        output_tokens: Number(row.output_tokens_5h ?? 0),
-      };
-      totalQuota7d += q7;
-      totalQuota5h += q5;
-      spentAfter7dObs += Number(row.quota_usd_after_7d_obs ?? 0);
-      spentAfter5hObs += Number(row.quota_usd_after_5h_obs ?? 0);
-    }
-
-    const alloc = dualWindowAllocate({
-      memberMeta,
-      spent7d,
-      spent5h,
-      cap7d: w7.cap_usd,
-      cap5h: w5.cap_usd,
-      officialRem7dPct: t7.officialRemainingPct,
-      officialRem5hPct: t5.officialRemainingPct,
-      spentAfter7dObs,
-      spentAfter5hObs,
-      tail7d: t7.tailBorrowOpen,
-      tail5h: t5.tailBorrowOpen,
-      warnPct: groupConfig.fairness.warn_pct,
-      nearPct: groupConfig.fairness.near_limit_pct,
     });
 
-    const loggedGroupUsed7dPct = Math.min(100, (totalQuota7d / w7.cap_usd) * 100);
-    const loggedGroupUsed5hPct = Math.min(100, (totalQuota5h / w5.cap_usd) * 100);
-
-    const idle7d = !t7.activeWindow && totalQuota7d === 0;
-    const idle5h = !t5.activeWindow && totalQuota5h === 0;
-
+    const memberMeta: Record<string, { status: MemberDbRow['status']; weight: number }> = {};
     for (const m of members) {
-      const uid = m.user_id;
-      const fairSharePct = round2(alloc.wHat7d[uid] * 100);
+      memberMeta[m.user_id] = { status: m.status, weight: m.share_weight };
+    }
 
-      const snap7d: WindowSnapshot = {
-        idle: idle7d,
-        cap_usd: round2(w7.cap_usd),
-        cap_source: w7.cap_source,
-        official_remaining_pct:
-          t7.officialRemainingPct !== null ? round2(t7.officialRemainingPct) : null,
-        logged_group_used_pct: round2(loggedGroupUsed7dPct),
-        unexplained_pct: alloc.unexp7 !== null ? round2(alloc.unexp7) : null,
-        tail_borrow_open: t7.tailBorrowOpen,
-        shared_borrow_usd: round2(alloc.sharedBorrow7d),
-        reset_at: t7.resetAtIso,
-        observed_at: t7.observedAtIso ?? (idle7d ? w7.observed_at : null),
-        user_api_usd: round2(api7d[uid] ?? 0),
-        user_quota_usd: round2(spent7d[uid] ?? 0),
-        user_pool_pct: round2(((spent7d[uid] ?? 0) / w7.cap_usd) * 100),
-        user_fair_share_pct: fairSharePct,
-        user_share_progress_pct:
-          alloc.progress7d[uid] !== null ? round2(alloc.progress7d[uid]!) : null,
-        user_remaining_quota_usd: round2(alloc.wRem[uid] ?? 0),
-        remaining_reason: alloc.reason7d[uid],
-        status: alloc.status7d[uid],
-        tokens: tokens7d[uid],
+    const cacheDeadlineMs = nowMs + groupConfig.fairness.state_cache_seconds * 1000;
+    let validUntilMs = cacheDeadlineMs;
+
+    const perUserPools: Record<string, Record<PoolId, PoolSnapshot>> = {};
+    for (const m of members) {
+      perUserPools[m.user_id] = {} as Record<PoolId, PoolSnapshot>;
+    }
+
+    const preset = TIER_PRESETS[groupRow.plan_tier] ?? TIER_PRESETS.ultra_5x;
+
+    for (const poolId of POOLS) {
+      const w7: QuotaWindowRecord = winMap.get(`${poolId}:7d`) ?? {
+        pool_id: poolId,
+        window_type: '7d',
+        cap_usd: preset[poolId]['7d'],
+        cap_source: 'preset',
+        remaining_pct: null,
+        reset_at: null,
+        accounting_started_at: null,
+        source: null,
+        observed_at: null,
+      };
+      const w5: QuotaWindowRecord = winMap.get(`${poolId}:5h`) ?? {
+        pool_id: poolId,
+        window_type: '5h',
+        cap_usd: preset[poolId]['5h'],
+        cap_source: 'preset',
+        remaining_pct: null,
+        reset_at: null,
+        accounting_started_at: null,
+        source: null,
+        observed_at: null,
       };
 
-      const snap5h: WindowSnapshot = {
-        idle: idle5h,
-        cap_usd: round2(w5.cap_usd),
-        cap_source: w5.cap_source,
-        official_remaining_pct:
-          t5.officialRemainingPct !== null ? round2(t5.officialRemainingPct) : null,
-        logged_group_used_pct: round2(loggedGroupUsed5hPct),
-        unexplained_pct: alloc.unexp5 !== null ? round2(alloc.unexp5) : null,
-        tail_borrow_open: t5.tailBorrowOpen,
-        shared_borrow_usd: round2(alloc.sharedBorrow5h),
-        reset_at: t5.resetAtIso,
-        observed_at: t5.observedAtIso ?? (idle5h ? w5.observed_at : null),
-        user_api_usd: round2(api5h[uid] ?? 0),
-        user_quota_usd: round2(spent5h[uid] ?? 0),
-        user_pool_pct: round2(((spent5h[uid] ?? 0) / w5.cap_usd) * 100),
-        user_fair_share_pct: fairSharePct,
-        user_share_progress_pct:
-          alloc.progress5h[uid] !== null ? round2(alloc.progress5h[uid]!) : null,
-        user_remaining_quota_usd: round2(alloc.aRem[uid] ?? 0),
-        remaining_reason: alloc.reason5h[uid],
-        status: alloc.status5h[uid],
-        tokens: tokens5h[uid],
-      };
+      const t7 = computeWindowEffectiveTiming(
+        w7,
+        '7d',
+        nowMs,
+        groupConfig.fairness.tail_7d_hours * 3600,
+      );
+      const t5 = computeWindowEffectiveTiming(
+        w5,
+        '5h',
+        nowMs,
+        groupConfig.fairness.tail_5h_minutes * 60,
+      );
 
-      perUserPools[uid][poolId] = {
-        w5h: snap5h,
-        w7d: snap7d,
-        member_7d_exhausted: !t7.tailBorrowOpen && alloc.wHat7d[uid] > 0 && (alloc.wRem[uid] ?? 0) <= 1e-9,
+      if (t7.nextBoundaryMs !== null && t7.nextBoundaryMs > nowMs && t7.nextBoundaryMs < validUntilMs) {
+        validUntilMs = t7.nextBoundaryMs;
+      }
+      if (t5.nextBoundaryMs !== null && t5.nextBoundaryMs > nowMs && t5.nextBoundaryMs < validUntilMs) {
+        validUntilMs = t5.nextBoundaryMs;
+      }
+
+      const minStartIso =
+        t7.effectiveStartIso <= t5.effectiveStartIso ? t7.effectiveStartIso : t5.effectiveStartIso;
+      const obs7Cutoff = t7.observedAtIso ?? '9999-12-31T23:59:59Z';
+      const obs5Cutoff = t5.observedAtIso ?? '9999-12-31T23:59:59Z';
+
+      // Q1: Single-pass dual-window aggregation + post-snapshot spend + 4-bucket tokens
+      const q1Res = await db
+        .prepare(
+          `SELECT user_id,
+                  SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_7d,
+                  SUM(CASE WHEN event_ts >= ? THEN api_usd ELSE 0 END)   AS api_usd_7d,
+                  SUM(CASE WHEN event_ts >  ? AND event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_after_7d_obs,
+                  SUM(CASE WHEN event_ts >= ? THEN input_tokens ELSE 0 END)          AS input_tokens_7d,
+                  SUM(CASE WHEN event_ts >= ? THEN cache_read_tokens ELSE 0 END)     AS cache_read_tokens_7d,
+                  SUM(CASE WHEN event_ts >= ? THEN cache_creation_tokens ELSE 0 END) AS cache_creation_tokens_7d,
+                  SUM(CASE WHEN event_ts >= ? THEN output_tokens ELSE 0 END)         AS output_tokens_7d,
+                  SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_5h,
+                  SUM(CASE WHEN event_ts >= ? THEN api_usd ELSE 0 END)   AS api_usd_5h,
+                  SUM(CASE WHEN event_ts >  ? AND event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_after_5h_obs,
+                  SUM(CASE WHEN event_ts >= ? THEN input_tokens ELSE 0 END)          AS input_tokens_5h,
+                  SUM(CASE WHEN event_ts >= ? THEN cache_read_tokens ELSE 0 END)     AS cache_read_tokens_5h,
+                  SUM(CASE WHEN event_ts >= ? THEN cache_creation_tokens ELSE 0 END) AS cache_creation_tokens_5h,
+                  SUM(CASE WHEN event_ts >= ? THEN output_tokens ELSE 0 END)         AS output_tokens_5h
+           FROM usage_events
+           WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
+           GROUP BY user_id`,
+        )
+        .bind(
+          t7.effectiveStartIso,
+          t7.effectiveStartIso,
+          obs7Cutoff,
+          t7.effectiveStartIso,
+          t7.effectiveStartIso,
+          t7.effectiveStartIso,
+          t7.effectiveStartIso,
+          t7.effectiveStartIso,
+          t5.effectiveStartIso,
+          t5.effectiveStartIso,
+          obs5Cutoff,
+          t5.effectiveStartIso,
+          t5.effectiveStartIso,
+          t5.effectiveStartIso,
+          t5.effectiveStartIso,
+          t5.effectiveStartIso,
+          groupId,
+          poolId,
+          minStartIso,
+        )
+        .all<Q1Row>();
+
+      const spent7d: Record<string, number> = {};
+      const spent5h: Record<string, number> = {};
+      const api7d: Record<string, number> = {};
+      const api5h: Record<string, number> = {};
+      const tokens7d: Record<string, TokenStats> = {};
+      const tokens5h: Record<string, TokenStats> = {};
+
+      for (const m of members) {
+        spent7d[m.user_id] = 0;
+        spent5h[m.user_id] = 0;
+        api7d[m.user_id] = 0;
+        api5h[m.user_id] = 0;
+        tokens7d[m.user_id] = {
+          input_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          output_tokens: 0,
+        };
+        tokens5h[m.user_id] = {
+          input_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          output_tokens: 0,
+        };
+      }
+
+      let totalQuota7d = 0;
+      let totalQuota5h = 0;
+      let spentAfter7dObs = 0;
+      let spentAfter5hObs = 0;
+
+      for (const row of q1Res.results ?? []) {
+        const q7 = Number(row.quota_usd_7d ?? 0);
+        const q5 = Number(row.quota_usd_5h ?? 0);
+        spent7d[row.user_id] = q7;
+        spent5h[row.user_id] = q5;
+        api7d[row.user_id] = Number(row.api_usd_7d ?? 0);
+        api5h[row.user_id] = Number(row.api_usd_5h ?? 0);
+        tokens7d[row.user_id] = {
+          input_tokens: Number(row.input_tokens_7d ?? 0),
+          cache_read_tokens: Number(row.cache_read_tokens_7d ?? 0),
+          cache_creation_tokens: Number(row.cache_creation_tokens_7d ?? 0),
+          output_tokens: Number(row.output_tokens_7d ?? 0),
+        };
+        tokens5h[row.user_id] = {
+          input_tokens: Number(row.input_tokens_5h ?? 0),
+          cache_read_tokens: Number(row.cache_read_tokens_5h ?? 0),
+          cache_creation_tokens: Number(row.cache_creation_tokens_5h ?? 0),
+          output_tokens: Number(row.output_tokens_5h ?? 0),
+        };
+        totalQuota7d += q7;
+        totalQuota5h += q5;
+        spentAfter7dObs += Number(row.quota_usd_after_7d_obs ?? 0);
+        spentAfter5hObs += Number(row.quota_usd_after_5h_obs ?? 0);
+      }
+
+      const alloc = dualWindowAllocate({
+        memberMeta,
+        spent7d,
+        spent5h,
+        cap7d: w7.cap_usd,
+        cap5h: w5.cap_usd,
+        officialRem7dPct: t7.officialRemainingPct,
+        officialRem5hPct: t5.officialRemainingPct,
+        spentAfter7dObs,
+        spentAfter5hObs,
+        tail7d: t7.tailBorrowOpen,
+        tail5h: t5.tailBorrowOpen,
+        warnPct: groupConfig.fairness.warn_pct,
+        nearPct: groupConfig.fairness.near_limit_pct,
+      });
+
+      // P2-5: Conserving 4-decimal rounding so sum(user_remaining_quota_usd) NEVER exceeds physical remaining
+      const conservedWRem = conserveRoundAllocations(alloc.wRem, alloc.b7, 4);
+      const conservedARem = conserveRoundAllocations(alloc.aRem, alloc.b5Eff, 4, conservedWRem);
+
+      const loggedGroupUsed7dPct = Math.min(100, (totalQuota7d / w7.cap_usd) * 100);
+      const loggedGroupUsed5hPct = Math.min(100, (totalQuota5h / w5.cap_usd) * 100);
+
+      const idle7d = !t7.activeWindow && totalQuota7d === 0;
+      const idle5h = !t5.activeWindow && totalQuota5h === 0;
+
+      const cap7dRounded = roundPositiveCapUsd(w7.cap_usd);
+      const cap5hRounded = roundPositiveCapUsd(w5.cap_usd);
+
+      for (const m of members) {
+        const uid = m.user_id;
+        const fairSharePct = round2(alloc.wHat7d[uid] * 100);
+
+        const snap7d: WindowSnapshot = {
+          idle: idle7d,
+          cap_usd: cap7dRounded,
+          cap_source: w7.cap_source,
+          official_remaining_pct:
+            t7.officialRemainingPct !== null ? round2(t7.officialRemainingPct) : null,
+          logged_group_used_pct: round2(loggedGroupUsed7dPct),
+          unexplained_pct: alloc.unexp7 !== null ? round2(alloc.unexp7) : null,
+          tail_borrow_open: t7.tailBorrowOpen,
+          shared_borrow_usd: round2(alloc.sharedBorrow7d),
+          reset_at: t7.resetAtIso,
+          observed_at: t7.observedAtIso ?? (idle7d ? w7.observed_at : null),
+          user_api_usd: round2(api7d[uid] ?? 0),
+          user_quota_usd: round2(spent7d[uid] ?? 0),
+          user_pool_pct: round2(((spent7d[uid] ?? 0) / w7.cap_usd) * 100),
+          user_fair_share_pct: fairSharePct,
+          user_share_progress_pct:
+            alloc.progress7d[uid] !== null ? round2(alloc.progress7d[uid]!) : null,
+          user_remaining_quota_usd: conservedWRem[uid] ?? 0,
+          remaining_reason: alloc.reason7d[uid],
+          status: alloc.status7d[uid],
+          tokens: tokens7d[uid],
+        };
+
+        const snap5h: WindowSnapshot = {
+          idle: idle5h,
+          cap_usd: cap5hRounded,
+          cap_source: w5.cap_source,
+          official_remaining_pct:
+            t5.officialRemainingPct !== null ? round2(t5.officialRemainingPct) : null,
+          logged_group_used_pct: round2(loggedGroupUsed5hPct),
+          unexplained_pct: alloc.unexp5 !== null ? round2(alloc.unexp5) : null,
+          tail_borrow_open: t5.tailBorrowOpen,
+          shared_borrow_usd: round2(alloc.sharedBorrow5h),
+          reset_at: t5.resetAtIso,
+          observed_at: t5.observedAtIso ?? (idle5h ? w5.observed_at : null),
+          user_api_usd: round2(api5h[uid] ?? 0),
+          user_quota_usd: round2(spent5h[uid] ?? 0),
+          user_pool_pct: round2(((spent5h[uid] ?? 0) / w5.cap_usd) * 100),
+          user_fair_share_pct: fairSharePct,
+          user_share_progress_pct:
+            alloc.progress5h[uid] !== null ? round2(alloc.progress5h[uid]!) : null,
+          user_remaining_quota_usd: conservedARem[uid] ?? 0,
+          remaining_reason: alloc.reason5h[uid],
+          status: alloc.status5h[uid],
+          tokens: tokens5h[uid],
+        };
+
+        perUserPools[uid][poolId] = {
+          w5h: snap5h,
+          w7d: snap7d,
+          member_7d_exhausted: !t7.tailBorrowOpen && alloc.wHat7d[uid] > 0 && (alloc.wRem[uid] ?? 0) <= 1e-9,
+        };
+      }
+    }
+
+    // Ensure valid_until is strictly > computed_at
+    if (validUntilMs <= nowMs) {
+      validUntilMs = nowMs + 1000;
+    }
+    const validUntilIso = toUtcIso(validUntilMs);
+
+    const perUser: CachedGroupState['per_user'] = {};
+    for (const m of members) {
+      const pools = perUserPools[m.user_id];
+      const overallStatus = mostSevereStatus([
+        pools.gemini.w5h.status,
+        pools.gemini.w7d.status,
+        pools['3p'].w5h.status,
+        pools['3p'].w7d.status,
+      ]);
+      perUser[m.user_id] = {
+        status: overallStatus,
+        advisory_markdown: formatAdvisoryMarkdown(overallStatus, pools, nowMs),
+        pools,
       };
     }
-  }
 
-  // Ensure valid_until is strictly > computed_at
-  if (validUntilMs <= nowMs) {
-    validUntilMs = nowMs + 1000;
-  }
-  const validUntilIso = toUtcIso(validUntilMs);
-
-  const perUser: CachedGroupState['per_user'] = {};
-  for (const m of members) {
-    const pools = perUserPools[m.user_id];
-    const overallStatus = mostSevereStatus([
-      pools.gemini.w5h.status,
-      pools.gemini.w7d.status,
-      pools['3p'].w5h.status,
-      pools['3p'].w7d.status,
-    ]);
-    perUser[m.user_id] = {
-      status: overallStatus,
-      advisory_markdown: formatAdvisoryMarkdown(overallStatus, pools, nowMs),
-      pools,
+    const cachedState: CachedGroupState = {
+      schema_version: SCHEMA_VERSION,
+      group_id: groupRow.group_id,
+      group_name: groupConfig.group_name || groupRow.name,
+      state_version: stateVersion,
+      computed_at: nowIso,
+      valid_until: validUntilIso,
+      members_online: membersOnline,
+      per_user: perUser,
     };
+
+    // P1-4: Conditional CAS cache publish (only write if state_version still matches!)
+    const casRes = await db
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         SELECT ?, 'state_cache', ?, ?
+         FROM (SELECT 1)
+         WHERE EXISTS (
+           SELECT 1 FROM config_kv v
+           WHERE v.group_id = ? AND v.key = 'state_version' AND CAST(v.value_json AS INTEGER) = ?
+         )
+         ON CONFLICT(group_id, key) DO UPDATE
+         SET value_json = excluded.value_json, updated_at = excluded.updated_at
+         WHERE EXISTS (
+           SELECT 1 FROM config_kv v
+           WHERE v.group_id = config_kv.group_id AND v.key = 'state_version' AND CAST(v.value_json AS INTEGER) = ?
+         )`,
+      )
+      .bind(groupId, JSON.stringify(cachedState), nowIso, groupId, stateVersion, stateVersion)
+      .run();
+
+    if ((casRes.meta?.changes ?? 0) > 0 || attempt === 1) {
+      return cachedState;
+    }
+    // CAS lost to concurrent mutation: discard stale snapshot and recompute once
   }
 
-  const cachedState: CachedGroupState = {
-    schema_version: SCHEMA_VERSION,
-    group_id: groupRow.group_id,
-    group_name: groupConfig.group_name || groupRow.name,
-    state_version: stateVersion,
-    computed_at: nowIso,
-    valid_until: validUntilIso,
-    members_online: membersOnline,
-    per_user: perUser,
-  };
-
-  await db
-    .prepare(
-      `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-       VALUES (?, 'state_cache', ?, ?)
-       ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-    )
-    .bind(groupId, JSON.stringify(cachedState), nowIso)
-    .run();
-
-  return cachedState;
+  return null;
 }
 
 export function buildStateEtag(targetUserId: string, cached: CachedGroupState): string {
-  return `W/"${targetUserId}-${cached.computed_at}-${cached.valid_until}"`;
+  return `W/"${cached.group_id}-${targetUserId}-v${cached.state_version}-${cached.computed_at}-${cached.valid_until}"`;
 }
 
 export function projectUserState(
@@ -630,122 +700,145 @@ export async function getOrComputeBreakdown(
     }
   }
 
-  const groupRow = await db
-    .prepare(`SELECT group_id, name, plan_tier, status, created_at FROM groups WHERE group_id = ? AND status = 'active'`)
-    .bind(groupId)
-    .first<GroupRow>();
-  if (!groupRow) return null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // Read state_version strictly BEFORE breakdown queries so CAS catches concurrent mutations
+    const [groupRow, stateVersion] = await Promise.all([
+      db
+        .prepare(
+          `SELECT group_id, name, plan_tier, status, created_at FROM groups WHERE group_id = ? AND status = 'active'`,
+        )
+        .bind(groupId)
+        .first<GroupRow>(),
+      getStateVersion(db, groupId),
+    ]);
+    if (!groupRow) return null;
 
-  const [groupConfig, modelRates, windowsRes] = await Promise.all([
-    getGroupConfig(db, groupId, groupRow),
-    getModelRates(db, groupId),
-    db
-      .prepare(
-        `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
-         FROM quota_windows
-         WHERE group_id = ? AND window_type = '7d'`,
-      )
-      .bind(groupId)
-      .all<QuotaWindowRecord>(),
-  ]);
+    const [groupConfig, modelRates, windowsRes] = await Promise.all([
+      getGroupConfig(db, groupId, groupRow),
+      getModelRates(db, groupId),
+      db
+        .prepare(
+          `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+           FROM quota_windows
+           WHERE group_id = ? AND window_type = '7d'`,
+        )
+        .bind(groupId)
+        .all<QuotaWindowRecord>(),
+    ]);
 
-  const win7dMap = new Map<PoolId, QuotaWindowRecord>();
-  for (const w of windowsRes.results ?? []) {
-    win7dMap.set(w.pool_id, w);
-  }
-
-  const items: BreakdownItem[] = [];
-  const daily: DailyTrendItem[] = [];
-
-  for (const poolId of POOLS) {
-    const w7 = win7dMap.get(poolId);
-    const startIso = w7
-      ? computeWindowEffectiveTiming(
-          w7,
-          '7d',
-          nowMs,
-          groupConfig.fairness.tail_7d_hours * 3600,
-        ).effectiveStartIso
-      : toUtcIso(nowMs - 7 * 86400 * 1000);
-
-    // Q2: pool_7d_breakdown
-    const q2Res = await db
-      .prepare(
-        `SELECT user_id, client_app, model, COUNT(*) AS step_count,
-                SUM(input_tokens) AS input_tokens,
-                SUM(cache_read_tokens) AS cache_read_tokens,
-                SUM(cache_creation_tokens) AS cache_creation_tokens,
-                SUM(output_tokens) AS output_tokens,
-                SUM(api_usd) AS api_usd, SUM(quota_usd) AS quota_usd, SUM(is_unpriced) AS unpriced_count
-         FROM usage_events
-         WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
-         GROUP BY user_id, client_app, model`,
-      )
-      .bind(groupId, poolId, startIso)
-      .all<Omit<BreakdownItem, 'pool_id'>>();
-
-    for (const row of q2Res.results ?? []) {
-      items.push({
-        user_id: row.user_id,
-        pool_id: poolId,
-        client_app: row.client_app,
-        model: row.model,
-        step_count: Number(row.step_count),
-        input_tokens: Number(row.input_tokens),
-        cache_read_tokens: Number(row.cache_read_tokens),
-        cache_creation_tokens: Number(row.cache_creation_tokens),
-        output_tokens: Number(row.output_tokens),
-        api_usd: round2(Number(row.api_usd)),
-        quota_usd: round2(Number(row.quota_usd)),
-        unpriced_count: Number(row.unpriced_count),
-      });
+    const win7dMap = new Map<PoolId, QuotaWindowRecord>();
+    for (const w of windowsRes.results ?? []) {
+      win7dMap.set(w.pool_id, w);
     }
 
-    // Q12: pool_7d_daily
-    const q12Res = await db
-      .prepare(
-        `SELECT substr(event_ts, 1, 10) AS day,
-                SUM(api_usd) AS api_usd,
-                SUM(quota_usd) AS quota_usd,
-                SUM(input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens) AS total_tokens
-         FROM usage_events
-         WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
-         GROUP BY day`,
-      )
-      .bind(groupId, poolId, startIso)
-      .all<Omit<DailyTrendItem, 'pool_id'>>();
+    const items: BreakdownItem[] = [];
+    const daily: DailyTrendItem[] = [];
 
-    for (const row of q12Res.results ?? []) {
-      daily.push({
-        day: row.day,
-        pool_id: poolId,
-        api_usd: round2(Number(row.api_usd)),
-        quota_usd: round2(Number(row.quota_usd)),
-        total_tokens: Number(row.total_tokens),
-      });
+    for (const poolId of POOLS) {
+      const w7 = win7dMap.get(poolId);
+      const startIso = w7
+        ? computeWindowEffectiveTiming(
+            w7,
+            '7d',
+            nowMs,
+            groupConfig.fairness.tail_7d_hours * 3600,
+          ).effectiveStartIso
+        : toUtcIso(nowMs - 7 * 86400 * 1000);
+
+      // Q2: pool_7d_breakdown
+      const q2Res = await db
+        .prepare(
+          `SELECT user_id, client_app, model, COUNT(*) AS step_count,
+                  SUM(input_tokens) AS input_tokens,
+                  SUM(cache_read_tokens) AS cache_read_tokens,
+                  SUM(cache_creation_tokens) AS cache_creation_tokens,
+                  SUM(output_tokens) AS output_tokens,
+                  SUM(api_usd) AS api_usd, SUM(quota_usd) AS quota_usd, SUM(is_unpriced) AS unpriced_count
+           FROM usage_events
+           WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
+           GROUP BY user_id, client_app, model`,
+        )
+        .bind(groupId, poolId, startIso)
+        .all<Omit<BreakdownItem, 'pool_id'>>();
+
+      for (const row of q2Res.results ?? []) {
+        items.push({
+          user_id: row.user_id,
+          pool_id: poolId,
+          client_app: row.client_app,
+          model: row.model,
+          step_count: Number(row.step_count),
+          input_tokens: Number(row.input_tokens),
+          cache_read_tokens: Number(row.cache_read_tokens),
+          cache_creation_tokens: Number(row.cache_creation_tokens),
+          output_tokens: Number(row.output_tokens),
+          api_usd: round2(Number(row.api_usd)),
+          quota_usd: round2(Number(row.quota_usd)),
+          unpriced_count: Number(row.unpriced_count),
+        });
+      }
+
+      // Q12: pool_7d_daily
+      const q12Res = await db
+        .prepare(
+          `SELECT substr(event_ts, 1, 10) AS day,
+                  SUM(api_usd) AS api_usd,
+                  SUM(quota_usd) AS quota_usd,
+                  SUM(input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens) AS total_tokens
+           FROM usage_events
+           WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
+           GROUP BY day`,
+        )
+        .bind(groupId, poolId, startIso)
+        .all<Omit<DailyTrendItem, 'pool_id'>>();
+
+      for (const row of q12Res.results ?? []) {
+        daily.push({
+          day: row.day,
+          pool_id: poolId,
+          api_usd: round2(Number(row.api_usd)),
+          quota_usd: round2(Number(row.quota_usd)),
+          total_tokens: Number(row.total_tokens),
+        });
+      }
+    }
+
+    daily.sort((a, b) => (a.day === b.day ? a.pool_id.localeCompare(b.pool_id) : a.day.localeCompare(b.day)));
+
+    const ttlMs = Math.max(300, groupConfig.fairness.state_cache_seconds) * 1000;
+    const response: BreakdownResponse = {
+      group_id: groupId,
+      computed_at: nowIso,
+      valid_until: toUtcIso(nowMs + ttlMs),
+      items,
+      daily,
+      model_rates: modelRates,
+    };
+
+    // P1-4: Conditional CAS publish for breakdown_cache
+    const casRes = await db
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         SELECT ?, 'breakdown_cache', ?, ?
+         FROM (SELECT 1)
+         WHERE EXISTS (
+           SELECT 1 FROM config_kv v
+           WHERE v.group_id = ? AND v.key = 'state_version' AND CAST(v.value_json AS INTEGER) = ?
+         )
+         ON CONFLICT(group_id, key) DO UPDATE
+         SET value_json = excluded.value_json, updated_at = excluded.updated_at
+         WHERE EXISTS (
+           SELECT 1 FROM config_kv v
+           WHERE v.group_id = config_kv.group_id AND v.key = 'state_version' AND CAST(v.value_json AS INTEGER) = ?
+         )`,
+      )
+      .bind(groupId, JSON.stringify(response), nowIso, groupId, stateVersion, stateVersion)
+      .run();
+
+    if ((casRes.meta?.changes ?? 0) > 0 || attempt === 1) {
+      return response;
     }
   }
 
-  daily.sort((a, b) => (a.day === b.day ? a.pool_id.localeCompare(b.pool_id) : a.day.localeCompare(b.day)));
-
-  const ttlMs = Math.max(300, groupConfig.fairness.state_cache_seconds) * 1000;
-  const response: BreakdownResponse = {
-    group_id: groupId,
-    computed_at: nowIso,
-    valid_until: toUtcIso(nowMs + ttlMs),
-    items,
-    daily,
-    model_rates: modelRates,
-  };
-
-  await db
-    .prepare(
-      `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-       VALUES (?, 'breakdown_cache', ?, ?)
-       ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-    )
-    .bind(groupId, JSON.stringify(response), nowIso)
-    .run();
-
-  return response;
+  return null;
 }

@@ -35,8 +35,16 @@ export type ErrorCode =
 export interface Env {
   DB: D1Database;
   ADMIN_TOKENS?: string;
+  GROUP_NOTIFIER_BINDINGS?: string | Record<string, GroupNotifierBinding>;
   ASSETS?: Fetcher;
   [key: string]: unknown;
+}
+
+export interface GroupNotifierBinding {
+  wecom_webhook?: { webhook_url?: string };
+  feishu_webhook?: { webhook_url?: string; signing_secret?: string };
+  telegram_bot?: { bot_token?: string; allowed_chat_ids?: string[] };
+  generic_webhook?: { url?: string; webhook_url?: string };
 }
 
 export interface ErrorResponse {
@@ -347,9 +355,33 @@ export interface AlertWindowState {
   last_level: AlertStatus;
   last_pct: number;
   last_notified_at: string | null;
+  rev?: number;
 }
 
 export type AlertStateMap = Record<string, AlertWindowState>;
+
+export type NotificationSeverity = 'info' | 'warning' | 'urgent';
+export type NotificationCategory =
+  | 'member_warn_80'
+  | 'member_warn_95'
+  | 'member_over_100'
+  | 'member_over_repeat'
+  | 'pool_low'
+  | 'weekly_summary';
+
+export interface NotificationEvent {
+  schema_version: string;
+  notif_id: string;
+  dedupe_key: string;
+  severity: NotificationSeverity;
+  category: NotificationCategory;
+  title: string;
+  summary_markdown: string;
+  target_user_id: string | null;
+  pool_id: PoolId | null;
+  window_type: WindowType | null;
+  created_at: string;
+}
 
 export interface NotifyResult {
   channel: string;
@@ -365,6 +397,9 @@ export interface AuthContext {
   groupId: string | null;
   userId: string | null;
   deviceId?: string;
+  tokenHash?: string;
+  sessionHash?: string;
+  credentialHash?: string;
   authMethod?: 'admin_token' | 'member_link';
   memberStatus?: MemberStatus;
 }

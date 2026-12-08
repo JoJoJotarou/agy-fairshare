@@ -634,7 +634,23 @@ def validate_sqlite():
         assert "SCAN" not in plan_str, f"Q{i} has full-table SCAN: {plan_str}"
         assert "SEARCH" in plan_str, f"Q{i} missing SEARCH index: {plan_str}"
         conn.execute(stmt).fetchall()
-    print(f"OK SQLITE: {len(tables)} tables + 0 triggers + multi-group isolation + removed-member auth guard + {len(stmts)} indexed queries verified (0 SCANs)")
+
+    # Runtime auxiliary SQL queries (groups listing, enroll lookup, session invalidation, Cron cleanup) must also have 0 SCANs
+    runtime_stmts = [
+        "SELECT group_id FROM groups WHERE status = 'active' ORDER BY created_at ASC, group_id ASC LIMIT 1",
+        "SELECT group_id, value_json FROM config_kv WHERE key = 'enroll:abc' LIMIT 1",
+        "DELETE FROM web_sessions WHERE group_id = 'home-ultra' AND user_id = 'alice'",
+        "SELECT g.group_id, kv.value_json FROM groups g LEFT JOIN config_kv kv ON kv.group_id = g.group_id AND kv.key = 'group_config' WHERE g.status IN ('active', 'archived')",
+        "DELETE FROM config_kv WHERE key >= 'enroll:' AND key < 'enroll;' AND json_extract(value_json, '$.expires_at') <= '2026-12-06T12:00:00Z'",
+        "DELETE FROM usage_events WHERE rowid IN (SELECT rowid FROM usage_events WHERE group_id = 'home-ultra' AND event_ts < '2026-11-06T00:00:00Z' LIMIT 500)",
+    ]
+    for i, stmt in enumerate(runtime_stmts, 1):
+        plan = [r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {stmt}").fetchall()]
+        plan_str = " | ".join(plan)
+        assert "SCAN" not in plan_str, f"Runtime Q{i} has full-table SCAN: {plan_str}"
+        assert "SEARCH" in plan_str, f"Runtime Q{i} missing SEARCH index: {plan_str}"
+
+    print(f"OK SQLITE: {len(tables)} tables + 0 triggers + multi-group isolation + removed-member auth guard + {len(stmts)} canonical + {len(runtime_stmts)} runtime indexed queries verified (0 SCANs)")
 
 
 def main():

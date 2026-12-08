@@ -101,10 +101,20 @@ export const DEFAULT_MODEL_RATES: ModelRates = {
   },
 };
 
+export function sanitizeGroupIdForEnv(groupId: string): string {
+  return groupId.toUpperCase().replace(/[^A-Z0-9]/g, '_');
+}
+
+export function groupNotifierEnvPrefix(groupId: string): string {
+  return `GROUP_${sanitizeGroupIdForEnv(groupId)}_`;
+}
+
 export function createDefaultGroupConfig(
   groupName = 'Family Group',
   planTier: PlanTier = 'ultra_5x',
+  groupId?: string,
 ): GroupConfig {
+  const prefix = groupId ? groupNotifierEnvPrefix(groupId) : '';
   return {
     schema_version: CONFIG_SCHEMA_VERSION,
     group_name: groupName,
@@ -128,18 +138,18 @@ export function createDefaultGroupConfig(
     },
     retention_days: 30,
     notifiers: {
-      wecom_webhook: { enabled: false, webhook_url_env: 'WECOM_WEBHOOK_URL' },
+      wecom_webhook: { enabled: false, webhook_url_env: prefix ? `${prefix}WECOM_WEBHOOK_URL` : '' },
       feishu_webhook: {
         enabled: false,
-        webhook_url_env: 'FEISHU_WEBHOOK_URL',
-        signing_secret_env: 'FEISHU_SIGNING_SECRET',
+        webhook_url_env: prefix ? `${prefix}FEISHU_WEBHOOK_URL` : '',
+        signing_secret_env: prefix ? `${prefix}FEISHU_SIGNING_SECRET` : null,
       },
       telegram_bot: {
         enabled: false,
-        bot_token_env: 'TELEGRAM_BOT_TOKEN',
+        bot_token_env: prefix ? `${prefix}TELEGRAM_BOT_TOKEN` : '',
         chat_id: '',
       },
-      generic_webhook: { enabled: false, url_env: 'GENERIC_WEBHOOK_URL' },
+      generic_webhook: { enabled: false, url_env: prefix ? `${prefix}GENERIC_WEBHOOK_URL` : '' },
     },
   };
 }
@@ -170,6 +180,48 @@ export function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
+export function round4(n: number): number {
+  return Math.round((n + Number.EPSILON) * 10_000) / 10_000;
+}
+
+export function roundPositiveCapUsd(cap: number): number {
+  if (!Number.isFinite(cap) || cap <= 0) return 0;
+  const r = round4(cap);
+  return r > 0 ? r : cap;
+}
+
+export function isValidIanaTimezone(tz: unknown): tz is string {
+  if (typeof tz !== 'string' || tz.length < 1 || tz.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function formatUtcInTimezone(utcIso: string, timeZone: string): string {
+  const ms = Date.parse(utcIso);
+  if (!Number.isFinite(ms)) return utcIso;
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date(ms));
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
+    const hh = get('hour') === '24' ? '00' : get('hour');
+    return `${get('year')}-${get('month')}-${get('day')} ${hh}:${get('minute')}:${get('second')} (${timeZone})`;
+  } catch {
+    return `${utcIso} (UTC)`;
+  }
+}
+
 export function validateGroupConfig(raw: unknown): { ok: true; value: GroupConfig } | { ok: false; message: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, message: 'group_config must be an object' };
@@ -181,8 +233,8 @@ export function validateGroupConfig(raw: unknown): { ok: true; value: GroupConfi
   if (typeof obj.group_name !== 'string' || obj.group_name.length < 1 || obj.group_name.length > 64) {
     return { ok: false, message: 'group_config.group_name must be 1..64 characters' };
   }
-  if (typeof obj.group_timezone !== 'string' || obj.group_timezone.length < 1 || obj.group_timezone.length > 64) {
-    return { ok: false, message: 'group_config.group_timezone must be 1..64 characters' };
+  if (!isValidIanaTimezone(obj.group_timezone)) {
+    return { ok: false, message: 'group_config.group_timezone must be a valid IANA timezone (1..64 chars)' };
   }
   if (!['pro_1x', 'ultra_5x', 'ultra_20x', 'custom'].includes(String(obj.plan_tier))) {
     return { ok: false, message: 'Invalid plan_tier' };

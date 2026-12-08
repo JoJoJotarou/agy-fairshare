@@ -18,6 +18,7 @@ import { calibrationKvKey, processAnchorForWindow } from './calibration.js';
 import {
   EVENT_ID_RE,
   GROUP_OR_DEVICE_ID_RE,
+  isValidIanaTimezone,
   isValidUtcIso,
   parseUtcMs,
   SCHEMA_VER_RE,
@@ -25,17 +26,21 @@ import {
   USER_ID_RE,
   validateGroupConfig,
 } from './defaults.js';
-import { runInstantUserAlerts, sendTestNotifications } from './notify.js';
-import { priceUsageEvent, validateModelRates } from './pricing.js';
 import {
+  runInstantUserAlerts,
+  sendTestNotifications,
+  validateNotifierConfigForGroup,
+  type AcceptedEventDelta,
+} from './notify.js';
+import { MAX_TOKENS_PER_EVENT, priceUsageEvent, validateModelRates } from './pricing.js';
+import {
+  buildBumpStateVersionStatements,
   buildInitGroupStatements,
   buildStateEtag,
-  bumpStateVersion,
   getGroupConfig,
   getModelRates,
   getOrComputeBreakdown,
   getOrComputeGroupState,
-  invalidateStateCache,
   projectUserState,
 } from './state.js';
 import type {
@@ -69,9 +74,11 @@ export interface AppOptions {
 
 const MAX_INGEST_BYTES = 256 * 1024;
 const MAX_INGEST_EVENTS = 200;
-const INGEST_CHUNK_ROWS = 5; // 5 rows * 17 columns = 85 params <= D1 100-param limit
+const INGEST_CHUNK_ROWS = 5; // 5 rows * 13 per-row cols + 7 shared params = 72 params <= D1 100-param limit
 const SESSION_TTL_SECONDS = 7 * 86400;
 const ENROLL_TTL_SECONDS = 24 * 3600;
+const MAX_FUTURE_WATERMARK_MS = 5 * 60_000; // 5 minutes
+const MAX_CRON_D1_CALLS = 40; // Strictly under Cloudflare D1 Free 50-call invocation limit
 
 const VALID_OS = new Set<DeviceOS>(['macos', 'windows', 'linux']);
 const VALID_APPS = new Set<ClientApp>([
@@ -99,7 +106,7 @@ const ALLOWED_EVENT_KEYS = new Set([
   'event_ts',
 ]);
 
-type HttpStatus = 200 | 201 | 204 | 304 | 400 | 401 | 403 | 404 | 409 | 413 | 500;
+type HttpStatus = 200 | 201 | 204 | 304 | 400 | 401 | 403 | 404 | 409 | 413 | 415 | 500;
 
 function jsonError(c: Context<{ Bindings: Env }>, status: HttpStatus, error: ErrorCode, message: string) {
   return c.json({ error, message }, status as 400);
@@ -148,8 +155,17 @@ function validateUsageEventItem(item: unknown): { ok: true; event: UsageEventInp
     'output_tokens',
   ] as const) {
     const v = obj[tokField];
-    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
-      return { ok: false, eventId, message: `Invalid ${tokField}` };
+    if (
+      typeof v !== 'number' ||
+      !Number.isSafeInteger(v) ||
+      v < 0 ||
+      v > MAX_TOKENS_PER_EVENT
+    ) {
+      return {
+        ok: false,
+        eventId,
+        message: `Invalid ${tokField} (must be integer in [0, ${MAX_TOKENS_PER_EVENT}])`,
+      };
     }
   }
   if (!isValidUtcIso(obj.event_ts)) {
@@ -231,6 +247,72 @@ async function requireAdmin(
     };
   }
   return { ok: true, auth };
+}
+
+/**
+ * P1-1: Atomic SQL guard for cookie-authenticated admin mutations inside db.batch().
+ */
+function buildAdminSessionGuardClause(
+  auth: AuthContext,
+  nowIso: string,
+): { sql: string; binds: unknown[] } {
+  if (auth.kind !== 'web_session' || !auth.sessionHash) {
+    return { sql: '', binds: [] };
+  }
+  return {
+    sql: ` AND EXISTS (
+      SELECT 1 FROM web_sessions s
+      JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id
+      JOIN groups g ON g.group_id = s.group_id
+      WHERE s.session_hash = ?
+        AND s.expires_at > ?
+        AND m.status != 'removed'
+        AND g.status = 'active'
+        AND (s.auth_method = 'admin_token' OR (m.role = 'admin' AND m.web_token_hash IS NOT NULL AND s.credential_hash = m.web_token_hash))
+    )`,
+    binds: [auth.sessionHash, nowIso],
+  };
+}
+
+function buildAdminSessionVerifyStmt(
+  db: D1Database,
+  auth: AuthContext,
+  nowIso: string,
+): D1PreparedStatement | null {
+  if (auth.kind !== 'web_session' || !auth.sessionHash) {
+    return null;
+  }
+  return db
+    .prepare(
+      `UPDATE web_sessions
+       SET expires_at = expires_at
+       WHERE session_hash = ?
+         AND expires_at > ?
+         AND EXISTS (
+           SELECT 1 FROM members m
+           JOIN groups g ON g.group_id = m.group_id
+           WHERE m.group_id = web_sessions.group_id
+             AND m.user_id = web_sessions.user_id
+             AND m.status != 'removed'
+             AND g.status = 'active'
+             AND (web_sessions.auth_method = 'admin_token' OR (m.role = 'admin' AND m.web_token_hash IS NOT NULL AND web_sessions.credential_hash = m.web_token_hash))
+         )`,
+    )
+    .bind(auth.sessionHash, nowIso);
+}
+
+async function rejectRevokedAdminSession(
+  c: Context<{ Bindings: Env }>,
+  nowIso: string,
+): Promise<Response> {
+  const cookieToken = parseCookie(c.req.header('cookie') ?? null, SESSION_COOKIE_NAME);
+  if (cookieToken) {
+    const stillValid = await authenticateWebSession(c.env.DB, cookieToken, nowIso, c.env);
+    if (stillValid && stillValid.role !== 'admin') {
+      return jsonError(c, 403, 'forbidden', 'Admin privileges revoked');
+    }
+  }
+  return jsonError(c, 401, 'unauthorized', 'Session expired, rotated, or member removed');
 }
 
 function toMemberRecord(row: MemberDbRow): MemberRecord {
@@ -439,6 +521,9 @@ export function createApp(options: AppOptions = {}) {
 
     const nowMs = getNow().getTime();
     const nowIso = toUtcIso(nowMs);
+    if (parseUtcMs(bodyObj.logs_flushed_until) > nowMs + MAX_FUTURE_WATERMARK_MS) {
+      return jsonError(c, 400, 'bad_request', 'logs_flushed_until exceeds server_now + 5m');
+    }
     const clockSkewMs = Math.round(parseUtcMs(bodyObj.client_sent_at) - nowMs);
 
     const [groupConfig, modelRates] = await Promise.all([
@@ -520,6 +605,23 @@ export function createApp(options: AppOptions = {}) {
         continue;
       }
 
+      if (
+        !Number.isFinite(priced.api_usd) ||
+        priced.api_usd < 0 ||
+        !Number.isFinite(priced.quota_usd) ||
+        priced.quota_usd < 0 ||
+        !Number.isFinite(priced.quota_multiplier) ||
+        priced.quota_multiplier <= 0
+      ) {
+        rejected.push({
+          index: idx,
+          event_id: ev.event_id,
+          error_code: 'invalid_schema',
+          message: 'Computed USD cost is not a finite non-negative number',
+        });
+        continue;
+      }
+
       touchedPools.add(priced.pool_id);
       validRows.push({
         event_id: ev.event_id,
@@ -538,22 +640,77 @@ export function createApp(options: AppOptions = {}) {
       });
     }
 
-    // Build chunked INSERT OR IGNORE (<= 5 rows/stmt = 85 params <= 100 D1 param limit)
-    const batchStmts: D1PreparedStatement[] = [];
+    const deviceActiveGuardSql = ` AND EXISTS (
+      SELECT 1 FROM devices d
+      JOIN members m ON m.group_id = d.group_id AND m.user_id = d.user_id
+      JOIN groups g ON g.group_id = d.group_id
+      WHERE d.group_id = ? AND d.device_id = ? AND d.token_hash = ?
+        AND d.status = 'active' AND m.status != 'removed' AND g.status = 'active'
+    )`;
+    const deviceGuardBinds = [auth.groupId, auth.deviceId, auth.tokenHash!];
+
+    // P1-1 + P1-5: Statement 0 atomically verifies active device/member/group AND updates heartbeat
+    // (never advancing logs_flushed_until when is_backfill === true; monotonic otherwise).
+    const batchStmts: D1PreparedStatement[] = [
+      bodyObj.is_backfill
+        ? c.env.DB.prepare(
+            `UPDATE devices
+             SET last_seen_at = ?,
+                 agent_version = ?,
+                 clock_skew_ms = ?
+             WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'
+               AND EXISTS (
+                 SELECT 1 FROM members m
+                 JOIN groups g ON g.group_id = m.group_id
+                 WHERE m.group_id = devices.group_id AND m.user_id = devices.user_id
+                   AND m.status != 'removed' AND g.status = 'active'
+               )`,
+          ).bind(
+            nowIso,
+            bodyObj.agent_version,
+            clockSkewMs,
+            auth.groupId,
+            auth.deviceId,
+            auth.tokenHash!,
+          )
+        : c.env.DB.prepare(
+            `UPDATE devices
+             SET last_seen_at = ?,
+                 logs_flushed_until = CASE WHEN ? > logs_flushed_until THEN ? ELSE logs_flushed_until END,
+                 agent_version = ?,
+                 clock_skew_ms = ?
+             WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'
+               AND EXISTS (
+                 SELECT 1 FROM members m
+                 JOIN groups g ON g.group_id = m.group_id
+                 WHERE m.group_id = devices.group_id AND m.user_id = devices.user_id
+                   AND m.status != 'removed' AND g.status = 'active'
+               )`,
+          ).bind(
+            nowIso,
+            bodyObj.logs_flushed_until,
+            bodyObj.logs_flushed_until,
+            bodyObj.agent_version,
+            clockSkewMs,
+            auth.groupId,
+            auth.deviceId,
+            auth.tokenHash!,
+          ),
+    ];
+
+    // P1-8 + P1-1: Chunked INSERT ... ON CONFLICT(group_id, event_id) DO NOTHING RETURNING
+    // guarded by active device/member/group (5 rows * 13 cols + 7 shared = 72 params <= 100)
     const insertStmtCount = Math.ceil(validRows.length / INGEST_CHUNK_ROWS);
 
     for (let i = 0; i < validRows.length; i += INGEST_CHUNK_ROWS) {
       const chunk = validRows.slice(i, i + INGEST_CHUNK_ROWS);
       const placeholders = chunk
-        .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .join(', ');
       const bindings: unknown[] = [];
       for (const r of chunk) {
         bindings.push(
-          auth.groupId,
           r.event_id,
-          auth.userId,
-          auth.deviceId,
           r.client_app,
           r.model,
           r.pool_id,
@@ -566,58 +723,72 @@ export function createApp(options: AppOptions = {}) {
           r.quota_usd,
           r.is_unpriced,
           r.event_ts,
-          nowIso,
         );
       }
       batchStmts.push(
         c.env.DB.prepare(
-          `INSERT OR IGNORE INTO usage_events (
+          `WITH vals(
+             event_id, client_app, model, pool_id,
+             input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
+             api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts
+           ) AS (VALUES ${placeholders})
+           INSERT INTO usage_events (
              group_id, event_id, user_id, device_id, client_app, model, pool_id,
              input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
              api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at
-           ) VALUES ${placeholders}`,
-        ).bind(...bindings),
+           )
+           SELECT ?, event_id, ?, ?, client_app, model, pool_id,
+                  input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
+                  api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ?
+           FROM vals
+           WHERE 1 = 1${deviceActiveGuardSql}
+           ON CONFLICT(group_id, event_id) DO NOTHING
+           RETURNING pool_id, event_ts, quota_usd`,
+        ).bind(
+          ...bindings,
+          auth.groupId,
+          auth.userId,
+          auth.deviceId,
+          nowIso,
+          ...deviceGuardBinds,
+        ),
       );
     }
 
-    // Update device heartbeat & logs_flushed_until watermark
-    batchStmts.push(
-      c.env.DB.prepare(
-        `UPDATE devices
-         SET last_seen_at = ?,
-             logs_flushed_until = CASE WHEN ? > logs_flushed_until THEN ? ELSE logs_flushed_until END,
-             agent_version = ?,
-             clock_skew_ms = ?
-         WHERE group_id = ? AND device_id = ?`,
-      ).bind(
-        nowIso,
-        bodyObj.logs_flushed_until,
-        bodyObj.logs_flushed_until,
-        bodyObj.agent_version,
-        clockSkewMs,
-        auth.groupId,
-        auth.deviceId,
-      ),
-    );
-
-    // Advance state_version atomically when valid rows were processed
+    // Advance state_version atomically inside the same batch when valid rows were processed
     if (validRows.length > 0) {
       batchStmts.push(
-        c.env.DB.prepare(
-          `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-           VALUES (?, 'state_version', '1', ?)
-           ON CONFLICT(group_id, key) DO UPDATE
-           SET value_json = CAST(CAST(config_kv.value_json AS INTEGER) + 1 AS TEXT),
-               updated_at = excluded.updated_at`,
-        ).bind(auth.groupId, nowIso),
+        ...buildBumpStateVersionStatements(
+          c.env.DB,
+          auth.groupId,
+          nowIso,
+          false,
+          deviceActiveGuardSql,
+          deviceGuardBinds,
+        ),
       );
     }
 
     const batchResults = await c.env.DB.batch(batchStmts);
 
+    // P1-1: If device/member/group became inactive concurrently, zero rows were written -> 401!
+    if ((batchResults[0]?.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 401, 'unauthorized', 'Device revoked, member removed, or group archived');
+    }
+
+    const acceptedEvents: AcceptedEventDelta[] = [];
     let acceptedCount = 0;
-    for (let i = 0; i < insertStmtCount; i++) {
-      acceptedCount += batchResults[i]?.meta?.changes ?? 0;
+    for (let i = 1; i <= insertStmtCount; i++) {
+      const res = batchResults[i];
+      const rows = (res?.results ?? []) as AcceptedEventDelta[];
+      for (const r of rows) {
+        acceptedEvents.push({
+          pool_id: r.pool_id,
+          event_ts: r.event_ts,
+          quota_usd: Number(r.quota_usd ?? 0),
+        });
+      }
+      acceptedCount += rows.length > 0 ? rows.length : (res?.meta?.changes ?? 0);
     }
     const duplicateCount = validRows.length - acceptedCount;
 
@@ -633,6 +804,7 @@ export function createApp(options: AppOptions = {}) {
         nowMs,
         bodyObj.is_backfill,
         fetchImpl,
+        acceptedEvents,
       );
     }
 
@@ -680,6 +852,12 @@ export function createApp(options: AppOptions = {}) {
     }
     if (!Array.isArray(body.anchors) || body.anchors.length < 1 || body.anchors.length > 4) {
       return jsonError(c, 400, 'bad_request', 'anchors must contain 1..4 items');
+    }
+
+    const nowMs = getNow().getTime();
+    const nowIso = toUtcIso(nowMs);
+    if (parseUtcMs(body.logs_flushed_until) > nowMs + MAX_FUTURE_WATERMARK_MS) {
+      return jsonError(c, 400, 'bad_request', 'logs_flushed_until exceeds server_now + 5m');
     }
 
     const seenPairs = new Set<string>();
@@ -737,21 +915,56 @@ export function createApp(options: AppOptions = {}) {
         return jsonError(c, 400, 'bad_request', "source must be 't3_cache' or 'agy_cli'");
       }
 
+      // P1-5: Reject future observed_at (> now + 5m) and implausible reset_at
+      const obsMs = parseUtcMs(item.observed_at);
+      if (obsMs > nowMs + MAX_FUTURE_WATERMARK_MS) {
+        return jsonError(c, 400, 'bad_request', 'anchor.observed_at exceeds server_now + 5m');
+      }
+      if (item.reset_at !== null) {
+        const resetMs = parseUtcMs(item.reset_at);
+        if (resetMs < obsMs - 3600_000) {
+          return jsonError(c, 400, 'bad_request', 'anchor.reset_at is more than 1h before observed_at');
+        }
+        const maxFutureResetMs =
+          item.window_type === '5h' ? 6 * 3600_000 : 8 * 86400_000;
+        if (resetMs > obsMs + maxFutureResetMs) {
+          return jsonError(
+            c,
+            400,
+            'bad_request',
+            `anchor.reset_at exceeds plausible ${item.window_type} horizon from observed_at`,
+          );
+        }
+      }
+
       validatedAnchors.push(item as unknown as QuotaAnchorItem);
     }
 
-    const nowMs = getNow().getTime();
-    const nowIso = toUtcIso(nowMs);
-
-    // Record device logs_flushed_until watermark BEFORE calibration checks
-    await c.env.DB.prepare(
+    // P1-1: Atomically verify active device/member/group while recording logs_flushed_until watermark
+    const devUpdate = await c.env.DB.prepare(
       `UPDATE devices
        SET last_seen_at = ?,
            logs_flushed_until = CASE WHEN ? > logs_flushed_until THEN ? ELSE logs_flushed_until END
-       WHERE group_id = ? AND device_id = ?`,
+       WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'
+         AND EXISTS (
+           SELECT 1 FROM members m
+           JOIN groups g ON g.group_id = m.group_id
+           WHERE m.group_id = devices.group_id AND m.user_id = devices.user_id
+             AND m.status != 'removed' AND g.status = 'active'
+         )`,
     )
-      .bind(nowIso, body.logs_flushed_until, body.logs_flushed_until, auth.groupId, auth.deviceId)
+      .bind(
+        nowIso,
+        body.logs_flushed_until,
+        body.logs_flushed_until,
+        auth.groupId,
+        auth.deviceId,
+        auth.tokenHash!,
+      )
       .run();
+    if ((devUpdate.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 401, 'unauthorized', 'Device revoked, member removed, or group archived');
+    }
 
     const groupConfig = await getGroupConfig(c.env.DB, auth.groupId);
 
@@ -765,14 +978,22 @@ export function createApp(options: AppOptions = {}) {
         anchor,
         groupConfig.calibration,
         nowMs,
+        { deviceId: auth.deviceId, tokenHash: auth.tokenHash! },
       );
+      if (res.authFailed) {
+        return jsonError(c, 401, 'unauthorized', 'Device revoked, member removed, or group archived');
+      }
       if (res.updated) updatedWindows += 1;
       if (res.ignoredOutOfOrder) ignoredOutOfOrder += 1;
     }
 
     if (updatedWindows > 0) {
-      await invalidateStateCache(c.env.DB, auth.groupId);
-      await bumpStateVersion(c.env.DB, auth.groupId, nowIso, false);
+      await c.env.DB.batch([
+        c.env.DB.prepare(`DELETE FROM config_kv WHERE group_id = ? AND key = 'state_cache'`).bind(
+          auth.groupId,
+        ),
+        ...buildBumpStateVersionStatements(c.env.DB, auth.groupId, nowIso, false),
+      ]);
     }
 
     return c.json({
@@ -933,6 +1154,15 @@ export function createApp(options: AppOptions = {}) {
   // POST /v1/auth/session & DELETE /v1/auth/session
   // -------------------------------------------------------------------------
   app.post('/v1/auth/session', async (c) => {
+    // P1-2: Login CSRF protection: require application/json AND same-origin CSRF check
+    const contentType = (c.req.header('content-type') ?? '').split(';')[0].trim().toLowerCase();
+    if (contentType !== 'application/json') {
+      return jsonError(c, 415, 'bad_request', 'Content-Type must be application/json');
+    }
+    if (!verifyCsrf(c.req.raw)) {
+      return jsonError(c, 403, 'csrf_rejected', 'Same-origin CSRF check failed');
+    }
+
     const parsed = await parseJsonBody(c.req.raw);
     if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
       return jsonError(c, 400, 'bad_request', 'Invalid JSON body');
@@ -946,13 +1176,14 @@ export function createApp(options: AppOptions = {}) {
     const nowIso = toUtcIso(nowMs);
     const expiresAt = toUtcIso(nowMs + SESSION_TTL_SECONDS * 1000);
     const requestedGroupId = typeof body.group_id === 'string' ? body.group_id.trim() : null;
+    const credentialHash = await sha256Hex(body.token);
 
     let sessionGroupId: string;
     let sessionUserId: string;
     let sessionRole: MemberRole;
     let authMethod: 'admin_token' | 'member_link';
 
-    if (isAdminBearerToken(c.env, body.token)) {
+    if (await isAdminBearerToken(c.env, body.token)) {
       const adminMember = requestedGroupId
         ? await c.env.DB.prepare(
             `SELECT m.group_id, m.user_id
@@ -981,14 +1212,13 @@ export function createApp(options: AppOptions = {}) {
       sessionRole = 'admin';
       authMethod = 'admin_token';
     } else {
-      const tokenHash = await sha256Hex(body.token);
       const memberRow = await c.env.DB.prepare(
         `SELECT m.group_id, m.user_id, m.role
          FROM members m
          JOIN groups g ON g.group_id = m.group_id
          WHERE m.web_token_hash = ? AND m.status != 'removed' AND g.status = 'active'`,
       )
-        .bind(tokenHash)
+        .bind(credentialHash)
         .first<{ group_id: string; user_id: string; role: MemberRole }>();
 
       if (!memberRow) {
@@ -1004,10 +1234,10 @@ export function createApp(options: AppOptions = {}) {
     const sessionHash = await sha256Hex(sessionToken);
 
     await c.env.DB.prepare(
-      `INSERT INTO web_sessions (session_hash, group_id, user_id, auth_method, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO web_sessions (session_hash, group_id, user_id, auth_method, credential_hash, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
-      .bind(sessionHash, sessionGroupId, sessionUserId, authMethod, expiresAt, nowIso)
+      .bind(sessionHash, sessionGroupId, sessionUserId, authMethod, credentialHash, expiresAt, nowIso)
       .run();
 
     const isSecure = new URL(c.req.url).protocol === 'https:';
@@ -1030,7 +1260,7 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const nowIso = toUtcIso(getNow());
-    const session = await authenticateWebSession(c.env.DB, cookieToken, nowIso);
+    const session = await authenticateWebSession(c.env.DB, cookieToken, nowIso, c.env);
     const sessionHash = await sha256Hex(cookieToken);
     await c.env.DB.prepare(`DELETE FROM web_sessions WHERE session_hash = ?`)
       .bind(sessionHash)
@@ -1105,6 +1335,19 @@ export function createApp(options: AppOptions = {}) {
     const guard = await requireAdmin(c, nowIso, true);
     if (!guard.ok) return guard.response;
 
+    // P1-3: Creating top-level groups requires Worker-wide operator auth (NOT group-scoped member_link)
+    const isWorkerOperator =
+      guard.auth.kind === 'admin_bearer' ||
+      (guard.auth.kind === 'web_session' && guard.auth.authMethod === 'admin_token');
+    if (!isWorkerOperator) {
+      return jsonError(
+        c,
+        403,
+        'forbidden',
+        'Worker-wide operator authentication required to create family groups',
+      );
+    }
+
     const parsed = await parseJsonBody(c.req.raw);
     if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
       return jsonError(c, 400, 'bad_request', 'Invalid JSON body');
@@ -1126,6 +1369,9 @@ export function createApp(options: AppOptions = {}) {
       typeof body.group_timezone === 'string' && body.group_timezone.trim().length > 0
         ? body.group_timezone.trim()
         : 'Asia/Shanghai';
+    if (!isValidIanaTimezone(groupTimezone)) {
+      return jsonError(c, 400, 'bad_request', 'group_timezone must be a valid IANA timezone');
+    }
 
     const existing = await c.env.DB.prepare(`SELECT group_id FROM groups WHERE group_id = ?`)
       .bind(body.group_id)
@@ -1134,16 +1380,27 @@ export function createApp(options: AppOptions = {}) {
       return jsonError(c, 409, 'conflict', `Group '${body.group_id}' already exists`);
     }
 
-    const stmts = buildInitGroupStatements(
-      c.env.DB,
-      body.group_id,
-      groupName,
-      planTier,
-      nowIso,
-      groupTimezone,
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+    stmts.push(
+      ...buildInitGroupStatements(
+        c.env.DB,
+        body.group_id,
+        groupName,
+        planTier,
+        nowIso,
+        groupTimezone,
+        sessionGuard.sql,
+        sessionGuard.binds,
+      ),
     );
 
-    await c.env.DB.batch(stmts);
+    const results = await c.env.DB.batch(stmts);
+    if (sessionVerify && (results[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
 
     return c.json(
       {
@@ -1245,13 +1502,70 @@ export function createApp(options: AppOptions = {}) {
       webLoginUrl = `${origin}/#token=${rawWebToken}`;
     }
 
+    const needsOtherActive = status !== 'active' || shareWeight <= 0;
+    const activeGuardSql = needsOtherActive
+      ? ` AND EXISTS (
+          SELECT 1 FROM members other
+          WHERE other.group_id = ? AND other.user_id != ? AND other.status = 'active' AND other.share_weight > 0
+        )`
+      : '';
+    const activeGuardBinds = needsOtherActive ? [groupId, userId] : [];
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const combinedGuardSql = `${sessionGuard.sql}${activeGuardSql}`;
+    const combinedGuardBinds = [...sessionGuard.binds, ...activeGuardBinds];
+
     let enrollCode: string | null = null;
     let enrollCodeExpiresAt: string | null = null;
-    const stmts: D1PreparedStatement[] = [
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+
+    // Bump state_version + invalidate caches BEFORE mutating members (guarded by BOTH session & active-member invariant)
+    stmts.push(
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
+        groupId,
+        nowIso,
+        true,
+        combinedGuardSql,
+        combinedGuardBinds,
+      ),
+    );
+
+    if (body.issue_enroll_code === true && status !== 'removed') {
+      enrollCode = `agy_enr_${randomTokenHex(20)}`;
+      enrollCodeExpiresAt = toUtcIso(nowMs + ENROLL_TTL_SECONDS * 1000);
+      const enrollHash = await sha256Hex(enrollCode);
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+           SELECT ?, ?, ?, ?
+           FROM (SELECT 1)
+           WHERE 1 = 1${combinedGuardSql}`,
+        ).bind(
+          groupId,
+          `enroll:${enrollHash}`,
+          JSON.stringify({
+            user_id: userId,
+            expires_at: enrollCodeExpiresAt,
+            created_at: nowIso,
+          }),
+          nowIso,
+          ...combinedGuardBinds,
+        ),
+      );
+    }
+
+    const memberStmtIdx = stmts.length;
+    stmts.push(
       c.env.DB.prepare(
         `INSERT INTO members (
            group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         )
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+         FROM (SELECT 1)
+         WHERE 1 = 1${combinedGuardSql}
          ON CONFLICT(group_id, user_id) DO UPDATE SET
            display_name = excluded.display_name,
            role = excluded.role,
@@ -1268,41 +1582,43 @@ export function createApp(options: AppOptions = {}) {
         webTokenHash,
         existing?.joined_at ?? nowIso,
         existing?.created_at ?? nowIso,
+        ...combinedGuardBinds,
       ),
-    ];
-
-    if (body.issue_enroll_code === true && status !== 'removed') {
-      enrollCode = `agy_enr_${randomTokenHex(20)}`;
-      enrollCodeExpiresAt = toUtcIso(nowMs + ENROLL_TTL_SECONDS * 1000);
-      const enrollHash = await sha256Hex(enrollCode);
-      stmts.push(
-        c.env.DB.prepare(
-          `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-           VALUES (?, ?, ?, ?)`,
-        ).bind(
-          groupId,
-          `enroll:${enrollHash}`,
-          JSON.stringify({
-            user_id: userId,
-            expires_at: enrollCodeExpiresAt,
-            created_at: nowIso,
-          }),
-          nowIso,
-        ),
-      );
-    }
+    );
 
     if (status === 'removed') {
       stmts.push(
-        c.env.DB.prepare(`DELETE FROM web_sessions WHERE group_id = ? AND user_id = ?`).bind(
-          groupId,
-          userId,
-        ),
+        c.env.DB.prepare(
+          `DELETE FROM web_sessions
+           WHERE group_id = ? AND user_id = ?
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')`,
+        ).bind(groupId, userId, groupId, userId),
       );
     }
 
-    await c.env.DB.batch(stmts);
-    await bumpStateVersion(c.env.DB, groupId, nowIso, true);
+    if (body.rotate_web_token === true && webTokenHash) {
+      // P1-2: Delete prior member_link sessions when rotating web_token_hash
+      stmts.push(
+        c.env.DB.prepare(
+          `DELETE FROM web_sessions
+           WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link' AND credential_hash != ?
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND web_token_hash = ?)`,
+        ).bind(groupId, userId, webTokenHash, groupId, userId, webTokenHash),
+      );
+    }
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    if ((batchRes[memberStmtIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(
+        c,
+        409,
+        'conflict',
+        'Group must keep at least one active member with share_weight > 0',
+      );
+    }
 
     const saved = await c.env.DB.prepare(
       `SELECT group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at
@@ -1386,23 +1702,76 @@ export function createApp(options: AppOptions = {}) {
       );
     }
 
-    const stmts: D1PreparedStatement[] = [
+    const needsOtherActive = status !== 'active' || shareWeight <= 0;
+    const activeGuardSql = needsOtherActive
+      ? ` AND EXISTS (
+          SELECT 1 FROM members other
+          WHERE other.group_id = ? AND other.user_id != ? AND other.status = 'active' AND other.share_weight > 0
+        )`
+      : '';
+    const activeGuardBinds = needsOtherActive ? [groupId, userId] : [];
+    const targetExistsSql = ` AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ?)`;
+    const targetExistsBinds = [groupId, userId];
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const combinedGuardSql = `${sessionGuard.sql}${activeGuardSql}${targetExistsSql}`;
+    const combinedGuardBinds = [...sessionGuard.binds, ...activeGuardBinds, ...targetExistsBinds];
+
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+
+    stmts.push(
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
+        groupId,
+        nowIso,
+        true,
+        combinedGuardSql,
+        combinedGuardBinds,
+      ),
+    );
+
+    const updateStmtIdx = stmts.length;
+    stmts.push(
       c.env.DB.prepare(
         `UPDATE members
          SET display_name = ?, role = ?, status = ?, share_weight = ?
-         WHERE group_id = ? AND user_id = ?`,
-      ).bind(displayName, role, status, shareWeight, groupId, userId),
-    ];
+         WHERE group_id = ? AND user_id = ?${sessionGuard.sql}${activeGuardSql}`,
+      ).bind(
+        displayName,
+        role,
+        status,
+        shareWeight,
+        groupId,
+        userId,
+        ...sessionGuard.binds,
+        ...activeGuardBinds,
+      ),
+    );
+
     if (status === 'removed') {
       stmts.push(
-        c.env.DB.prepare(`DELETE FROM web_sessions WHERE group_id = ? AND user_id = ?`).bind(
-          groupId,
-          userId,
-        ),
+        c.env.DB.prepare(
+          `DELETE FROM web_sessions
+           WHERE group_id = ? AND user_id = ?
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')`,
+        ).bind(groupId, userId, groupId, userId),
       );
     }
-    await c.env.DB.batch(stmts);
-    await bumpStateVersion(c.env.DB, groupId, nowIso, true);
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    if ((batchRes[updateStmtIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(
+        c,
+        409,
+        'conflict',
+        'Group must keep at least one active member with share_weight > 0',
+      );
+    }
 
     return c.json({
       member: {
@@ -1448,11 +1817,22 @@ export function createApp(options: AppOptions = {}) {
     const enrollCodeExpiresAt = toUtcIso(nowMs + ENROLL_TTL_SECONDS * 1000);
     const enrollHash = await sha256Hex(enrollCode);
 
-    await c.env.DB.prepare(
-      `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-       VALUES (?, ?, ?, ?)`,
-    )
-      .bind(
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+    const insertIdx = stmts.length;
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         SELECT ?, ?, ?, ?
+         FROM (SELECT 1)
+         WHERE EXISTS (
+           SELECT 1 FROM members m
+           JOIN groups g ON g.group_id = m.group_id
+           WHERE m.group_id = ? AND m.user_id = ? AND m.status != 'removed' AND g.status = 'active'
+         )${sessionGuard.sql}`,
+      ).bind(
         groupId,
         `enroll:${enrollHash}`,
         JSON.stringify({
@@ -1461,8 +1841,19 @@ export function createApp(options: AppOptions = {}) {
           created_at: nowIso,
         }),
         nowIso,
-      )
-      .run();
+        groupId,
+        userId,
+        ...sessionGuard.binds,
+      ),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    if ((batchRes[insertIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 400, 'bad_request', 'Cannot issue enroll code for a removed member');
+    }
 
     return c.json({
       group_id: groupId,
@@ -1487,17 +1878,38 @@ export function createApp(options: AppOptions = {}) {
     }
     const groupId = groupRes.groupId;
 
-    const res = await c.env.DB.prepare(
-      `UPDATE devices SET status = 'revoked' WHERE group_id = ? AND device_id = ?`,
-    )
-      .bind(groupId, deviceId)
-      .run();
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const devExistsSql = ` AND EXISTS (SELECT 1 FROM devices WHERE group_id = ? AND device_id = ?)`;
+    const devExistsBinds = [groupId, deviceId];
 
-    if ((res.meta?.changes ?? 0) === 0) {
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+    const revokeIdx = stmts.length;
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE devices
+         SET status = 'revoked'
+         WHERE group_id = ? AND device_id = ?${sessionGuard.sql}`,
+      ).bind(groupId, deviceId, ...sessionGuard.binds),
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
+        groupId,
+        nowIso,
+        true,
+        `${sessionGuard.sql}${devExistsSql}`,
+        [...sessionGuard.binds, ...devExistsBinds],
+      ),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    if ((batchRes[revokeIdx]?.meta?.changes ?? 0) === 0) {
       return jsonError(c, 404, 'not_found', `Device '${deviceId}' not found`);
     }
 
-    await bumpStateVersion(c.env.DB, groupId, nowIso, true);
     return c.json({
       device_id: deviceId,
       status: 'revoked',
@@ -1531,7 +1943,11 @@ export function createApp(options: AppOptions = {}) {
     }
     const groupId = groupRes.groupId;
 
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+
     const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
 
     if (body.group_config !== undefined) {
       const check = validateGroupConfig(body.group_config);
@@ -1539,17 +1955,22 @@ export function createApp(options: AppOptions = {}) {
         return jsonError(c, 400, 'bad_request', check.message);
       }
       const cfg: GroupConfig = check.value;
+      // P0-1: Strictly enforce group-scoped notifier env bindings & Telegram allowed_chat_ids
+      const notifierCheck = validateNotifierConfigForGroup(groupId, cfg.notifiers, c.env);
+      if (!notifierCheck.ok) {
+        return jsonError(c, notifierCheck.status, notifierCheck.error, notifierCheck.message);
+      }
       stmts.push(
         c.env.DB.prepare(
           `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-           VALUES (?, 'group_config', ?, ?)
+           SELECT ?, 'group_config', ?, ?
+           FROM (SELECT 1)
+           WHERE 1 = 1${sessionGuard.sql}
            ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-        ).bind(groupId, JSON.stringify(cfg), nowIso),
-        c.env.DB.prepare(`UPDATE groups SET name = ?, plan_tier = ? WHERE group_id = ?`).bind(
-          cfg.group_name,
-          cfg.plan_tier,
-          groupId,
-        ),
+        ).bind(groupId, JSON.stringify(cfg), nowIso, ...sessionGuard.binds),
+        c.env.DB.prepare(
+          `UPDATE groups SET name = ?, plan_tier = ? WHERE group_id = ?${sessionGuard.sql}`,
+        ).bind(cfg.group_name, cfg.plan_tier, groupId, ...sessionGuard.binds),
       );
     }
 
@@ -1562,14 +1983,34 @@ export function createApp(options: AppOptions = {}) {
       stmts.push(
         c.env.DB.prepare(
           `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-           VALUES (?, 'model_rates', ?, ?)
+           SELECT ?, 'model_rates', ?, ?
+           FROM (SELECT 1)
+           WHERE 1 = 1${sessionGuard.sql}
            ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-        ).bind(groupId, JSON.stringify(rates), nowIso),
+        ).bind(groupId, JSON.stringify(rates), nowIso, ...sessionGuard.binds),
       );
     }
 
-    await c.env.DB.batch(stmts);
-    const stateVersion = await bumpStateVersion(c.env.DB, groupId, nowIso, true);
+    stmts.push(
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
+        groupId,
+        nowIso,
+        true,
+        sessionGuard.sql,
+        sessionGuard.binds,
+      ),
+      c.env.DB.prepare(
+        `SELECT CAST(value_json AS INTEGER) AS v FROM config_kv WHERE group_id = ? AND key = 'state_version'`,
+      ).bind(groupId),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    const verRow = (batchRes[batchRes.length - 1]?.results?.[0] as { v?: number } | undefined) ?? undefined;
+    const stateVersion = Number(verRow?.v ?? 1);
 
     return c.json({
       updated_at: nowIso,
@@ -1599,15 +2040,38 @@ export function createApp(options: AppOptions = {}) {
     }
     const groupId = groupRes.groupId;
 
-    await c.env.DB.prepare(
-      `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-       VALUES (?, 'model_rates', ?, ?)
-       ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-    )
-      .bind(groupId, JSON.stringify(check.value), nowIso)
-      .run();
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         SELECT ?, 'model_rates', ?, ?
+         FROM (SELECT 1)
+         WHERE 1 = 1${sessionGuard.sql}
+         ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      ).bind(groupId, JSON.stringify(check.value), nowIso, ...sessionGuard.binds),
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
+        groupId,
+        nowIso,
+        true,
+        sessionGuard.sql,
+        sessionGuard.binds,
+      ),
+      c.env.DB.prepare(
+        `SELECT CAST(value_json AS INTEGER) AS v FROM config_kv WHERE group_id = ? AND key = 'state_version'`,
+      ).bind(groupId),
+    );
 
-    const stateVersion = await bumpStateVersion(c.env.DB, groupId, nowIso, true);
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    const verRow = (batchRes[batchRes.length - 1]?.results?.[0] as { v?: number } | undefined) ?? undefined;
+    const stateVersion = Number(verRow?.v ?? 1);
+
     return c.json({
       updated_at: nowIso,
       state_version: stateVersion,
@@ -1622,6 +2086,7 @@ export function createApp(options: AppOptions = {}) {
   // -------------------------------------------------------------------------
   async function applyWindowOverride(
     c: Context<{ Bindings: Env }>,
+    auth: AuthContext,
     groupId: string,
     poolId: PoolId,
     windowType: WindowType,
@@ -1632,79 +2097,99 @@ export function createApp(options: AppOptions = {}) {
     },
     nowIso: string,
   ) {
-    const existing = await c.env.DB.prepare(
-      `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
-       FROM quota_windows
-       WHERE group_id = ? AND pool_id = ? AND window_type = ?`,
-    )
-      .bind(groupId, poolId, windowType)
-      .first<QuotaWindowRecord>();
-
-    if (!existing) {
-      return jsonError(c, 404, 'not_found', `Window ${poolId}/${windowType} not found`);
-    }
-
-    let nextCapUsd = existing.cap_usd;
-    let nextCapSource = existing.cap_source;
-    let nextAccountingStartedAt = existing.accounting_started_at;
-    let nextSource = existing.source;
-
-    const stmts: D1PreparedStatement[] = [];
+    // P1-6: Build minimal SET clause so /reset ONLY touches accounting_started_at + updated_at
+    // and NEVER clobbers concurrent calibration's cap_usd/cap_source/remaining_pct!
+    const setClauses: string[] = [];
+    const setBinds: unknown[] = [];
 
     if (opts.capUsd !== undefined) {
       if (typeof opts.capUsd !== 'number' || !Number.isFinite(opts.capUsd) || opts.capUsd <= 0) {
         return jsonError(c, 400, 'bad_request', 'cap_usd must be > 0');
       }
-      nextCapUsd = opts.capUsd;
-      nextCapSource = 'admin_override';
-      nextSource = 'admin_override';
+      setClauses.push(`cap_usd = ?`, `cap_source = 'admin_override'`, `source = 'admin_override'`);
+      setBinds.push(opts.capUsd);
     }
 
     if (opts.triggerAutoRecalibrate) {
-      nextCapSource = 'preset';
+      if (opts.capUsd === undefined) {
+        setClauses.push(`cap_source = 'preset'`);
+      } else {
+        // If both capUsd and triggerAutoRecalibrate are sent, recalibrate takes precedence on cap_source
+        setClauses[setClauses.indexOf(`cap_source = 'admin_override'`)] = `cap_source = 'preset'`;
+      }
+    }
+
+    if (opts.resetAccountingNow) {
+      setClauses.push(`accounting_started_at = ?`);
+      setBinds.push(nowIso);
+    }
+
+    setClauses.push(`updated_at = ?`);
+    setBinds.push(nowIso);
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(auth, nowIso);
+    const winExistsSql = ` AND EXISTS (SELECT 1 FROM quota_windows WHERE group_id = ? AND pool_id = ? AND window_type = ?)`;
+    const winExistsBinds = [groupId, poolId, windowType];
+
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+
+    const updateIdx = stmts.length;
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE quota_windows
+         SET ${setClauses.join(', ')}
+         WHERE group_id = ? AND pool_id = ? AND window_type = ?${sessionGuard.sql}`,
+      ).bind(...setBinds, groupId, poolId, windowType, ...sessionGuard.binds),
+    );
+
+    if (opts.triggerAutoRecalibrate) {
       stmts.push(
-        c.env.DB.prepare(`DELETE FROM config_kv WHERE group_id = ? AND key = ?`).bind(
+        c.env.DB.prepare(
+          `DELETE FROM config_kv WHERE group_id = ? AND key = ?${sessionGuard.sql}${winExistsSql}`,
+        ).bind(
           groupId,
           calibrationKvKey(poolId, windowType),
+          ...sessionGuard.binds,
+          ...winExistsBinds,
         ),
       );
     }
 
-    if (opts.resetAccountingNow) {
-      nextAccountingStartedAt = nowIso;
-    }
-
-    stmts.unshift(
-      c.env.DB.prepare(
-        `UPDATE quota_windows
-         SET cap_usd = ?, cap_source = ?, accounting_started_at = ?, source = ?, updated_at = ?
-         WHERE group_id = ? AND pool_id = ? AND window_type = ?`,
-      ).bind(
-        nextCapUsd,
-        nextCapSource,
-        nextAccountingStartedAt,
-        nextSource,
-        nowIso,
+    stmts.push(
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
         groupId,
-        poolId,
-        windowType,
+        nowIso,
+        true,
+        `${sessionGuard.sql}${winExistsSql}`,
+        [...sessionGuard.binds, ...winExistsBinds],
       ),
+      c.env.DB.prepare(
+        `SELECT CAST(value_json AS INTEGER) AS v FROM config_kv WHERE group_id = ? AND key = 'state_version'`,
+      ).bind(groupId),
+      c.env.DB.prepare(
+        `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+         FROM quota_windows
+         WHERE group_id = ? AND pool_id = ? AND window_type = ?`,
+      ).bind(groupId, poolId, windowType),
     );
 
-    await c.env.DB.batch(stmts);
-    const stateVersion = await bumpStateVersion(c.env.DB, groupId, nowIso, true);
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    if ((batchRes[updateIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 404, 'not_found', `Window ${poolId}/${windowType} not found`);
+    }
 
-    const updated = await c.env.DB.prepare(
-      `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
-       FROM quota_windows
-       WHERE group_id = ? AND pool_id = ? AND window_type = ?`,
-    )
-      .bind(groupId, poolId, windowType)
-      .first<QuotaWindowRecord>();
+    const verRow = (batchRes[batchRes.length - 2]?.results?.[0] as { v?: number } | undefined) ?? undefined;
+    const updated = batchRes[batchRes.length - 1]?.results?.[0] as QuotaWindowRecord | undefined;
 
     return c.json({
       window: updated!,
-      state_version: stateVersion,
+      state_version: Number(verRow?.v ?? 1),
     });
   }
 
@@ -1729,6 +2214,7 @@ export function createApp(options: AppOptions = {}) {
 
     return applyWindowOverride(
       c,
+      guard.auth,
       groupRes.groupId,
       body.pool_id as PoolId,
       body.window_type as WindowType,
@@ -1757,7 +2243,15 @@ export function createApp(options: AppOptions = {}) {
       return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
     }
 
-    return applyWindowOverride(c, groupRes.groupId, pool, win, { resetAccountingNow: true }, nowIso);
+    return applyWindowOverride(
+      c,
+      guard.auth,
+      groupRes.groupId,
+      pool,
+      win,
+      { resetAccountingNow: true },
+      nowIso,
+    );
   });
 
   app.post('/v1/admin/windows/:pool/:win/recalibrate', async (c) => {
@@ -1778,6 +2272,7 @@ export function createApp(options: AppOptions = {}) {
 
     return applyWindowOverride(
       c,
+      guard.auth,
       groupRes.groupId,
       pool,
       win,
@@ -1834,29 +2329,54 @@ export interface CronCleanupStats {
   pruned_events: number;
   pruned_sessions: number;
   pruned_enroll_codes: number;
+  d1_calls: number;
 }
 
 /**
  * Daily Cron handler (`0 3 * * *`):
- * - Q10: 500-row indexed retention prune loop on usage_events (respecting per-group retention_days)
- * - Q11: Indexed expired web_sessions cleanup
- * - Expired enroll:* keys cleanup in config_kv
+ * Strictly bounded within <= 40 D1 calls per invocation (under Cloudflare D1 Free 50-call limit):
+ * 1. Q11: Indexed expired web_sessions cleanup (reserved budget, runs FIRST)
+ * 2. Indexed expired enroll:* keys cleanup in config_kv (reserved budget, runs SECOND)
+ * 3. Q10 + per-group indexed 500-row retention sweeps across ALL groups (active AND archived),
+ *    stopping cleanly when the D1 call budget is reached so the next run continues safely.
  */
 export async function runScheduledCleanup(
   db: D1Database,
   nowMs: number = Date.now(),
 ): Promise<CronCleanupStats> {
   const nowIso = toUtcIso(nowMs);
+  let d1Calls = 0;
 
-  // Determine maximum retention_days across all active groups for global Q10 indexed sweep
+  // 1. Q11: Indexed cleanup of expired web_sessions (always runs first)
+  const sessRes = await db
+    .prepare(`DELETE FROM web_sessions WHERE expires_at <= ?`)
+    .bind(nowIso)
+    .run();
+  d1Calls += 1;
+  const prunedSessions = sessRes.meta?.changes ?? 0;
+
+  // 2. Indexed cleanup of expired single-use enroll codes via idx_config_kv_key range scan (0 SCANs)
+  const enrollRes = await db
+    .prepare(
+      `DELETE FROM config_kv
+       WHERE key >= 'enroll:' AND key < 'enroll;'
+         AND json_extract(value_json, '$.expires_at') <= ?`,
+    )
+    .bind(nowIso)
+    .run();
+  d1Calls += 1;
+  const prunedEnrollCodes = enrollRes.meta?.changes ?? 0;
+
+  // 3. Load retention_days across ALL groups (active AND archived) via idx_groups_status_created (0 SCANs)
   const groupConfigsRes = await db
     .prepare(
       `SELECT g.group_id, kv.value_json
        FROM groups g
        LEFT JOIN config_kv kv ON kv.group_id = g.group_id AND kv.key = 'group_config'
-       WHERE g.status = 'active'`,
+       WHERE g.status IN ('active', 'archived')`,
     )
     .all<{ group_id: string; value_json: string | null }>();
+  d1Calls += 1;
 
   const perGroupRetention: Array<{ groupId: string; days: number }> = [];
   let maxRetentionDays = 30;
@@ -1878,9 +2398,9 @@ export async function runScheduledCleanup(
 
   let prunedEvents = 0;
 
-  // Q10: Global indexed 500-row loop using idx_events_ts
+  // 4. Q10: Global indexed 500-row loop using idx_events_ts (bounded by remaining D1 call budget)
   const globalCutoffIso = toUtcIso(nowMs - maxRetentionDays * 86400 * 1000);
-  for (let iter = 0; iter < 100; iter++) {
+  while (d1Calls < MAX_CRON_D1_CALLS) {
     const res = await db
       .prepare(
         `DELETE FROM usage_events
@@ -1892,16 +2412,18 @@ export async function runScheduledCleanup(
       )
       .bind(globalCutoffIso)
       .run();
+    d1Calls += 1;
     const changes = res.meta?.changes ?? 0;
     prunedEvents += changes;
     if (changes < 500) break;
   }
 
-  // If any group configured a stricter retention_days < maxRetentionDays, prune its extra older rows too
+  // 5. Per-group indexed sweep via idx_events_group_ts for any active OR archived group with retention_days < maxRetentionDays
   for (const g of perGroupRetention) {
+    if (d1Calls >= MAX_CRON_D1_CALLS) break;
     if (g.days >= maxRetentionDays) continue;
     const cutoffIso = toUtcIso(nowMs - g.days * 86400 * 1000);
-    for (let iter = 0; iter < 40; iter++) {
+    while (d1Calls < MAX_CRON_D1_CALLS) {
       const res = await db
         .prepare(
           `DELETE FROM usage_events
@@ -1913,33 +2435,17 @@ export async function runScheduledCleanup(
         )
         .bind(g.groupId, cutoffIso)
         .run();
+      d1Calls += 1;
       const changes = res.meta?.changes ?? 0;
       prunedEvents += changes;
       if (changes < 500) break;
     }
   }
 
-  // Q11: Indexed cleanup of expired web_sessions
-  const sessRes = await db
-    .prepare(`DELETE FROM web_sessions WHERE expires_at <= ?`)
-    .bind(nowIso)
-    .run();
-  const prunedSessions = sessRes.meta?.changes ?? 0;
-
-  // Cleanup expired single-use enroll codes
-  const enrollRes = await db
-    .prepare(
-      `DELETE FROM config_kv
-       WHERE key LIKE 'enroll:%'
-         AND json_extract(value_json, '$.expires_at') <= ?`,
-    )
-    .bind(nowIso)
-    .run();
-  const prunedEnrollCodes = enrollRes.meta?.changes ?? 0;
-
   return {
     pruned_events: prunedEvents,
     pruned_sessions: prunedSessions,
     pruned_enroll_codes: prunedEnrollCodes,
+    d1_calls: d1Calls,
   };
 }

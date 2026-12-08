@@ -25,27 +25,34 @@ class MockD1PreparedStatement implements D1PreparedStatement {
     private readonly db: DatabaseSync,
     public readonly sql: string,
     params: unknown[] = [],
+    private readonly onQuery?: (sql: string) => void,
   ) {
     this.boundParams = params;
   }
 
   bind(...values: unknown[]): D1PreparedStatement {
-    return new MockD1PreparedStatement(this.db, this.sql, values);
+    return new MockD1PreparedStatement(this.db, this.sql, values, this.onQuery);
   }
 
   private execQuery(): { rows: Record<string, unknown>[]; changes: number; lastRowId: number } {
+    this.onQuery?.(this.sql);
     const stmt = this.db.prepare(this.sql);
     const params = normalizeParams(this.boundParams);
     const trimmed = this.sql.trim().toUpperCase();
+    const hasReturning = /\bRETURNING\b/i.test(this.sql);
     const isSelect =
       trimmed.startsWith('SELECT') ||
       trimmed.startsWith('PRAGMA') ||
-      trimmed.startsWith('WITH') ||
-      trimmed.startsWith('EXPLAIN');
+      trimmed.startsWith('EXPLAIN') ||
+      (trimmed.startsWith('WITH') && !/\b(INSERT|UPDATE|DELETE)\b/i.test(this.sql));
 
     if (isSelect) {
       const rows = stmt.all(...params) as Record<string, unknown>[];
       return { rows, changes: 0, lastRowId: 0 };
+    }
+    if (hasReturning) {
+      const rows = stmt.all(...params) as Record<string, unknown>[];
+      return { rows, changes: rows.length, lastRowId: 0 };
     }
     const info = stmt.run(...params);
     return {
@@ -106,6 +113,8 @@ class MockD1PreparedStatement implements D1PreparedStatement {
 
 export class SqliteD1Mock implements D1Database {
   public readonly sqlite: DatabaseSync;
+  public queryCount = 0;
+  private txChain: Promise<void> = Promise.resolve();
 
   constructor() {
     this.sqlite = new DatabaseSync(':memory:');
@@ -114,10 +123,20 @@ export class SqliteD1Mock implements D1Database {
   }
 
   prepare(query: string): D1PreparedStatement {
-    return new MockD1PreparedStatement(this.sqlite, query);
+    return new MockD1PreparedStatement(this.sqlite, query, [], () => {
+      this.queryCount += 1;
+    });
   }
 
   async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+    // Serialize concurrent db.batch() transactions just like Cloudflare D1 SQLite
+    let release!: () => void;
+    const prev = this.txChain;
+    this.txChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+
     const results: D1Result<T>[] = [];
     this.sqlite.exec('BEGIN IMMEDIATE');
     try {
@@ -134,6 +153,8 @@ export class SqliteD1Mock implements D1Database {
         // already rolled back
       }
       throw err;
+    } finally {
+      release();
     }
   }
 
