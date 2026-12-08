@@ -1,12 +1,7 @@
 {
-  "schema_version": "2.0.0",
-  "hub_url": "https://agy-fairshare.example.workers.dev",
-  "user_id": "alice",
-  "device_id": "alice-macbook-pro",
+  "schema_version": "2.1.0",
   "os": "macos",
-  "enrolled_at": "2026-12-07T04:00:00Z",
   "plugin_hooks_installed": true,
-  "state_cache_path": "/Users/alice/.agy-fairshare/state.json",
   "upload": {
     "debounce_seconds": 2,
     "max_batch_seconds": 15,
@@ -17,21 +12,6 @@
     "low_pool_poll_minutes": 5,
     "t3_cache_min_interval_seconds": 120,
     "group_skip_minutes": 10
-  },
-  "account_filter": {
-    "enabled": true,
-    "family_emails": [
-      "alice@gmail.com",
-      "bob@gmail.com",
-      "carol@gmail.com"
-    ],
-    "ignore_gcp_tos_accounts": true,
-    "app_storage_path": "/Users/alice/Library/Application Support/Antigravity/app_storage.json",
-    "cli_oauth_token_paths": [
-      "/Users/alice/.gemini/antigravity-cli/antigravity-oauth-token",
-      "/Users/alice/.gemini/jetski-standalone-oauth-token"
-    ],
-    "ide_vscdb_path": "/Users/alice/Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb"
   },
   "t3_auto_discovery": {
     "enabled": true,
@@ -62,6 +42,52 @@
       "path": "/Users/alice/.gemini/antigravity-cli/brain",
       "enabled": true,
       "agy_binary_path": "/Users/alice/.local/bin/agy"
+    }
+  ],
+  "groups": [
+    {
+      "group_id": "home-ultra",
+      "hub_url": "https://agy-fairshare.example.workers.dev",
+      "user_id": "alice",
+      "device_id": "alice-macbook-pro",
+      "enrolled_at": "2026-12-07T04:00:00Z",
+      "state_cache_path": "/Users/alice/.agy-fairshare/state-home-ultra.json",
+      "account_filter": {
+        "enabled": true,
+        "family_emails": [
+          "alice@gmail.com",
+          "bob@gmail.com",
+          "carol@gmail.com"
+        ],
+        "t3_instances": [
+          "china0001-20x"
+        ],
+        "ignore_gcp_tos_accounts": true,
+        "app_storage_path": "/Users/alice/Library/Application Support/Antigravity/app_storage.json",
+        "cli_oauth_token_paths": [
+          "/Users/alice/.gemini/antigravity-cli/antigravity-oauth-token",
+          "/Users/alice/.gemini/jetski-standalone-oauth-token"
+        ],
+        "ide_vscdb_path": "/Users/alice/Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb"
+      }
+    },
+    {
+      "group_id": "friends-pro",
+      "hub_url": "https://agy-fairshare.example.workers.dev",
+      "user_id": "alice",
+      "device_id": "alice-mbp-pro",
+      "enrolled_at": "2026-12-07T05:00:00Z",
+      "state_cache_path": "/Users/alice/.agy-fairshare/state-friends-pro.json",
+      "account_filter": {
+        "enabled": true,
+        "family_emails": [
+          "alice-pro@gmail.com"
+        ],
+        "t3_instances": [
+          "friends-pro-1x"
+        ],
+        "ignore_gcp_tos_accounts": true
+      }
     }
   ]
 }

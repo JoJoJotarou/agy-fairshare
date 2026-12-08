@@ -495,7 +495,9 @@ def validate_json_and_samples():
     assert mp["models"]["gemini-4-neon"]["quota_multiplier"] == 1.0
 
     dc = loaded_samples["device-config.sample.json"]
-    assert "~" not in dc["state_cache_path"]
+    assert len(dc["groups"]) >= 2, "device-config sample must demonstrate multi-group config"
+    for g in dc["groups"]:
+        assert "~" not in g["state_cache_path"]
     for wr in dc["watch_roots"]:
         assert "~" not in wr["path"]
 
@@ -561,58 +563,62 @@ def validate_sqlite():
 
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
     triggers = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()]
-    assert len(tables) == 6, f"Expected 6 tables, got {len(tables)}: {tables}"
-    assert len(triggers) == 0, f"Expected 0 triggers in v2, got {triggers}"
+    assert len(tables) == 7, f"Expected 7 tables (with groups), got {len(tables)}: {tables}"
+    assert len(triggers) == 0, f"Expected 0 triggers in v2.1, got {triggers}"
 
     conn.executescript("""
-    INSERT INTO members (user_id, display_name, role, status, share_weight, web_token_hash)
-    VALUES ('alice', 'Alice', 'admin', 'active', 0.5, 'wtok_a'),
-           ('bob', 'Bob', 'member', 'active', 0.5, 'wtok_b'),
-           ('carol', 'Carol', 'member', 'removed', 0.5, 'wtok_c');
-    INSERT INTO devices (device_id, user_id, token_hash, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until)
-    VALUES ('alice-mac', 'alice', 'tok_a', 'macos', '0.1.0', '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z'),
-           ('carol-mac', 'carol', 'tok_c', 'macos', '0.1.0', '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z');
-    INSERT INTO web_sessions (session_hash, user_id, auth_method, expires_at)
-    VALUES ('sess_a', 'alice', 'admin_token', '2026-12-13T12:00:00Z'),
-           ('sess_c', 'carol', 'member_link', '2026-12-13T12:00:00Z');
-    INSERT INTO quota_windows (pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at)
-    VALUES ('gemini', '5h', 150.0, 'auto_median', 64.0, '2026-12-06T17:00:00Z', '2026-12-06T12:00:00Z', 't3_cache', '2026-12-06T14:30:00Z'),
-           ('gemini', '7d', 600.0, 'auto_median', 62.0, '2026-12-13T08:07:13Z', '2026-12-06T08:07:13Z', 't3_cache', '2026-12-06T14:30:00Z'),
-           ('3p', '5h', 12.5, 'preset', 100.0, NULL, NULL, 't3_cache', '2026-12-06T14:30:00Z'),
-           ('3p', '7d', 25.0, 'preset', 100.0, NULL, NULL, 't3_cache', '2026-12-06T14:30:00Z');
-    INSERT OR IGNORE INTO usage_events (event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts)
+    INSERT INTO groups (group_id, name, plan_tier, status)
+    VALUES ('home-ultra', '主家庭组', 'ultra_20x', 'active'),
+           ('friends-pro', '朋友拼车组', 'pro_1x', 'active');
+    INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, web_token_hash)
+    VALUES ('home-ultra', 'alice', 'Alice', 'admin', 'active', 0.5, 'wtok_a'),
+           ('home-ultra', 'bob', 'Bob', 'member', 'active', 0.5, 'wtok_b'),
+           ('home-ultra', 'carol', 'Carol', 'member', 'removed', 0.5, 'wtok_c'),
+           ('friends-pro', 'alice', 'Alice', 'member', 'active', 0.5, 'wtok_a2');
+    INSERT INTO devices (group_id, device_id, user_id, token_hash, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until)
+    VALUES ('home-ultra', 'alice-mac', 'alice', 'tok_a', 'macos', '0.1.0', '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z'),
+           ('home-ultra', 'carol-mac', 'carol', 'tok_c', 'macos', '0.1.0', '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z'),
+           ('friends-pro', 'alice-pro', 'alice', 'tok_a2', 'macos', '0.1.0', '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z', '2026-12-06T12:00:00Z');
+    INSERT INTO web_sessions (session_hash, group_id, user_id, auth_method, expires_at)
+    VALUES ('sess_a', 'home-ultra', 'alice', 'admin_token', '2026-12-13T12:00:00Z'),
+           ('sess_c', 'home-ultra', 'carol', 'member_link', '2026-12-13T12:00:00Z');
+    INSERT INTO quota_windows (group_id, pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at)
+    VALUES ('home-ultra', 'gemini', '5h', 150.0, 'auto_median', 64.0, '2026-12-06T17:00:00Z', '2026-12-06T12:00:00Z', 't3_cache', '2026-12-06T14:30:00Z'),
+           ('home-ultra', 'gemini', '7d', 600.0, 'auto_median', 62.0, '2026-12-13T08:07:13Z', '2026-12-06T08:07:13Z', 't3_cache', '2026-12-06T14:30:00Z'),
+           ('home-ultra', '3p', '5h', 12.5, 'preset', 100.0, NULL, NULL, 't3_cache', '2026-12-06T14:30:00Z'),
+           ('home-ultra', '3p', '7d', 25.0, 'preset', 100.0, NULL, NULL, 't3_cache', '2026-12-06T14:30:00Z');
+    INSERT OR IGNORE INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts)
     VALUES
-      ('ev1', 'alice', 'alice-mac', 'antigravity-app', 'gemini-4-neon', 'gemini', 1000, 5000, 0, 300, 0.01, 1.0, 0.01, 0, '2026-12-06T12:00:00Z'),
-      ('ev2', 'alice', 'alice-mac', 't3-code', 'gemini-4-carbon', 'gemini', 1000, 5000, 0, 300, 0.02, 3.0, 0.06, 0, '2026-12-06T12:15:00Z'),
-      ('ev3', 'alice', 'alice-mac', 'antigravity-cli', 'claude-opus-5-5', '3p', 1000, 5000, 200, 300, 0.03, 1.0, 0.03, 0, '2026-12-06T12:20:00Z');
-    INSERT OR IGNORE INTO usage_events (event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts)
-    VALUES ('ev2', 'alice', 'alice-mac', 't3-code', 'gemini-4-carbon', 'gemini', 1000, 5000, 0, 300, 0.02, 3.0, 0.06, 0, '2026-12-06T12:15:00Z');
-    INSERT INTO config_kv (key, value_json) VALUES ('state_version', '1');
+      ('home-ultra', 'ev1', 'alice', 'alice-mac', 'antigravity-app', 'gemini-4-neon', 'gemini', 1000, 5000, 0, 300, 0.01, 1.0, 0.01, 0, '2026-12-06T12:00:00Z'),
+      ('home-ultra', 'ev2', 'alice', 'alice-mac', 't3-code', 'gemini-4-carbon', 'gemini', 1000, 5000, 0, 300, 0.02, 3.0, 0.06, 0, '2026-12-06T12:15:00Z'),
+      ('home-ultra', 'ev3', 'alice', 'alice-mac', 'antigravity-cli', 'claude-opus-5-5', '3p', 1000, 5000, 200, 300, 0.03, 1.0, 0.03, 0, '2026-12-06T12:20:00Z'),
+      ('friends-pro', 'ev1', 'alice', 'alice-pro', 't3-code', 'gemini-4-neon', 'gemini', 9999, 9999, 0, 999, 9.99, 1.0, 9.99, 0, '2026-12-06T12:05:00Z');
+    INSERT OR IGNORE INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts)
+    VALUES ('home-ultra', 'ev2', 'alice', 'alice-mac', 't3-code', 'gemini-4-carbon', 'gemini', 1000, 5000, 0, 300, 0.02, 3.0, 0.06, 0, '2026-12-06T12:15:00Z');
+    INSERT INTO config_kv (group_id, key, value_json) VALUES ('home-ultra', 'state_version', '1');
     """)
 
     # P0-5 live SQLite verification: removed member carol MUST fail BOTH device auth and web session auth!
     assert conn.execute(
-        "SELECT d.device_id FROM devices d JOIN members m ON m.user_id = d.user_id WHERE d.token_hash = 'tok_c' AND d.status = 'active' AND m.status != 'removed'"
+        "SELECT d.device_id FROM devices d JOIN members m ON m.group_id = d.group_id AND m.user_id = d.user_id WHERE d.token_hash = 'tok_c' AND d.status = 'active' AND m.status != 'removed'"
     ).fetchone() is None, "Removed member passed device auth!"
     assert conn.execute(
-        "SELECT s.user_id FROM web_sessions s JOIN members m ON m.user_id = s.user_id WHERE s.session_hash = 'sess_c' AND s.expires_at > '2026-12-06T12:00:00Z' AND m.status != 'removed'"
+        "SELECT s.user_id FROM web_sessions s JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id WHERE s.session_hash = 'sess_c' AND s.expires_at > '2026-12-06T12:00:00Z' AND m.status != 'removed'"
     ).fetchone() is None, "Removed member passed web session auth!"
 
+    # Cross-group isolation check: querying home-ultra must NEVER see friends-pro's $9.99 event!
     row = conn.execute(
-        "SELECT COUNT(*), ROUND(SUM(api_usd), 4), ROUND(SUM(quota_usd), 4) FROM usage_events WHERE pool_id='gemini'"
+        "SELECT COUNT(*), ROUND(SUM(api_usd), 4), ROUND(SUM(quota_usd), 4) FROM usage_events WHERE group_id='home-ultra' AND pool_id='gemini'"
     ).fetchone()
-    assert row == (2, 0.03, 0.07), f"Dual-track USD or idempotency mismatch: {row}"
+    assert row == (2, 0.03, 0.07), f"Dual-track USD, idempotency, or group isolation mismatch: {row}"
 
-    # Verify Q4 splits quiet1, quiet2, delta_quota_usd, and unpriced_count accurately:
-    # ev1 is at 12:00:00 (inside (11:30, 12:15], outside both quiet margins) -> delta=0.01
-    # ev2 is at 12:15:00 (inside quiet2 [12:13, 12:17] AND inside (11:30, 12:15]) -> quiet2_events=1, delta=0.07
     q4_row = conn.execute("""
         SELECT COALESCE(SUM(CASE WHEN event_ts >= '2026-12-06T11:28:00Z' AND event_ts <= '2026-12-06T11:32:00Z' THEN 1 ELSE 0 END), 0),
                COALESCE(SUM(CASE WHEN event_ts >= '2026-12-06T12:13:00Z' AND event_ts <= '2026-12-06T12:17:00Z' THEN 1 ELSE 0 END), 0),
                ROUND(COALESCE(SUM(CASE WHEN event_ts > '2026-12-06T11:30:00Z' AND event_ts <= '2026-12-06T12:15:00Z' THEN quota_usd ELSE 0 END), 0.0), 4),
                COALESCE(SUM(CASE WHEN event_ts > '2026-12-06T11:30:00Z' AND event_ts <= '2026-12-06T12:15:00Z' THEN is_unpriced ELSE 0 END), 0)
         FROM usage_events
-        WHERE pool_id = 'gemini' AND event_ts >= '2026-12-06T11:28:00Z' AND event_ts <= '2026-12-06T12:17:00Z'
+        WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND event_ts >= '2026-12-06T11:28:00Z' AND event_ts <= '2026-12-06T12:17:00Z'
     """).fetchone()
     assert q4_row == (0, 1, 0.07, 0), f"Q4 quiet-margin / delta split mismatch: {q4_row}"
 
@@ -621,14 +627,14 @@ def validate_sqlite():
         for s in qsql.split(";")
         if s.strip() and any(l and not l.startswith("--") for l in s.strip().splitlines())
     ]
-    assert len(stmts) == 11, f"Expected 11 queries in queries.sql, got {len(stmts)}"
+    assert len(stmts) == 12, f"Expected 12 queries in queries.sql, got {len(stmts)}"
     for i, stmt in enumerate(stmts, 1):
         plan = [r[3] for r in conn.execute(f"EXPLAIN QUERY PLAN {stmt}").fetchall()]
         plan_str = " | ".join(plan)
         assert "SCAN" not in plan_str, f"Q{i} has full-table SCAN: {plan_str}"
         assert "SEARCH" in plan_str, f"Q{i} missing SEARCH index: {plan_str}"
         conn.execute(stmt).fetchall()
-    print(f"OK SQLITE: {len(tables)} tables + 0 triggers + removed-member auth guard + {len(stmts)} indexed queries verified (0 SCANs)")
+    print(f"OK SQLITE: {len(tables)} tables + 0 triggers + multi-group isolation + removed-member auth guard + {len(stmts)} indexed queries verified (0 SCANs)")
 
 
 def main():

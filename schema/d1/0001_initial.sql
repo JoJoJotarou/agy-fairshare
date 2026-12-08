@@ -1,35 +1,47 @@
--- Cloudflare D1 (SQLite) Schema for agy-fairshare (v2 Minimalist High-Stability Architecture)
--- Built for 2-6 member Google One Family Groups across N devices.
+-- Cloudflare D1 (SQLite) Schema for agy-fairshare (v2.1 Minimalist Multi-Group Architecture)
+-- Supports 1..N independent Google One Family Groups hosted on a single Cloudflare Worker + D1.
 -- D1 Free tier constraints respected by design:
 --   * 500 MB per database (5 GB account total), 5M rows read/day, 100k rows written/day
 --   * 50 queries per Worker invocation (use db.batch()) & max 100 bound params per statement
 -- Design principles:
---   * 6 tables, 0 triggers, 6 secondary indexes (every hot query hits SEARCH ... USING INDEX, zero SCAN)
---   * Single covering index on usage_events computes BOTH 7d and 5h windows in ONE query
+--   * 7 tables, 0 triggers, 6 secondary indexes (every hot query hits SEARCH ... USING INDEX, zero SCAN)
+--   * Strict physical isolation via group_id prefix on all primary keys, foreign keys, and indexes
+--   * Single covering index on usage_events computes BOTH 7d and 5h USD + 4-bucket tokens in ONE query
 --   * Per-user covering index supports instant strict-alert checks on ingest without busting group cache
---   * Group-level state snapshot cached in config_kv (min 5m cooldown, capped at next reset/tail boundary)
 --   * Dual-track valuation frozen at ingest: api_usd (official API list $) & quota_usd (api_usd * quota_multiplier)
 
 PRAGMA foreign_keys = ON;
 
--- 1. Family group members (2-6 members; single runtime source of truth for status & weights)
+-- 1. Family groups hosted by this Hub (enables multi-family group isolation on a single Worker + D1)
+CREATE TABLE IF NOT EXISTS groups (
+    group_id   TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    plan_tier  TEXT NOT NULL DEFAULT 'ultra_20x' CHECK (plan_tier IN ('pro_1x', 'ultra_5x', 'ultra_20x', 'custom')),
+    status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 2. Family group members (2-6 members per group; single runtime source of truth for status & weights)
 -- Soft-deleted via status='removed' so current-window spent quota stays in physical pool totals.
 CREATE TABLE IF NOT EXISTS members (
-    user_id        TEXT PRIMARY KEY,
+    group_id       TEXT NOT NULL REFERENCES groups(group_id) ON DELETE RESTRICT,
+    user_id        TEXT NOT NULL,
     display_name   TEXT NOT NULL,
     role           TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
     status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'removed')),
     share_weight   REAL NOT NULL CHECK (share_weight >= 0.0 AND share_weight <= 1.0),
     web_token_hash TEXT UNIQUE,
     joined_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (group_id, user_id)
 );
 
--- 2. Registered N devices per member (scoped DeviceBearerAuth token hash + sync watermark)
+-- 3. Registered N devices per member per group (scoped DeviceBearerAuth token hash + sync watermark)
 -- logs_flushed_until records the UTC watermark up to which local logs have been scanned & uploaded.
 CREATE TABLE IF NOT EXISTS devices (
-    device_id          TEXT PRIMARY KEY,
-    user_id            TEXT NOT NULL REFERENCES members(user_id) ON DELETE RESTRICT,
+    group_id           TEXT NOT NULL,
+    device_id          TEXT NOT NULL,
+    user_id            TEXT NOT NULL,
     token_hash         TEXT NOT NULL UNIQUE,
     status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
     os                 TEXT NOT NULL CHECK (os IN ('macos', 'windows', 'linux')),
@@ -37,35 +49,40 @@ CREATE TABLE IF NOT EXISTS devices (
     enrolled_at        TEXT NOT NULL,
     last_seen_at       TEXT NOT NULL,
     logs_flushed_until TEXT NOT NULL,
-    clock_skew_ms      INTEGER NOT NULL DEFAULT 0
+    clock_skew_ms      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (group_id, device_id),
+    FOREIGN KEY (group_id, user_id) REFERENCES members(group_id, user_id) ON DELETE RESTRICT
 );
 
-CREATE INDEX IF NOT EXISTS idx_devices_user_seen
-    ON devices (user_id, status, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_devices_group_user_seen
+    ON devices (group_id, user_id, status, last_seen_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_devices_status_seen
-    ON devices (status, last_seen_at DESC, user_id, logs_flushed_until);
+CREATE INDEX IF NOT EXISTS idx_devices_group_status_seen
+    ON devices (group_id, status, last_seen_at DESC, user_id, logs_flushed_until);
 
--- 3. Built-in Web Dashboard browser sessions (admin_token or passwordless member_link; CSRF-protected)
+-- 4. Built-in Web Dashboard browser sessions (scoped to a group + user; CSRF-protected)
 CREATE TABLE IF NOT EXISTS web_sessions (
     session_hash TEXT PRIMARY KEY,
-    user_id      TEXT NOT NULL REFERENCES members(user_id) ON DELETE RESTRICT,
+    group_id     TEXT NOT NULL,
+    user_id      TEXT NOT NULL,
     auth_method  TEXT NOT NULL CHECK (auth_method IN ('admin_token', 'member_link')),
     expires_at   TEXT NOT NULL,
-    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    FOREIGN KEY (group_id, user_id) REFERENCES members(group_id, user_id) ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS idx_web_sessions_expires
     ON web_sessions (expires_at ASC);
 
--- 4. Strictly anonymized, finalized (source='MODEL', status='DONE') raw usage events
+-- 5. Strictly anonymized, finalized (source='MODEL', status='DONE') raw usage events
 -- Retained for group_config.retention_days (default 30, range 7-90), pruned in indexed 500-row loops.
 -- NOTE: Zero source code, prompts, filesystem paths, conversation IDs, or emails are stored.
--- 16 columns -> ingest batches chunked at <= 5 rows/statement (80 params <= D1 100-param limit) in 1 db.batch().
+-- 17 columns -> ingest batches chunked at <= 5 rows/statement (85 params <= D1 100-param limit) in 1 db.batch().
 CREATE TABLE IF NOT EXISTS usage_events (
-    event_id              TEXT PRIMARY KEY,
-    user_id               TEXT NOT NULL REFERENCES members(user_id) ON DELETE RESTRICT,
-    device_id             TEXT NOT NULL REFERENCES devices(device_id) ON DELETE RESTRICT,
+    group_id              TEXT NOT NULL,
+    event_id              TEXT NOT NULL,
+    user_id               TEXT NOT NULL,
+    device_id             TEXT NOT NULL,
     client_app            TEXT NOT NULL CHECK (client_app IN ('antigravity-app', 'antigravity-ide', 'antigravity-cli', 't3-code', 'acp-other')),
     model                 TEXT NOT NULL,
     pool_id               TEXT NOT NULL CHECK (pool_id IN ('gemini', '3p')),
@@ -78,25 +95,31 @@ CREATE TABLE IF NOT EXISTS usage_events (
     quota_usd             REAL NOT NULL CHECK (quota_usd >= 0),
     is_unpriced           INTEGER NOT NULL DEFAULT 0 CHECK (is_unpriced IN (0, 1)),
     event_ts              TEXT NOT NULL,
-    ingested_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    ingested_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (group_id, event_id),
+    FOREIGN KEY (group_id, user_id) REFERENCES members(group_id, user_id) ON DELETE RESTRICT,
+    FOREIGN KEY (group_id, device_id) REFERENCES devices(group_id, device_id) ON DELETE RESTRICT
 );
 
--- Single covering index computes BOTH 7d and 5h pool sums + post-snapshot spend in ONE SQL query
-CREATE INDEX IF NOT EXISTS idx_events_pool_ts
-    ON usage_events (pool_id, event_ts DESC, user_id, quota_usd, api_usd, is_unpriced);
+-- Single covering index computes BOTH 7d and 5h USD + 4-bucket tokens + daily trend in ONE SQL query
+CREATE INDEX IF NOT EXISTS idx_events_group_pool_ts
+    ON usage_events (
+        group_id, pool_id, event_ts DESC,
+        user_id, quota_usd, api_usd, is_unpriced,
+        input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens
+    );
 
 -- Covering index for instant per-user strict alert checks on POST /v1/ingest
-CREATE INDEX IF NOT EXISTS idx_events_user_pool_ts
-    ON usage_events (user_id, pool_id, event_ts DESC, quota_usd);
+CREATE INDEX IF NOT EXISTS idx_events_group_user_pool_ts
+    ON usage_events (group_id, user_id, pool_id, event_ts DESC, quota_usd);
 
--- Supports indexed batched retention pruning without full-table scan
+-- Supports indexed batched retention pruning across all groups without full-table scan
 CREATE INDEX IF NOT EXISTS idx_events_ts
     ON usage_events (event_ts ASC);
 
--- 5. Official quota windows (fixed 4 rows: ('gemini','5h'), ('gemini','7d'), ('3p','5h'), ('3p','7d'))
--- Stores latest official remaining_pct (float64), official reset_at, decoupled accounting_started_at,
--- and fixed pool capacity cap_usd (tier preset -> 3-sample auto-median lock -> admin override).
+-- 6. Official quota windows (4 rows per group: ('gemini','5h'), ('gemini','7d'), ('3p','5h'), ('3p','7d'))
 CREATE TABLE IF NOT EXISTS quota_windows (
+    group_id              TEXT NOT NULL REFERENCES groups(group_id) ON DELETE RESTRICT,
     pool_id               TEXT NOT NULL CHECK (pool_id IN ('gemini', '3p')),
     window_type           TEXT NOT NULL CHECK (window_type IN ('5h', '7d')),
     cap_usd               REAL NOT NULL CHECK (cap_usd > 0),
@@ -107,14 +130,16 @@ CREATE TABLE IF NOT EXISTS quota_windows (
     source                TEXT CHECK (source IN ('t3_cache', 'agy_cli', 'admin_override')),
     observed_at           TEXT,
     updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    PRIMARY KEY (pool_id, window_type)
+    PRIMARY KEY (group_id, pool_id, window_type)
 );
 
--- 6. Key-value store for group_config, model_rates, per-window calibration state ('cal:<pool>:<win>'),
---    group state_cache (with valid_until + CAS version), state_version, alert_state, and
+-- 7. Per-group key-value store for group_config, model_rates, calibration state ('cal:<pool>:<win>'),
+--    state_cache (with valid_until + CAS version), state_version, alert_state, and
 --    per-code single-use enroll entries ('enroll:<sha256_code>').
 CREATE TABLE IF NOT EXISTS config_kv (
-    key        TEXT PRIMARY KEY,
+    group_id   TEXT NOT NULL REFERENCES groups(group_id) ON DELETE RESTRICT,
+    key        TEXT NOT NULL,
     value_json TEXT NOT NULL,
-    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (group_id, key)
 );

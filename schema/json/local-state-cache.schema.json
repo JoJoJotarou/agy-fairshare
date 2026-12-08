@@ -7,6 +7,8 @@
   "additionalProperties": false,
   "required": [
     "schema_version",
+    "group_id",
+    "group_name",
     "state_version",
     "synced_at",
     "valid_until",
@@ -18,6 +20,8 @@
   ],
   "properties": {
     "schema_version": { "type": "string", "pattern": "^2\\.[0-9]+\\.[0-9]+$" },
+    "group_id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+    "group_name": { "type": "string", "minLength": 1, "maxLength": 64 },
     "state_version": { "type": "integer", "minimum": 0 },
     "synced_at": {
       "type": "string",
@@ -183,6 +187,17 @@
           "type": "string",
           "enum": ["OK", "WARN_80", "WARN_95", "OVER_100", "OVER_REPEAT", "N_A"],
           "description": "Evaluated strictly from this window's tail_borrow_open and user_share_progress_pct (80<=p<95 WARN_80, 95<=p<100 WARN_95, p>=100 OVER_100)."
+        },
+        "tokens": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["input_tokens", "cache_read_tokens", "cache_creation_tokens", "output_tokens"],
+          "properties": {
+            "input_tokens": { "type": "integer", "minimum": 0 },
+            "cache_read_tokens": { "type": "integer", "minimum": 0 },
+            "cache_creation_tokens": { "type": "integer", "minimum": 0 },
+            "output_tokens": { "type": "integer", "minimum": 0 }
+          }
         }
       }
     }
