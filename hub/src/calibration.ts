@@ -1,0 +1,514 @@
+import { parseUtcMs, toUtcIso, WINDOW_DURATION_SECONDS } from './defaults.js';
+import type {
+  CalibrationAnchorPoint,
+  CalibrationConfig,
+  CalibrationState,
+  CapSource,
+  PoolId,
+  QuotaAnchorItem,
+  QuotaWindowRecord,
+  WindowType,
+} from './types.js';
+
+export function calibrationKvKey(poolId: PoolId, windowType: WindowType): string {
+  return `cal:${poolId}:${windowType}`;
+}
+
+export function emptyCalibrationState(): CalibrationState {
+  return {
+    version: 0,
+    start_anchor: null,
+    pending_end: null,
+    samples: [],
+    redrift_samples: [],
+    redrift_direction: null,
+  };
+}
+
+export function computeMedian(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return sorted[mid];
+  }
+  return (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * ADR-0007 §1.2: Rollover occurs when reset_at becomes null, becomes non-null,
+ * or shifts by strictly more than 120 seconds.
+ */
+export function detectWindowRollover(
+  existingResetAt: string | null,
+  incomingResetAt: string | null,
+): boolean {
+  if (existingResetAt === null && incomingResetAt === null) return false;
+  if (existingResetAt === null || incomingResetAt === null) return true;
+  return Math.abs(parseUtcMs(existingResetAt) - parseUtcMs(incomingResetAt)) > 120_000;
+}
+
+export interface SampleApplicationResult {
+  nextState: CalibrationState;
+  newCapUsd: number | null;
+  newCapSource: CapSource | null;
+  locked: boolean;
+  redrifted: boolean;
+}
+
+/**
+ * Pure 3-sample auto-median lock & >25% same-direction 3-sample redrift engine.
+ * NEVER alters cap when cap_source === 'admin_override'.
+ */
+export function applyCalibrationSample(
+  currentCapUsd: number,
+  currentCapSource: CapSource,
+  state: CalibrationState,
+  cHat: number,
+  config: CalibrationConfig,
+): SampleApplicationResult {
+  const nextState: CalibrationState = {
+    ...state,
+    samples: [...state.samples],
+    redrift_samples: [...state.redrift_samples],
+  };
+
+  if (!Number.isFinite(cHat) || cHat <= 0) {
+    return { nextState, newCapUsd: null, newCapSource: null, locked: false, redrifted: false };
+  }
+
+  // Admin override is strictly immune to auto-calibration
+  if (currentCapSource === 'admin_override') {
+    return { nextState, newCapUsd: null, newCapSource: null, locked: false, redrifted: false };
+  }
+
+  if (currentCapSource === 'preset') {
+    nextState.samples.push(cHat);
+    if (nextState.samples.length >= config.auto_median_samples) {
+      const recent = nextState.samples.slice(-config.auto_median_samples);
+      const lockedCap = computeMedian(recent);
+      nextState.samples = [];
+      nextState.redrift_samples = [];
+      nextState.redrift_direction = null;
+      return {
+        nextState,
+        newCapUsd: lockedCap,
+        newCapSource: 'auto_median',
+        locked: true,
+        redrifted: false,
+      };
+    }
+    return { nextState, newCapUsd: null, newCapSource: null, locked: false, redrifted: false };
+  }
+
+  // currentCapSource === 'auto_median': check strict > redrift_threshold_pct (25%)
+  const ratio = config.redrift_threshold_pct / 100.0;
+  const upperBound = currentCapUsd * (1.0 + ratio);
+  const lowerBound = currentCapUsd * (1.0 - ratio);
+
+  let dir: 'up' | 'down' | null = null;
+  if (cHat > upperBound) {
+    dir = 'up';
+  } else if (cHat < lowerBound) {
+    dir = 'down';
+  }
+
+  if (dir === null) {
+    nextState.redrift_direction = null;
+    nextState.redrift_samples = [];
+    return { nextState, newCapUsd: null, newCapSource: null, locked: false, redrifted: false };
+  }
+
+  if (nextState.redrift_direction === dir) {
+    nextState.redrift_samples.push(cHat);
+  } else {
+    nextState.redrift_direction = dir;
+    nextState.redrift_samples = [cHat];
+  }
+
+  if (nextState.redrift_samples.length >= config.auto_median_samples) {
+    const recent = nextState.redrift_samples.slice(-config.auto_median_samples);
+    const relockedCap = computeMedian(recent);
+    nextState.redrift_samples = [];
+    nextState.redrift_direction = null;
+    return {
+      nextState,
+      newCapUsd: relockedCap,
+      newCapSource: 'auto_median',
+      locked: false,
+      redrifted: true,
+    };
+  }
+
+  return { nextState, newCapUsd: null, newCapSource: null, locked: false, redrifted: false };
+}
+
+interface Q4Row {
+  quiet1_events: number;
+  quiet2_events: number;
+  delta_quota_usd: number;
+  unpriced_count: number;
+}
+
+/**
+ * Q4: Single-pass covering-index calibration check for quiet margins + exact (t1, t2] delta.
+ */
+async function runQ4CalibrationCheck(
+  db: D1Database,
+  groupId: string,
+  poolId: PoolId,
+  t1Ms: number,
+  t2Ms: number,
+  quietMarginMs: number,
+): Promise<Q4Row> {
+  const q1Start = toUtcIso(t1Ms - quietMarginMs);
+  const q1End = toUtcIso(t1Ms + quietMarginMs);
+  const q2Start = toUtcIso(t2Ms - quietMarginMs);
+  const q2End = toUtcIso(t2Ms + quietMarginMs);
+  const t1Iso = toUtcIso(t1Ms);
+  const t2Iso = toUtcIso(t2Ms);
+
+  const row = await db
+    .prepare(
+      `SELECT COALESCE(SUM(CASE WHEN event_ts >= ? AND event_ts <= ? THEN 1 ELSE 0 END), 0) AS quiet1_events,
+              COALESCE(SUM(CASE WHEN event_ts >= ? AND event_ts <= ? THEN 1 ELSE 0 END), 0) AS quiet2_events,
+              COALESCE(SUM(CASE WHEN event_ts >  ? AND event_ts <= ? THEN quota_usd ELSE 0 END), 0.0) AS delta_quota_usd,
+              COALESCE(SUM(CASE WHEN event_ts >  ? AND event_ts <= ? THEN is_unpriced ELSE 0 END), 0) AS unpriced_count
+       FROM usage_events
+       WHERE group_id = ? AND pool_id = ? AND event_ts >= ? AND event_ts <= ?`,
+    )
+    .bind(
+      q1Start,
+      q1End,
+      q2Start,
+      q2End,
+      t1Iso,
+      t2Iso,
+      t1Iso,
+      t2Iso,
+      groupId,
+      poolId,
+      q1Start,
+      q2End,
+    )
+    .first<Q4Row>();
+
+  return {
+    quiet1_events: Number(row?.quiet1_events ?? 0),
+    quiet2_events: Number(row?.quiet2_events ?? 0),
+    delta_quota_usd: Number(row?.delta_quota_usd ?? 0),
+    unpriced_count: Number(row?.unpriced_count ?? 0),
+  };
+}
+
+/**
+ * Verify every active member has >= 1 active device AND all active devices have logs_flushed_until >= t2Iso.
+ */
+async function checkLogsCompleteAt(
+  db: D1Database,
+  groupId: string,
+  t2Iso: string,
+): Promise<boolean> {
+  const activeMembersRes = await db
+    .prepare(`SELECT user_id FROM members WHERE group_id = ? AND status = 'active'`)
+    .bind(groupId)
+    .all<{ user_id: string }>();
+  const activeMemberIds = (activeMembersRes.results ?? []).map((r) => r.user_id);
+  if (activeMemberIds.length === 0) return false;
+
+  // Q7: covering index active_devices_health
+  const devicesRes = await db
+    .prepare(
+      `SELECT user_id, last_seen_at, logs_flushed_until
+       FROM devices
+       WHERE group_id = ? AND status = 'active'
+       ORDER BY last_seen_at DESC`,
+    )
+    .bind(groupId)
+    .all<{ user_id: string; last_seen_at: string; logs_flushed_until: string }>();
+
+  const devices = devicesRes.results ?? [];
+  const activeMemberSet = new Set(activeMemberIds);
+  const memberDeviceCount = new Map<string, number>();
+
+  for (const dev of devices) {
+    if (!activeMemberSet.has(dev.user_id)) continue;
+    memberDeviceCount.set(dev.user_id, (memberDeviceCount.get(dev.user_id) ?? 0) + 1);
+    if (dev.logs_flushed_until < t2Iso) {
+      return false;
+    }
+  }
+
+  for (const uid of activeMemberIds) {
+    if ((memberDeviceCount.get(uid) ?? 0) === 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSameCyclePair(a1: CalibrationAnchorPoint, a2: CalibrationAnchorPoint): boolean {
+  if (!a1.reset_at || !a2.reset_at) return false;
+  return Math.abs(parseUtcMs(a1.reset_at) - parseUtcMs(a2.reset_at)) <= 60_000;
+}
+
+function isValidDrop(dropPct: number, minDropPct: number): boolean {
+  return dropPct >= minDropPct && dropPct <= 80.0;
+}
+
+export interface AnchorProcessResult {
+  updated: boolean;
+  ignoredOutOfOrder: boolean;
+  rolledOver: boolean;
+  sampleRecorded: boolean;
+  capUpdated: boolean;
+}
+
+export async function processAnchorForWindow(
+  db: D1Database,
+  groupId: string,
+  item: QuotaAnchorItem,
+  calConfig: CalibrationConfig,
+  nowMs: number,
+): Promise<AnchorProcessResult> {
+  const nowIso = toUtcIso(nowMs);
+  const kvKey = calibrationKvKey(item.pool_id, item.window_type);
+
+  // Q8 + Q9
+  const [winRow, kvRow] = await Promise.all([
+    db
+      .prepare(
+        `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+         FROM quota_windows
+         WHERE group_id = ? AND pool_id = ? AND window_type = ?`,
+      )
+      .bind(groupId, item.pool_id, item.window_type)
+      .first<QuotaWindowRecord>(),
+    db
+      .prepare(`SELECT value_json, updated_at FROM config_kv WHERE group_id = ? AND key = ?`)
+      .bind(groupId, kvKey)
+      .first<{ value_json: string; updated_at: string }>(),
+  ]);
+
+  if (!winRow) {
+    return {
+      updated: false,
+      ignoredOutOfOrder: false,
+      rolledOver: false,
+      sampleRecorded: false,
+      capUpdated: false,
+    };
+  }
+
+  // Strictly monotonic observed_at guard (reject out-of-order and duplicate snapshots)
+  if (winRow.observed_at !== null && item.observed_at <= winRow.observed_at) {
+    return {
+      updated: false,
+      ignoredOutOfOrder: true,
+      rolledOver: false,
+      sampleRecorded: false,
+      capUpdated: false,
+    };
+  }
+
+  let calState: CalibrationState = emptyCalibrationState();
+  if (kvRow) {
+    try {
+      calState = { ...emptyCalibrationState(), ...JSON.parse(kvRow.value_json) };
+    } catch {
+      calState = emptyCalibrationState();
+    }
+  }
+
+  const rolledOver = detectWindowRollover(winRow.reset_at, item.reset_at);
+  const durationMs = WINDOW_DURATION_SECONDS[item.window_type] * 1000;
+  const incomingDefaultStart = item.reset_at
+    ? toUtcIso(parseUtcMs(item.reset_at) - durationMs)
+    : null;
+
+  let nextAccountingStartedAt = winRow.accounting_started_at;
+  if (rolledOver) {
+    nextAccountingStartedAt = incomingDefaultStart;
+  } else if (nextAccountingStartedAt === null && incomingDefaultStart !== null) {
+    nextAccountingStartedAt = incomingDefaultStart;
+  }
+
+  const incomingPoint: CalibrationAnchorPoint = {
+    observed_at: item.observed_at,
+    remaining_pct: item.remaining_pct,
+    reset_at: item.reset_at,
+  };
+  const quietMarginMs = calConfig.quiet_margin_seconds * 1000;
+  const minSpanMs = 2 * quietMarginMs; // 240s when quiet_margin_seconds=120
+  const obsMs = parseUtcMs(item.observed_at);
+
+  let sampleRecorded = false;
+  let newCapUsd: number | null = null;
+  let newCapSource: CapSource | null = null;
+
+  const tryConfirmCandidate = async (
+    startPt: CalibrationAnchorPoint,
+    endPt: CalibrationAnchorPoint,
+  ): Promise<'confirmed' | 'rejected' | 'waiting_logs'> => {
+    const t1Ms = parseUtcMs(startPt.observed_at);
+    const t2Ms = parseUtcMs(endPt.observed_at);
+    const dropPct = startPt.remaining_pct - endPt.remaining_pct;
+    if (!isSameCyclePair(startPt, endPt) || !isValidDrop(dropPct, calConfig.min_drop_pct)) {
+      return 'rejected';
+    }
+    const q4 = await runQ4CalibrationCheck(db, groupId, item.pool_id, t1Ms, t2Ms, quietMarginMs);
+    if (
+      q4.quiet1_events > 0 ||
+      q4.quiet2_events > 0 ||
+      q4.unpriced_count > 0 ||
+      q4.delta_quota_usd <= 0
+    ) {
+      return 'rejected';
+    }
+    const logsComplete = await checkLogsCompleteAt(db, groupId, endPt.observed_at);
+    if (!logsComplete) {
+      return 'waiting_logs';
+    }
+    const cHat = q4.delta_quota_usd / (dropPct / 100.0);
+    const applied = applyCalibrationSample(
+      winRow.cap_usd,
+      winRow.cap_source,
+      calState,
+      cHat,
+      calConfig,
+    );
+    calState = applied.nextState;
+    if (applied.newCapUsd !== null && applied.newCapSource !== null) {
+      newCapUsd = applied.newCapUsd;
+      newCapSource = applied.newCapSource;
+    }
+    sampleRecorded = true;
+    return 'confirmed';
+  };
+
+  if (rolledOver) {
+    calState.start_anchor = item.reset_at ? incomingPoint : null;
+    calState.pending_end = null;
+  } else {
+    // 1. Check if an existing pending_end needs rebound cancellation or confirmation
+    if (calState.pending_end && calState.start_anchor) {
+      const t2Ms = parseUtcMs(calState.pending_end.observed_at);
+      const withinQuietWindow = obsMs - t2Ms <= quietMarginMs;
+
+      if (withinQuietWindow && item.remaining_pct > calState.pending_end.remaining_pct + 0.5) {
+        // Pre-deduct rebound cancellation rule (e.g. 95% -> 90% -> 92%): replace pending_end
+        const t1Ms = parseUtcMs(calState.start_anchor.observed_at);
+        const reboundDrop = calState.start_anchor.remaining_pct - item.remaining_pct;
+        if (
+          isSameCyclePair(calState.start_anchor, incomingPoint) &&
+          obsMs - t1Ms >= minSpanMs &&
+          isValidDrop(reboundDrop, calConfig.min_drop_pct)
+        ) {
+          calState.pending_end = incomingPoint;
+        } else {
+          calState.pending_end = null;
+        }
+      } else if (Math.max(nowMs, obsMs) >= t2Ms + quietMarginMs) {
+        const outcome = await tryConfirmCandidate(calState.start_anchor, calState.pending_end);
+        if (outcome === 'confirmed') {
+          calState.start_anchor = calState.pending_end;
+          calState.pending_end = null;
+        } else if (outcome === 'rejected') {
+          // Discard potentially noisy pending_end and start fresh from the new anchor
+          calState.start_anchor = item.reset_at ? incomingPoint : null;
+          calState.pending_end = null;
+        } else if (Math.max(nowMs, obsMs) - t2Ms > 30 * 60_000) {
+          // Stale pending candidate whose logs never flushed in 30m: skip safely
+          calState.start_anchor = item.reset_at ? incomingPoint : null;
+          calState.pending_end = null;
+        }
+      }
+    }
+
+    // 2. Advance start_anchor / create new pending_end with incomingPoint
+    if (!calState.start_anchor) {
+      if (item.reset_at) {
+        calState.start_anchor = incomingPoint;
+      }
+    } else if (!calState.pending_end) {
+      const t1Ms = parseUtcMs(calState.start_anchor.observed_at);
+      const dropPct = calState.start_anchor.remaining_pct - item.remaining_pct;
+      if (
+        isSameCyclePair(calState.start_anchor, incomingPoint) &&
+        obsMs - t1Ms >= minSpanMs &&
+        isValidDrop(dropPct, calConfig.min_drop_pct)
+      ) {
+        if (nowMs >= obsMs + quietMarginMs) {
+          // Incoming snapshot is already older than quiet margin: evaluate directly
+          const outcome = await tryConfirmCandidate(calState.start_anchor, incomingPoint);
+          if (outcome === 'confirmed' || outcome === 'rejected') {
+            calState.start_anchor = incomingPoint;
+            calState.pending_end = null;
+          } else {
+            calState.pending_end = incomingPoint;
+          }
+        } else {
+          calState.pending_end = incomingPoint;
+        }
+      } else if (item.remaining_pct > calState.start_anchor.remaining_pct) {
+        // Watermark rebounded higher than start anchor; refresh start anchor
+        calState.start_anchor = incomingPoint;
+      }
+    }
+  }
+
+  calState.version = (calState.version ?? 0) + 1;
+
+  // Atomic batch write: quota_windows snapshot + guarded cap update + calibration state
+  const statements: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE quota_windows
+         SET remaining_pct = ?, reset_at = ?, accounting_started_at = ?, source = ?, observed_at = ?, updated_at = ?
+         WHERE group_id = ? AND pool_id = ? AND window_type = ?`,
+      )
+      .bind(
+        item.remaining_pct,
+        item.reset_at,
+        nextAccountingStartedAt,
+        item.source,
+        item.observed_at,
+        nowIso,
+        groupId,
+        item.pool_id,
+        item.window_type,
+      ),
+  ];
+
+  if (newCapUsd !== null && newCapSource !== null) {
+    // Never clobber admin_override even under concurrency
+    statements.push(
+      db
+        .prepare(
+          `UPDATE quota_windows
+           SET cap_usd = ?, cap_source = ?, updated_at = ?
+           WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cap_source != 'admin_override'`,
+        )
+        .bind(newCapUsd, newCapSource, nowIso, groupId, item.pool_id, item.window_type),
+    );
+  }
+
+  statements.push(
+    db
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .bind(groupId, kvKey, JSON.stringify(calState), nowIso),
+  );
+
+  await db.batch(statements);
+
+  return {
+    updated: true,
+    ignoredOutOfOrder: false,
+    rolledOver,
+    sampleRecorded,
+    capUpdated: newCapUsd !== null && winRow.cap_source !== 'admin_override',
+  };
+}
