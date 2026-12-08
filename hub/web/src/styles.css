@@ -671,7 +671,8 @@ button, input, select {
 }
 
 /* ── Member Fair-Share Hairline List + Smooth Expandable Token Drawer ───────── */
-.member-table {
+.member-table,
+.member-list {
   width: 100%;
   border-top: 1px solid var(--line);
 }
@@ -1541,7 +1542,7 @@ button, input, select {
   font-size: 12.5px;
   font-weight: 500;
   box-shadow: var(--shadow-pop);
-  z-index: 60;
+  z-index: 70;
   animation: toastIn 0.2s var(--ease-out);
 }
 
@@ -1968,7 +1969,7 @@ button, input, select {
 }
 .indent-field {
   margin-left: 24px;
-  max-width: 320px;
+  max-width: 480px;
 }
 
 /* Unified Pill Buttons matching Mobbin .btn-ink / .btn-soft */
@@ -2045,6 +2046,7 @@ button, input, select {
 }
 .field input[type="text"],
 .field input[type="email"],
+.field input[type="url"],
 .field input[type="password"],
 .field input[type="number"],
 .field select {

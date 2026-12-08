@@ -25,7 +25,8 @@ function escapeRegexLiteral(s: string): string {
 }
 
 export function matchesWildcard(value: string, pattern: string): boolean {
-  const reStr = '^' + pattern.toLowerCase().split('*').map(escapeRegexLiteral).join('.*') + '$';
+  const collapsed = pattern.toLowerCase().replace(/\*+/g, '*');
+  const reStr = '^' + collapsed.split('*').map(escapeRegexLiteral).join('.*') + '$';
   return new RegExp(reStr, 'i').test(value.toLowerCase());
 }
 
@@ -66,24 +67,28 @@ export function resolveModelAlias(
     };
   }
 
-  // 3. Longest-prefix match in aliases (so 'gemini-pro-orchestrator-neon' matches before 'gemini-pro-orchestrator')
-  const aliasKeys = Object.keys(rates.aliases).sort((a, b) => b.length - a.length);
-  for (const key of aliasKeys) {
-    if (normalizedSlug === key || normalizedSlug.startsWith(`${key}-`)) {
+  // 3. Longest-prefix match across BOTH models and aliases (ties prefer models over aliases)
+  let bestPrefixLen = -1;
+  let bestMatch: { canonicalModel: string; entry: ModelRateEntry | null } | null = null;
+
+  for (const key of Object.keys(rates.models)) {
+    if (normalizedSlug.startsWith(`${key}-`) && key.length > bestPrefixLen) {
+      bestPrefixLen = key.length;
+      bestMatch = { canonicalModel: key, entry: rates.models[key] };
+    }
+  }
+  for (const key of Object.keys(rates.aliases)) {
+    if ((normalizedSlug === key || normalizedSlug.startsWith(`${key}-`)) && key.length > bestPrefixLen) {
       const target = rates.aliases[key];
-      return {
+      bestPrefixLen = key.length;
+      bestMatch = {
         canonicalModel: target,
         entry: Object.hasOwn(rates.models, target) ? rates.models[target] : null,
       };
     }
   }
-
-  // 4. Longest-prefix match in models (e.g. versioned suffix like 'claude-opus-5-5-20261201')
-  const modelKeys = Object.keys(rates.models).sort((a, b) => b.length - a.length);
-  for (const key of modelKeys) {
-    if (normalizedSlug.startsWith(`${key}-`)) {
-      return { canonicalModel: key, entry: rates.models[key] };
-    }
+  if (bestMatch) {
+    return bestMatch;
   }
 
   return { canonicalModel: normalizedSlug, entry: null };
@@ -170,8 +175,16 @@ export function validateModelRates(
   if (!isValidUtcIso(obj.updated_at)) {
     return { ok: false, message: 'model_rates.updated_at must be a valid UTC ISO string' };
   }
-  if (typeof obj.effort_suffix_regex !== 'string' || obj.effort_suffix_regex.length < 1) {
-    return { ok: false, message: 'model_rates.effort_suffix_regex must be a non-empty string' };
+  if (
+    typeof obj.effort_suffix_regex !== 'string' ||
+    obj.effort_suffix_regex.length < 1 ||
+    obj.effort_suffix_regex.length > 256
+  ) {
+    return { ok: false, message: 'model_rates.effort_suffix_regex must be a 1..256 char string' };
+  }
+  // Reject obvious nested quantifiers to guard against catastrophic ReDoS
+  if (/\([^)]*[+*][^)]*\)[+*?]/.test(obj.effort_suffix_regex)) {
+    return { ok: false, message: 'model_rates.effort_suffix_regex must not contain nested quantifiers' };
   }
   try {
     new RegExp(obj.effort_suffix_regex);
@@ -180,21 +193,22 @@ export function validateModelRates(
   }
   if (
     !Array.isArray(obj.ignored_patterns) ||
-    !obj.ignored_patterns.every((p) => typeof p === 'string' && p.length > 0)
+    obj.ignored_patterns.length > 64 ||
+    !obj.ignored_patterns.every(
+      (p) =>
+        typeof p === 'string' &&
+        p.length > 0 &&
+        p.length <= 128 &&
+        p.replace(/\*+/g, '*').split('*').length - 1 <= 4,
+    )
   ) {
-    return { ok: false, message: 'model_rates.ignored_patterns must be an array of non-empty strings' };
+    return {
+      ok: false,
+      message: 'model_rates.ignored_patterns must be <= 64 patterns of 1..128 chars with at most 4 wildcards each',
+    };
   }
   const fbErr = validateRateEntry(obj.fallback_rate, 'model_rates.fallback_rate');
   if (fbErr) return { ok: false, message: fbErr };
-
-  if (!obj.aliases || typeof obj.aliases !== 'object' || Array.isArray(obj.aliases)) {
-    return { ok: false, message: 'model_rates.aliases must be an object' };
-  }
-  for (const [k, v] of Object.entries(obj.aliases as Record<string, unknown>)) {
-    if (typeof v !== 'string' || v.length === 0) {
-      return { ok: false, message: `model_rates.aliases[${k}] must be a non-empty string` };
-    }
-  }
 
   if (!obj.models || typeof obj.models !== 'object' || Array.isArray(obj.models)) {
     return { ok: false, message: 'model_rates.models must be a non-empty object' };
@@ -203,10 +217,45 @@ export function validateModelRates(
   if (modelEntries.length === 0) {
     return { ok: false, message: 'model_rates.models must contain at least one model' };
   }
+  const normalizedModels: Record<string, ModelRateEntry> = {};
   for (const [k, v] of modelEntries) {
-    const err = validateRateEntry(v, `model_rates.models[${k}]`);
+    const normKey = k.trim().toLowerCase();
+    if (!normKey || normKey.length > 128) {
+      return { ok: false, message: `model_rates.models key '${k}' must be 1..128 chars` };
+    }
+    const err = validateRateEntry(v, `model_rates.models[${normKey}]`);
     if (err) return { ok: false, message: err };
+    normalizedModels[normKey] = v as ModelRateEntry;
   }
 
-  return { ok: true, value: raw as ModelRates };
+  if (!obj.aliases || typeof obj.aliases !== 'object' || Array.isArray(obj.aliases)) {
+    return { ok: false, message: 'model_rates.aliases must be an object' };
+  }
+  const normalizedAliases: Record<string, string> = {};
+  for (const [k, v] of Object.entries(obj.aliases as Record<string, unknown>)) {
+    const normKey = k.trim().toLowerCase();
+    if (!normKey || normKey.length > 128) {
+      return { ok: false, message: `model_rates.aliases key '${k}' must be 1..128 chars` };
+    }
+    if (typeof v !== 'string' || v.trim().length === 0) {
+      return { ok: false, message: `model_rates.aliases[${normKey}] must be a non-empty string` };
+    }
+    const normTarget = v.trim().toLowerCase();
+    if (!Object.hasOwn(normalizedModels, normTarget)) {
+      return {
+        ok: false,
+        message: `model_rates.aliases[${normKey}] references unknown model '${normTarget}'`,
+      };
+    }
+    normalizedAliases[normKey] = normTarget;
+  }
+
+  return {
+    ok: true,
+    value: {
+      ...(obj as unknown as ModelRates),
+      aliases: normalizedAliases,
+      models: normalizedModels,
+    },
+  };
 }

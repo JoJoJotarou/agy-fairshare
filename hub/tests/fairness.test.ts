@@ -6,6 +6,7 @@ import {
   computeWindowEffectiveTiming,
   dualWindowAllocate,
   evalPersonalAlertStatus,
+  formatCountdown,
   waterFillRemaining,
 } from '../src/fairness.js';
 
@@ -300,5 +301,9 @@ describe('fairness: ADR-0007 v2 dual-window math', () => {
       b: 0,
     });
     expect(waterFillRemaining({ a: 1 }, { a: 0 }, { a: 10 }, 0)).toEqual({ a: 0 });
+    const t0 = Date.parse('2026-12-07T10:00:00Z');
+    expect(formatCountdown('2026-12-07T10:00:00Z', t0)).toBe('即将重置');
+    expect(formatCountdown('2026-12-07T10:00:35Z', t0)).toBe('<1m 后重置');
+    expect(formatCountdown('2026-12-07T10:02:05Z', t0)).toBe('2m 后重置');
   });
 });

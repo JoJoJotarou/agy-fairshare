@@ -10,7 +10,7 @@ import type {
   TokenStats,
   WindowType,
 } from '../types';
-import { CLIENT_APP_LABELS, formatTokens, formatUsd, stripLeadingEmoji } from '../utils';
+import { CLIENT_APP_LABELS, formatTokens, formatUsd, MEMBER_STATUS_LABELS } from '../utils';
 
 const SEG_COLORS = ['var(--seg-1)', 'var(--seg-2)', 'var(--seg-3)', 'var(--seg-4)'];
 const ZERO_TOKENS: TokenStats = {
@@ -36,6 +36,7 @@ function formatCountdownShort(iso: string | null): string {
   if (!iso) return '尚未启动';
   const diff = new Date(iso).getTime() - Date.now();
   if (diff <= 0) return '即将重置';
+  if (diff < 60_000) return '< 1 分钟后重置';
   const mins = Math.floor(diff / 60_000);
   const days = Math.floor(mins / 1440);
   const hours = Math.floor((mins % 1440) / 60);
@@ -52,7 +53,8 @@ function formatAgoShort(iso: string | null): string {
   if (mins < 1) return '刚刚';
   if (mins < 60) return `${mins} 分钟前`;
   const hrs = Math.floor(mins / 60);
-  return `${hrs} 小时前`;
+  if (hrs < 24) return `${hrs} 小时前`;
+  return `${Math.floor(hrs / 24)} 天前`;
 }
 
 function capSourceText(src: string): string {
@@ -135,8 +137,17 @@ function MultiSelectDropdown({
         setOpen(false);
       }
     }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setOpen(false);
+      }
+    }
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const hasFilter = selected.length > 0;
@@ -207,6 +218,7 @@ interface OverviewViewProps {
   dashboard: DashboardResponse | null;
   modelRates?: ModelRates | null;
   isOperator: boolean;
+  canManageGroup?: boolean;
   myDeviceCount?: number;
   myGoogleEmail?: string | null;
   onGoConnectDevice: () => void;
@@ -217,6 +229,7 @@ export function OverviewView({
   dashboard,
   modelRates,
   isOperator,
+  canManageGroup = isOperator,
   myDeviceCount,
   myGoogleEmail,
   onGoConnectDevice,
@@ -242,7 +255,7 @@ export function OverviewView({
         <div class="empty-card">
           <h3>该家庭组还没有成员</h3>
           <p>请先在「管理 → 成员与份额」中添加至少 1 位成员并绑定 Google 邮箱，随后即可查看实时配额总览。</p>
-          {isOperator && (
+          {canManageGroup && (
             <button type="button" class="btn-ink" onClick={onGoMembers}>
               前往添加成员
             </button>
@@ -260,7 +273,17 @@ export function OverviewView({
   const myFairUsd = (activeSnap.cap_usd * activeSnap.user_fair_share_pct) / 100;
   const carbonMult = modelRates?.models?.['gemini-4-carbon']?.quota_multiplier ?? 3;
   const onlineMap = new Map(state.members_online.map((m) => [m.user_id, m.logs_flushed_until ?? m.last_seen_at]));
+  const perspectiveName =
+    state.members_online.find((m) => m.user_id === state.user_id)?.display_name ?? state.user_id;
   const showNoDeviceBanner = !isOperator && myDeviceCount === 0;
+  const heroNote =
+    activeSnap.remaining_reason === 'paused_or_zero_weight' || activeSnap.status === 'N_A'
+      ? '当前成员处于暂停或零权重状态，不参与本周期配额分配。'
+      : activeSnap.tail_borrow_open
+        ? `7 日末期余量共享已开放，当前可共享全组余量约 ${formatUsd(activeSnap.shared_borrow_usd)}（${formatCountdownShort(activeSnap.reset_at)}）。`
+        : activeSnap.user_share_progress_pct !== null
+          ? `${pool === 'gemini' ? 'Gemini' : '3P'} ${win} 已用个人份额 ${activeSnap.user_share_progress_pct.toFixed(1)}%（已耗 ${formatUsd(activeSnap.user_quota_usd)}，${formatCountdownShort(activeSnap.reset_at)}）${activeSnap.official_remaining_pct !== null ? ` · 官方全池剩 ${activeSnap.official_remaining_pct.toFixed(1)}%` : ''}`
+          : '';
 
   return (
     <div class="view-stage">
@@ -309,9 +332,9 @@ export function OverviewView({
             <div class="tile-eyebrow">
               <span>
                 {pool === 'gemini' ? 'Gemini' : '3P'} · {win === '5h' ? '5 小时' : '7 天'}
-                {isOperator ? '当前视角可用' : '你还能用'}
+                {isOperator ? `（${perspectiveName} 视角可用）` : ' · 你还能用'}
               </span>
-              <span class={`state-inline ${heroState.cls}`}>
+              <span class={`state-inline st-${heroState.cls}`}>
                 <span class={`status-dot ${heroState.dot}`} />
                 {heroState.text}
               </span>
@@ -324,7 +347,7 @@ export function OverviewView({
               </span>
             </div>
 
-            <p class="hero-note">{stripLeadingEmoji(state.advisory_markdown)}</p>
+            <p class="hero-note">{heroNote}</p>
           </div>
 
           <div class="window-switch">
@@ -522,7 +545,9 @@ export function OverviewView({
                                 : 'dot-ok'
                           }`}
                         />
-                        {row.member_status !== 'active' ? '已暂停' : formatAgoShort(flushed)}
+                        {row.member_status !== 'active'
+                          ? MEMBER_STATUS_LABELS[row.member_status]
+                          : formatAgoShort(flushed)}
                       </span>
                     </div>
                   </div>
@@ -635,44 +660,41 @@ export function BreakdownView({ breakdown, memberNames }: BreakdownViewProps) {
   const [selectedClients, setSelectedClients] = useState<ClientApp[]>([]);
   const [shareDim, setShareDim] = useState<'model' | 'client' | 'member'>('model');
 
-  if (!breakdown) {
-    return (
-      <div class="view-stage">
-        <div class="empty-card">
-          <h3>正在加载消费明细...</h3>
-        </div>
-      </div>
-    );
-  }
+  const items = breakdown?.items ?? [];
+  const modelRatesMap = breakdown?.model_rates?.models;
 
-  const carbonMult = breakdown.model_rates?.models?.['gemini-4-carbon']?.quota_multiplier ?? 3;
+  const getModelMultiplier = (model: string): number | null => {
+    const m = modelRatesMap?.[model]?.quota_multiplier;
+    return typeof m === 'number' && Number.isFinite(m) && m !== 1 ? m : null;
+  };
 
+  // All Hooks MUST run unconditionally BEFORE any early return (Rules of Hooks)
   const breakdownMembers = useMemo(
     () =>
-      Array.from(new Set(breakdown.items.map((i) => i.user_id))).map((uid) => ({
+      Array.from(new Set(items.map((i) => i.user_id))).map((uid) => ({
         value: uid,
         label: memberNames[uid] || uid,
       })),
-    [breakdown.items, memberNames],
+    [items, memberNames],
   );
 
   const breakdownModels = useMemo(
     () =>
-      Array.from(new Set(breakdown.items.map((i) => i.model)))
+      Array.from(new Set(items.map((i) => i.model)))
         .sort()
         .map((m) => ({ value: m, label: m })),
-    [breakdown.items],
+    [items],
   );
 
   const filteredBreakdown = useMemo(() => {
-    return breakdown.items.filter((item) => {
+    return items.filter((item) => {
       if (breakdownPool !== 'all' && item.pool_id !== breakdownPool) return false;
       if (selectedMembers.length > 0 && !selectedMembers.includes(item.user_id)) return false;
       if (selectedModels.length > 0 && !selectedModels.includes(item.model)) return false;
       if (selectedClients.length > 0 && !selectedClients.includes(item.client_app)) return false;
       return true;
     });
-  }, [breakdown.items, breakdownPool, selectedMembers, selectedModels, selectedClients]);
+  }, [items, breakdownPool, selectedMembers, selectedModels, selectedClients]);
 
   const { totalQuota, totalApi, multiplierDelta, breakdownTokens, breakdownTotalTokens, breakdownCacheHit } =
     useMemo(() => {
@@ -690,7 +712,7 @@ export function BreakdownView({ breakdown, memberNames }: BreakdownViewProps) {
       return {
         totalQuota: q,
         totalApi: a,
-        multiplierDelta: Math.max(0, q - a),
+        multiplierDelta: q - a,
         breakdownTokens: tok,
         breakdownTotalTokens: sumTokens(tok),
         breakdownCacheHit: cacheHitPct(tok),
@@ -698,7 +720,7 @@ export function BreakdownView({ breakdown, memberNames }: BreakdownViewProps) {
     }, [filteredBreakdown]);
 
   const shareBreakdown = useMemo(() => {
-    const map = new Map<string, { label: string; quotaUsd: number; isCarbon: boolean }>();
+    const map = new Map<string, { label: string; quotaUsd: number; multiplier: number | null }>();
     for (const item of filteredBreakdown) {
       const key =
         shareDim === 'model' ? item.model : shareDim === 'client' ? item.client_app : item.user_id;
@@ -708,7 +730,8 @@ export function BreakdownView({ breakdown, memberNames }: BreakdownViewProps) {
           : shareDim === 'client'
             ? CLIENT_APP_LABELS[item.client_app] || item.client_app
             : memberNames[item.user_id] || item.user_id;
-      const prev = map.get(key) ?? { label, quotaUsd: 0, isCarbon: shareDim === 'model' && item.model.includes('carbon') };
+      const mult = shareDim === 'model' ? getModelMultiplier(item.model) : null;
+      const prev = map.get(key) ?? { label, quotaUsd: 0, multiplier: mult };
       prev.quotaUsd += item.quota_usd;
       map.set(key, prev);
     }
@@ -726,12 +749,22 @@ export function BreakdownView({ breakdown, memberNames }: BreakdownViewProps) {
         label: `其余 ${sorted.length - 3} 项`,
         quotaUsd: restUsd,
         pct: (restUsd / sum) * 100,
-        isCarbon: false,
+        multiplier: null,
         isOther: true,
       });
     }
     return top;
-  }, [filteredBreakdown, shareDim, memberNames]);
+  }, [filteredBreakdown, shareDim, memberNames, modelRatesMap]);
+
+  if (!breakdown) {
+    return (
+      <div class="view-stage">
+        <div class="empty-card">
+          <h3>正在加载消费明细...</h3>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div class="view-stage">
@@ -739,7 +772,9 @@ export function BreakdownView({ breakdown, memberNames }: BreakdownViewProps) {
         <div class="kpi-tile">
           <span class="kpi-label">7 天计额消耗</span>
           <span class="kpi-val">{formatUsd(totalQuota)}</span>
-          <span class="kpi-sub">含倍率差额 +{formatUsd(multiplierDelta)}</span>
+          <span class="kpi-sub">
+            含倍率差额 {multiplierDelta >= 0 ? `+${formatUsd(multiplierDelta)}` : `-${formatUsd(Math.abs(multiplierDelta))}`}
+          </span>
         </div>
         <div class="kpi-tile">
           <span class="kpi-label">总 Token 吞吐</span>
@@ -860,9 +895,9 @@ export function BreakdownView({ breakdown, memberNames }: BreakdownViewProps) {
                 <span class="share-item-left">
                   <span class="legend-swatch" style={{ background: SEG_COLORS[idx % SEG_COLORS.length] }} />
                   <span class={`share-item-name ${shareDim === 'model' ? 'mono' : ''}`}>{item.label}</span>
-                  {item.isCarbon && (
+                  {item.multiplier !== null && (
                     <span class="mult-chip" style={{ marginLeft: 0 }}>
-                      {carbonMult}×
+                      {item.multiplier}×
                     </span>
                   )}
                 </span>
@@ -920,6 +955,7 @@ export function BreakdownView({ breakdown, memberNames }: BreakdownViewProps) {
               { value: 'antigravity-app', label: 'Antigravity App' },
               { value: 'antigravity-ide', label: 'Antigravity IDE' },
               { value: 'antigravity-cli', label: 'Antigravity CLI' },
+              { value: 'acp-other', label: '其他客户端' },
             ]}
             selected={selectedClients}
             onChange={(vals) => setSelectedClients(vals as ClientApp[])}
@@ -949,15 +985,17 @@ export function BreakdownView({ breakdown, memberNames }: BreakdownViewProps) {
                 </td>
               </tr>
             ) : (
-              filteredBreakdown.map((item, idx) => {
+              filteredBreakdown.map((item) => {
                 const rowTok = sumTokens(item);
                 const rowHit = cacheHitPct(item);
+                const rowMult = getModelMultiplier(item.model);
+                const rowKey = `${item.user_id}:${item.pool_id}:${item.client_app}:${item.model}`;
                 return (
-                  <tr key={idx}>
+                  <tr key={rowKey}>
                     <td style={{ fontWeight: 600 }}>{memberNames[item.user_id] || item.user_id}</td>
                     <td class="mono">
                       {item.model}
-                      {item.model.includes('carbon') && <span class="mult-chip">{carbonMult}×</span>}
+                      {rowMult !== null && <span class="mult-chip">{rowMult}×</span>}
                     </td>
                     <td style={{ color: 'var(--ink-2)' }}>{CLIENT_APP_LABELS[item.client_app] || item.client_app}</td>
                     <td class="num" style={{ color: 'var(--ink-2)' }}>{item.step_count}</td>

@@ -33,6 +33,11 @@
       "type": "boolean",
       "description": "Must be false for normal live uploads and sleep-resume uploads; true ONLY for manual `agy-fairshare backfill --since <ts>`. Updates ledgers and alert baselines without firing historical alert spam."
     },
+    "backfill_id": {
+      "type": "string",
+      "pattern": "^bf_[A-Za-z0-9_-]{8,48}$",
+      "description": "Optional batch identifier allowed ONLY when is_backfill is true. Shared across all chunks of a single manual backfill run so newly inserted events can be rolled back atomically via DELETE /v1/backfill/{backfill_id}."
+    },
     "events": {
       "type": "array",
       "minItems": 1,
@@ -82,7 +87,11 @@
           "type": "string",
           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
         },
-        "clock_skew_ms": { "type": "integer" }
+        "clock_skew_ms": { "type": "integer" },
+        "backfill_id": {
+          "type": "string",
+          "pattern": "^bf_[A-Za-z0-9_-]{8,48}$"
+        }
       }
     }
   }

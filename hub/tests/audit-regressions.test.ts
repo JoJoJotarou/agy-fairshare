@@ -1272,6 +1272,13 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
        JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id
        JOIN groups g ON g.group_id = s.group_id
        WHERE s.session_hash = 's1' AND s.expires_at > '2026-12-07T00:00:00Z' AND m.status != 'removed' AND g.status = 'active'`,
+      // Q12 timezone-aware 15m bucket daily breakdown
+      `SELECT substr(event_ts, 1, 14) || CASE WHEN CAST(substr(event_ts, 15, 2) AS INTEGER) < 15 THEN '00' ELSE '15' END || ':00Z' AS bucket_utc,
+              SUM(api_usd), SUM(quota_usd)
+       FROM usage_events WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND event_ts >= '2026-12-01T00:00:00Z' GROUP BY bucket_utc`,
+      // Batched per-user alert KV range scan & Cron alert:* prune
+      `SELECT key, value_json FROM config_kv WHERE group_id = 'home-ultra' AND key >= 'alert:alice:' AND key < 'alert:alice;'`,
+      `DELETE FROM config_kv WHERE key >= 'alert:' AND key < 'alert;' AND updated_at <= '2026-11-01T00:00:00Z'`,
     ];
 
     for (const sql of runtimeQueries) {
@@ -1467,5 +1474,240 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
     env.ADMIN_TOKENS = 'different_admin_token_1234567890';
     const afterRotate = await req('/v1/groups', { cookie });
     expect(afterRotate.status).toBe(401);
+  });
+
+  // -------------------------------------------------------------------------
+  // Deep Audit Regressions (Session Guards, Admin Isolation, Notifiers, D1 Budget, State & Shares)
+  // -------------------------------------------------------------------------
+  it('Audit-1: revoked-session DELETE guard, operator survival, group-admin isolation, /v1/me/* & recalibrate', async () => {
+    const { aliceWebToken, aliceDeviceToken } = await seedGroupWithMembers('home-ultra', 'pro_1x');
+    const login = async (token: string) =>
+      (await req('/v1/auth/session', { method: 'POST', headers: SAME_ORIGIN_HEADERS, body: JSON.stringify({ token }) }))
+        .headers.get('set-cookie')!.split(';')[0];
+
+    const opCookie = await login(ADMIN_TOKEN);
+    const aliceCookie = await login(aliceWebToken);
+
+    // Group-scoped admin: /v1/groups reports role='admin', PATCH syncs preset caps, blocks archive (403) & self-delete (400)
+    const gBody = (await (await req('/v1/groups', { cookie: aliceCookie })).json()) as { me: { role: string } };
+    expect(gBody.me.role).toBe('admin');
+
+    expect((await req('/v1/admin/groups/home-ultra', {
+      method: 'PATCH', cookie: aliceCookie, headers: SAME_ORIGIN_HEADERS, body: JSON.stringify({ plan_tier: 'ultra_20x' }),
+    })).status).toBe(200);
+    const getCap = () => (db.sqlite.prepare(
+      `SELECT cap_usd FROM quota_windows WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND window_type = '5h'`,
+    ).get() as { cap_usd: number }).cap_usd;
+    expect(getCap()).toBe(600);
+
+    // Override cap -> recalibrate restores current plan_tier preset ($600), not hardcoded default
+    expect((await req('/v1/admin/windows/override?group_id=home-ultra', {
+      method: 'POST', cookie: aliceCookie, headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ pool_id: 'gemini', window_type: '5h', cap_usd: 999 }),
+    })).status).toBe(200);
+    expect(getCap()).toBe(999);
+    expect((await req('/v1/admin/windows/gemini/5h/recalibrate?group_id=home-ultra', {
+      method: 'POST', cookie: aliceCookie, headers: SAME_ORIGIN_HEADERS,
+    })).status).toBe(200);
+    expect(getCap()).toBe(600);
+
+    expect((await req('/v1/admin/groups/home-ultra', {
+      method: 'PATCH', cookie: aliceCookie, headers: SAME_ORIGIN_HEADERS, body: JSON.stringify({ status: 'archived' }),
+    })).status).toBe(403);
+    expect((await req('/v1/admin/members/alice?group_id=home-ultra', {
+      method: 'DELETE', cookie: aliceCookie, headers: SAME_ORIGIN_HEADERS,
+    })).status).toBe(400);
+
+    // /v1/me/* rejects device tokens (403); nonexistent device DELETE does not bump state_version
+    expect((await req('/v1/me/enroll-code', { method: 'POST', bearer: aliceDeviceToken })).status).toBe(403);
+    expect((await req('/v1/me/devices/ghost', { method: 'DELETE', bearer: aliceDeviceToken })).status).toBe(403);
+    const getVer = () => (db.sqlite.prepare(
+      `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'state_version'`,
+    ).get() as { value_json: string }).value_json;
+    const verBefore = getVer();
+    expect((await req('/v1/me/devices/ghost', { method: 'DELETE', cookie: aliceCookie, headers: SAME_ORIGIN_HEADERS })).status).toBe(404);
+    expect(getVer()).toBe(verBefore);
+
+    // Operator removes Alice -> Alice's device revoked; operator archives group -> operator session stays 200
+    expect((await req('/v1/admin/members/alice?group_id=home-ultra', {
+      method: 'PATCH', cookie: opCookie, headers: SAME_ORIGIN_HEADERS, body: JSON.stringify({ status: 'removed' }),
+    })).status).toBe(200);
+    expect((db.sqlite.prepare(`SELECT status FROM devices WHERE group_id = 'home-ultra' AND user_id = 'alice'`).get() as { status: string }).status).toBe('revoked');
+    expect((await req('/v1/groups', { cookie: opCookie })).status).toBe(200);
+
+    expect((await req('/v1/admin/groups/home-ultra', {
+      method: 'PATCH', cookie: opCookie, headers: SAME_ORIGIN_HEADERS, body: JSON.stringify({ status: 'archived' }),
+    })).status).toBe(200);
+    expect((await req('/v1/groups?include_archived=1', { cookie: opCookie })).status).toBe(200);
+
+    // Revoked session race on DELETE /v1/admin/groups/:id commits 0 deletes
+    const origBatch = db.batch.bind(db);
+    let intercepted = false;
+    db.batch = (async (stmts) => {
+      if (!intercepted) {
+        intercepted = true;
+        db.sqlite.prepare(`DELETE FROM web_sessions`).run();
+      }
+      return origBatch(stmts);
+    }) as typeof db.batch;
+    const revDel = await req('/v1/admin/groups/home-ultra', { method: 'DELETE', cookie: opCookie, headers: SAME_ORIGIN_HEADERS });
+    db.batch = origBatch;
+    expect(revDel.status).toBe(401);
+    expect(db.sqlite.prepare(`SELECT group_id FROM groups WHERE group_id = 'home-ultra'`).get()).toBeDefined();
+  });
+
+  it('Audit-2: SSRF/token/chat-id validation, redacted secret preservation, security headers, HTML Telegram & JSON errcodes', async () => {
+    await seedGroupWithMembers('home-ultra');
+    const patchNotifiers = (notifiers: unknown) =>
+      req('/v1/admin/groups/home-ultra', { method: 'PATCH', bearer: ADMIN_TOKEN, body: JSON.stringify({ notifiers }) });
+
+    // SSRF, malformed bot_token, and env-mode Telegram without allowed_chat_ids
+    for (const badUrl of [
+      'https://[::ffff:127.0.0.1]/hook',
+      'https://[::ffff:169.254.169.254]/latest',
+      'https://[fe90::1]/hook',
+      'https://100.64.0.1/hook',
+      'https://user:pass@hooks.example.org/hook',
+    ]) {
+      expect((await patchNotifiers({ wecom_webhook: { enabled: true, webhook_url: badUrl } })).status, badUrl).toBe(400);
+    }
+    expect((await patchNotifiers({ telegram_bot: { enabled: true, bot_token: '123:bad/path?x=1', chat_id: '-1001' } })).status).toBe(400);
+    const savedAllow = env.GROUP_HOME_ULTRA_TELEGRAM_CHAT_IDS;
+    delete env.GROUP_HOME_ULTRA_TELEGRAM_CHAT_IDS;
+    expect((await patchNotifiers({ telegram_bot: { enabled: true, bot_token_env: 'GROUP_HOME_ULTRA_TELEGRAM_BOT_TOKEN', chat_id: '-1001' } })).status).toBe(403);
+    env.GROUP_HOME_ULTRA_TELEGRAM_CHAT_IDS = savedAllow;
+
+    // Save direct secrets -> response has security headers & overview redacts plaintext secrets
+    const saveOk = await patchNotifiers({
+      wecom_webhook: { enabled: true, webhook_url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=sec1' },
+      feishu_webhook: { enabled: true, webhook_url: 'https://open.feishu.cn/open-apis/bot/v2/hook/sec2', signing_secret: 'top-secret' },
+      telegram_bot: { enabled: true, bot_token: '123456:DIRECT_BOT_TOK', chat_id: '-1001' },
+    });
+    expect(saveOk.status).toBe(200);
+    expect(saveOk.headers.get('x-frame-options')).toBe('DENY');
+    expect(saveOk.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(saveOk.headers.get('cache-control')).toBe('no-store');
+
+    const ov = (await (await req('/v1/admin/overview?group_id=home-ultra', { bearer: ADMIN_TOKEN })).json()) as {
+      group_config: { notifiers: { wecom_webhook: Record<string, unknown>; feishu_webhook: Record<string, unknown>; telegram_bot: Record<string, unknown> } };
+    };
+    expect(ov.group_config.notifiers.wecom_webhook).toMatchObject({ webhook_url: '', has_webhook_url: true });
+    expect(ov.group_config.notifiers.feishu_webhook).toMatchObject({ signing_secret: '', has_signing_secret: true });
+    expect(ov.group_config.notifiers.telegram_bot).toMatchObject({ bot_token: '', has_bot_token: true });
+
+    // Empty fields preserve stored secrets; clear_signing_secret clears only Feishu secret
+    expect((await patchNotifiers({
+      wecom_webhook: { enabled: true, webhook_url: '' },
+      feishu_webhook: { enabled: true, webhook_url: '', clear_signing_secret: true },
+    })).status).toBe(200);
+
+    // Dispatch catches HTTP 200 JSON errcodes (WeCom/Feishu) & uses HTML parse_mode for Telegram
+    const tgPayloads: Array<Record<string, unknown>> = [];
+    const storedCfg = JSON.parse((db.sqlite.prepare(
+      `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'group_config'`,
+    ).get() as { value_json: string }).value_json);
+    const results = await dispatchNotifications(
+      storedCfg,
+      env,
+      {
+        event: 'quota_alert',
+        group_id: 'home-ultra',
+        group_name: 'A_B <Test>',
+        timestamp: toUtcIso(nowMs),
+        title: '[A_B] alice_1 GEMINI 5h 达到 85.0% (WARN_80)',
+        text: 'used $64 / $75',
+        details: {},
+      },
+      async (input, init) => {
+        const url = String(input);
+        if (url.includes('qyapi.weixin.qq.com')) return new Response(JSON.stringify({ errcode: 93000, errmsg: 'bad key' }), { status: 200 });
+        if (url.includes('open.feishu.cn')) {
+          expect(JSON.parse(String(init?.body)).sign).toBeUndefined();
+          return new Response(JSON.stringify({ code: 19021, msg: 'sign fail' }), { status: 200 });
+        }
+        tgPayloads.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    );
+    expect(results.map((r) => [r.channel, r.ok])).toEqual([
+      ['wecom_webhook', false],
+      ['feishu_webhook', false],
+      ['telegram_bot', true],
+    ]);
+    expect(tgPayloads[0]?.parse_mode).toBe('HTML');
+    expect(String(tgPayloads[0]?.text)).toContain('WARN_80');
+    expect(String(tgPayloads[0]?.text)).not.toContain('<Test>');
+  });
+
+  it('Audit-3: 200-event ingest <=50 SQL, /v1/state 404, tz daily[], equal-mode resume, /reset alert cycle, 18-group global rates', async () => {
+    const { aliceDeviceToken } = await seedGroupWithMembers('home-ultra');
+    const postIngest = (events: unknown[], isBackfill = false) =>
+      req('/v1/ingest', {
+        method: 'POST',
+        bearer: aliceDeviceToken,
+        body: JSON.stringify({
+          schema_version: '2.0.0',
+          client_sent_at: toUtcIso(nowMs),
+          logs_flushed_until: toUtcIso(nowMs),
+          agent_version: '2.1.0',
+          is_backfill: isBackfill,
+          events,
+        }),
+      });
+    const mkEv = (id: number, model: string, outTok: number, ts: string) => ({
+      schema_version: '2.0.0', event_id: makeEventId(id), os: 'macos', client_app: 't3-code',
+      model, input_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, output_tokens: outTok, event_ts: ts,
+    });
+
+    // 1. 200-event dual-pool ingest stays strictly <= 50 D1 SQL statements
+    db.queryCount = 0;
+    const ing200 = await postIngest(Array.from({ length: 200 }, (_, i) =>
+      mkEv(5000 + i, i % 2 === 0 ? 'gemini-4-neon' : 'claude-sonnet-5-5', 50, toUtcIso(nowMs - 60_000 + i * 100)),
+    ));
+    expect(ing200.status).toBe(200);
+    expect(db.queryCount).toBeLessThanOrEqual(50);
+
+    // 2. GET /v1/state returns 404 for unknown user_id
+    expect((await req('/v1/state?group_id=home-ultra&user_id=ghost', { bearer: ADMIN_TOKEN })).status).toBe(404);
+
+    // 3. Timezone-aware daily[] (2026-12-07T18:00:00Z = 2026-12-08 02:00 Asia/Shanghai)
+    nowMs = Date.parse('2026-12-07T18:05:00Z');
+    await postIngest([mkEv(9901, 'gemini-4-neon', 10_000, '2026-12-07T18:00:00Z')], true);
+    const bd = (await (await req('/v1/breakdown?group_id=home-ultra', { bearer: ADMIN_TOKEN })).json()) as {
+      daily: Array<{ day: string; pool_id: string }>;
+    };
+    expect(bd.daily.some((d) => d.day === '2026-12-08' && d.pool_id === 'gemini')).toBe(true);
+
+    // 4. Pause in equal mode (weight=0) then resume restores weight=1.0 (50% share)
+    await req('/v1/admin/members/bob?group_id=home-ultra', { method: 'PATCH', bearer: ADMIN_TOKEN, body: JSON.stringify({ status: 'paused' }) });
+    await req('/v1/admin/groups/home-ultra/shares', { method: 'PUT', bearer: ADMIN_TOKEN, body: JSON.stringify({ mode: 'equal' }) });
+    const resumed = (await (await req('/v1/admin/members/bob?group_id=home-ultra', {
+      method: 'PATCH', bearer: ADMIN_TOKEN, body: JSON.stringify({ status: 'active' }),
+    })).json()) as { member: { share_weight: number; effective_share_pct: number } };
+    expect(resumed.member).toMatchObject({ share_weight: 1.0, effective_share_pct: 50 });
+
+    // 5. Window /reset resets alert cycle so post-reset spend re-triggers alert
+    const cfg = createDefaultGroupConfig('Home', 'ultra_5x', 'home-ultra');
+    cfg.notifiers.wecom_webhook = { enabled: true, webhook_url_env: 'GROUP_HOME_ULTRA_WECOM_WEBHOOK_URL' };
+    await req('/v1/admin/config?group_id=home-ultra', { method: 'PUT', bearer: ADMIN_TOKEN, body: JSON.stringify({ group_config: cfg }) });
+    db.sqlite.prepare(
+      `UPDATE quota_windows SET reset_at = ?, observed_at = ?, remaining_pct = 50.0 WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND window_type = '5h'`,
+    ).run(toUtcIso(nowMs + 3 * 3600_000), toUtcIso(nowMs));
+    webhooks.length = 0;
+    await postIngest([mkEv(9910, 'gemini-4-carbon', 1_100_000, toUtcIso(nowMs - 1000))]);
+    expect(webhooks).toHaveLength(1);
+    nowMs += 10_000;
+    expect((await req('/v1/admin/windows/gemini/5h/reset?group_id=home-ultra', { method: 'POST', bearer: ADMIN_TOKEN })).status).toBe(200);
+    nowMs += 5_000;
+    await postIngest([mkEv(9911, 'gemini-4-carbon', 1_100_000, toUtcIso(nowMs - 1000))]);
+    expect(webhooks).toHaveLength(2);
+
+    // 6. Global PUT /v1/admin/rates chunks cleanly across 18 groups
+    for (let g = 0; g < 17; g++) {
+      await req('/v1/admin/groups', { method: 'POST', bearer: ADMIN_TOKEN, body: JSON.stringify({ group_id: `scale-grp-${g}`, name: `G${g}`, plan_tier: 'pro_1x' }) });
+    }
+    const globalPut = await req('/v1/admin/rates', { method: 'PUT', bearer: ADMIN_TOKEN, body: JSON.stringify(DEFAULT_MODEL_RATES) });
+    expect(globalPut.status).toBe(200);
+    expect(((await globalPut.json()) as { updated_groups: number }).updated_groups).toBe(18);
   });
 });

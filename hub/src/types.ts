@@ -94,6 +94,8 @@ export interface WecomNotifierConfig {
   enabled: boolean;
   webhook_url?: string;
   webhook_url_env?: string;
+  has_webhook_url?: boolean;
+  clear_webhook_url?: boolean;
 }
 
 export interface FeishuNotifierConfig {
@@ -102,6 +104,10 @@ export interface FeishuNotifierConfig {
   signing_secret?: string | null;
   webhook_url_env?: string;
   signing_secret_env?: string | null;
+  has_webhook_url?: boolean;
+  has_signing_secret?: boolean;
+  clear_webhook_url?: boolean;
+  clear_signing_secret?: boolean;
 }
 
 export interface TelegramNotifierConfig {
@@ -109,12 +115,16 @@ export interface TelegramNotifierConfig {
   bot_token?: string;
   bot_token_env?: string;
   chat_id: string;
+  has_bot_token?: boolean;
+  clear_bot_token?: boolean;
 }
 
 export interface GenericWebhookNotifierConfig {
   enabled: boolean;
   url?: string;
   url_env?: string;
+  has_url?: boolean;
+  clear_url?: boolean;
 }
 
 export interface NotifiersConfig {
@@ -218,6 +228,7 @@ export interface IngestBatchRequest {
   logs_flushed_until: string;
   agent_version: string;
   is_backfill: boolean;
+  backfill_id?: string;
   events: unknown[];
 }
 
@@ -237,6 +248,13 @@ export interface IngestBatchResponse {
   rejected: IngestRejectedItem[];
   server_time_utc: string;
   clock_skew_ms: number;
+  backfill_id?: string;
+}
+
+export interface BackfillRollbackResponse {
+  backfill_id: string;
+  deleted_count: number;
+  server_time_utc: string;
 }
 
 export interface QuotaAnchorItem {

@@ -28,23 +28,75 @@ import type {
 } from './types.js';
 
 const ENV_VAR_NAME_RE = /^[A-Z][A-Z0-9_]*$/;
+const TELEGRAM_BOT_TOKEN_RE = /^\d+:[A-Za-z0-9_-]{4,128}$/;
+
+function isDisallowedIPv4(a: number, b: number, c: number, d: number): boolean {
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // Multicast & reserved 224.0.0.0/3
+  return false;
+}
 
 function isDisallowedWebhookHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (
+    !h ||
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h.endsWith('.home.arpa')
+  ) {
     return true;
   }
-  if (h === '::1' || h === '::' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:')) {
-    return true;
-  }
+
+  // IPv4 literal
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (ipv4Match) {
-    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
+    return isDisallowedIPv4(
+      Number(ipv4Match[1]),
+      Number(ipv4Match[2]),
+      Number(ipv4Match[3]),
+      Number(ipv4Match[4]),
+    );
   }
+
+  // IPv6 literals & IPv6-mapped IPv4 (both dotted ::ffff:127.0.0.1 and V8 hex ::ffff:7f00:1)
+  if (h.includes(':')) {
+    if (h === '::1' || h === '::' || /^0(:0)*$/.test(h) || /^0(:0)*:1$/.test(h)) {
+      return true;
+    }
+    if (/^f[cd][0-9a-f]{0,2}:/.test(h)) return true; // ULA fc00::/7
+    if (/^fe[89ab][0-9a-f]:/.test(h)) return true; // Link-local fe80::/10
+    if (h.startsWith('ff')) return true; // Multicast ff00::/8
+
+    const v4MappedDotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+    if (v4MappedDotted) {
+      return isDisallowedIPv4(
+        Number(v4MappedDotted[1]),
+        Number(v4MappedDotted[2]),
+        Number(v4MappedDotted[3]),
+        Number(v4MappedDotted[4]),
+      );
+    }
+    const v4MappedHex = /^(?:(?:0:){0,5}|::)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
+    if (v4MappedHex) {
+      const hi = parseInt(v4MappedHex[1], 16);
+      const lo = parseInt(v4MappedHex[2], 16);
+      return isDisallowedIPv4((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff);
+    }
+    // Block any other IPv4-embedded / compat IPv6 forms conservatively
+    if (h.startsWith('::ffff:') || h.startsWith('64:ff9b:')) return true;
+  }
+
   return false;
 }
 
@@ -74,10 +126,176 @@ function validateDirectWebhookUrl(
   if (parsed.protocol !== 'https:') {
     return { ok: false, status: 400, error: 'bad_request', message: `${fieldLabel} must use https://` };
   }
+  if (parsed.username || parsed.password) {
+    return { ok: false, status: 400, error: 'bad_request', message: `${fieldLabel} cannot contain embedded credentials` };
+  }
   if (isDisallowedWebhookHost(parsed.hostname)) {
     return { ok: false, status: 400, error: 'bad_request', message: `${fieldLabel} cannot target local or private addresses` };
   }
   return { ok: true, value: trimmed };
+}
+
+function validateTelegramBotToken(
+  raw: unknown,
+  fieldLabel: string,
+): { ok: true; value: string } | { ok: false; status: 400; error: ErrorCode; message: string } {
+  const base = validateDirectSecret(raw, fieldLabel);
+  if (!base.ok) return base;
+  if (base.value.length > 0 && !TELEGRAM_BOT_TOKEN_RE.test(base.value)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'bad_request',
+      message: `${fieldLabel} must match <bot_id>:<token> format`,
+    };
+  }
+  return base;
+}
+
+function escapeTelegramHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function createWebhookTimeoutSignal(ms = 5000): AbortSignal | undefined {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(ms);
+  }
+  return undefined;
+}
+
+export function mergeNotifiersConfig(
+  current: NotifiersConfig | undefined,
+  incoming: NotifiersConfig | undefined,
+): NotifiersConfig {
+  const cur = current ?? {};
+  const inc = incoming ?? {};
+  const out: NotifiersConfig = {};
+
+  if (cur.wecom_webhook !== undefined || inc.wecom_webhook !== undefined) {
+    const c = cur.wecom_webhook;
+    const n = inc.wecom_webhook;
+    const rawUrl = n?.clear_webhook_url
+      ? ''
+      : typeof n?.webhook_url === 'string' && n.webhook_url.trim().length > 0
+        ? n.webhook_url.trim()
+        : n?.webhook_url === undefined || n.webhook_url === ''
+          ? (c?.webhook_url ?? '')
+          : n.webhook_url;
+    out.wecom_webhook = {
+      enabled: n?.enabled ?? c?.enabled ?? false,
+      webhook_url: rawUrl,
+      webhook_url_env: n?.webhook_url_env !== undefined ? n.webhook_url_env : (c?.webhook_url_env ?? ''),
+    };
+  }
+
+  if (cur.feishu_webhook !== undefined || inc.feishu_webhook !== undefined) {
+    const c = cur.feishu_webhook;
+    const n = inc.feishu_webhook;
+    const rawUrl = n?.clear_webhook_url
+      ? ''
+      : typeof n?.webhook_url === 'string' && n.webhook_url.trim().length > 0
+        ? n.webhook_url.trim()
+        : n?.webhook_url === undefined || n.webhook_url === ''
+          ? (c?.webhook_url ?? '')
+          : n.webhook_url;
+    const rawSecret = n?.clear_signing_secret
+      ? ''
+      : typeof n?.signing_secret === 'string' && n.signing_secret.trim().length > 0
+        ? n.signing_secret.trim()
+        : n?.signing_secret === undefined || n.signing_secret === '' || n.signing_secret === null
+          ? (c?.signing_secret ?? '')
+          : n.signing_secret;
+    out.feishu_webhook = {
+      enabled: n?.enabled ?? c?.enabled ?? false,
+      webhook_url: rawUrl,
+      signing_secret: rawSecret,
+      webhook_url_env: n?.webhook_url_env !== undefined ? n.webhook_url_env : (c?.webhook_url_env ?? ''),
+      signing_secret_env:
+        n?.signing_secret_env !== undefined ? n.signing_secret_env : (c?.signing_secret_env ?? null),
+    };
+  }
+
+  if (cur.telegram_bot !== undefined || inc.telegram_bot !== undefined) {
+    const c = cur.telegram_bot;
+    const n = inc.telegram_bot;
+    const rawToken = n?.clear_bot_token
+      ? ''
+      : typeof n?.bot_token === 'string' && n.bot_token.trim().length > 0
+        ? n.bot_token.trim()
+        : n?.bot_token === undefined || n.bot_token === ''
+          ? (c?.bot_token ?? '')
+          : n.bot_token;
+    out.telegram_bot = {
+      enabled: n?.enabled ?? c?.enabled ?? false,
+      bot_token: rawToken,
+      bot_token_env: n?.bot_token_env !== undefined ? n.bot_token_env : (c?.bot_token_env ?? ''),
+      chat_id: n?.chat_id !== undefined ? n.chat_id : (c?.chat_id ?? ''),
+    };
+  }
+
+  if (cur.generic_webhook !== undefined || inc.generic_webhook !== undefined) {
+    const c = cur.generic_webhook;
+    const n = inc.generic_webhook;
+    const rawUrl = n?.clear_url
+      ? ''
+      : typeof n?.url === 'string' && n.url.trim().length > 0
+        ? n.url.trim()
+        : n?.url === undefined || n.url === ''
+          ? (c?.url ?? '')
+          : n.url;
+    out.generic_webhook = {
+      enabled: n?.enabled ?? c?.enabled ?? false,
+      url: rawUrl,
+      url_env: n?.url_env !== undefined ? n.url_env : (c?.url_env ?? ''),
+    };
+  }
+
+  return out;
+}
+
+export function redactGroupConfigForClient(cfg: GroupConfig): GroupConfig {
+  const n = cfg.notifiers ?? {};
+  return {
+    ...cfg,
+    notifiers: {
+      wecom_webhook: n.wecom_webhook
+        ? {
+            enabled: n.wecom_webhook.enabled,
+            webhook_url: '',
+            webhook_url_env: n.wecom_webhook.webhook_url_env,
+            has_webhook_url: Boolean(n.wecom_webhook.webhook_url?.trim()),
+          }
+        : undefined,
+      feishu_webhook: n.feishu_webhook
+        ? {
+            enabled: n.feishu_webhook.enabled,
+            webhook_url: '',
+            signing_secret: '',
+            webhook_url_env: n.feishu_webhook.webhook_url_env,
+            signing_secret_env: n.feishu_webhook.signing_secret_env,
+            has_webhook_url: Boolean(n.feishu_webhook.webhook_url?.trim()),
+            has_signing_secret: Boolean(n.feishu_webhook.signing_secret?.trim()),
+          }
+        : undefined,
+      telegram_bot: n.telegram_bot
+        ? {
+            enabled: n.telegram_bot.enabled,
+            bot_token: '',
+            bot_token_env: n.telegram_bot.bot_token_env,
+            chat_id: n.telegram_bot.chat_id,
+            has_bot_token: Boolean(n.telegram_bot.bot_token?.trim()),
+          }
+        : undefined,
+      generic_webhook: n.generic_webhook
+        ? {
+            enabled: n.generic_webhook.enabled,
+            url: '',
+            url_env: n.generic_webhook.url_env,
+            has_url: Boolean(n.generic_webhook.url?.trim()),
+          }
+        : undefined,
+    },
+  };
 }
 
 function validateDirectSecret(
@@ -336,8 +554,9 @@ export function validateNotifierConfigForGroup(
     if (!tg || typeof tg !== 'object' || typeof tg.enabled !== 'boolean' || typeof tg.chat_id !== 'string') {
       return { ok: false, status: 400, error: 'bad_request', message: 'Invalid telegram_bot config' };
     }
-    const directToken = validateDirectSecret(tg.bot_token, 'telegram_bot.bot_token');
+    const directToken = validateTelegramBotToken(tg.bot_token, 'telegram_bot.bot_token');
     if (!directToken.ok) return directToken;
+    const hasDirectToken = directToken.value.length > 0;
     const r = validateEnvVarBinding(
       groupId,
       tg.bot_token_env,
@@ -346,7 +565,7 @@ export function validateNotifierConfigForGroup(
       'telegram_bot',
       'bot_token',
       binding,
-      directToken.value.length > 0,
+      hasDirectToken,
     );
     if (!r.ok) return r;
 
@@ -364,6 +583,13 @@ export function validateNotifierConfigForGroup(
           message: `Telegram chat_id '${chatId}' is not in group '${groupId}' operator-bound allowed_chat_ids`,
         };
       }
+    } else if (tg.enabled && !hasDirectToken && allowedChatIds === null) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'forbidden',
+        message: `Telegram env/operator token requires GROUP_${groupId.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_TELEGRAM_CHAT_IDS or allowed_chat_ids`,
+      };
     }
   }
 
@@ -638,243 +864,257 @@ async function computeFeishuSignature(timestampSec: string, secret: string): Pro
   return btoa(binary);
 }
 
+async function inspectChannelResponse(
+  channel: 'wecom_webhook' | 'feishu_webhook' | 'telegram_bot' | 'generic_webhook',
+  res: Response,
+): Promise<{ ok: boolean; error: string | null }> {
+  if (!res.ok) {
+    return { ok: false, error: `HTTP ${res.status}` };
+  }
+  if (channel === 'generic_webhook') {
+    return { ok: true, error: null };
+  }
+  const text = await res.text().catch(() => '');
+  if (!text) return { ok: true, error: null };
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    const raw = JSON.parse(text);
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      parsed = raw as Record<string, unknown>;
+    }
+  } catch {
+    // Non-JSON 200 OK body (e.g. simple proxy or test stub)
+    return { ok: true, error: null };
+  }
+  if (!parsed) return { ok: true, error: null };
+
+  if (channel === 'wecom_webhook' && typeof parsed.errcode === 'number' && parsed.errcode !== 0) {
+    return {
+      ok: false,
+      error: `WeCom errcode ${parsed.errcode}${typeof parsed.errmsg === 'string' ? `: ${parsed.errmsg}` : ''}`,
+    };
+  }
+  if (channel === 'feishu_webhook') {
+    const code =
+      typeof parsed.code === 'number'
+        ? parsed.code
+        : typeof parsed.StatusCode === 'number'
+          ? parsed.StatusCode
+          : 0;
+    if (code !== 0) {
+      const msg =
+        typeof parsed.msg === 'string'
+          ? parsed.msg
+          : typeof parsed.StatusMessage === 'string'
+            ? parsed.StatusMessage
+            : '';
+      return { ok: false, error: `Feishu code ${code}${msg ? `: ${msg}` : ''}` };
+    }
+  }
+  if (channel === 'telegram_bot' && parsed.ok === false) {
+    return {
+      ok: false,
+      error: `Telegram API error${typeof parsed.description === 'string' ? `: ${parsed.description}` : ''}`,
+    };
+  }
+  return { ok: true, error: null };
+}
+
 export async function dispatchNotifications(
   groupConfig: GroupConfig,
   env: Env,
   message: NotificationMessage,
   fetchImpl: typeof fetch = fetch,
 ): Promise<NotifyResult[]> {
-  const results: NotifyResult[] = [];
   const notifiers = groupConfig.notifiers ?? {};
   const groupId = message.group_id;
   const binding = parseGroupNotifierBinding(env, groupId);
   const localTs = formatUtcInTimezone(message.timestamp, groupConfig.group_timezone);
   const humanBody = `${message.text}\n时间：${localTs}`;
+  const tasks: Array<Promise<NotifyResult>> = [];
 
   // 1. WeCom Webhook
   if (notifiers.wecom_webhook?.enabled) {
-    const directCheck = validateDirectWebhookUrl(notifiers.wecom_webhook.webhook_url, 'wecom_webhook.webhook_url');
-    const resolved = !directCheck.ok
-      ? { ok: false as const, error: directCheck.message }
-      : directCheck.value
-        ? { ok: true as const, value: directCheck.value }
-        : resolveGroupScopedSecret(
-            env,
-            groupId,
-            notifiers.wecom_webhook.webhook_url_env,
-            binding?.wecom_webhook?.webhook_url,
-          );
-    if (!resolved.ok) {
-      results.push({ channel: 'wecom_webhook', ok: false, error: resolved.error });
-    } else if (!resolved.value) {
-      results.push({
-        channel: 'wecom_webhook',
-        ok: false,
-        error: 'Missing WeCom webhook URL',
-      });
-    } else {
-      try {
-        const res = await fetchImpl(resolved.value, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            msgtype: 'markdown',
-            markdown: { content: `**${message.title}**\n${humanBody}` },
-          }),
-        });
-        results.push({
-          channel: 'wecom_webhook',
-          ok: res.ok,
-          error: res.ok ? null : `HTTP ${res.status}`,
-        });
-      } catch (err) {
-        results.push({
-          channel: 'wecom_webhook',
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
+    const wc = notifiers.wecom_webhook;
+    tasks.push(
+      (async (): Promise<NotifyResult> => {
+        const directCheck = validateDirectWebhookUrl(wc.webhook_url, 'wecom_webhook.webhook_url');
+        const resolved = !directCheck.ok
+          ? { ok: false as const, error: directCheck.message }
+          : directCheck.value
+            ? { ok: true as const, value: directCheck.value }
+            : resolveGroupScopedSecret(env, groupId, wc.webhook_url_env, binding?.wecom_webhook?.webhook_url);
+        if (!resolved.ok) return { channel: 'wecom_webhook', ok: false, error: resolved.error };
+        if (!resolved.value) return { channel: 'wecom_webhook', ok: false, error: 'Missing WeCom webhook URL' };
+        try {
+          const res = await fetchImpl(resolved.value, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            redirect: 'error',
+            signal: createWebhookTimeoutSignal(),
+            body: JSON.stringify({
+              msgtype: 'markdown',
+              markdown: { content: `**${message.title}**\n${humanBody}` },
+            }),
+          });
+          const check = await inspectChannelResponse('wecom_webhook', res);
+          return { channel: 'wecom_webhook', ...check };
+        } catch (err) {
+          return { channel: 'wecom_webhook', ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      })(),
+    );
   }
 
   // 2. Feishu Webhook (with optional HMAC-SHA256 signing)
   if (notifiers.feishu_webhook?.enabled) {
-    const directUrlCheck = validateDirectWebhookUrl(notifiers.feishu_webhook.webhook_url, 'feishu_webhook.webhook_url');
+    const fs = notifiers.feishu_webhook;
+    const directUrlCheck = validateDirectWebhookUrl(fs.webhook_url, 'feishu_webhook.webhook_url');
     const resolvedUrl = !directUrlCheck.ok
       ? { ok: false as const, error: directUrlCheck.message }
       : directUrlCheck.value
         ? { ok: true as const, value: directUrlCheck.value }
-        : resolveGroupScopedSecret(
-            env,
-            groupId,
-            notifiers.feishu_webhook.webhook_url_env,
-            binding?.feishu_webhook?.webhook_url,
-          );
-    const directSecretCheck = validateDirectSecret(
-      notifiers.feishu_webhook.signing_secret,
-      'feishu_webhook.signing_secret',
-    );
+        : resolveGroupScopedSecret(env, groupId, fs.webhook_url_env, binding?.feishu_webhook?.webhook_url);
+    const directSecretCheck = validateDirectSecret(fs.signing_secret, 'feishu_webhook.signing_secret');
     const resolvedSecret = !directSecretCheck.ok
       ? { ok: false as const, error: directSecretCheck.message }
       : directSecretCheck.value
         ? { ok: true as const, value: directSecretCheck.value }
-        : resolveGroupScopedSecret(
-            env,
-            groupId,
-            notifiers.feishu_webhook.signing_secret_env,
-            binding?.feishu_webhook?.signing_secret,
-          );
+        : resolveGroupScopedSecret(env, groupId, fs.signing_secret_env, binding?.feishu_webhook?.signing_secret);
     if (!resolvedUrl.ok) {
-      results.push({ channel: 'feishu_webhook', ok: false, error: resolvedUrl.error });
+      tasks.push(Promise.resolve({ channel: 'feishu_webhook', ok: false, error: resolvedUrl.error }));
     } else if (!resolvedSecret.ok) {
-      results.push({ channel: 'feishu_webhook', ok: false, error: resolvedSecret.error });
+      tasks.push(Promise.resolve({ channel: 'feishu_webhook', ok: false, error: resolvedSecret.error }));
     } else if (!resolvedUrl.value) {
-      results.push({
-        channel: 'feishu_webhook',
-        ok: false,
-        error: 'Missing Feishu webhook URL',
-      });
+      tasks.push(Promise.resolve({ channel: 'feishu_webhook', ok: false, error: 'Missing Feishu webhook URL' }));
     } else {
-      try {
-        const payload: Record<string, unknown> = {
-          msg_type: 'text',
-          content: { text: `${message.title}\n${humanBody}` },
-        };
-        if (resolvedSecret.value) {
-          const ts = String(Math.floor(Date.now() / 1000));
-          payload.timestamp = ts;
-          payload.sign = await computeFeishuSignature(ts, resolvedSecret.value);
-        }
-        const res = await fetchImpl(resolvedUrl.value, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        results.push({
-          channel: 'feishu_webhook',
-          ok: res.ok,
-          error: res.ok ? null : `HTTP ${res.status}`,
-        });
-      } catch (err) {
-        results.push({
-          channel: 'feishu_webhook',
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      const payload: Record<string, unknown> = {
+        msg_type: 'text',
+        content: { text: `${message.title}\n${humanBody}` },
+      };
+      if (resolvedSecret.value) {
+        const ts = String(Math.floor(Date.now() / 1000));
+        payload.timestamp = ts;
+        payload.sign = await computeFeishuSignature(ts, resolvedSecret.value);
       }
+      const targetUrl = resolvedUrl.value;
+      tasks.push(
+        (async (): Promise<NotifyResult> => {
+          try {
+            const res = await fetchImpl(targetUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              redirect: 'error',
+              signal: createWebhookTimeoutSignal(),
+              body: JSON.stringify(payload),
+            });
+            const check = await inspectChannelResponse('feishu_webhook', res);
+            return { channel: 'feishu_webhook', ...check };
+          } catch (err) {
+            return { channel: 'feishu_webhook', ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        })(),
+      );
     }
   }
 
-  // 3. Telegram Bot (supports direct bot_token + chat_id, or env/operator-bound with allowed_chat_ids)
+  // 3. Telegram Bot (HTML parse_mode prevents underscore/bracket parse crashes on WARN_80/OVER_100!)
   if (notifiers.telegram_bot?.enabled) {
-    const directTokenCheck = validateDirectSecret(notifiers.telegram_bot.bot_token, 'telegram_bot.bot_token');
-    const hasDirectToken = directTokenCheck.ok && directTokenCheck.value.length > 0;
-    const resolvedToken = !directTokenCheck.ok
-      ? { ok: false as const, error: directTokenCheck.message }
-      : hasDirectToken
-        ? { ok: true as const, value: directTokenCheck.value }
-        : resolveGroupScopedSecret(
-            env,
-            groupId,
-            notifiers.telegram_bot.bot_token_env,
-            binding?.telegram_bot?.bot_token,
-          );
-    const chatId = notifiers.telegram_bot.chat_id?.trim() ?? '';
-    const allowedChatIds = getAllowedTelegramChatIds(env, groupId);
+    const tg = notifiers.telegram_bot;
+    tasks.push(
+      (async (): Promise<NotifyResult> => {
+        const directTokenCheck = validateTelegramBotToken(tg.bot_token, 'telegram_bot.bot_token');
+        const hasDirectToken = directTokenCheck.ok && directTokenCheck.value.length > 0;
+        const resolvedToken = !directTokenCheck.ok
+          ? { ok: false as const, error: directTokenCheck.message }
+          : hasDirectToken
+            ? { ok: true as const, value: directTokenCheck.value }
+            : resolveGroupScopedSecret(env, groupId, tg.bot_token_env, binding?.telegram_bot?.bot_token);
+        const chatId = tg.chat_id?.trim() ?? '';
+        const allowedChatIds = getAllowedTelegramChatIds(env, groupId);
 
-    if (!resolvedToken.ok) {
-      results.push({ channel: 'telegram_bot', ok: false, error: resolvedToken.error });
-    } else if (!resolvedToken.value || !chatId) {
-      results.push({
-        channel: 'telegram_bot',
-        ok: false,
-        error: !resolvedToken.value
-          ? 'Missing Telegram Bot Token'
-          : 'Missing telegram_bot.chat_id',
-      });
-    } else if (
-      (allowedChatIds !== null && !allowedChatIds.includes(chatId)) ||
-      (!hasDirectToken && allowedChatIds === null)
-    ) {
-      results.push({
-        channel: 'telegram_bot',
-        ok: false,
-        error: `Telegram chat_id '${chatId}' is not authorized for group '${groupId}'`,
-      });
-    } else {
-      try {
-        const res = await fetchImpl(
-          `https://api.telegram.org/bot${resolvedToken.value}/sendMessage`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              chat_id: chatId,
-              text: `*${message.title}*\n${humanBody}`,
-              parse_mode: 'Markdown',
-            }),
-          },
-        );
-        results.push({
-          channel: 'telegram_bot',
-          ok: res.ok,
-          error: res.ok ? null : `HTTP ${res.status}`,
-        });
-      } catch (err) {
-        results.push({
-          channel: 'telegram_bot',
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
+        if (!resolvedToken.ok) return { channel: 'telegram_bot', ok: false, error: resolvedToken.error };
+        if (!resolvedToken.value || !chatId) {
+          return {
+            channel: 'telegram_bot',
+            ok: false,
+            error: !resolvedToken.value ? 'Missing Telegram Bot Token' : 'Missing telegram_bot.chat_id',
+          };
+        }
+        if (!TELEGRAM_BOT_TOKEN_RE.test(resolvedToken.value)) {
+          return { channel: 'telegram_bot', ok: false, error: 'Invalid Telegram Bot Token format' };
+        }
+        if (
+          (allowedChatIds !== null && !allowedChatIds.includes(chatId)) ||
+          (!hasDirectToken && allowedChatIds === null)
+        ) {
+          return {
+            channel: 'telegram_bot',
+            ok: false,
+            error: `Telegram chat_id '${chatId}' is not authorized for group '${groupId}'`,
+          };
+        }
+        try {
+          const res = await fetchImpl(
+            `https://api.telegram.org/bot${resolvedToken.value}/sendMessage`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              redirect: 'error',
+              signal: createWebhookTimeoutSignal(),
+              body: JSON.stringify({
+                chat_id: chatId,
+                text: `<b>${escapeTelegramHtml(message.title)}</b>\n${escapeTelegramHtml(humanBody)}`,
+                parse_mode: 'HTML',
+              }),
+            },
+          );
+          const check = await inspectChannelResponse('telegram_bot', res);
+          return { channel: 'telegram_bot', ...check };
+        } catch (err) {
+          return { channel: 'telegram_bot', ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      })(),
+    );
   }
 
   // 4. Generic Webhook (canonical notification-event.schema.json payload!)
   if (notifiers.generic_webhook?.enabled) {
-    const directUrlCheck = validateDirectWebhookUrl(notifiers.generic_webhook.url, 'generic_webhook.url');
-    const resolvedUrl = !directUrlCheck.ok
-      ? { ok: false as const, error: directUrlCheck.message }
-      : directUrlCheck.value
-        ? { ok: true as const, value: directUrlCheck.value }
-        : resolveGroupScopedSecret(
-            env,
-            groupId,
-            notifiers.generic_webhook.url_env,
-            binding?.generic_webhook?.url ?? binding?.generic_webhook?.webhook_url,
-          );
-    if (!resolvedUrl.ok) {
-      results.push({ channel: 'generic_webhook', ok: false, error: resolvedUrl.error });
-    } else if (!resolvedUrl.value) {
-      results.push({
-        channel: 'generic_webhook',
-        ok: false,
-        error: 'Missing Generic webhook URL',
-      });
-    } else {
-      try {
-        const canonicalPayload = buildCanonicalNotificationEvent(message, groupConfig);
-        const res = await fetchImpl(resolvedUrl.value, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(canonicalPayload),
-        });
-        results.push({
-          channel: 'generic_webhook',
-          ok: res.ok,
-          error: res.ok ? null : `HTTP ${res.status}`,
-        });
-      } catch (err) {
-        results.push({
-          channel: 'generic_webhook',
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
+    const gw = notifiers.generic_webhook;
+    tasks.push(
+      (async (): Promise<NotifyResult> => {
+        const directUrlCheck = validateDirectWebhookUrl(gw.url, 'generic_webhook.url');
+        const resolvedUrl = !directUrlCheck.ok
+          ? { ok: false as const, error: directUrlCheck.message }
+          : directUrlCheck.value
+            ? { ok: true as const, value: directUrlCheck.value }
+            : resolveGroupScopedSecret(
+                env,
+                groupId,
+                gw.url_env,
+                binding?.generic_webhook?.url ?? binding?.generic_webhook?.webhook_url,
+              );
+        if (!resolvedUrl.ok) return { channel: 'generic_webhook', ok: false, error: resolvedUrl.error };
+        if (!resolvedUrl.value) return { channel: 'generic_webhook', ok: false, error: 'Missing Generic webhook URL' };
+        try {
+          const canonicalPayload = buildCanonicalNotificationEvent(message, groupConfig);
+          const res = await fetchImpl(resolvedUrl.value, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            redirect: 'error',
+            signal: createWebhookTimeoutSignal(),
+            body: JSON.stringify(canonicalPayload),
+          });
+          const check = await inspectChannelResponse('generic_webhook', res);
+          return { channel: 'generic_webhook', ...check };
+        } catch (err) {
+          return { channel: 'generic_webhook', ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      })(),
+    );
   }
 
-  return results;
+  return Promise.all(tasks);
 }
 
 export async function sendTestNotifications(
@@ -915,7 +1155,9 @@ function resolveAlertCycleKey(
   nowIso: string,
 ): string {
   if (timingResetAtIso) {
-    return timingResetAtIso;
+    return win.accounting_started_at
+      ? `${timingResetAtIso}|${win.accounting_started_at}`
+      : timingResetAtIso;
   }
   if (win.accounting_started_at) {
     return `acct:${win.accounting_started_at}`;
@@ -964,7 +1206,9 @@ export async function runInstantUserAlerts(
   if (touchedPools.length === 0) return [];
   const nowIso = toUtcIso(nowMs);
 
-  const [membersRes, windowsRes] = await Promise.all([
+  const alertPrefix = `alert:${userId}:`;
+  const alertPrefixUpper = `alert:${userId};`;
+  const [membersRes, windowsRes, existingAlertsRes] = await Promise.all([
     db
       .prepare(`SELECT user_id, display_name, status, share_weight FROM members WHERE group_id = ?`)
       .bind(groupId)
@@ -977,7 +1221,18 @@ export async function runInstantUserAlerts(
       )
       .bind(groupId)
       .all<QuotaWindowRecord>(),
+    db
+      .prepare(
+        `SELECT key, value_json FROM config_kv
+         WHERE group_id = ? AND key >= ? AND key < ?`,
+      )
+      .bind(groupId, alertPrefix, alertPrefixUpper)
+      .all<{ key: string; value_json: string }>(),
   ]);
+  const cachedAlertRows = new Map<string, string>();
+  for (const r of existingAlertsRes.results ?? []) {
+    cachedAlertRows.set(r.key, r.value_json);
+  }
 
   const members = membersRes.results ?? [];
   const targetMember = members.find((m) => m.user_id === userId);
@@ -1080,21 +1335,32 @@ export async function runInstantUserAlerts(
 
       // Per-window CAS loop (claim transition BEFORE dispatching webhooks!)
       for (let attempt = 0; attempt < 2; attempt++) {
-        const kvRow = await db
-          .prepare(`SELECT value_json FROM config_kv WHERE group_id = ? AND key = ?`)
-          .bind(groupId, kvKey)
-          .first<{ value_json: string }>();
+        let rawJson: string | null;
+        if (attempt === 0) {
+          rawJson = cachedAlertRows.get(kvKey) ?? null;
+        } else {
+          const kvRow = await db
+            .prepare(`SELECT value_json FROM config_kv WHERE group_id = ? AND key = ?`)
+            .bind(groupId, kvKey)
+            .first<{ value_json: string }>();
+          rawJson = kvRow?.value_json ?? null;
+        }
 
         let prevState: AlertWindowState | undefined;
-        const hadRow = kvRow !== null;
-        if (kvRow) {
+        const hadRow = rawJson !== null;
+        if (rawJson !== null) {
           try {
-            prevState = JSON.parse(kvRow.value_json) as AlertWindowState;
+            prevState = JSON.parse(rawJson) as AlertWindowState;
           } catch {
             prevState = undefined;
           }
         }
         const prevRev = prevState?.rev ?? 0;
+
+        // Avoid unnecessary D1 writes on healthy first-time windows
+        if (!hadRow && (chk.tailOpen || evalRes.status === 'OK' || evalRes.status === 'N_A')) {
+          break;
+        }
 
         const windowKey = resolveAlertCycleKey(
           chk.win,
@@ -1139,7 +1405,7 @@ export async function runInstantUserAlerts(
                 `UPDATE config_kv
                  SET value_json = ?, updated_at = ?
                  WHERE group_id = ? AND key = ?
-                   AND CAST(json_extract(value_json, '$.rev') AS INTEGER) = ?`,
+                   AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?`,
               )
               .bind(JSON.stringify(nextWithRev), nowIso, groupId, kvKey, prevRev)
               .run()

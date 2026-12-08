@@ -964,4 +964,290 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     expect(logoutOk.status).toBe(204);
     expect((await req('/v1/state', { cookie })).status).toBe(401);
   });
+
+  it('tags backfill batches with backfill_id, supports device/admin rollback preserving live rows, busts cache, resets alert baseline, and allows re-backfill', async () => {
+    const { aliceEnroll, bobEnroll } = await seedTwoGroups();
+
+    // Enable webhook so we can verify alert baseline resets properly after rollback
+    const cfg = createDefaultGroupConfig('主家庭组', 'ultra_5x', 'home-ultra');
+    cfg.notifiers = {
+      generic_webhook: { enabled: true, url_env: 'GROUP_HOME_ULTRA_GENERIC_WEBHOOK_URL' },
+    };
+    expect(
+      (
+        await req('/v1/admin/config?group_id=home-ultra', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ group_config: cfg }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const aDev = (await (
+      await req('/v1/enroll', {
+        method: 'POST',
+        body: JSON.stringify({
+          enroll_code: aliceEnroll,
+          device_id: 'alice-mac',
+          os: 'macos',
+          agent_version: '0.2.0',
+        }),
+      })
+    ).json()) as { device_token: string };
+
+    const bDev = (await (
+      await req('/v1/enroll', {
+        method: 'POST',
+        body: JSON.stringify({
+          enroll_code: bobEnroll,
+          device_id: 'bob-mac',
+          os: 'macos',
+          agent_version: '0.2.0',
+        }),
+      })
+    ).json()) as { device_token: string };
+
+    // 1. Reject backfill_id on live (is_backfill=false) batches and malformed backfill_id -> 400
+    const badLive = await req('/v1/ingest', {
+      method: 'POST',
+      bearer: aDev.device_token,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(nowMs),
+        logs_flushed_until: toUtcIso(nowMs),
+        agent_version: '0.2.0',
+        is_backfill: false,
+        backfill_id: 'bf_20261208T070000Z_deadbeef',
+        events: [
+          {
+            schema_version: '2.1.0',
+            event_id: makeEventId(100),
+            os: 'macos',
+            client_app: 'antigravity-app',
+            model: 'gemini-4-neon',
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            output_tokens: 1000,
+            event_ts: toUtcIso(nowMs - 10_000),
+          },
+        ],
+      }),
+    });
+    expect(badLive.status).toBe(400);
+
+    const badFormat = await req('/v1/ingest', {
+      method: 'POST',
+      bearer: aDev.device_token,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(nowMs),
+        logs_flushed_until: toUtcIso(nowMs),
+        agent_version: '0.2.0',
+        is_backfill: true,
+        backfill_id: 'invalid-id',
+        events: [
+          {
+            schema_version: '2.1.0',
+            event_id: makeEventId(100),
+            os: 'macos',
+            client_app: 'antigravity-app',
+            model: 'gemini-4-neon',
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            output_tokens: 1000,
+            event_ts: toUtcIso(nowMs - 10_000),
+          },
+        ],
+      }),
+    });
+    expect(badFormat.status).toBe(400);
+
+    // 2. Insert a pre-existing LIVE event ($15 quota = 20% of Alice's $75 share)
+    const liveEvent = {
+      schema_version: '2.1.0',
+      event_id: makeEventId(101),
+      os: 'macos',
+      client_app: 'antigravity-app',
+      model: 'gemini-4-neon',
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      output_tokens: 1_000_000, // $15
+      event_ts: toUtcIso(nowMs - 60_000),
+    };
+    const liveRes = await req('/v1/ingest', {
+      method: 'POST',
+      bearer: aDev.device_token,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(nowMs),
+        logs_flushed_until: toUtcIso(nowMs),
+        agent_version: '0.2.0',
+        is_backfill: false,
+        events: [liveEvent],
+      }),
+    });
+    expect(liveRes.status).toBe(200);
+    expect(webhooks).toHaveLength(0);
+
+    // 3. Backfill 2 chunks sharing ONE backfill_id:
+    //    - chunk 1 includes liveEvent (duplicate -> must keep backfill_id=NULL!) + new bfEvent1 ($30)
+    //    - chunk 2 includes new bfEvent2 ($45) -> pushes Alice to $90 (>100% OVER_100 baseline, no webhook!)
+    const bfId = 'bf_20261208T070000Z_a1b2c3d4';
+    const bfEvent1 = {
+      schema_version: '2.1.0',
+      event_id: makeEventId(102),
+      os: 'macos',
+      client_app: 'antigravity-app',
+      model: 'gemini-4-neon',
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      output_tokens: 2_000_000, // $30
+      event_ts: toUtcIso(nowMs - 120_000),
+    };
+    const bfEvent2 = {
+      schema_version: '2.1.0',
+      event_id: makeEventId(103),
+      os: 'macos',
+      client_app: 'antigravity-app',
+      model: 'gemini-4-neon',
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      output_tokens: 3_000_000, // $45
+      event_ts: toUtcIso(nowMs - 90_000),
+    };
+
+    const bf1 = await req('/v1/ingest', {
+      method: 'POST',
+      bearer: aDev.device_token,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(nowMs),
+        logs_flushed_until: toUtcIso(nowMs - 60_000),
+        agent_version: '0.2.0',
+        is_backfill: true,
+        backfill_id: bfId,
+        events: [liveEvent, bfEvent1],
+      }),
+    });
+    expect(bf1.status).toBe(200);
+    const bf1Body = (await bf1.json()) as { accepted_count: number; duplicate_count: number; backfill_id?: string };
+    expect(bf1Body.accepted_count).toBe(1);
+    expect(bf1Body.duplicate_count).toBe(1);
+    expect(bf1Body.backfill_id).toBe(bfId);
+
+    const bf2 = await req('/v1/ingest', {
+      method: 'POST',
+      bearer: aDev.device_token,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(nowMs),
+        logs_flushed_until: toUtcIso(nowMs - 60_000),
+        agent_version: '0.2.0',
+        is_backfill: true,
+        backfill_id: bfId,
+        events: [bfEvent2],
+      }),
+    });
+    expect(bf2.status).toBe(200);
+    expect(webhooks).toHaveLength(0); // backfill never spams webhooks
+
+    // Verify state reflects $90 spend
+    const stateBeforeRb = (await (
+      await req('/v1/state', { bearer: aDev.device_token })
+    ).json()) as { pools: { gemini: { w5h: { user_quota_usd: number } } } };
+    expect(stateBeforeRb.pools.gemini.w5h.user_quota_usd).toBeCloseTo(90, 2);
+
+    // 4. Bob's device MUST NOT be able to delete Alice's backfill (scoped to user_id + device_id -> deleted_count=0)
+    const bobRb = await req(`/v1/backfill/${bfId}`, {
+      method: 'DELETE',
+      bearer: bDev.device_token,
+    });
+    expect(bobRb.status).toBe(200);
+    expect(((await bobRb.json()) as { deleted_count: number }).deleted_count).toBe(0);
+
+    // 5. Alice rolls back her backfill -> deletes ONLY the 2 newly inserted rows (preserves liveEvent!)
+    const aliceRb = await req(`/v1/backfill/${bfId}`, {
+      method: 'DELETE',
+      bearer: aDev.device_token,
+    });
+    expect(aliceRb.status).toBe(200);
+    const aliceRbBody = (await aliceRb.json()) as { backfill_id: string; deleted_count: number };
+    expect(aliceRbBody.backfill_id).toBe(bfId);
+    expect(aliceRbBody.deleted_count).toBe(2);
+
+    // State cache MUST be busted immediately and drop back to live $15!
+    const stateAfterRb = (await (
+      await req('/v1/state', { bearer: aDev.device_token })
+    ).json()) as { pools: { gemini: { w5h: { user_quota_usd: number } } } };
+    expect(stateAfterRb.pools.gemini.w5h.user_quota_usd).toBeCloseTo(15, 2);
+
+    // Idempotent second rollback returns deleted_count=0
+    const aliceRb2 = await req(`/v1/backfill/${bfId}`, {
+      method: 'DELETE',
+      bearer: aDev.device_token,
+    });
+    expect(aliceRb2.status).toBe(200);
+    expect(((await aliceRb2.json()) as { deleted_count: number }).deleted_count).toBe(0);
+
+    // 6. Alert baseline MUST have been reset on rollback: a new live event pushing Alice to $60 (80% WARN_80)
+    //    MUST now fire a webhook instead of being suppressed by the rolled-back OVER_100 baseline!
+    const liveWarnRes = await req('/v1/ingest', {
+      method: 'POST',
+      bearer: aDev.device_token,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(nowMs),
+        logs_flushed_until: toUtcIso(nowMs),
+        agent_version: '0.2.0',
+        is_backfill: false,
+        events: [
+          {
+            schema_version: '2.1.0',
+            event_id: makeEventId(104),
+            os: 'macos',
+            client_app: 'antigravity-app',
+            model: 'gemini-4-neon',
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            output_tokens: 3_000_000, // +$45 -> total $60 = 80% WARN_80
+            event_ts: toUtcIso(nowMs - 10_000),
+          },
+        ],
+      }),
+    });
+    expect(liveWarnRes.status).toBe(200);
+    expect(webhooks).toHaveLength(1);
+
+    // 7. Re-backfilling bfEvent1 with a NEW backfill_id MUST succeed (not rejected as duplicate!),
+    //    and Admin DELETE /v1/admin/backfills/:id MUST roll it back!
+    const bfId2 = 'bf_20261208T071500Z_11223344';
+    const reBf = await req('/v1/ingest', {
+      method: 'POST',
+      bearer: aDev.device_token,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(nowMs),
+        logs_flushed_until: toUtcIso(nowMs),
+        agent_version: '0.2.0',
+        is_backfill: true,
+        backfill_id: bfId2,
+        events: [bfEvent1],
+      }),
+    });
+    expect(reBf.status).toBe(200);
+    expect(((await reBf.json()) as { accepted_count: number }).accepted_count).toBe(1);
+
+    const adminRb = await req(`/v1/admin/backfills/${bfId2}?group_id=home-ultra`, {
+      method: 'DELETE',
+      bearer: ADMIN_TOKEN,
+    });
+    expect(adminRb.status).toBe(200);
+    expect(((await adminRb.json()) as { deleted_count: number }).deleted_count).toBe(1);
+  });
 });

@@ -16,20 +16,26 @@ import {
 } from './auth.js';
 import { calibrationKvKey, processAnchorForWindow } from './calibration.js';
 import {
+  BACKFILL_ID_RE,
   EVENT_ID_RE,
   GROUP_OR_DEVICE_ID_RE,
   isValidIanaTimezone,
   isValidUtcIso,
   normalizeGoogleEmail,
   parseUtcMs,
+  POOLS,
   round2,
   round4,
   SCHEMA_VER_RE,
+  TIER_PRESETS,
   toUtcIso,
   USER_ID_RE,
   validateGroupConfig,
+  WINDOWS,
 } from './defaults.js';
 import {
+  mergeNotifiersConfig,
+  redactGroupConfigForClient,
   runInstantUserAlerts,
   sendTestNotifications,
   validateNotifierConfigForGroup,
@@ -49,6 +55,7 @@ import {
 } from './state.js';
 import type {
   AuthContext,
+  BackfillRollbackResponse,
   ClientApp,
   DeviceOS,
   DeviceRecord,
@@ -80,7 +87,7 @@ export interface AppOptions {
 
 const MAX_INGEST_BYTES = 256 * 1024;
 const MAX_INGEST_EVENTS = 200;
-const INGEST_CHUNK_ROWS = 5; // 5 rows * 13 per-row cols + 7 shared params = 72 params <= D1 100-param limit
+const INGEST_CHUNK_ROWS = 7; // 7 rows * 13 per-row cols + 8 shared params = 99 params <= D1 100-param limit (29 stmts max for 200 events)
 const SESSION_TTL_SECONDS = 7 * 86400;
 const ENROLL_TTL_SECONDS = 24 * 3600;
 const MAX_FUTURE_WATERMARK_MS = 5 * 60_000; // 5 minutes
@@ -396,11 +403,64 @@ async function assertAtLeastOneActiveWeightedMember(
   return false;
 }
 
+function buildPresetCapSyncStatements(
+  db: D1Database,
+  groupId: string,
+  planTier: PlanTier,
+  nowIso: string,
+  guardSql = '',
+  guardBinds: unknown[] = [],
+): D1PreparedStatement[] {
+  const preset = TIER_PRESETS[planTier] ?? TIER_PRESETS.ultra_5x;
+  const stmts: D1PreparedStatement[] = [];
+  for (const pool of POOLS) {
+    for (const win of WINDOWS) {
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE quota_windows
+             SET cap_usd = ?, updated_at = ?
+             WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cap_source = 'preset'${guardSql}`,
+          )
+          .bind(preset[pool][win], nowIso, groupId, pool, win, ...guardBinds),
+      );
+    }
+  }
+  return stmts;
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('UNIQUE') || msg.includes('PRIMARY KEY');
+}
+
+function isForeignKeyConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('FOREIGN KEY');
+}
+
 export function createApp(options: AppOptions = {}) {
   const getNow = options.now ?? (() => new Date());
   const fetchImpl = options.fetchImpl ?? fetch;
 
   const app = new Hono<{ Bindings: Env }>();
+
+  // Security headers across all responses + strict no-store on sensitive endpoints
+  app.use('*', async (c, next) => {
+    await next();
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Referrer-Policy', 'no-referrer');
+    const p = c.req.path;
+    if (
+      p.startsWith('/v1/admin/') ||
+      p.startsWith('/v1/auth/') ||
+      p.startsWith('/v1/me/') ||
+      p === '/v1/groups'
+    ) {
+      c.header('Cache-Control', 'no-store');
+    }
+  });
 
   app.onError((err, c) => {
     console.error('Unhandled hub error:', err);
@@ -523,6 +583,7 @@ export function createApp(options: AppOptions = {}) {
       'logs_flushed_until',
       'agent_version',
       'is_backfill',
+      'backfill_id',
       'events',
     ]);
     for (const k of Object.keys(bodyObj)) {
@@ -548,6 +609,21 @@ export function createApp(options: AppOptions = {}) {
     }
     if (typeof bodyObj.is_backfill !== 'boolean') {
       return jsonError(c, 400, 'bad_request', 'is_backfill must be a boolean');
+    }
+    let backfillId: string | null = null;
+    if (bodyObj.backfill_id !== undefined && bodyObj.backfill_id !== null) {
+      if (!bodyObj.is_backfill) {
+        return jsonError(c, 400, 'bad_request', 'backfill_id is only allowed when is_backfill is true');
+      }
+      if (typeof bodyObj.backfill_id !== 'string' || !BACKFILL_ID_RE.test(bodyObj.backfill_id)) {
+        return jsonError(
+          c,
+          400,
+          'bad_request',
+          'Invalid backfill_id (must match ^bf_[A-Za-z0-9_-]{8,48}$)',
+        );
+      }
+      backfillId = bodyObj.backfill_id;
     }
     if (!Array.isArray(bodyObj.events)) {
       return jsonError(c, 400, 'bad_request', 'events must be an array');
@@ -780,11 +856,11 @@ export function createApp(options: AppOptions = {}) {
            INSERT INTO usage_events (
              group_id, event_id, user_id, device_id, client_app, model, pool_id,
              input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
-             api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at
+             api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at, backfill_id
            )
            SELECT ?, event_id, ?, ?, client_app, model, pool_id,
                   input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
-                  api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ?
+                  api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ?, ?
            FROM vals
            WHERE 1 = 1${deviceActiveGuardSql}
            ON CONFLICT(group_id, event_id) DO NOTHING
@@ -795,6 +871,7 @@ export function createApp(options: AppOptions = {}) {
           auth.userId,
           auth.deviceId,
           nowIso,
+          backfillId,
           ...deviceGuardBinds,
         ),
       );
@@ -822,11 +899,13 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const acceptedEvents: AcceptedEventDelta[] = [];
+    const acceptedPools = new Set<PoolId>();
     let acceptedCount = 0;
     for (let i = 1; i <= insertStmtCount; i++) {
       const res = batchResults[i];
       const rows = (res?.results ?? []) as AcceptedEventDelta[];
       for (const r of rows) {
+        acceptedPools.add(r.pool_id);
         acceptedEvents.push({
           pool_id: r.pool_id,
           event_ts: r.event_ts,
@@ -836,26 +915,50 @@ export function createApp(options: AppOptions = {}) {
       acceptedCount += rows.length > 0 ? rows.length : (res?.meta?.changes ?? 0);
     }
     const duplicateCount = validRows.length - acceptedCount;
+    const alertPools = acceptedPools.size > 0 ? Array.from(acceptedPools) : Array.from(touchedPools);
 
     // Bust group caches immediately after manual backfill batches so Web Dashboard updates right away
     if (bodyObj.is_backfill && acceptedCount > 0) {
-      await c.env.DB.batch(buildBumpStateVersionStatements(c.env.DB, auth.groupId, nowIso, true));
+      await c.env.DB.batch(
+        buildBumpStateVersionStatements(
+          c.env.DB,
+          auth.groupId,
+          nowIso,
+          true,
+          deviceActiveGuardSql,
+          deviceGuardBinds,
+        ),
+      );
     }
 
-    // Instant per-user strict alert evaluation via Q3 (decoupled from 5-min group cache)
-    if (acceptedCount > 0 && touchedPools.size > 0) {
-      await runInstantUserAlerts(
+    // Instant per-user strict alert evaluation via Q3 (async via waitUntil on Workers; awaited in tests without ExecutionContext)
+    if (acceptedCount > 0 && alertPools.length > 0) {
+      const alertTask = runInstantUserAlerts(
         c.env.DB,
         c.env,
         auth.groupId,
         auth.userId,
-        Array.from(touchedPools),
+        alertPools,
         groupConfig,
         nowMs,
         bodyObj.is_backfill,
         fetchImpl,
         acceptedEvents,
-      );
+      ).catch((err) => {
+        console.error('runInstantUserAlerts error:', err);
+      });
+      let scheduledInBg = false;
+      try {
+        if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+          c.executionCtx.waitUntil(alertTask);
+          scheduledInBg = true;
+        }
+      } catch {
+        scheduledInBg = false;
+      }
+      if (!scheduledInBg) {
+        await alertTask;
+      }
     }
 
     const resp: IngestBatchResponse = {
@@ -865,6 +968,90 @@ export function createApp(options: AppOptions = {}) {
       rejected,
       server_time_utc: nowIso,
       clock_skew_ms: clockSkewMs,
+      ...(backfillId ? { backfill_id: backfillId } : {}),
+    };
+    return c.json(resp);
+  });
+
+  // -------------------------------------------------------------------------
+  // DELETE /v1/backfill/:backfill_id (Device-scoped backfill rollback)
+  // -------------------------------------------------------------------------
+  app.delete('/v1/backfill/:backfill_id', async (c) => {
+    const bearer = extractBearerToken(c.req.raw);
+    if (!bearer) {
+      return jsonError(c, 401, 'unauthorized', 'Device Bearer token required');
+    }
+    const auth = await authenticateDevice(c.env.DB, bearer);
+    if (!auth || !auth.groupId || !auth.userId || !auth.deviceId) {
+      return jsonError(c, 401, 'unauthorized', 'Invalid/revoked device token or removed member');
+    }
+
+    const backfillId = c.req.param('backfill_id');
+    if (!BACKFILL_ID_RE.test(backfillId)) {
+      return jsonError(
+        c,
+        400,
+        'bad_request',
+        'Invalid backfill_id (must match ^bf_[A-Za-z0-9_-]{8,48}$)',
+      );
+    }
+
+    const nowIso = toUtcIso(getNow());
+    const deviceActiveGuardSql = ` AND EXISTS (
+      SELECT 1 FROM devices d
+      JOIN members m ON m.group_id = d.group_id AND m.user_id = d.user_id
+      JOIN groups g ON g.group_id = d.group_id
+      WHERE d.group_id = ? AND d.device_id = ? AND d.token_hash = ?
+        AND d.status = 'active' AND m.status != 'removed' AND g.status = 'active'
+    )`;
+    const deviceGuardBinds = [auth.groupId, auth.deviceId, auth.tokenHash!];
+
+    const batchRes = await c.env.DB.batch([
+      c.env.DB.prepare(
+        `UPDATE devices
+         SET last_seen_at = ?
+         WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'
+           AND EXISTS (
+             SELECT 1 FROM members m
+             JOIN groups g ON g.group_id = m.group_id
+             WHERE m.group_id = devices.group_id AND m.user_id = devices.user_id
+               AND m.status != 'removed' AND g.status = 'active'
+           )`,
+      ).bind(nowIso, auth.groupId, auth.deviceId, auth.tokenHash!),
+      c.env.DB.prepare(
+        `DELETE FROM usage_events
+         WHERE group_id = ? AND backfill_id = ? AND user_id = ? AND device_id = ?${deviceActiveGuardSql}`,
+      ).bind(auth.groupId, backfillId, auth.userId, auth.deviceId, ...deviceGuardBinds),
+    ]);
+
+    if ((batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 401, 'unauthorized', 'Device revoked, member removed, or group archived');
+    }
+
+    const deletedCount = batchRes[1]?.meta?.changes ?? 0;
+    if (deletedCount > 0) {
+      const alertPrefix = `alert:${auth.userId}:`;
+      const alertPrefixUpper = `alert:${auth.userId};`;
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          `DELETE FROM config_kv
+           WHERE group_id = ? AND key >= ? AND key < ?${deviceActiveGuardSql}`,
+        ).bind(auth.groupId, alertPrefix, alertPrefixUpper, ...deviceGuardBinds),
+        ...buildBumpStateVersionStatements(
+          c.env.DB,
+          auth.groupId,
+          nowIso,
+          true,
+          deviceActiveGuardSql,
+          deviceGuardBinds,
+        ),
+      ]);
+    }
+
+    const resp: BackfillRollbackResponse = {
+      backfill_id: backfillId,
+      deleted_count: deletedCount,
+      server_time_utc: nowIso,
     };
     return c.json(resp);
   });
@@ -1020,6 +1207,7 @@ export function createApp(options: AppOptions = {}) {
 
     let updatedWindows = 0;
     let ignoredOutOfOrder = 0;
+    let authFailed = false;
 
     for (const anchor of validatedAnchors) {
       const res = await processAnchorForWindow(
@@ -1031,19 +1219,19 @@ export function createApp(options: AppOptions = {}) {
         { deviceId: auth.deviceId, tokenHash: auth.tokenHash! },
       );
       if (res.authFailed) {
-        return jsonError(c, 401, 'unauthorized', 'Device revoked, member removed, or group archived');
+        authFailed = true;
+        break;
       }
       if (res.updated) updatedWindows += 1;
       if (res.ignoredOutOfOrder) ignoredOutOfOrder += 1;
     }
 
     if (updatedWindows > 0) {
-      await c.env.DB.batch([
-        c.env.DB.prepare(`DELETE FROM config_kv WHERE group_id = ? AND key = 'state_cache'`).bind(
-          auth.groupId,
-        ),
-        ...buildBumpStateVersionStatements(c.env.DB, auth.groupId, nowIso, false),
-      ]);
+      await c.env.DB.batch(buildBumpStateVersionStatements(c.env.DB, auth.groupId, nowIso, true));
+    }
+
+    if (authFailed) {
+      return jsonError(c, 401, 'unauthorized', 'Device revoked, member removed, or group archived');
     }
 
     return c.json({
@@ -1164,23 +1352,23 @@ export function createApp(options: AppOptions = {}) {
       display_name: isOperator ? '管理员' : null,
       google_email: null,
       group_id: auth.groupId,
-      role: isOperator ? 'admin' : 'member',
+      role: isOperator ? 'admin' : auth.role,
       is_operator: isOperator,
     };
 
     if (!isOperator && auth.groupId && auth.userId) {
       const memberInfo = await c.env.DB.prepare(
-        `SELECT display_name, google_email FROM members WHERE group_id = ? AND user_id = ?`,
+        `SELECT display_name, google_email, role FROM members WHERE group_id = ? AND user_id = ?`,
       )
         .bind(auth.groupId, auth.userId)
-        .first<{ display_name: string; google_email: string | null }>();
+        .first<{ display_name: string; google_email: string | null; role: MemberRole }>();
       if (memberInfo) {
         me = {
           user_id: auth.userId,
           display_name: memberInfo.display_name,
           google_email: memberInfo.google_email ?? null,
           group_id: auth.groupId,
-          role: 'member',
+          role: memberInfo.role,
           is_operator: false,
         };
       }
@@ -1227,22 +1415,27 @@ export function createApp(options: AppOptions = {}) {
     }
 
     if (!targetUserId || !cached.per_user[targetUserId]) {
-      return c.json({
-        empty_members: true,
-        group_id: cached.group_id,
-        group_name: cached.group_name,
-        state: null,
-        member_rows: { gemini: [], '3p': [] },
-      });
+      return jsonError(
+        c,
+        404,
+        'not_found',
+        requestedUserId
+          ? `Member '${requestedUserId}' not found in group '${groupId}'`
+          : `No members found in group '${groupId}'`,
+      );
     }
 
-    const memberEmailRow = await c.env.DB.prepare(
-      `SELECT google_email FROM members WHERE group_id = ? AND user_id = ?`,
-    )
-      .bind(groupId, targetUserId)
-      .first<{ google_email: string | null }>();
-    if (memberEmailRow?.google_email) {
-      c.header('X-Fairshare-Member-Email', memberEmailRow.google_email);
+    let memberEmail = cached.member_emails?.[targetUserId] ?? null;
+    if (cached.member_emails === undefined) {
+      const memberEmailRow = await c.env.DB.prepare(
+        `SELECT google_email FROM members WHERE group_id = ? AND user_id = ?`,
+      )
+        .bind(groupId, targetUserId)
+        .first<{ google_email: string | null }>();
+      memberEmail = memberEmailRow?.google_email ?? null;
+    }
+    if (memberEmail) {
+      c.header('X-Fairshare-Member-Email', memberEmail);
     }
 
     const etag = buildStateEtag(targetUserId, cached);
@@ -1408,29 +1601,28 @@ export function createApp(options: AppOptions = {}) {
     let authMethod: 'admin_token' | 'member_link';
 
     if (await isAdminBearerToken(c.env, body.token)) {
-      const adminMember = requestedGroupId
-        ? await c.env.DB.prepare(
-            `SELECT m.group_id, m.user_id
-             FROM members m
-             JOIN groups g ON g.group_id = m.group_id
-             WHERE m.group_id = ? AND g.status = 'active' AND m.status != 'removed'
-             ORDER BY CASE WHEN m.role = 'admin' THEN 0 ELSE 1 END, m.joined_at ASC
-             LIMIT 1`,
-          )
-            .bind(requestedGroupId)
-            .first<{ group_id: string; user_id: string }>()
-        : await c.env.DB.prepare(
-            `SELECT m.group_id, m.user_id
-             FROM members m
-             JOIN groups g ON g.group_id = m.group_id
-             WHERE g.status = 'active' AND m.status != 'removed'
-             ORDER BY CASE WHEN m.role = 'admin' THEN 0 ELSE 1 END, g.created_at ASC, m.joined_at ASC
-             LIMIT 1`,
-          ).first<{ group_id: string; user_id: string }>();
+      // Keep operator sessions Worker-wide (unbound) unless a specific group_id was explicitly requested,
+      // so archiving any group or removing any member never revokes the operator's own session
+      // and /v1/me/* never silently impersonates an arbitrary member.
+      let boundGroupId: string | null = null;
+      let boundUserId: string | null = null;
+      if (requestedGroupId) {
+        const adminMember = await c.env.DB.prepare(
+          `SELECT m.group_id, m.user_id
+           FROM members m
+           JOIN groups g ON g.group_id = m.group_id
+           WHERE m.group_id = ? AND g.status = 'active' AND m.status != 'removed'
+           ORDER BY CASE WHEN m.role = 'admin' THEN 0 ELSE 1 END, m.joined_at ASC
+           LIMIT 1`,
+        )
+          .bind(requestedGroupId)
+          .first<{ group_id: string; user_id: string }>();
+        boundGroupId = adminMember?.group_id ?? null;
+        boundUserId = adminMember?.user_id ?? null;
+      }
 
-      // Allow Worker-wide operator login even on a brand-new empty D1 database (0 groups / 0 members)!
-      sessionGroupId = adminMember?.group_id ?? null;
-      sessionUserId = adminMember?.user_id ?? null;
+      sessionGroupId = boundGroupId;
+      sessionUserId = boundUserId;
       sessionRole = 'admin';
       authMethod = 'admin_token';
     } else {
@@ -1544,7 +1736,7 @@ export function createApp(options: AppOptions = {}) {
       members: toMemberRecordsWithNormalizedShares(membersRes.results ?? []),
       devices: devicesRes.results ?? [],
       windows: windowsRes.results ?? [],
-      group_config: groupConfig,
+      group_config: redactGroupConfigForClient(groupConfig),
       model_rates: modelRates,
     });
   });
@@ -1682,7 +1874,15 @@ export function createApp(options: AppOptions = {}) {
       );
     }
 
-    const results = await c.env.DB.batch(stmts);
+    let results: D1Result[];
+    try {
+      results = await c.env.DB.batch(stmts);
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return jsonError(c, 409, 'conflict', `Group '${groupId}' already exists`);
+      }
+      throw err;
+    }
     if (sessionVerify && (results[0]?.meta?.changes ?? 0) === 0) {
       return rejectRevokedAdminSession(c, nowIso);
     }
@@ -1713,14 +1913,14 @@ export function createApp(options: AppOptions = {}) {
     const guard = await requireAdmin(c, nowIso, true);
     if (!guard.ok) return guard.response;
 
+    const groupId = c.req.param('group_id');
     const isWorkerOperator =
       guard.auth.kind === 'admin_bearer' ||
       (guard.auth.kind === 'web_session' && guard.auth.authMethod === 'admin_token');
-    if (!isWorkerOperator) {
-      return jsonError(c, 403, 'forbidden', 'Operator authentication required to modify family groups');
+    if (!isWorkerOperator && guard.auth.groupId !== groupId) {
+      return jsonError(c, 403, 'forbidden', 'Cannot modify another family group');
     }
 
-    const groupId = c.req.param('group_id');
     const existingGroup = await c.env.DB.prepare(
       `SELECT group_id, name, plan_tier, status, created_at FROM groups WHERE group_id = ?`,
     )
@@ -1728,6 +1928,9 @@ export function createApp(options: AppOptions = {}) {
       .first<{ group_id: string; name: string; plan_tier: PlanTier; status: GroupStatus; created_at: string }>();
     if (!existingGroup) {
       return jsonError(c, 404, 'not_found', `Group '${groupId}' not found`);
+    }
+    if (!isWorkerOperator && existingGroup.status !== 'active') {
+      return jsonError(c, 403, 'forbidden', 'Only operator can modify an archived group');
     }
 
     const parsed = await parseJsonBody(c.req.raw);
@@ -1755,8 +1958,15 @@ export function createApp(options: AppOptions = {}) {
     if (nextStatus !== 'active' && nextStatus !== 'archived') {
       return jsonError(c, 400, 'bad_request', 'status must be active or archived');
     }
+    if (!isWorkerOperator && nextStatus !== existingGroup.status) {
+      return jsonError(c, 403, 'forbidden', 'Operator authentication required to archive or restore family groups');
+    }
 
     const currentCfg = await getGroupConfig(c.env.DB, groupId, existingGroup);
+    const mergedNotifiers =
+      body.notifiers && typeof body.notifiers === 'object' && !Array.isArray(body.notifiers)
+        ? mergeNotifiersConfig(currentCfg.notifiers, body.notifiers as GroupConfig['notifiers'])
+        : currentCfg.notifiers;
     const nextCfg: GroupConfig = {
       ...currentCfg,
       group_name: nextName,
@@ -1773,10 +1983,7 @@ export function createApp(options: AppOptions = {}) {
         body.fairness && typeof body.fairness === 'object' && !Array.isArray(body.fairness)
           ? { ...currentCfg.fairness, ...(body.fairness as Partial<GroupConfig['fairness']>) }
           : currentCfg.fairness,
-      notifiers:
-        body.notifiers && typeof body.notifiers === 'object' && !Array.isArray(body.notifiers)
-          ? { ...currentCfg.notifiers, ...(body.notifiers as GroupConfig['notifiers']) }
-          : currentCfg.notifiers,
+      notifiers: mergedNotifiers,
     };
 
     const cfgCheck = validateGroupConfig(nextCfg);
@@ -1804,6 +2011,22 @@ export function createApp(options: AppOptions = {}) {
          WHERE 1 = 1${sessionGuard.sql}
          ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
       ).bind(groupId, JSON.stringify(nextCfg), nowIso, ...sessionGuard.binds),
+    );
+
+    if (nextTier !== existingGroup.plan_tier) {
+      stmts.push(
+        ...buildPresetCapSyncStatements(
+          c.env.DB,
+          groupId,
+          nextTier,
+          nowIso,
+          sessionGuard.sql,
+          sessionGuard.binds,
+        ),
+      );
+    }
+
+    stmts.push(
       ...buildBumpStateVersionStatements(
         c.env.DB,
         groupId,
@@ -1817,8 +2040,13 @@ export function createApp(options: AppOptions = {}) {
     if (nextStatus === 'archived') {
       stmts.push(
         c.env.DB.prepare(
-          `DELETE FROM web_sessions WHERE group_id = ? AND auth_method = 'member_link'`,
-        ).bind(groupId),
+          `UPDATE web_sessions SET group_id = NULL, user_id = NULL
+           WHERE group_id = ? AND auth_method = 'admin_token'${sessionGuard.sql}`,
+        ).bind(groupId, ...sessionGuard.binds),
+        c.env.DB.prepare(
+          `DELETE FROM web_sessions
+           WHERE group_id = ? AND auth_method = 'member_link'${sessionGuard.sql}`,
+        ).bind(groupId, ...sessionGuard.binds),
       );
     }
 
@@ -1836,7 +2064,7 @@ export function createApp(options: AppOptions = {}) {
         group_timezone: nextCfg.group_timezone,
         share_mode: nextCfg.share_mode ?? 'equal',
       },
-      group_config: nextCfg,
+      group_config: redactGroupConfigForClient(nextCfg),
     });
   });
 
@@ -1864,21 +2092,44 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
     const stmts: D1PreparedStatement[] = [];
     if (sessionVerify) stmts.push(sessionVerify);
 
-    // Detach admin_token sessions pointing at this group, delete member_link sessions, then cascade in FK-safe order
+    // Every statement MUST carry sessionGuard.sql so an expired/revoked session executes 0 writes!
     stmts.push(
       c.env.DB.prepare(
-        `UPDATE web_sessions SET group_id = NULL, user_id = NULL WHERE group_id = ? AND auth_method = 'admin_token'`,
-      ).bind(groupId),
-      c.env.DB.prepare(`DELETE FROM web_sessions WHERE group_id = ?`).bind(groupId),
-      c.env.DB.prepare(`DELETE FROM usage_events WHERE group_id = ?`).bind(groupId),
-      c.env.DB.prepare(`DELETE FROM devices WHERE group_id = ?`).bind(groupId),
-      c.env.DB.prepare(`DELETE FROM members WHERE group_id = ?`).bind(groupId),
-      c.env.DB.prepare(`DELETE FROM quota_windows WHERE group_id = ?`).bind(groupId),
-      c.env.DB.prepare(`DELETE FROM config_kv WHERE group_id = ?`).bind(groupId),
-      c.env.DB.prepare(`DELETE FROM groups WHERE group_id = ?`).bind(groupId),
+        `UPDATE web_sessions SET group_id = NULL, user_id = NULL
+         WHERE group_id = ? AND auth_method = 'admin_token'${sessionGuard.sql}`,
+      ).bind(groupId, ...sessionGuard.binds),
+      c.env.DB.prepare(`DELETE FROM web_sessions WHERE group_id = ?${sessionGuard.sql}`).bind(
+        groupId,
+        ...sessionGuard.binds,
+      ),
+      c.env.DB.prepare(`DELETE FROM usage_events WHERE group_id = ?${sessionGuard.sql}`).bind(
+        groupId,
+        ...sessionGuard.binds,
+      ),
+      c.env.DB.prepare(`DELETE FROM devices WHERE group_id = ?${sessionGuard.sql}`).bind(
+        groupId,
+        ...sessionGuard.binds,
+      ),
+      c.env.DB.prepare(`DELETE FROM members WHERE group_id = ?${sessionGuard.sql}`).bind(
+        groupId,
+        ...sessionGuard.binds,
+      ),
+      c.env.DB.prepare(`DELETE FROM quota_windows WHERE group_id = ?${sessionGuard.sql}`).bind(
+        groupId,
+        ...sessionGuard.binds,
+      ),
+      c.env.DB.prepare(`DELETE FROM config_kv WHERE group_id = ?${sessionGuard.sql}`).bind(
+        groupId,
+        ...sessionGuard.binds,
+      ),
+      c.env.DB.prepare(`DELETE FROM groups WHERE group_id = ?${sessionGuard.sql}`).bind(
+        groupId,
+        ...sessionGuard.binds,
+      ),
     );
 
     const batchRes = await c.env.DB.batch(stmts);
@@ -2075,10 +2326,11 @@ export function createApp(options: AppOptions = {}) {
     if (
       typeof body.display_name !== 'string' ||
       body.display_name.trim().length < 1 ||
-      body.display_name.length > 32
+      body.display_name.trim().length > 32
     ) {
       return jsonError(c, 400, 'bad_request', 'display_name must be 1..32 chars');
     }
+    const cleanDisplayName = body.display_name.trim();
     const emailCheck = normalizeGoogleEmail(body.google_email);
     if (!emailCheck.ok) {
       return jsonError(c, 400, 'bad_request', emailCheck.message);
@@ -2103,14 +2355,29 @@ export function createApp(options: AppOptions = {}) {
       return jsonError(c, 400, 'bad_request', 'share_weight must be in [0, 1]');
     }
 
-    if (googleEmail && status !== 'removed') {
+    const existing = await c.env.DB.prepare(
+      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
+       FROM members
+       WHERE group_id = ? AND user_id = ?`,
+    )
+      .bind(groupId, userId)
+      .first<MemberDbRow>();
+
+    const finalGoogleEmail = body.google_email !== undefined ? googleEmail : (existing?.google_email ?? null);
+
+    if (finalGoogleEmail && status !== 'removed') {
       const dupEmail = await c.env.DB.prepare(
         `SELECT user_id FROM members WHERE group_id = ? AND google_email = ? AND user_id != ? AND status != 'removed'`,
       )
-        .bind(groupId, googleEmail, userId)
+        .bind(groupId, finalGoogleEmail, userId)
         .first<{ user_id: string }>();
       if (dupEmail) {
-        return jsonError(c, 409, 'conflict', `Google email '${googleEmail}' is already assigned to another member in this group`);
+        return jsonError(
+          c,
+          409,
+          'conflict',
+          `Google email '${finalGoogleEmail}' is already assigned to another member in this group`,
+        );
       }
     }
 
@@ -2128,19 +2395,9 @@ export function createApp(options: AppOptions = {}) {
       );
     }
 
-    const existing = await c.env.DB.prepare(
-      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
-       FROM members
-       WHERE group_id = ? AND user_id = ?`,
-    )
-      .bind(groupId, userId)
-      .first<MemberDbRow>();
-
-    const finalGoogleEmail = body.google_email !== undefined ? googleEmail : (existing?.google_email ?? null);
-
-    let webTokenHash = existing?.web_token_hash ?? null;
+    let webTokenHash = status === 'removed' ? null : (existing?.web_token_hash ?? null);
     let webLoginUrl: string | null = null;
-    if (body.rotate_web_token === true) {
+    if (body.rotate_web_token === true && status !== 'removed') {
       const rawWebToken = `agy_web_${randomTokenHex(24)}`;
       webTokenHash = await sha256Hex(rawWebToken);
       const origin = new URL(c.req.url).origin;
@@ -2221,7 +2478,7 @@ export function createApp(options: AppOptions = {}) {
       ).bind(
         groupId,
         userId,
-        body.display_name,
+        cleanDisplayName,
         finalGoogleEmail,
         role,
         status,
@@ -2236,10 +2493,20 @@ export function createApp(options: AppOptions = {}) {
     if (status === 'removed') {
       stmts.push(
         c.env.DB.prepare(
-          `DELETE FROM web_sessions
+          `UPDATE devices SET status = 'revoked'
            WHERE group_id = ? AND user_id = ?
-             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')`,
-        ).bind(groupId, userId, groupId, userId),
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')${sessionGuard.sql}`,
+        ).bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
+        c.env.DB.prepare(
+          `UPDATE web_sessions SET group_id = NULL, user_id = NULL
+           WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')${sessionGuard.sql}`,
+        ).bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
+        c.env.DB.prepare(
+          `DELETE FROM web_sessions
+           WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')${sessionGuard.sql}`,
+        ).bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
       );
     }
 
@@ -2249,12 +2516,25 @@ export function createApp(options: AppOptions = {}) {
         c.env.DB.prepare(
           `DELETE FROM web_sessions
            WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link' AND credential_hash != ?
-             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND web_token_hash = ?)`,
-        ).bind(groupId, userId, webTokenHash, groupId, userId, webTokenHash),
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND web_token_hash = ?)${sessionGuard.sql}`,
+        ).bind(groupId, userId, webTokenHash, groupId, userId, webTokenHash, ...sessionGuard.binds),
       );
     }
 
-    const batchRes = await c.env.DB.batch(stmts);
+    let batchRes: D1Result[];
+    try {
+      batchRes = await c.env.DB.batch(stmts);
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return jsonError(
+          c,
+          409,
+          'conflict',
+          `Google email '${finalGoogleEmail ?? ''}' is already assigned to another member in this group`,
+        );
+      }
+      throw err;
+    }
     if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
       return rejectRevokedAdminSession(c, nowIso);
     }
@@ -2333,8 +2613,25 @@ export function createApp(options: AppOptions = {}) {
     }
     const role = (body.role !== undefined ? body.role : existing.role) as MemberRole;
     const status = (body.status !== undefined ? body.status : existing.status) as MemberStatus;
-    const shareWeight =
+    let shareWeight =
       body.share_weight !== undefined ? Number(body.share_weight) : existing.share_weight;
+
+    // When reactivating a paused/removed member in 'equal' share mode without an explicit share_weight,
+    // restore share_weight to 1.0 so they aren't silently stranded at 0% quota!
+    if (
+      body.share_weight === undefined &&
+      existing.status !== 'active' &&
+      status === 'active' &&
+      shareWeight <= 0
+    ) {
+      const cfg = await getGroupConfig(c.env.DB, groupId);
+      if ((cfg.share_mode ?? 'equal') === 'equal') {
+        shareWeight = 1.0;
+      }
+    }
+    if (status === 'removed' && body.share_weight === undefined) {
+      shareWeight = 0;
+    }
 
     if (displayName.trim().length < 1 || displayName.length > 32) {
       return jsonError(c, 400, 'bad_request', 'display_name must be 1..32 chars');
@@ -2402,34 +2699,73 @@ export function createApp(options: AppOptions = {}) {
 
     const updateStmtIdx = stmts.length;
     stmts.push(
-      c.env.DB.prepare(
-        `UPDATE members
-         SET display_name = ?, google_email = ?, role = ?, status = ?, share_weight = ?
-         WHERE group_id = ? AND user_id = ?${sessionGuard.sql}${activeGuardSql}`,
-      ).bind(
-        displayName,
-        googleEmail,
-        role,
-        status,
-        shareWeight,
-        groupId,
-        userId,
-        ...sessionGuard.binds,
-        ...activeGuardBinds,
-      ),
+      status === 'removed'
+        ? c.env.DB.prepare(
+            `UPDATE members
+             SET display_name = ?, google_email = ?, role = ?, status = ?, share_weight = ?, web_token_hash = NULL
+             WHERE group_id = ? AND user_id = ?${sessionGuard.sql}${activeGuardSql}`,
+          ).bind(
+            displayName,
+            googleEmail,
+            role,
+            status,
+            shareWeight,
+            groupId,
+            userId,
+            ...sessionGuard.binds,
+            ...activeGuardBinds,
+          )
+        : c.env.DB.prepare(
+            `UPDATE members
+             SET display_name = ?, google_email = ?, role = ?, status = ?, share_weight = ?
+             WHERE group_id = ? AND user_id = ?${sessionGuard.sql}${activeGuardSql}`,
+          ).bind(
+            displayName,
+            googleEmail,
+            role,
+            status,
+            shareWeight,
+            groupId,
+            userId,
+            ...sessionGuard.binds,
+            ...activeGuardBinds,
+          ),
     );
 
     if (status === 'removed') {
       stmts.push(
         c.env.DB.prepare(
-          `DELETE FROM web_sessions
+          `UPDATE devices SET status = 'revoked'
            WHERE group_id = ? AND user_id = ?
-             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')`,
-        ).bind(groupId, userId, groupId, userId),
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')${sessionGuard.sql}`,
+        ).bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
+        c.env.DB.prepare(
+          `UPDATE web_sessions SET group_id = NULL, user_id = NULL
+           WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')${sessionGuard.sql}`,
+        ).bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
+        c.env.DB.prepare(
+          `DELETE FROM web_sessions
+           WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')${sessionGuard.sql}`,
+        ).bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
       );
     }
 
-    const batchRes = await c.env.DB.batch(stmts);
+    let batchRes: D1Result[];
+    try {
+      batchRes = await c.env.DB.batch(stmts);
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return jsonError(
+          c,
+          409,
+          'conflict',
+          `Google email '${googleEmail ?? ''}' is already assigned to another member in this group`,
+        );
+      }
+      throw err;
+    }
     if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
       return rejectRevokedAdminSession(c, nowIso);
     }
@@ -2473,6 +2809,15 @@ export function createApp(options: AppOptions = {}) {
     }
     const groupId = groupRes.groupId;
 
+    if (
+      guard.auth.kind === 'web_session' &&
+      guard.auth.authMethod === 'member_link' &&
+      guard.auth.groupId === groupId &&
+      guard.auth.userId === userId
+    ) {
+      return jsonError(c, 400, 'bad_request', 'Cannot delete your own active member account');
+    }
+
     const existing = await c.env.DB.prepare(
       `SELECT user_id FROM members WHERE group_id = ? AND user_id = ?`,
     )
@@ -2490,58 +2835,109 @@ export function createApp(options: AppOptions = {}) {
 
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
-    const stmts: D1PreparedStatement[] = [];
-    if (sessionVerify) stmts.push(sessionVerify);
+    const buildDeleteBatch = (softRemove: boolean) => {
+      const s: D1PreparedStatement[] = [];
+      if (sessionVerify) s.push(sessionVerify);
+      // Mutate devices & members BEFORE deleting web_sessions so a group admin deleting themselves
+      // does not invalidate their own sessionGuard mid-batch!
+      const memberIdx = s.length + 1;
+      if (softRemove) {
+        s.push(
+          c.env.DB.prepare(
+            `UPDATE devices SET status = 'revoked' WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
+          ).bind(groupId, userId, ...sessionGuard.binds),
+          c.env.DB.prepare(
+            `UPDATE members SET status = 'removed', share_weight = 0, web_token_hash = NULL
+             WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
+          ).bind(groupId, userId, ...sessionGuard.binds),
+        );
+      } else {
+        // Hard-delete path: detach admin_token sessions & delete member_link sessions AFTER checking sessionGuard;
+        // FK on web_sessions references (group_id, user_id), so remove target's web_sessions FIRST except caller's own session,
+        // then delete devices & members, then delete caller's session if self-delete.
+        s.push(
+          c.env.DB.prepare(
+            `UPDATE web_sessions SET group_id = NULL, user_id = NULL
+             WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'${sessionGuard.sql}`,
+          ).bind(groupId, userId, ...sessionGuard.binds),
+          c.env.DB.prepare(
+            `DELETE FROM web_sessions
+             WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
+               AND (? = '' OR session_hash != ?)${sessionGuard.sql}`,
+          ).bind(groupId, userId, guard.auth.sessionHash ?? '', guard.auth.sessionHash ?? '', ...sessionGuard.binds),
+          c.env.DB.prepare(`DELETE FROM devices WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`).bind(
+            groupId,
+            userId,
+            ...sessionGuard.binds,
+          ),
+        );
+      }
+      if (!softRemove) {
+        const hardMemberIdx = s.length;
+        s.push(
+          c.env.DB.prepare(`DELETE FROM members WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`).bind(
+            groupId,
+            userId,
+            ...sessionGuard.binds,
+          ),
+          ...buildBumpStateVersionStatements(
+            c.env.DB,
+            groupId,
+            nowIso,
+            true,
+            sessionGuard.sql,
+            sessionGuard.binds,
+          ),
+        );
+        return { stmts: s, memberIdx: hardMemberIdx };
+      }
 
-    stmts.push(
-      c.env.DB.prepare(
-        `UPDATE web_sessions SET group_id = NULL, user_id = NULL WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'`,
-      ).bind(groupId, userId),
-      c.env.DB.prepare(`DELETE FROM web_sessions WHERE group_id = ? AND user_id = ?`).bind(groupId, userId),
-    );
-
-    if (hasUsage) {
-      stmts.push(
+      // Soft-remove finishes by cleaning up sessions & bumping state_version
+      s.push(
+        ...buildBumpStateVersionStatements(
+          c.env.DB,
+          groupId,
+          nowIso,
+          true,
+          sessionGuard.sql,
+          sessionGuard.binds,
+        ),
         c.env.DB.prepare(
-          `UPDATE devices SET status = 'revoked' WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
+          `UPDATE web_sessions SET group_id = NULL, user_id = NULL
+           WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'${sessionGuard.sql}`,
         ).bind(groupId, userId, ...sessionGuard.binds),
         c.env.DB.prepare(
-          `UPDATE members SET status = 'removed', share_weight = 0, web_token_hash = NULL
-           WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
-        ).bind(groupId, userId, ...sessionGuard.binds),
+          `DELETE FROM web_sessions
+           WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')`,
+        ).bind(groupId, userId, groupId, userId),
       );
-    } else {
-      stmts.push(
-        c.env.DB.prepare(`DELETE FROM devices WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`).bind(
-          groupId,
-          userId,
-          ...sessionGuard.binds,
-        ),
-        c.env.DB.prepare(`DELETE FROM members WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`).bind(
-          groupId,
-          userId,
-          ...sessionGuard.binds,
-        ),
-      );
+      return { stmts: s, memberIdx };
+    };
+
+    let usedSoftRemove = Boolean(hasUsage);
+    let plan = buildDeleteBatch(usedSoftRemove);
+    let batchRes: D1Result[];
+    try {
+      batchRes = await c.env.DB.batch(plan.stmts);
+    } catch (err) {
+      // TOCTOU: concurrent usage_events insert hit ON DELETE RESTRICT -> fall back cleanly to soft-remove!
+      if (!usedSoftRemove && isForeignKeyConstraintError(err)) {
+        usedSoftRemove = true;
+        plan = buildDeleteBatch(true);
+        batchRes = await c.env.DB.batch(plan.stmts);
+      } else {
+        throw err;
+      }
     }
-
-    stmts.push(
-      ...buildBumpStateVersionStatements(
-        c.env.DB,
-        groupId,
-        nowIso,
-        true,
-        sessionGuard.sql,
-        sessionGuard.binds,
-      ),
-    );
-
-    const batchRes = await c.env.DB.batch(stmts);
     if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
       return rejectRevokedAdminSession(c, nowIso);
     }
+    if ((batchRes[plan.memberIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 404, 'not_found', `Member '${userId}' not found`);
+    }
 
-    return c.json({ deleted: !hasUsage, status: hasUsage ? 'removed' : 'deleted' });
+    return c.json({ deleted: !usedSoftRemove, status: usedSoftRemove ? 'removed' : 'deleted' });
   });
 
   // -------------------------------------------------------------------------
@@ -2585,8 +2981,10 @@ export function createApp(options: AppOptions = {}) {
         `UPDATE members SET web_token_hash = ? WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
       ).bind(webTokenHash, groupId, userId, ...sessionGuard.binds),
       c.env.DB.prepare(
-        `DELETE FROM web_sessions WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'`,
-      ).bind(groupId, userId),
+        `DELETE FROM web_sessions
+         WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
+           AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND web_token_hash = ?)`,
+      ).bind(groupId, userId, groupId, userId, webTokenHash),
     );
 
     const batchRes = await c.env.DB.batch(stmts);
@@ -2618,8 +3016,10 @@ export function createApp(options: AppOptions = {}) {
         `UPDATE members SET web_token_hash = NULL WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
       ).bind(groupId, userId, ...sessionGuard.binds),
       c.env.DB.prepare(
-        `DELETE FROM web_sessions WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'`,
-      ).bind(groupId, userId),
+        `DELETE FROM web_sessions
+         WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
+           AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND web_token_hash IS NULL)`,
+      ).bind(groupId, userId, groupId, userId),
     );
 
     const batchRes = await c.env.DB.batch(stmts);
@@ -2758,7 +3158,10 @@ export function createApp(options: AppOptions = {}) {
     if (!auth) {
       return jsonError(c, 401, 'unauthorized', 'Authentication required');
     }
-    if (auth.kind === 'web_session' && !verifyCsrf(c.req.raw)) {
+    if (auth.kind !== 'web_session') {
+      return jsonError(c, 403, 'forbidden', 'Web session required to mint self-service enroll codes');
+    }
+    if (!verifyCsrf(c.req.raw)) {
       return jsonError(c, 403, 'csrf_rejected', 'Same-origin CSRF check failed');
     }
     if (!auth.groupId || !auth.userId) {
@@ -2813,7 +3216,10 @@ export function createApp(options: AppOptions = {}) {
     if (!auth) {
       return jsonError(c, 401, 'unauthorized', 'Authentication required');
     }
-    if (auth.kind === 'web_session' && !verifyCsrf(c.req.raw)) {
+    if (auth.kind !== 'web_session') {
+      return jsonError(c, 403, 'forbidden', 'Web session required to manage personal devices');
+    }
+    if (!verifyCsrf(c.req.raw)) {
       return jsonError(c, 403, 'csrf_rejected', 'Same-origin CSRF check failed');
     }
     if (!auth.groupId || !auth.userId) {
@@ -2849,7 +3255,10 @@ export function createApp(options: AppOptions = {}) {
     if (!auth) {
       return jsonError(c, 401, 'unauthorized', 'Authentication required');
     }
-    if (auth.kind === 'web_session' && !verifyCsrf(c.req.raw)) {
+    if (auth.kind !== 'web_session') {
+      return jsonError(c, 403, 'forbidden', 'Web session required to revoke personal devices');
+    }
+    if (!verifyCsrf(c.req.raw)) {
       return jsonError(c, 403, 'csrf_rejected', 'Same-origin CSRF check failed');
     }
     if (!auth.groupId || !auth.userId) {
@@ -2857,11 +3266,13 @@ export function createApp(options: AppOptions = {}) {
     }
 
     const deviceId = c.req.param('device_id');
+    const devExistsSql = ` AND EXISTS (SELECT 1 FROM devices WHERE group_id = ? AND user_id = ? AND device_id = ?)`;
+    const devExistsBinds = [auth.groupId, auth.userId, deviceId];
     const batchRes = await c.env.DB.batch([
       c.env.DB.prepare(
         `UPDATE devices SET status = 'revoked' WHERE group_id = ? AND user_id = ? AND device_id = ?`,
       ).bind(auth.groupId, auth.userId, deviceId),
-      ...buildBumpStateVersionStatements(c.env.DB, auth.groupId, nowIso, true),
+      ...buildBumpStateVersionStatements(c.env.DB, auth.groupId, nowIso, true, devExistsSql, devExistsBinds),
     ]);
 
     if ((batchRes[0]?.meta?.changes ?? 0) === 0) {
@@ -2972,6 +3383,84 @@ export function createApp(options: AppOptions = {}) {
   app.delete('/v1/admin/devices/:device_id', handleRevokeDevice);
 
   // -------------------------------------------------------------------------
+  // DELETE /v1/admin/backfills/:backfill_id (Admin-scoped group backfill rollback)
+  // -------------------------------------------------------------------------
+  app.delete('/v1/admin/backfills/:backfill_id', async (c) => {
+    const nowIso = toUtcIso(getNow());
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const backfillId = c.req.param('backfill_id');
+    if (!BACKFILL_ID_RE.test(backfillId)) {
+      return jsonError(
+        c,
+        400,
+        'bad_request',
+        'Invalid backfill_id (must match ^bf_[A-Za-z0-9_-]{8,48}$)',
+      );
+    }
+
+    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+    const groupId = groupRes.groupId;
+
+    const affectedRows = await c.env.DB.prepare(
+      `SELECT DISTINCT user_id FROM usage_events WHERE group_id = ? AND backfill_id = ?`,
+    )
+      .bind(groupId, backfillId)
+      .all<{ user_id: string }>();
+    const affectedUsers = (affectedRows.results ?? []).map((r) => r.user_id).filter(Boolean);
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+    const delIdx = stmts.length;
+    stmts.push(
+      c.env.DB.prepare(
+        `DELETE FROM usage_events WHERE group_id = ? AND backfill_id = ?${sessionGuard.sql}`,
+      ).bind(groupId, backfillId, ...sessionGuard.binds),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+
+    const deletedCount = batchRes[delIdx]?.meta?.changes ?? 0;
+    if (deletedCount > 0) {
+      const cleanupStmts: D1PreparedStatement[] = [];
+      for (const uid of affectedUsers) {
+        cleanupStmts.push(
+          c.env.DB.prepare(
+            `DELETE FROM config_kv WHERE group_id = ? AND key >= ? AND key < ?${sessionGuard.sql}`,
+          ).bind(groupId, `alert:${uid}:`, `alert:${uid};`, ...sessionGuard.binds),
+        );
+      }
+      cleanupStmts.push(
+        ...buildBumpStateVersionStatements(
+          c.env.DB,
+          groupId,
+          nowIso,
+          true,
+          sessionGuard.sql,
+          sessionGuard.binds,
+        ),
+      );
+      await c.env.DB.batch(cleanupStmts);
+    }
+
+    const resp: BackfillRollbackResponse = {
+      backfill_id: backfillId,
+      deleted_count: deletedCount,
+      server_time_utc: nowIso,
+    };
+    return c.json(resp);
+  });
+
+  // -------------------------------------------------------------------------
   // PUT /v1/admin/config & PUT /v1/admin/rates
   // -------------------------------------------------------------------------
   app.put('/v1/admin/config', async (c) => {
@@ -3005,7 +3494,18 @@ export function createApp(options: AppOptions = {}) {
       if (!check.ok) {
         return jsonError(c, 400, 'bad_request', check.message);
       }
-      const cfg: GroupConfig = check.value;
+      const existingGroup = await c.env.DB.prepare(
+        `SELECT plan_tier, name FROM groups WHERE group_id = ?`,
+      )
+        .bind(groupId)
+        .first<{ plan_tier: PlanTier; name: string }>();
+      const currentCfg = await getGroupConfig(c.env.DB, groupId, existingGroup);
+      const mergedNotifiers = mergeNotifiersConfig(currentCfg.notifiers, check.value.notifiers);
+      const cfg: GroupConfig = {
+        ...check.value,
+        group_name: check.value.group_name.trim(),
+        notifiers: mergedNotifiers,
+      };
       // P0-1: Strictly enforce group-scoped notifier env bindings & Telegram allowed_chat_ids
       const notifierCheck = validateNotifierConfigForGroup(groupId, cfg.notifiers, c.env);
       if (!notifierCheck.ok) {
@@ -3023,6 +3523,18 @@ export function createApp(options: AppOptions = {}) {
           `UPDATE groups SET name = ?, plan_tier = ? WHERE group_id = ?${sessionGuard.sql}`,
         ).bind(cfg.group_name, cfg.plan_tier, groupId, ...sessionGuard.binds),
       );
+      if (existingGroup && cfg.plan_tier !== existingGroup.plan_tier) {
+        stmts.push(
+          ...buildPresetCapSyncStatements(
+            c.env.DB,
+            groupId,
+            cfg.plan_tier,
+            nowIso,
+            sessionGuard.sql,
+            sessionGuard.binds,
+          ),
+        );
+      }
     }
 
     if (body.model_rates !== undefined) {
@@ -3111,17 +3623,19 @@ export function createApp(options: AppOptions = {}) {
 
     // Global Hub-wide model_rates mode when operator omits ?group_id=
     if (!requestedGroupId && isWorkerOperator) {
-      const activeGroupsRes = await c.env.DB.prepare(
-        `SELECT group_id FROM groups WHERE status = 'active'`,
+      const allGroupsRes = await c.env.DB.prepare(
+        `SELECT group_id FROM groups WHERE status IN ('active', 'archived')`,
       ).all<{ group_id: string }>();
-      const groupIds = (activeGroupsRes.results ?? []).map((r) => r.group_id);
+      const groupIds = (allGroupsRes.results ?? []).map((r) => r.group_id);
 
       const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
       const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
       const ratesJson = JSON.stringify({ ...check.value, updated_at: nowIso });
-      const stmts: D1PreparedStatement[] = [];
-      if (sessionVerify) stmts.push(sessionVerify);
-      stmts.push(
+
+      // Write global_kv first + chunk per-group updates (<= 10 groups = <= 31 stmts per batch < D1 50-stmt limit)
+      const headStmts: D1PreparedStatement[] = [];
+      if (sessionVerify) headStmts.push(sessionVerify);
+      headStmts.push(
         c.env.DB.prepare(
           `INSERT INTO global_kv (key, value_json, updated_at)
            SELECT 'model_rates', ?, ?
@@ -3130,29 +3644,37 @@ export function createApp(options: AppOptions = {}) {
            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
         ).bind(ratesJson, nowIso, ...sessionGuard.binds),
       );
-      for (const gid of groupIds) {
-        stmts.push(
-          c.env.DB.prepare(
-            `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-             SELECT ?, 'model_rates', ?, ?
-             FROM (SELECT 1)
-             WHERE 1 = 1${sessionGuard.sql}
-             ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-          ).bind(gid, ratesJson, nowIso, ...sessionGuard.binds),
-          ...buildBumpStateVersionStatements(
-            c.env.DB,
-            gid,
-            nowIso,
-            true,
-            sessionGuard.sql,
-            sessionGuard.binds,
-          ),
-        );
+      const headRes = await c.env.DB.batch(headStmts);
+      if (sessionVerify && (headRes[0]?.meta?.changes ?? 0) === 0) {
+        return rejectRevokedAdminSession(c, nowIso);
       }
 
-      const batchRes = await c.env.DB.batch(stmts);
-      if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
-        return rejectRevokedAdminSession(c, nowIso);
+      const GROUPS_PER_BATCH = 10;
+      for (let i = 0; i < groupIds.length; i += GROUPS_PER_BATCH) {
+        const slice = groupIds.slice(i, i + GROUPS_PER_BATCH);
+        const chunkStmts: D1PreparedStatement[] = [];
+        for (const gid of slice) {
+          chunkStmts.push(
+            c.env.DB.prepare(
+              `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+               SELECT ?, 'model_rates', ?, ?
+               FROM (SELECT 1)
+               WHERE 1 = 1${sessionGuard.sql}
+               ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+            ).bind(gid, ratesJson, nowIso, ...sessionGuard.binds),
+            ...buildBumpStateVersionStatements(
+              c.env.DB,
+              gid,
+              nowIso,
+              true,
+              sessionGuard.sql,
+              sessionGuard.binds,
+            ),
+          );
+        }
+        if (chunkStmts.length > 0) {
+          await c.env.DB.batch(chunkStmts);
+        }
       }
 
       return c.json({
@@ -3235,13 +3757,19 @@ export function createApp(options: AppOptions = {}) {
       if (typeof opts.capUsd !== 'number' || !Number.isFinite(opts.capUsd) || opts.capUsd <= 0) {
         return jsonError(c, 400, 'bad_request', 'cap_usd must be > 0');
       }
-      setClauses.push(`cap_usd = ?`, `cap_source = 'admin_override'`, `source = 'admin_override'`);
+      // Only update cap_usd & cap_source — preserve telemetry `source` ('t3_cache'/'agy_cli')!
+      setClauses.push(`cap_usd = ?`, `cap_source = 'admin_override'`);
       setBinds.push(opts.capUsd);
     }
 
     if (opts.triggerAutoRecalibrate) {
       if (opts.capUsd === undefined) {
-        setClauses.push(`cap_source = 'preset'`);
+        const gRow = await c.env.DB.prepare(`SELECT plan_tier FROM groups WHERE group_id = ?`)
+          .bind(groupId)
+          .first<{ plan_tier: PlanTier }>();
+        const presetCap = (TIER_PRESETS[gRow?.plan_tier ?? 'ultra_5x'] ?? TIER_PRESETS.ultra_5x)[poolId][windowType];
+        setClauses.push(`cap_usd = ?`, `cap_source = 'preset'`);
+        setBinds.push(presetCap);
       } else {
         // If both capUsd and triggerAutoRecalibrate are sent, recalibrate takes precedence on cap_source
         setClauses[setClauses.indexOf(`cap_source = 'admin_override'`)] = `cap_source = 'preset'`;
@@ -3508,7 +4036,7 @@ export async function runScheduledCleanup(
   d1Calls += 1;
 
   const perGroupRetention: Array<{ groupId: string; days: number }> = [];
-  let maxRetentionDays = 30;
+  let maxRetentionDays = 0;
   for (const row of groupConfigsRes.results ?? []) {
     let days = 30;
     if (row.value_json) {
@@ -3523,6 +4051,20 @@ export async function runScheduledCleanup(
     }
     perGroupRetention.push({ groupId: row.group_id, days });
     if (days > maxRetentionDays) maxRetentionDays = days;
+  }
+  if (maxRetentionDays === 0) maxRetentionDays = 30;
+
+  // Prune stale alert:* keys older than maxRetentionDays via idx_config_kv_key (0 SCANs)
+  if (d1Calls < MAX_CRON_D1_CALLS) {
+    const alertCutoffIso = toUtcIso(nowMs - maxRetentionDays * 86400 * 1000);
+    await db
+      .prepare(
+        `DELETE FROM config_kv
+         WHERE key >= 'alert:' AND key < 'alert;' AND updated_at <= ?`,
+      )
+      .bind(alertCutoffIso)
+      .run();
+    d1Calls += 1;
   }
 
   let prunedEvents = 0;

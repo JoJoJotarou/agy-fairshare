@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { ApiError, hubApi } from '../api';
 import type { DeviceRecord, MemberRecord } from '../types';
 import { buildEnrollCommand, copyText, formatRelativeTime } from '../utils';
@@ -37,7 +37,21 @@ export function DevicesView({
 
   const memberNameById = new Map(members.map((m) => [m.user_id, m.display_name]));
   const activeMembers = members.filter((m) => m.status !== 'removed');
+  const effectiveSelectedMemberId = activeMembers.some((m) => m.user_id === selectedMemberId)
+    ? selectedMemberId
+    : (activeMembers[0]?.user_id ?? '');
   const visibleDevices = showRevoked ? devices : devices.filter((d) => d.status === 'active');
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setRenaming(null);
+        setEnrollModal(null);
+      }
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   async function handleConnectDevice() {
     setEnrollBusy(true);
@@ -46,7 +60,7 @@ export function DevicesView({
         const res = await hubApi.issueMyEnrollCode();
         setEnrollModal({ code: res.enroll_code, email: res.google_email });
       } else {
-        const targetId = selectedMemberId || activeMembers[0]?.user_id;
+        const targetId = effectiveSelectedMemberId;
         if (!targetId) {
           notify('请先在「成员与份额」中添加成员');
           return;
@@ -121,7 +135,7 @@ export function DevicesView({
           {mode === 'admin' && activeMembers.length > 0 && (
             <select
               class="compact-select"
-              value={selectedMemberId || activeMembers[0]?.user_id || ''}
+              value={effectiveSelectedMemberId}
               onChange={(e) => setSelectedMemberId((e.target as HTMLSelectElement).value)}
               aria-label="选择要绑定的成员"
             >
@@ -232,7 +246,7 @@ export function DevicesView({
       {/* Rename Device Modal */}
       {renaming && (
         <div class="modal-backdrop" onClick={() => setRenaming(null)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
               <h3>修改设备名称</h3>
               <button type="button" class="icon-btn" onClick={() => setRenaming(null)}>
@@ -266,7 +280,7 @@ export function DevicesView({
       {/* Connect New Device Modal */}
       {enrollModal && (
         <div class="modal-backdrop" onClick={() => setEnrollModal(null)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
               <h3>
                 {enrollModal.memberName
@@ -287,8 +301,8 @@ export function DevicesView({
                   type="button"
                   class="btn btn-primary btn-sm"
                   onClick={async () => {
-                    await copyText(buildEnrollCommand(enrollModal.code));
-                    notify('已复制绑定命令');
+                    const ok = await copyText(buildEnrollCommand(enrollModal.code));
+                    notify(ok ? '已复制绑定命令' : '复制失败，请手动选中复制');
                   }}
                 >
                   复制命令

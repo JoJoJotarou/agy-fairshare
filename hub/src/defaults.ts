@@ -171,6 +171,7 @@ export const SCHEMA_VER_RE = /^2\.[0-9]+\.[0-9]+$/;
 export const USER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const GROUP_OR_DEVICE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const EVENT_ID_RE = /^[0-9a-f]{64}$/;
+export const BACKFILL_ID_RE = /^bf_[A-Za-z0-9_-]{8,48}$/;
 export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function normalizeGoogleEmail(raw: unknown): { ok: true; value: string | null } | { ok: false; message: string } {
@@ -246,6 +247,23 @@ export function formatUtcInTimezone(utcIso: string, timeZone: string): string {
   }
 }
 
+export function formatUtcDateInTimezone(utcIso: string, timeZone: string): string {
+  const ms = Date.parse(utcIso);
+  if (!Number.isFinite(ms)) return utcIso.slice(0, 10);
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(ms));
+    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
+    return `${get('year')}-${get('month')}-${get('day')}`;
+  } catch {
+    return utcIso.slice(0, 10);
+  }
+}
+
 export function validateGroupConfig(raw: unknown): { ok: true; value: GroupConfig } | { ok: false; message: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, message: 'group_config must be an object' };
@@ -254,8 +272,8 @@ export function validateGroupConfig(raw: unknown): { ok: true; value: GroupConfi
   if (typeof obj.schema_version !== 'string' || !SCHEMA_VER_RE.test(obj.schema_version)) {
     return { ok: false, message: 'group_config.schema_version must match 2.x.y' };
   }
-  if (typeof obj.group_name !== 'string' || obj.group_name.length < 1 || obj.group_name.length > 64) {
-    return { ok: false, message: 'group_config.group_name must be 1..64 characters' };
+  if (typeof obj.group_name !== 'string' || obj.group_name.trim().length < 1 || obj.group_name.length > 64) {
+    return { ok: false, message: 'group_config.group_name must be 1..64 non-blank characters' };
   }
   if (!isValidIanaTimezone(obj.group_timezone)) {
     return { ok: false, message: 'group_config.group_timezone must be a valid IANA timezone (1..64 chars)' };
@@ -285,19 +303,19 @@ export function validateGroupConfig(raw: unknown): { ok: true; value: GroupConfi
   if (!Number.isInteger(f.tail_7d_hours) || (f.tail_7d_hours as number) < 1 || (f.tail_7d_hours as number) > 72) {
     return { ok: false, message: 'fairness.tail_7d_hours must be 1..72' };
   }
-  if (typeof f.pool_low_pct !== 'number' || f.pool_low_pct < 10 || f.pool_low_pct > 30) {
+  if (typeof f.pool_low_pct !== 'number' || !Number.isFinite(f.pool_low_pct) || f.pool_low_pct < 10 || f.pool_low_pct > 30) {
     return { ok: false, message: 'fairness.pool_low_pct must be 10..30' };
   }
-  if (typeof f.warn_pct !== 'number' || f.warn_pct < 70 || f.warn_pct > 89) {
+  if (typeof f.warn_pct !== 'number' || !Number.isFinite(f.warn_pct) || f.warn_pct < 70 || f.warn_pct > 89) {
     return { ok: false, message: 'fairness.warn_pct must be 70..89' };
   }
-  if (typeof f.near_limit_pct !== 'number' || f.near_limit_pct < 90 || f.near_limit_pct > 99) {
+  if (typeof f.near_limit_pct !== 'number' || !Number.isFinite(f.near_limit_pct) || f.near_limit_pct < 90 || f.near_limit_pct > 99) {
     return { ok: false, message: 'fairness.near_limit_pct must be 90..99' };
   }
   if (f.warn_pct >= f.near_limit_pct || f.near_limit_pct >= 100) {
     return { ok: false, message: 'Must satisfy warn_pct < near_limit_pct < 100' };
   }
-  if (typeof f.overspend_step_pct !== 'number' || f.overspend_step_pct < 1 || f.overspend_step_pct > 5) {
+  if (typeof f.overspend_step_pct !== 'number' || !Number.isFinite(f.overspend_step_pct) || f.overspend_step_pct < 1 || f.overspend_step_pct > 5) {
     return { ok: false, message: 'fairness.overspend_step_pct must be 1..5' };
   }
   if (
@@ -322,7 +340,7 @@ export function validateGroupConfig(raw: unknown): { ok: true; value: GroupConfi
   if (cal.auto_median_samples !== 3) {
     return { ok: false, message: 'calibration.auto_median_samples must be 3' };
   }
-  if (typeof cal.min_drop_pct !== 'number' || cal.min_drop_pct < 2 || cal.min_drop_pct > 10) {
+  if (typeof cal.min_drop_pct !== 'number' || !Number.isFinite(cal.min_drop_pct) || cal.min_drop_pct < 2 || cal.min_drop_pct > 10) {
     return { ok: false, message: 'calibration.min_drop_pct must be 2..10' };
   }
   if (

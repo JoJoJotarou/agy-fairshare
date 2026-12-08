@@ -15,21 +15,18 @@ import type {
   MeProfile,
   ModelRates,
 } from './types';
-import { formatRelativeTime, PLAN_TIER_LABELS } from './utils';
+import { formatRelativeTime, MEMBER_STATUS_LABELS, PLAN_TIER_LABELS } from './utils';
 
 type TopTab = 'overview' | 'breakdown' | 'manage' | 'groups' | 'rates' | 'my-devices';
 type ManageSubTab = 'members' | 'devices' | 'settings';
 
 function extractLoginTokenFromUrl(): string | null {
   if (typeof window === 'undefined') return null;
+  // Strictly read from URL fragment (#token=...) so secrets never leak via query strings/logs
   const hash = window.location.hash || '';
   const hashParams = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash);
   const fromHash = hashParams.get('token');
   if (fromHash && fromHash.trim()) return fromHash.trim();
-
-  const searchParams = new URLSearchParams(window.location.search || '');
-  const fromQuery = searchParams.get('token');
-  if (fromQuery && fromQuery.trim()) return fromQuery.trim();
   return null;
 }
 
@@ -70,6 +67,8 @@ export function App() {
   // Groups & unified Header navigation (NO sidebar!)
   const [allGroups, setAllGroups] = useState<GroupSummary[]>([]);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const activeGroupIdRef = useRef<string | null>(null);
+  const fetchSeqRef = useRef(0);
   const [tab, setTab] = useState<TopTab>('overview');
   const [manageSub, setManageSub] = useState<ManageSubTab>('members');
   const [showCreateGroup, setShowCreateGroup] = useState(false);
@@ -85,6 +84,7 @@ export function App() {
   const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
   const [globalRates, setGlobalRates] = useState<ModelRates | null>(null);
   const [myDevices, setMyDevices] = useState<DeviceRecord[]>([]);
+  const [myDevicesLoaded, setMyDevicesLoaded] = useState(false);
   const [myDevicesEmail, setMyDevicesEmail] = useState<string | null>(null);
 
   // Toast
@@ -97,14 +97,51 @@ export function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
+  const clearSessionState = useCallback(() => {
+    fetchSeqRef.current += 1;
+    activeGroupIdRef.current = null;
+    setAuthed(false);
+    setIsOperator(false);
+    setMe(null);
+    setAllGroups([]);
+    setActiveGroupId(null);
+    setDashboard(null);
+    setBreakdown(null);
+    setAdminOverview(null);
+    setGlobalRates(null);
+    setMyDevices([]);
+    setMyDevicesLoaded(false);
+    setMyDevicesEmail(null);
+  }, []);
+
+  const selectGroup = useCallback((nextId: string | null) => {
+    if (activeGroupIdRef.current !== nextId) {
+      fetchSeqRef.current += 1;
+      activeGroupIdRef.current = nextId;
+      setActiveGroupId(nextId);
+      setDashboard(null);
+      setBreakdown(null);
+      setAdminOverview(null);
+    }
+  }, []);
+
   useEffect(() => {
     function onDocClick(e: MouseEvent) {
       if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
         setOpenMenu('none');
       }
     }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setOpenMenu('none');
+      }
+    }
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
   }, []);
 
   const activeGroups = useMemo(
@@ -115,51 +152,52 @@ export function App() {
     () => activeGroups.find((g) => g.group_id === activeGroupId) ?? null,
     [activeGroups, activeGroupId],
   );
+  const canManageGroup = Boolean(isOperator || currentGroup?.role === 'admin' || me?.role === 'admin');
 
-  const refreshGroupsAndSession = useCallback(async (preferredGroupId?: string | null) => {
-    try {
-      const res = await hubApi.listGroups(true);
-      const operator = Boolean(res.is_operator);
-      const list = res.groups ?? [];
-      setAuthed(true);
-      setIsOperator(operator);
-      setMe(res.me ?? null);
-      setAllGroups(list);
+  const refreshGroupsAndSession = useCallback(
+    async (preferredGroupId?: string | null) => {
+      try {
+        const res = await hubApi.listGroups(true);
+        const operator = Boolean(res.is_operator);
+        const list = res.groups ?? [];
+        setAuthed(true);
+        setIsOperator(operator);
+        setMe(res.me ?? null);
+        setAllGroups(list);
 
-      const running = list.filter((g) => g.status !== 'archived');
-      let nextGroupId: string | null = null;
-      if (preferredGroupId && running.some((g) => g.group_id === preferredGroupId)) {
-        nextGroupId = preferredGroupId;
-      } else {
-        setActiveGroupId((prev) => {
-          if (prev && running.some((g) => g.group_id === prev)) {
-            nextGroupId = prev;
-            return prev;
-          }
+        const running = list.filter((g) => g.status !== 'archived');
+        const prevId = activeGroupIdRef.current;
+        let nextGroupId: string | null = null;
+        if (preferredGroupId && running.some((g) => g.group_id === preferredGroupId)) {
+          nextGroupId = preferredGroupId;
+        } else if (preferredGroupId === undefined && prevId && running.some((g) => g.group_id === prevId)) {
+          nextGroupId = prevId;
+        } else {
           nextGroupId = running[0]?.group_id ?? null;
-          return nextGroupId;
-        });
-      }
-      if (preferredGroupId !== undefined) {
-        setActiveGroupId(nextGroupId);
-      }
+        }
 
-      if (operator && running.length === 0) {
-        setTab((prev) => (prev === 'rates' ? 'rates' : 'groups'));
+        if (nextGroupId !== prevId) {
+          activeGroupIdRef.current = nextGroupId;
+          setActiveGroupId(nextGroupId);
+          setDashboard(null);
+          setBreakdown(null);
+          setAdminOverview(null);
+        }
+
+        if (operator && running.length === 0) {
+          setTab((prev) => (prev === 'rates' ? 'rates' : 'groups'));
+        }
+        return { operator, running, nextGroupId };
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          clearSessionState();
+          return null;
+        }
+        throw err;
       }
-      return { operator, running, nextGroupId };
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setAuthed(false);
-        setIsOperator(false);
-        setMe(null);
-        setAllGroups([]);
-        setActiveGroupId(null);
-        return null;
-      }
-      throw err;
-    }
-  }, []);
+    },
+    [clearSessionState],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -171,9 +209,12 @@ export function App() {
           try {
             await hubApi.loginWithToken(urlToken);
           } catch (err) {
+            // Do NOT silently fall back to a stale cookie of another user when an explicit login link fails
             if (!cancelled) {
+              clearSessionState();
               setLoginErr(err instanceof ApiError ? err.message : '登录链接无效或已过期');
             }
+            return;
           }
         }
         const info = await refreshGroupsAndSession();
@@ -195,82 +236,105 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [refreshGroupsAndSession]);
+  }, [refreshGroupsAndSession, clearSessionState]);
 
   const refreshActiveData = useCallback(async () => {
     if (!authed) return;
+    const reqSeq = ++fetchSeqRef.current;
+    const targetGroupId = activeGroupId;
     setSyncing(true);
     try {
-      if (isOperator) {
-        if (tab === 'groups') {
-          await refreshGroupsAndSession();
-        } else if (tab === 'rates') {
-          const r = await hubApi.getGlobalRates();
-          setGlobalRates(r.model_rates);
-        } else if (activeGroupId) {
+      if (isOperator && tab === 'groups') {
+        await refreshGroupsAndSession();
+      } else if (isOperator && tab === 'rates') {
+        const r = await hubApi.getGlobalRates();
+        if (reqSeq !== fetchSeqRef.current) return;
+        setGlobalRates(r.model_rates);
+      } else if (targetGroupId) {
+        if (canManageGroup) {
           if (tab === 'overview') {
             const [d, ov] = await Promise.all([
-              hubApi.getDashboard(activeGroupId),
-              hubApi.getAdminOverview(activeGroupId),
+              hubApi.getDashboard(targetGroupId),
+              hubApi.getAdminOverview(targetGroupId),
             ]);
+            if (reqSeq !== fetchSeqRef.current) return;
             setDashboard(d);
             setAdminOverview(ov);
           } else if (tab === 'breakdown') {
             const [b, ov] = await Promise.all([
-              hubApi.getBreakdown(activeGroupId),
-              hubApi.getAdminOverview(activeGroupId),
+              hubApi.getBreakdown(targetGroupId),
+              hubApi.getAdminOverview(targetGroupId),
             ]);
+            if (reqSeq !== fetchSeqRef.current) return;
             setBreakdown(b);
             setAdminOverview(ov);
           } else if (tab === 'manage') {
-            const ov = await hubApi.getAdminOverview(activeGroupId);
+            const [ov, d] = await Promise.all([
+              hubApi.getAdminOverview(targetGroupId),
+              hubApi.getDashboard(targetGroupId),
+            ]);
+            if (reqSeq !== fetchSeqRef.current) return;
             setAdminOverview(ov);
+            setDashboard(d);
+          } else if (tab === 'my-devices' && !isOperator) {
+            const dev = await hubApi.getMyDevices();
+            if (reqSeq !== fetchSeqRef.current) return;
+            setMyDevices(dev.devices);
+            setMyDevicesEmail(dev.google_email);
+            setMyDevicesLoaded(true);
           }
-        }
-      } else if (activeGroupId) {
-        if (tab === 'overview') {
+        } else if (tab === 'overview') {
           const [d, dev] = await Promise.all([
-            hubApi.getDashboard(activeGroupId),
+            hubApi.getDashboard(targetGroupId),
             hubApi.getMyDevices(),
           ]);
+          if (reqSeq !== fetchSeqRef.current) return;
           setDashboard(d);
           setMyDevices(dev.devices);
           setMyDevicesEmail(dev.google_email);
+          setMyDevicesLoaded(true);
         } else if (tab === 'breakdown') {
           const [b, d] = await Promise.all([
-            hubApi.getBreakdown(activeGroupId),
-            hubApi.getDashboard(activeGroupId),
+            hubApi.getBreakdown(targetGroupId),
+            hubApi.getDashboard(targetGroupId),
           ]);
+          if (reqSeq !== fetchSeqRef.current) return;
           setBreakdown(b);
           setDashboard(d);
         } else if (tab === 'my-devices') {
           const dev = await hubApi.getMyDevices();
+          if (reqSeq !== fetchSeqRef.current) return;
           setMyDevices(dev.devices);
           setMyDevicesEmail(dev.google_email);
+          setMyDevicesLoaded(true);
         }
       }
     } catch (err) {
+      if (reqSeq !== fetchSeqRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
-        setAuthed(false);
+        clearSessionState();
       } else {
         notify(err instanceof ApiError ? err.message : '数据同步失败');
       }
     } finally {
-      setSyncing(false);
+      if (reqSeq === fetchSeqRef.current) {
+        setSyncing(false);
+      }
     }
-  }, [authed, isOperator, tab, manageSub, activeGroupId, refreshGroupsAndSession, notify]);
+  }, [authed, isOperator, canManageGroup, tab, activeGroupId, refreshGroupsAndSession, clearSessionState, notify]);
 
   useEffect(() => {
     void refreshActiveData();
   }, [refreshActiveData]);
 
+  // Pause 60s auto-polling on editing tabs ('manage', 'rates') so unsaved form drafts are never wiped mid-edit!
   useEffect(() => {
-    if (!authed) return;
+    if (!authed || tab === 'manage' || tab === 'rates') return;
     const id = window.setInterval(() => {
       void refreshActiveData();
     }, 60_000);
     return () => window.clearInterval(id);
-  }, [authed, refreshActiveData]);
+  }, [authed, tab, refreshActiveData]);
 
   async function handleLoginSubmit(e: Event) {
     e.preventDefault();
@@ -304,16 +368,7 @@ export function App() {
     } catch {
       // ignore if already expired
     }
-    setAuthed(false);
-    setIsOperator(false);
-    setMe(null);
-    setAllGroups([]);
-    setActiveGroupId(null);
-    setDashboard(null);
-    setBreakdown(null);
-    setAdminOverview(null);
-    setGlobalRates(null);
-    setMyDevices([]);
+    clearSessionState();
     notify('已退出登录');
   }
 
@@ -457,7 +512,7 @@ export function App() {
                                 type="button"
                                 class={`popover-item ${g.group_id === activeGroupId ? 'active' : ''}`}
                                 onClick={() => {
-                                  setActiveGroupId(g.group_id);
+                                  selectGroup(g.group_id);
                                   setOpenMenu('none');
                                 }}
                               >
@@ -511,9 +566,9 @@ export function App() {
 
                 <span class="header-divider" aria-hidden="true" />
 
-                {/* Role-Specific Group Navigation (Always 3 Tabs) */}
+                {/* Role-Specific Group Navigation */}
                 <nav class="nav" aria-label="主导航">
-                  {isOperator ? (
+                  {canManageGroup ? (
                     <>
                       <button
                         type="button"
@@ -539,6 +594,16 @@ export function App() {
                       >
                         组设置
                       </button>
+                      {!isOperator && (
+                        <button
+                          type="button"
+                          class={`nav-item ${tab === 'my-devices' ? 'active' : ''}`}
+                          disabled={!hasActiveGroup}
+                          onClick={() => setTab('my-devices')}
+                        >
+                          我的设备
+                        </button>
+                      )}
                     </>
                   ) : (
                     <>
@@ -615,7 +680,7 @@ export function App() {
                           </span>
                           <span class="popover-item-sub">
                             {m.status !== 'active'
-                              ? '已暂停'
+                              ? MEMBER_STATUS_LABELS[m.status]
                               : formatRelativeTime(m.logs_flushed_until || m.last_seen_at)}
                           </span>
                         </div>
@@ -705,10 +770,12 @@ export function App() {
         {/* TAB: OVERVIEW */}
         {tab === 'overview' && currentGroup && (
           <OverviewView
+            key={currentGroup.group_id}
             dashboard={dashboard}
             modelRates={adminOverview?.model_rates ?? breakdown?.model_rates ?? globalRates}
             isOperator={isOperator}
-            myDeviceCount={activeMyDeviceCount}
+            canManageGroup={canManageGroup}
+            myDeviceCount={myDevicesLoaded ? activeMyDeviceCount : undefined}
             myGoogleEmail={me?.google_email || myDevicesEmail}
             onGoConnectDevice={() => setTab(isOperator ? 'manage' : 'my-devices')}
             onGoMembers={() => {
@@ -720,12 +787,13 @@ export function App() {
 
         {/* TAB: BREAKDOWN */}
         {tab === 'breakdown' && currentGroup && (
-          <BreakdownView breakdown={breakdown} memberNames={memberNameMap} />
+          <BreakdownView key={currentGroup.group_id} breakdown={breakdown} memberNames={memberNameMap} />
         )}
 
         {/* TAB: MEMBER MY DEVICES */}
         {tab === 'my-devices' && !isOperator && currentGroup && (
           <DevicesView
+            key={`me-${currentGroup.group_id}`}
             mode="member"
             groupId={currentGroup.group_id}
             devices={myDevices}
@@ -734,6 +802,7 @@ export function App() {
               const dev = await hubApi.getMyDevices();
               setMyDevices(dev.devices);
               setMyDevicesEmail(dev.google_email);
+              setMyDevicesLoaded(true);
             }}
             notify={notify}
           />
@@ -745,7 +814,7 @@ export function App() {
             groups={allGroups}
             activeGroupId={activeGroupId}
             onEnterGroup={(gid) => {
-              setActiveGroupId(gid);
+              selectGroup(gid);
               setTab('overview');
             }}
             onOpenCreate={() => setShowCreateGroup(true)}
@@ -769,7 +838,7 @@ export function App() {
         )}
 
         {/* TAB: GROUP SETTINGS (Strictly Current Group: Members & Shares / Devices / Group Config) */}
-        {tab === 'manage' && isOperator && currentGroup && (
+        {tab === 'manage' && canManageGroup && currentGroup && (
           <div class="view-stage">
             <div class="manage-subbar">
               <div class="segmented" role="tablist" aria-label="组设置子项">
@@ -799,6 +868,7 @@ export function App() {
 
             {manageSub === 'members' && adminOverview && (
               <MembersSharesView
+                key={`members-${currentGroup.group_id}`}
                 groupId={currentGroup.group_id}
                 members={adminOverview.members}
                 groupConfig={adminOverview.group_config}
@@ -815,6 +885,7 @@ export function App() {
 
             {manageSub === 'devices' && adminOverview && (
               <DevicesView
+                key={`devices-${currentGroup.group_id}`}
                 mode="admin"
                 groupId={currentGroup.group_id}
                 devices={adminOverview.devices}
@@ -832,9 +903,11 @@ export function App() {
 
             {manageSub === 'settings' && adminOverview && (
               <GroupSettingsView
+                key={`settings-${currentGroup.group_id}`}
                 groupId={currentGroup.group_id}
                 groupConfig={adminOverview.group_config}
                 windows={adminOverview.windows}
+                isOperator={isOperator}
                 onRefresh={async () => {
                   const [ov] = await Promise.all([
                     hubApi.getAdminOverview(currentGroup.group_id),
@@ -845,6 +918,7 @@ export function App() {
                 onGroupDeleted={async () => {
                   setAdminOverview(null);
                   setDashboard(null);
+                  setBreakdown(null);
                   const info = await refreshGroupsAndSession(null);
                   setTab(info && info.running.length > 0 ? 'overview' : 'groups');
                 }}
@@ -861,7 +935,7 @@ export function App() {
           onCreated={async (created) => {
             setShowCreateGroup(false);
             await refreshGroupsAndSession(created.group_id);
-            setActiveGroupId(created.group_id);
+            selectGroup(created.group_id);
             setTab('manage');
             setManageSub('members');
           }}

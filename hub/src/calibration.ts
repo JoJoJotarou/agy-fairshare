@@ -233,14 +233,16 @@ async function runQ4AndLogsSnapshot(
     const memberDeviceCount = new Map<string, number>();
 
     for (const dev of devices) {
-      // ALL active devices in the group must have flushed past the end of quiet2 margin (t2 + quiet_margin)
+      if (!activeMemberSet.has(dev.user_id)) {
+        // ADR-0007 §2.2: paused/removed members' offline devices must not stall active-member calibration
+        continue;
+      }
+      // Every active device of active members must have flushed past the end of quiet2 margin (t2 + quiet_margin)
       if (dev.logs_flushed_until < q2End) {
         logsComplete = false;
         break;
       }
-      if (activeMemberSet.has(dev.user_id)) {
-        memberDeviceCount.set(dev.user_id, (memberDeviceCount.get(dev.user_id) ?? 0) + 1);
-      }
+      memberDeviceCount.set(dev.user_id, (memberDeviceCount.get(dev.user_id) ?? 0) + 1);
     }
 
     if (logsComplete) {
@@ -293,7 +295,7 @@ export async function processAnchorForWindow(
   const minSpanMs = 2 * quietMarginMs; // 240s when quiet_margin_seconds=120
   const obsMs = parseUtcMs(item.observed_at);
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     // Q8 + Q9 in one consistent read snapshot
     const [winBatchRes, kvBatchRes] = await db.batch([
       db
@@ -417,9 +419,11 @@ export async function processAnchorForWindow(
         return 'rejected';
       }
       const cHat = q4.delta_quota_usd / (dropPct / 100.0);
+      const effectiveCapUsd = newCapUsd ?? winRow.cap_usd;
+      const effectiveCapSource = newCapSource ?? winRow.cap_source;
       const applied = applyCalibrationSample(
-        winRow.cap_usd,
-        winRow.cap_source,
+        effectiveCapUsd,
+        effectiveCapSource,
         calState,
         cHat,
         calConfig,
@@ -523,7 +527,7 @@ export async function processAnchorForWindow(
     const calGuardSql = hadKvRow
       ? ` AND EXISTS (
             SELECT 1 FROM config_kv
-            WHERE group_id = ? AND key = ? AND CAST(json_extract(value_json, '$.version') AS INTEGER) = ?
+            WHERE group_id = ? AND key = ? AND COALESCE(CAST(json_extract(value_json, '$.version') AS INTEGER), 0) = ?
           )`
       : ` AND NOT EXISTS (
             SELECT 1 FROM config_kv
@@ -608,7 +612,7 @@ export async function processAnchorForWindow(
             `UPDATE config_kv
              SET value_json = ?, updated_at = ?
              WHERE group_id = ? AND key = ?
-               AND CAST(json_extract(value_json, '$.version') AS INTEGER) = ?
+               AND COALESCE(CAST(json_extract(value_json, '$.version') AS INTEGER), 0) = ?
                AND EXISTS (
                  SELECT 1 FROM quota_windows
                  WHERE group_id = ? AND pool_id = ? AND window_type = ? AND observed_at = ?
@@ -699,7 +703,7 @@ export async function processAnchorForWindow(
 
   return {
     updated: false,
-    ignoredOutOfOrder: true,
+    ignoredOutOfOrder: false,
     rolledOver: false,
     sampleRecorded: false,
     capUpdated: false,

@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { ApiError, hubApi } from '../api';
 import type { ModelRateEntry, ModelRates, PoolId } from '../types';
 
@@ -24,6 +24,14 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
   const [editing, setEditing] = useState<EditModelState | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setEditing(null);
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   if (!rates) {
     return (
@@ -93,22 +101,30 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
       !Number.isFinite(entry.output_per_1m_usd) ||
       entry.output_per_1m_usd < 0 ||
       !Number.isFinite(entry.quota_multiplier) ||
-      entry.quota_multiplier <= 0
+      entry.quota_multiplier <= 0 ||
+      entry.quota_multiplier > 20
     ) {
-      setErr('单价须 >= 0 且计额倍率须 > 0');
+      setErr('单价须 >= 0 且计额倍率须在 (0, 20] 之间');
       return;
     }
 
     const nextModels = { ...rates.models };
+    const nextAliases = { ...rates.aliases };
     if (!editing.isNew && editing.originalId !== id) {
       delete nextModels[editing.originalId];
+      // Retarget any aliases pointing to the renamed model so they don't dangle
+      for (const [aliasKey, target] of Object.entries(nextAliases)) {
+        if (target === editing.originalId) {
+          nextAliases[aliasKey] = id;
+        }
+      }
     }
     nextModels[id] = entry;
 
     setBusy(true);
     setErr(null);
     try {
-      await hubApi.updateGlobalRates({ ...rates, models: nextModels });
+      await hubApi.updateGlobalRates({ ...rates, models: nextModels, aliases: nextAliases });
       notify(`已保存模型「${id}」并同步至全部家庭组`);
       setEditing(null);
       await onRefresh();
@@ -121,11 +137,26 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
 
   async function deleteModel(modelId: string) {
     if (!rates) return;
-    if (!window.confirm(`确定删除模型「${modelId}」的自定义费率吗？`)) return;
+    if (Object.keys(rates.models).length <= 1) {
+      notify('至少需保留 1 个模型费率配置');
+      return;
+    }
+    const referencingAliases = Object.entries(rates.aliases)
+      .filter(([, target]) => target === modelId)
+      .map(([k]) => k);
+    const aliasNote =
+      referencingAliases.length > 0
+        ? `\n同时将移除指向该模型的 ${referencingAliases.length} 条别名（${referencingAliases.join('、')}）。`
+        : '';
+    if (!window.confirm(`确定删除模型「${modelId}」的自定义费率吗？${aliasNote}`)) return;
     const nextModels = { ...rates.models };
     delete nextModels[modelId];
+    const nextAliases = { ...rates.aliases };
+    for (const k of referencingAliases) {
+      delete nextAliases[k];
+    }
     try {
-      await hubApi.updateGlobalRates({ ...rates, models: nextModels });
+      await hubApi.updateGlobalRates({ ...rates, models: nextModels, aliases: nextAliases });
       notify(`已删除模型「${modelId}」`);
       await onRefresh();
     } catch (e) {
@@ -205,7 +236,7 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
 
       {editing && (
         <div class="modal-backdrop" onClick={() => setEditing(null)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
               <h3>{editing.isNew ? '新增模型费率' : `编辑模型：${editing.originalId}`}</h3>
               <button type="button" class="icon-btn" onClick={() => setEditing(null)}>
@@ -249,7 +280,7 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
                   <input
                     type="number"
                     min="0"
-                    step="0.01"
+                    step="any"
                     value={editing.input_per_1m_usd}
                     onInput={(e) =>
                       setEditing({
@@ -264,7 +295,7 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
                   <input
                     type="number"
                     min="0"
-                    step="0.01"
+                    step="any"
                     value={editing.output_per_1m_usd}
                     onInput={(e) =>
                       setEditing({
@@ -282,7 +313,7 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
                   <input
                     type="number"
                     min="0"
-                    step="0.01"
+                    step="any"
                     value={editing.cache_read_per_1m_usd}
                     onInput={(e) =>
                       setEditing({
@@ -297,7 +328,7 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
                   <input
                     type="number"
                     min="0"
-                    step="0.01"
+                    step="any"
                     value={editing.cache_creation_per_1m_usd}
                     onInput={(e) =>
                       setEditing({
@@ -310,11 +341,12 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
               </div>
 
               <div class="field">
-                <label>计额倍率（quota_multiplier）</label>
+                <label>计额倍率（quota_multiplier，范围 0 ~ 20）</label>
                 <input
                   type="number"
-                  min="0.1"
-                  step="0.1"
+                  min="0.01"
+                  max="20"
+                  step="any"
                   value={editing.quota_multiplier}
                   onInput={(e) =>
                     setEditing({

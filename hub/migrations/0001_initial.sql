@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     is_unpriced           INTEGER NOT NULL DEFAULT 0 CHECK (is_unpriced IN (0, 1)),
     event_ts              TEXT NOT NULL,
     ingested_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    backfill_id           TEXT,
     PRIMARY KEY (group_id, event_id),
     FOREIGN KEY (group_id, user_id) REFERENCES members(group_id, user_id) ON DELETE RESTRICT,
     FOREIGN KEY (group_id, device_id) REFERENCES devices(group_id, device_id) ON DELETE RESTRICT
@@ -134,6 +135,11 @@ CREATE INDEX IF NOT EXISTS idx_events_ts
 -- Supports indexed per-group retention pruning without full-table scan
 CREATE INDEX IF NOT EXISTS idx_events_group_ts
     ON usage_events (group_id, event_ts ASC);
+
+-- Supports indexed per-backfill rollback without indexing live usage_events rows (backfill_id IS NULL)
+CREATE INDEX IF NOT EXISTS idx_events_group_backfill
+    ON usage_events (group_id, backfill_id)
+    WHERE backfill_id IS NOT NULL;
 
 -- 6. Official quota windows (4 rows per group: ('gemini','5h'), ('gemini','7d'), ('3p','5h'), ('3p','7d'))
 CREATE TABLE IF NOT EXISTS quota_windows (

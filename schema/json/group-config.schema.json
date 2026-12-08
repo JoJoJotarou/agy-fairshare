@@ -29,6 +29,11 @@
       "enum": ["pro_1x", "ultra_5x", "ultra_20x", "custom"],
       "description": "Sets Day-1 preset pool capacities in quota_usd (Pro 1x: Gemini 30/120; Ultra 5x: 150/600; Ultra 20x: 600/2400) before 3-sample auto-median lock."
     },
+    "share_mode": {
+      "type": "string",
+      "enum": ["equal", "custom"],
+      "description": "Member quota allocation mode: equal auto-balances active members to 100%; custom uses explicit normalized share weights."
+    },
     "fairness": {
       "type": "object",
       "additionalProperties": false,

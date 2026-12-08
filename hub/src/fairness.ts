@@ -551,9 +551,11 @@ export function mostSevereStatus(statuses: AlertStatus[]): AlertStatus {
   return best;
 }
 
-function formatCountdown(resetAt: string | null, nowMs: number): string {
+export function formatCountdown(resetAt: string | null, nowMs: number): string {
   if (!resetAt) return '未启动';
   const diffSec = Math.max(0, Math.floor((parseUtcMs(resetAt) - nowMs) / 1000));
+  if (diffSec === 0) return '即将重置';
+  if (diffSec < 60) return '<1m 后重置';
   const days = Math.floor(diffSec / 86400);
   const hours = Math.floor((diffSec % 86400) / 3600);
   const mins = Math.floor((diffSec % 3600) / 60);

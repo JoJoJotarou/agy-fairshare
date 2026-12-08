@@ -6,7 +6,7 @@ import {
   processAnchorForWindow,
 } from '../src/calibration.js';
 import { createDefaultGroupConfig, DEFAULT_MODEL_RATES, toUtcIso } from '../src/defaults.js';
-import { priceUsageEvent, stripEffortSuffix } from '../src/pricing.js';
+import { priceUsageEvent, stripEffortSuffix, validateModelRates } from '../src/pricing.js';
 import { buildInitGroupStatements } from '../src/state.js';
 import { createTestD1 } from './d1Mock.js';
 
@@ -104,6 +104,42 @@ describe('pricing: dual-track USD, Carbon 3.0x, suffix stripping, BYOM ignore, f
       expect(unknown.is_unpriced).toBe(1);
       expect(unknown.pool_id).toBe('gemini');
       expect(unknown.api_usd).toBeCloseTo(2.0, 6);
+    }
+  });
+
+  it('normalizes model/alias keys, rejects dangling aliases & ReDoS patterns, and prefers longer model prefix', () => {
+    const ok = validateModelRates({
+      ...DEFAULT_MODEL_RATES,
+      models: { 'Gemini-Custom': DEFAULT_MODEL_RATES.fallback_rate },
+      aliases: { 'Custom-Alias': 'GEMINI-CUSTOM' },
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(Object.hasOwn(ok.value.models, 'gemini-custom')).toBe(true);
+      expect(ok.value.aliases['custom-alias']).toBe('gemini-custom');
+    }
+
+    expect(
+      validateModelRates({ ...DEFAULT_MODEL_RATES, aliases: { ghost: 'nonexistent-model' } }).ok,
+    ).toBe(false);
+    expect(
+      validateModelRates({ ...DEFAULT_MODEL_RATES, effort_suffix_regex: '-(a+)+$' }).ok,
+    ).toBe(false);
+    expect(
+      validateModelRates({ ...DEFAULT_MODEL_RATES, ignored_patterns: ['a*b*c*d*e*f'] }).ok,
+    ).toBe(false);
+
+    const prefixed = priceUsageEvent(
+      'gemini-4-neon-20261201',
+      { input_tokens: 1_000_000, cache_read_tokens: 0, cache_creation_tokens: 0, output_tokens: 0 },
+      {
+        ...DEFAULT_MODEL_RATES,
+        aliases: { ...DEFAULT_MODEL_RATES.aliases, 'gemini-4': 'gemini-4-carbon' },
+      },
+    );
+    expect(prefixed.ignored).toBe(false);
+    if (!prefixed.ignored) {
+      expect(prefixed.canonical_model).toBe('gemini-4-neon');
     }
   });
 });
@@ -327,6 +363,90 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
         .first<{ cap_usd: number; cap_source: string }>();
       expect(win?.cap_source).toBe('auto_median');
       expect(win?.cap_usd).toBeCloseTo(200.0, 6);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('uses newly locked auto_median cap on double confirmation and ignores paused members offline devices', async () => {
+    const db = createTestD1();
+    try {
+      const t0 = Date.parse('2026-12-07T10:00:00Z');
+      const resetAt = '2026-12-07T15:00:00Z';
+      await db.batch([
+        ...buildInitGroupStatements(db, 'g1', 'Test Group', 'ultra_5x', toUtcIso(t0)),
+        db
+          .prepare(
+            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('g1', 'alice', 'Alice', 'admin', 'active', 1.0, ?, ?),
+                    ('g1', 'bob', 'Bob', 'member', 'paused', 0.0, ?, ?)`,
+          )
+          .bind(toUtcIso(t0), toUtcIso(t0), toUtcIso(t0), toUtcIso(t0)),
+        db
+          .prepare(
+            `INSERT INTO devices (group_id, device_id, user_id, token_hash, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms)
+             VALUES ('g1', 'mac1', 'alice', 'h1', 'active', 'macos', '0.1.0', ?, ?, '2026-12-07T14:00:00Z', 0),
+                    ('g1', 'bob-old', 'bob', 'h2', 'active', 'macos', '0.1.0', ?, ?, '2026-12-01T00:00:00Z', 0)`,
+          )
+          .bind(toUtcIso(t0), toUtcIso(t0), toUtcIso(t0), toUtcIso(t0)),
+        // Pre-seed same-cycle window + 2 samples + pending_end so the next anchor confirms sample #3
+        // (locks auto_median=200) AND simultaneously confirms sample #4 (300 -> redrift_samples, NOT samples!)
+        db
+          .prepare(
+            `UPDATE quota_windows
+             SET reset_at = ?, observed_at = '2026-12-07T10:10:00Z', remaining_pct = 90.0
+             WHERE group_id = 'g1' AND pool_id = 'gemini' AND window_type = '5h'`,
+          )
+          .bind(resetAt),
+        db
+          .prepare(`INSERT INTO config_kv (group_id, key, value_json, updated_at) VALUES ('g1', 'cal:gemini:5h', ?, ?)`)
+          .bind(
+            JSON.stringify({
+              version: 1,
+              start_anchor: { observed_at: '2026-12-07T10:00:00Z', remaining_pct: 100, reset_at: resetAt },
+              pending_end: { observed_at: '2026-12-07T10:10:00Z', remaining_pct: 90, reset_at: resetAt },
+              samples: [190, 210],
+              redrift_samples: [],
+              redrift_direction: null,
+            }),
+            toUtcIso(t0),
+          ),
+        db
+          .prepare(
+            `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
+             VALUES ('g1', 'e3', 'alice', 'mac1', 't3-code', 'gemini-4-neon', 'gemini', 1000, 0, 0, 100, 20.0, 1.0, 20.0, 0, '2026-12-07T10:05:00Z', '2026-12-07T10:05:00Z'),
+                    ('g1', 'e4', 'alice', 'mac1', 't3-code', 'gemini-4-neon', 'gemini', 1000, 0, 0, 100, 30.0, 1.0, 30.0, 0, '2026-12-07T10:20:00Z', '2026-12-07T10:20:00Z')`,
+          ),
+      ]);
+
+      const res = await processAnchorForWindow(
+        db,
+        'g1',
+        {
+          pool_id: 'gemini',
+          window_type: '5h',
+          remaining_pct: 80.0,
+          reset_at: resetAt,
+          observed_at: '2026-12-07T10:30:00Z',
+          source: 't3_cache',
+          account_verified: true,
+        },
+        calConfig,
+        Date.parse('2026-12-07T10:35:00Z'),
+      );
+      expect(res.capUpdated).toBe(true);
+
+      const calRow = await db
+        .prepare(`SELECT value_json FROM config_kv WHERE group_id = 'g1' AND key = 'cal:gemini:5h'`)
+        .first<{ value_json: string }>();
+      const cal = JSON.parse(calRow!.value_json) as {
+        samples: number[];
+        redrift_samples: number[];
+        redrift_direction: string | null;
+      };
+      expect(cal.samples).toEqual([]);
+      expect(cal.redrift_direction).toBe('up');
+      expect(cal.redrift_samples).toEqual([300]);
     } finally {
       db.close();
     }

@@ -7,6 +7,7 @@ interface GroupSettingsViewProps {
   groupId: string;
   groupConfig: GroupConfig;
   windows: QuotaWindowRecord[];
+  isOperator?: boolean;
   onRefresh: () => Promise<void>;
   onGroupDeleted: () => Promise<void>;
   notify: (msg: string) => void;
@@ -22,15 +23,14 @@ export function GroupSettingsView({
   groupId,
   groupConfig,
   windows,
+  isOperator = true,
   onRefresh,
   onGroupDeleted,
   notify,
 }: GroupSettingsViewProps) {
   // Card 1: Basic Info
   const [name, setName] = useState(groupConfig.group_name);
-  const [planTier, setPlanTier] = useState<PlanTier>(
-    groupConfig.plan_tier === 'custom' ? 'ultra_5x' : groupConfig.plan_tier,
-  );
+  const [planTier, setPlanTier] = useState<PlanTier>(groupConfig.plan_tier);
   const [timezone, setTimezone] = useState(groupConfig.group_timezone);
   const [retentionDays, setRetentionDays] = useState(String(groupConfig.retention_days));
   const [basicBusy, setBasicBusy] = useState(false);
@@ -50,46 +50,95 @@ export function GroupSettingsView({
 
   const [wecomOn, setWecomOn] = useState(Boolean(groupConfig.notifiers.wecom_webhook?.enabled));
   const [wecomUrl, setWecomUrl] = useState(groupConfig.notifiers.wecom_webhook?.webhook_url || '');
+  const [clearWecomUrl, setClearWecomUrl] = useState(false);
 
   const [feishuOn, setFeishuOn] = useState(Boolean(groupConfig.notifiers.feishu_webhook?.enabled));
   const [feishuUrl, setFeishuUrl] = useState(groupConfig.notifiers.feishu_webhook?.webhook_url || '');
+  const [clearFeishuUrl, setClearFeishuUrl] = useState(false);
   const [feishuSecret, setFeishuSecret] = useState(groupConfig.notifiers.feishu_webhook?.signing_secret || '');
+  const [clearFeishuSecret, setClearFeishuSecret] = useState(false);
 
   const [tgOn, setTgOn] = useState(Boolean(groupConfig.notifiers.telegram_bot?.enabled));
   const [tgBotToken, setTgBotToken] = useState(groupConfig.notifiers.telegram_bot?.bot_token || '');
+  const [clearTgToken, setClearTgToken] = useState(false);
   const [tgChatId, setTgChatId] = useState(groupConfig.notifiers.telegram_bot?.chat_id || '');
 
   const [genericOn, setGenericOn] = useState(Boolean(groupConfig.notifiers.generic_webhook?.enabled));
   const [genericUrl, setGenericUrl] = useState(groupConfig.notifiers.generic_webhook?.url || '');
+  const [clearGenericUrl, setClearGenericUrl] = useState(false);
 
   const [alertBusy, setAlertBusy] = useState(false);
   const [testBusy, setTestBusy] = useState(false);
 
-  // Card 4: Danger Zone
+  // Card 5: Danger Zone
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState('');
   const [dangerBusy, setDangerBusy] = useState(false);
 
   useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setShowDeleteModal(false);
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const notifiersKey = JSON.stringify(groupConfig.notifiers);
+
+  useEffect(() => {
     setName(groupConfig.group_name);
-    setPlanTier(groupConfig.plan_tier === 'custom' ? 'ultra_5x' : groupConfig.plan_tier);
+    setPlanTier(groupConfig.plan_tier);
     setTimezone(groupConfig.group_timezone);
     setRetentionDays(String(groupConfig.retention_days));
-    setWarnPct(String(groupConfig.fairness.warn_pct));
-    setNearPct(String(groupConfig.fairness.near_limit_pct));
+  }, [groupConfig.group_name, groupConfig.plan_tier, groupConfig.group_timezone, groupConfig.retention_days]);
+
+  useEffect(() => {
     setTail7dOn(Boolean(groupConfig.fairness.tail_7d_enabled));
     setTail7dHours(String(groupConfig.fairness.tail_7d_hours ?? 24));
+  }, [groupConfig.fairness.tail_7d_enabled, groupConfig.fairness.tail_7d_hours]);
+
+  useEffect(() => {
+    setWarnPct(String(groupConfig.fairness.warn_pct));
+    setNearPct(String(groupConfig.fairness.near_limit_pct));
     setWecomOn(Boolean(groupConfig.notifiers.wecom_webhook?.enabled));
     setWecomUrl(groupConfig.notifiers.wecom_webhook?.webhook_url || '');
+    setClearWecomUrl(false);
     setFeishuOn(Boolean(groupConfig.notifiers.feishu_webhook?.enabled));
     setFeishuUrl(groupConfig.notifiers.feishu_webhook?.webhook_url || '');
+    setClearFeishuUrl(false);
     setFeishuSecret(groupConfig.notifiers.feishu_webhook?.signing_secret || '');
+    setClearFeishuSecret(false);
     setTgOn(Boolean(groupConfig.notifiers.telegram_bot?.enabled));
     setTgBotToken(groupConfig.notifiers.telegram_bot?.bot_token || '');
+    setClearTgToken(false);
     setTgChatId(groupConfig.notifiers.telegram_bot?.chat_id || '');
     setGenericOn(Boolean(groupConfig.notifiers.generic_webhook?.enabled));
     setGenericUrl(groupConfig.notifiers.generic_webhook?.url || '');
-  }, [groupConfig]);
+    setClearGenericUrl(false);
+  }, [groupConfig.fairness.warn_pct, groupConfig.fairness.near_limit_pct, notifiersKey]);
+
+  const timezoneOptions = COMMON_TIMEZONES.includes(timezone)
+    ? COMMON_TIMEZONES
+    : [timezone, ...COMMON_TIMEZONES];
+
+  const hasUnsavedAlerts =
+    warnPct !== String(groupConfig.fairness.warn_pct) ||
+    nearPct !== String(groupConfig.fairness.near_limit_pct) ||
+    wecomOn !== Boolean(groupConfig.notifiers.wecom_webhook?.enabled) ||
+    wecomUrl.trim().length > 0 ||
+    clearWecomUrl ||
+    feishuOn !== Boolean(groupConfig.notifiers.feishu_webhook?.enabled) ||
+    feishuUrl.trim().length > 0 ||
+    clearFeishuUrl ||
+    feishuSecret.trim().length > 0 ||
+    clearFeishuSecret ||
+    tgOn !== Boolean(groupConfig.notifiers.telegram_bot?.enabled) ||
+    tgBotToken.trim().length > 0 ||
+    clearTgToken ||
+    tgChatId.trim() !== (groupConfig.notifiers.telegram_bot?.chat_id || '') ||
+    genericOn !== Boolean(groupConfig.notifiers.generic_webhook?.enabled) ||
+    genericUrl.trim().length > 0 ||
+    clearGenericUrl;
 
   useEffect(() => {
     const next: Record<string, string> = {};
@@ -217,24 +266,29 @@ export function GroupSettingsView({
           wecom_webhook: {
             enabled: wecomOn,
             webhook_url: wecomUrl.trim(),
+            clear_webhook_url: clearWecomUrl || undefined,
             webhook_url_env: groupConfig.notifiers.wecom_webhook?.webhook_url_env || '',
           },
           feishu_webhook: {
             enabled: feishuOn,
             webhook_url: feishuUrl.trim(),
+            clear_webhook_url: clearFeishuUrl || undefined,
             signing_secret: feishuSecret.trim(),
+            clear_signing_secret: clearFeishuSecret || undefined,
             webhook_url_env: groupConfig.notifiers.feishu_webhook?.webhook_url_env || '',
             signing_secret_env: groupConfig.notifiers.feishu_webhook?.signing_secret_env ?? null,
           },
           telegram_bot: {
             enabled: tgOn,
             bot_token: tgBotToken.trim(),
+            clear_bot_token: clearTgToken || undefined,
             bot_token_env: groupConfig.notifiers.telegram_bot?.bot_token_env || '',
             chat_id: tgChatId.trim(),
           },
           generic_webhook: {
             enabled: genericOn,
             url: genericUrl.trim(),
+            clear_url: clearGenericUrl || undefined,
             url_env: groupConfig.notifiers.generic_webhook?.url_env || '',
           },
         },
@@ -249,6 +303,10 @@ export function GroupSettingsView({
   }
 
   async function handleTestNotify() {
+    if (hasUnsavedAlerts) {
+      notify('通知配置有未保存修改，请先点击「保存通知设置」再测试');
+      return;
+    }
     setTestBusy(true);
     try {
       const res = await hubApi.testNotify(groupId);
@@ -339,6 +397,7 @@ export function GroupSettingsView({
                   {opt.label}
                 </option>
               ))}
+              {planTier === 'custom' && <option value="custom">自定义档位</option>}
             </select>
           </div>
           <div class="field">
@@ -347,7 +406,7 @@ export function GroupSettingsView({
               value={timezone}
               onChange={(e) => setTimezone((e.target as HTMLSelectElement).value)}
             >
-              {COMMON_TIMEZONES.map((tz) => (
+              {timezoneOptions.map((tz) => (
                 <option key={tz} value={tz}>
                   {tz}
                 </option>
@@ -407,8 +466,8 @@ export function GroupSettingsView({
                         <span class="prefix-unit">$</span>
                         <input
                           type="number"
-                          min="1"
-                          step="0.5"
+                          min="0.01"
+                          step="any"
                           class="cap-input tnum"
                           value={capDrafts[key] ?? String(w.cap_usd)}
                           onInput={(e) =>
@@ -531,13 +590,33 @@ export function GroupSettingsView({
           </label>
           {wecomOn && (
             <div class="field indent-field">
-              <label>企业微信 Webhook URL</label>
+              <label>
+                企业微信 Webhook URL
+                {groupConfig.notifiers.wecom_webhook?.has_webhook_url && !clearWecomUrl && '（已配置）'}
+              </label>
               <input
                 type="url"
                 value={wecomUrl}
-                onInput={(e) => setWecomUrl((e.target as HTMLInputElement).value)}
-                placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+                onInput={(e) => {
+                  setWecomUrl((e.target as HTMLInputElement).value);
+                  setClearWecomUrl(false);
+                }}
+                placeholder={
+                  groupConfig.notifiers.wecom_webhook?.has_webhook_url && !clearWecomUrl
+                    ? '已安全保存，留空保持不变；输入新 URL 可覆盖'
+                    : 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...'
+                }
               />
+              {groupConfig.notifiers.wecom_webhook?.has_webhook_url && (
+                <label class="checkbox-inline" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
+                  <input
+                    type="checkbox"
+                    checked={clearWecomUrl}
+                    onChange={(e) => setClearWecomUrl((e.target as HTMLInputElement).checked)}
+                  />
+                  <span>清除已保存的 Webhook URL</span>
+                </label>
+              )}
             </div>
           )}
 
@@ -552,22 +631,62 @@ export function GroupSettingsView({
           {feishuOn && (
             <div class="indent-field" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
               <div class="field">
-                <label>飞书 Webhook URL</label>
+                <label>
+                  飞书 Webhook URL
+                  {groupConfig.notifiers.feishu_webhook?.has_webhook_url && !clearFeishuUrl && '（已配置）'}
+                </label>
                 <input
                   type="url"
                   value={feishuUrl}
-                  onInput={(e) => setFeishuUrl((e.target as HTMLInputElement).value)}
-                  placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                  onInput={(e) => {
+                    setFeishuUrl((e.target as HTMLInputElement).value);
+                    setClearFeishuUrl(false);
+                  }}
+                  placeholder={
+                    groupConfig.notifiers.feishu_webhook?.has_webhook_url && !clearFeishuUrl
+                      ? '已安全保存，留空保持不变；输入新 URL 可覆盖'
+                      : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'
+                  }
                 />
+                {groupConfig.notifiers.feishu_webhook?.has_webhook_url && (
+                  <label class="checkbox-inline" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
+                    <input
+                      type="checkbox"
+                      checked={clearFeishuUrl}
+                      onChange={(e) => setClearFeishuUrl((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>清除已保存的 Webhook URL</span>
+                  </label>
+                )}
               </div>
               <div class="field">
-                <label>飞书签名密钥（可选，未开启签名校验可留空）</label>
+                <label>
+                  飞书签名密钥（可选）
+                  {groupConfig.notifiers.feishu_webhook?.has_signing_secret && !clearFeishuSecret && '（已配置）'}
+                </label>
                 <input
                   type="password"
                   value={feishuSecret}
-                  onInput={(e) => setFeishuSecret((e.target as HTMLInputElement).value)}
-                  placeholder="留空则不签名"
+                  onInput={(e) => {
+                    setFeishuSecret((e.target as HTMLInputElement).value);
+                    setClearFeishuSecret(false);
+                  }}
+                  placeholder={
+                    groupConfig.notifiers.feishu_webhook?.has_signing_secret && !clearFeishuSecret
+                      ? '已安全保存，留空保持不变'
+                      : '留空则不签名'
+                  }
                 />
+                {groupConfig.notifiers.feishu_webhook?.has_signing_secret && (
+                  <label class="checkbox-inline" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
+                    <input
+                      type="checkbox"
+                      checked={clearFeishuSecret}
+                      onChange={(e) => setClearFeishuSecret((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>清除已保存的签名密钥</span>
+                  </label>
+                )}
               </div>
             </div>
           )}
@@ -583,13 +702,33 @@ export function GroupSettingsView({
           {tgOn && (
             <div class="indent-field" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
               <div class="field">
-                <label>Telegram Bot Token</label>
+                <label>
+                  Telegram Bot Token
+                  {groupConfig.notifiers.telegram_bot?.has_bot_token && !clearTgToken && '（已配置）'}
+                </label>
                 <input
                   type="password"
                   value={tgBotToken}
-                  onInput={(e) => setTgBotToken((e.target as HTMLInputElement).value)}
-                  placeholder="例如：123456789:ABCdefGHIjklMNO..."
+                  onInput={(e) => {
+                    setTgBotToken((e.target as HTMLInputElement).value);
+                    setClearTgToken(false);
+                  }}
+                  placeholder={
+                    groupConfig.notifiers.telegram_bot?.has_bot_token && !clearTgToken
+                      ? '已安全保存，留空保持不变；输入新 Token 可覆盖'
+                      : '例如：123456789:ABCdefGHIjklMNO...'
+                  }
                 />
+                {groupConfig.notifiers.telegram_bot?.has_bot_token && (
+                  <label class="checkbox-inline" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
+                    <input
+                      type="checkbox"
+                      checked={clearTgToken}
+                      onChange={(e) => setClearTgToken((e.target as HTMLInputElement).checked)}
+                    />
+                    <span>清除已保存的 Bot Token</span>
+                  </label>
+                )}
               </div>
               <div class="field">
                 <label>Telegram Chat ID</label>
@@ -613,13 +752,33 @@ export function GroupSettingsView({
           </label>
           {genericOn && (
             <div class="field indent-field">
-              <label>通用 Webhook URL（POST JSON）</label>
+              <label>
+                通用 Webhook URL（POST JSON）
+                {groupConfig.notifiers.generic_webhook?.has_url && !clearGenericUrl && '（已配置）'}
+              </label>
               <input
                 type="url"
                 value={genericUrl}
-                onInput={(e) => setGenericUrl((e.target as HTMLInputElement).value)}
-                placeholder="https://example.com/webhook/fairshare"
+                onInput={(e) => {
+                  setGenericUrl((e.target as HTMLInputElement).value);
+                  setClearGenericUrl(false);
+                }}
+                placeholder={
+                  groupConfig.notifiers.generic_webhook?.has_url && !clearGenericUrl
+                    ? '已安全保存，留空保持不变；输入新 URL 可覆盖'
+                    : 'https://example.com/webhook/fairshare'
+                }
               />
+              {groupConfig.notifiers.generic_webhook?.has_url && (
+                <label class="checkbox-inline" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
+                  <input
+                    type="checkbox"
+                    checked={clearGenericUrl}
+                    onChange={(e) => setClearGenericUrl((e.target as HTMLInputElement).checked)}
+                  />
+                  <span>清除已保存的 Webhook URL</span>
+                </label>
+              )}
             </div>
           )}
         </div>
@@ -634,7 +793,8 @@ export function GroupSettingsView({
         </div>
       </form>
 
-      {/* Card 4: Danger Zone */}
+      {/* Card 5: Danger Zone (Operator only) */}
+      {isOperator && (
       <div class="panel-card settings-card danger-card">
         <div class="settings-card-head">
           <h3>危险操作</h3>
@@ -657,10 +817,11 @@ export function GroupSettingsView({
           </button>
         </div>
       </div>
+      )}
 
       {showDeleteModal && (
         <div class="modal-backdrop" onClick={() => setShowDeleteModal(false)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
               <h3>确认彻底删除</h3>
               <button type="button" class="icon-btn" onClick={() => setShowDeleteModal(false)}>

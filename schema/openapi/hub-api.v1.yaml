@@ -43,6 +43,14 @@ components:
       $ref: ../json/ingest-batch.schema.json
     IngestBatchResponse:
       $ref: ../json/ingest-batch.schema.json#/$defs/IngestBatchResponse
+    BackfillRollbackResponse:
+      type: object
+      additionalProperties: false
+      required: [backfill_id, deleted_count, server_time_utc]
+      properties:
+        backfill_id: { type: string, pattern: '^bf_[A-Za-z0-9_-]{8,48}$' }
+        deleted_count: { type: integer, minimum: 0 }
+        server_time_utc: { type: string, pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$' }
     QuotaAnchorBatch:
       $ref: ../json/calibration-anchor.schema.json
     LocalStateCache:
@@ -250,6 +258,37 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '413':
           description: Batch exceeds 200 events or 256KB
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/backfill/{backfill_id}:
+    delete:
+      summary: Rollback usage events newly inserted by a manual backfill batch for the calling device
+      description: >
+        Deletes ONLY usage_events matching (group_id, user_id, device_id, backfill_id) so pre-existing
+        live events (backfill_id IS NULL) and other devices/members are never affected. Clears the
+        calling member's alert baselines and immediately invalidates group state cache when deleted_count > 0.
+      security:
+        - DeviceBearerAuth: []
+      parameters:
+        - name: backfill_id
+          in: path
+          required: true
+          schema: { type: string, pattern: '^bf_[A-Za-z0-9_-]{8,48}$' }
+      responses:
+        '200':
+          description: Backfill rolled back (idempotent; returns deleted_count=0 if already deleted)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BackfillRollbackResponse' }
+        '400':
+          description: Invalid backfill_id format
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: Invalid/revoked device token or removed member
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -539,6 +578,33 @@ paths:
                   revoked_at: { type: string }
         '404':
           description: Device not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/admin/backfills/{backfill_id}:
+    delete:
+      summary: Admin rollback of any backfill batch in a group (admin + CSRF checked)
+      security:
+        - AdminBearerAuth: []
+        - WebSessionCookie: []
+      parameters:
+        - name: backfill_id
+          in: path
+          required: true
+          schema: { type: string, pattern: '^bf_[A-Za-z0-9_-]{8,48}$' }
+        - name: group_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Backfill rolled back across the group and cache busted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BackfillRollbackResponse' }
+        '400':
+          description: Invalid backfill_id format
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }

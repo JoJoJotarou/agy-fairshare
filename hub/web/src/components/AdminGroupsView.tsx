@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { ApiError, hubApi } from '../api';
 import type { GroupSummary, PlanTier } from '../types';
 import { COMMON_TIMEZONES, PLAN_TIER_LABELS, PLAN_TIER_OPTIONS } from '../utils';
@@ -18,6 +18,14 @@ export function CreateGroupModal({ onClose, onCreated, notify }: CreateGroupModa
   const [selfEmail, setSelfEmail] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') onClose();
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   async function handleSubmit(e: Event) {
     e.preventDefault();
@@ -59,7 +67,7 @@ export function CreateGroupModal({ onClose, onCreated, notify }: CreateGroupModa
 
   return (
     <div class="modal-backdrop" onClick={onClose}>
-      <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div class="modal-head">
           <h3>新建家庭组</h3>
           <button type="button" class="icon-btn" onClick={onClose} aria-label="关闭">
@@ -190,14 +198,28 @@ export function AdminGroupsView({
   const [deleting, setDeleting] = useState<GroupSummary | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [archivingId, setArchivingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setEditing(null);
+        setDeleting(null);
+      }
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   function openEdit(g: GroupSummary) {
     setEditing(g);
     setEditName(g.group_name);
-    setEditTier(g.plan_tier === 'custom' ? 'ultra_5x' : g.plan_tier);
+    setEditTier(g.plan_tier);
     setEditTz(g.group_timezone || 'Asia/Shanghai');
     setEditErr(null);
   }
+
+  const editTzOptions = COMMON_TIMEZONES.includes(editTz) ? COMMON_TIMEZONES : [editTz, ...COMMON_TIMEZONES];
 
   async function saveEdit(e: Event) {
     e.preventDefault();
@@ -226,12 +248,21 @@ export function AdminGroupsView({
 
   async function toggleArchive(g: GroupSummary) {
     const nextStatus = g.status === 'archived' ? 'active' : 'archived';
+    if (
+      nextStatus === 'archived' &&
+      !window.confirm(`确定要归档「${g.group_name}」吗？归档后成员链接与设备上报将暂停，历史数据保留。`)
+    ) {
+      return;
+    }
+    setArchivingId(g.group_id);
     try {
       await hubApi.updateGroup(g.group_id, { status: nextStatus });
       notify(nextStatus === 'archived' ? `已归档「${g.group_name}」` : `已恢复「${g.group_name}」`);
       await onRefresh();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '操作失败');
+    } finally {
+      setArchivingId(null);
     }
   }
 
@@ -317,8 +348,13 @@ export function AdminGroupsView({
                   <button type="button" class="btn btn-secondary btn-sm" onClick={() => openEdit(g)}>
                     编辑
                   </button>
-                  <button type="button" class="btn btn-ghost btn-sm" onClick={() => toggleArchive(g)}>
-                    {isArchived ? '恢复运行' : '归档'}
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    disabled={archivingId === g.group_id}
+                    onClick={() => toggleArchive(g)}
+                  >
+                    {archivingId === g.group_id ? '处理中...' : isArchived ? '恢复运行' : '归档'}
                   </button>
                   <button
                     type="button"
@@ -339,7 +375,7 @@ export function AdminGroupsView({
 
       {editing && (
         <div class="modal-backdrop" onClick={() => setEditing(null)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
               <h3>编辑家庭组</h3>
               <button type="button" class="icon-btn" onClick={() => setEditing(null)}>
@@ -369,6 +405,7 @@ export function AdminGroupsView({
                         {opt.label}
                       </option>
                     ))}
+                    {editTier === 'custom' && <option value="custom">自定义档位</option>}
                   </select>
                 </div>
                 <div class="field">
@@ -377,7 +414,7 @@ export function AdminGroupsView({
                     value={editTz}
                     onChange={(e) => setEditTz((e.target as HTMLSelectElement).value)}
                   >
-                    {COMMON_TIMEZONES.map((tz) => (
+                    {editTzOptions.map((tz) => (
                       <option key={tz} value={tz}>
                         {tz}
                       </option>
@@ -401,7 +438,7 @@ export function AdminGroupsView({
 
       {deleting && (
         <div class="modal-backdrop" onClick={() => setDeleting(null)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
               <h3>彻底删除家庭组</h3>
               <button type="button" class="icon-btn" onClick={() => setDeleting(null)}>

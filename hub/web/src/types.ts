@@ -215,16 +215,39 @@ export interface FairnessConfig {
 }
 
 export interface NotifiersConfig {
-  wecom_webhook?: { enabled: boolean; webhook_url?: string; webhook_url_env?: string };
+  wecom_webhook?: {
+    enabled: boolean;
+    webhook_url?: string;
+    webhook_url_env?: string;
+    has_webhook_url?: boolean;
+    clear_webhook_url?: boolean;
+  };
   feishu_webhook?: {
     enabled: boolean;
     webhook_url?: string;
     signing_secret?: string | null;
     webhook_url_env?: string;
     signing_secret_env?: string | null;
+    has_webhook_url?: boolean;
+    has_signing_secret?: boolean;
+    clear_webhook_url?: boolean;
+    clear_signing_secret?: boolean;
   };
-  telegram_bot?: { enabled: boolean; bot_token?: string; bot_token_env?: string; chat_id: string };
-  generic_webhook?: { enabled: boolean; url?: string; url_env?: string };
+  telegram_bot?: {
+    enabled: boolean;
+    bot_token?: string;
+    bot_token_env?: string;
+    chat_id: string;
+    has_bot_token?: boolean;
+    clear_bot_token?: boolean;
+  };
+  generic_webhook?: {
+    enabled: boolean;
+    url?: string;
+    url_env?: string;
+    has_url?: boolean;
+    clear_url?: boolean;
+  };
 }
 
 export interface GroupConfig {

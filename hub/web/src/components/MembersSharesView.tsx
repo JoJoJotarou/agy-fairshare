@@ -59,16 +59,27 @@ export function MembersSharesView({
     [visibleMembers],
   );
 
+  // Close open modals on Escape
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setShowAdd(false);
+        setEditing(null);
+        setLinkModal(null);
+        setBindModal(null);
+      }
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   // Sync draft percentages whenever members or server share mode changes
   useEffect(() => {
     setShareMode(serverShareMode);
     const next: Record<string, string> = {};
-    const activeCount = activeMembers.length;
     for (const m of visibleMembers) {
       if (m.status !== 'active') {
         next[m.user_id] = '0';
-      } else if (serverShareMode === 'equal' && activeCount > 0) {
-        next[m.user_id] = (100 / activeCount).toFixed(1);
       } else {
         const eff = m.effective_share_pct ?? 0;
         next[m.user_id] = eff.toFixed(1);
@@ -200,11 +211,18 @@ export function MembersSharesView({
     setAddBusy(true);
     setAddErr(null);
     try {
+      // In custom mode, assign proportional 1/(N+1) share weight rather than 1.0 (which would grab 50%)
+      const activeWeightSum = activeMembers.reduce((sum, m) => sum + (m.share_weight > 0 ? m.share_weight : 0), 0);
+      const initialWeight =
+        serverShareMode === 'custom' && activeMembers.length > 0 && activeWeightSum > 0
+          ? Math.min(1.0, Math.max(0.01, Math.round((activeWeightSum / activeMembers.length) * 10000) / 10000))
+          : 1.0;
+
       const res = await hubApi.createMember(groupId, {
         display_name: dn,
         google_email: em,
         status: 'active',
-        share_weight: 1.0,
+        share_weight: initialWeight,
         rotate_web_token: true,
       });
       // If group is in equal mode, automatically rebalance equal weights cleanly
@@ -216,7 +234,11 @@ export function MembersSharesView({
       setAddEmail('');
       await onRefresh();
       setLinkModal({ member: res.member, url: res.web_login_url });
-      notify(`已添加成员「${dn}」`);
+      notify(
+        serverShareMode === 'custom'
+          ? `已添加成员「${dn}」（已按默认均分比例接入，可在下方微调自定义份额）`
+          : `已添加成员「${dn}」`,
+      );
     } catch (err) {
       setAddErr(err instanceof ApiError ? err.message : '添加成员失败');
     } finally {
@@ -248,11 +270,15 @@ export function MembersSharesView({
     setEditBusy(true);
     setEditErr(null);
     try {
+      const statusChanged = editing.status !== editStatus;
       await hubApi.patchMember(groupId, editing.user_id, {
         display_name: dn,
         google_email: em || null,
         status: editStatus,
       });
+      if (statusChanged && serverShareMode === 'equal') {
+        await hubApi.saveGroupShares(groupId, { mode: 'equal' });
+      }
       notify(`已更新成员「${dn}」`);
       setEditing(null);
       await onRefresh();
@@ -387,9 +413,7 @@ export function MembersSharesView({
                   const isActive = m.status === 'active';
                   const displayPct =
                     shareMode === 'equal'
-                      ? isActive && activeMembers.length > 0
-                        ? (100 / activeMembers.length).toFixed(1)
-                        : '0.0'
+                      ? (m.effective_share_pct ?? 0).toFixed(1)
                       : (draftPcts[m.user_id] ?? '0.0');
 
                   return (
@@ -416,7 +440,7 @@ export function MembersSharesView({
                               type="number"
                               min="0"
                               max="100"
-                              step="0.5"
+                              step="0.1"
                               class="pct-input tnum"
                               value={draftPcts[m.user_id] ?? '0'}
                               onInput={(e) =>
@@ -495,7 +519,7 @@ export function MembersSharesView({
       {/* Add Member Modal */}
       {showAdd && (
         <div class="modal-backdrop" onClick={() => setShowAdd(false)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
               <h3>添加家庭成员</h3>
               <button type="button" class="icon-btn" onClick={() => setShowAdd(false)}>
@@ -543,7 +567,7 @@ export function MembersSharesView({
       {/* Edit Member Modal */}
       {editing && (
         <div class="modal-backdrop" onClick={() => setEditing(null)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
               <h3>编辑成员</h3>
               <button type="button" class="icon-btn" onClick={() => setEditing(null)}>
@@ -607,7 +631,7 @@ export function MembersSharesView({
       {/* Member Single Login Link Modal */}
       {linkModal && (
         <div class="modal-backdrop" onClick={() => setLinkModal(null)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
               <h3>{linkModal.member.display_name} 的专属链接</h3>
               <button type="button" class="icon-btn" onClick={() => setLinkModal(null)}>
@@ -626,8 +650,8 @@ export function MembersSharesView({
                     type="button"
                     class="btn btn-primary btn-sm"
                     onClick={async () => {
-                      await copyText(linkModal.url!);
-                      notify('已复制成员专属链接');
+                      const ok = await copyText(linkModal.url!);
+                      notify(ok ? '已复制成员专属链接' : '复制失败，请手动选中复制');
                     }}
                   >
                     复制链接
@@ -676,7 +700,7 @@ export function MembersSharesView({
       {/* Direct Bind Device Modal */}
       {bindModal && (
         <div class="modal-backdrop" onClick={() => setBindModal(null)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
               <h3>为「{bindModal.member.display_name}」绑定设备</h3>
               <button type="button" class="icon-btn" onClick={() => setBindModal(null)}>
@@ -693,8 +717,8 @@ export function MembersSharesView({
                   type="button"
                   class="btn btn-primary btn-sm"
                   onClick={async () => {
-                    await copyText(buildEnrollCommand(bindModal.code));
-                    notify('已复制绑定命令');
+                    const ok = await copyText(buildEnrollCommand(bindModal.code));
+                    notify(ok ? '已复制绑定命令' : '复制失败，请手动选中复制');
                   }}
                 >
                   复制命令

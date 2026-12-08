@@ -1,6 +1,7 @@
 import {
   createDefaultGroupConfig,
   DEFAULT_MODEL_RATES,
+  formatUtcDateInTimezone,
   POOLS,
   round2,
   roundPositiveCapUsd,
@@ -42,6 +43,7 @@ export interface CachedGroupState {
   computed_at: string;
   valid_until: string;
   members_online: MemberOnline[];
+  member_emails?: Record<string, string | null>;
   per_user: Record<
     string,
     {
@@ -340,7 +342,7 @@ export async function getOrComputeGroupState(
     const [membersRes, devicesRes, windowsRes, groupConfig] = await Promise.all([
       db
         .prepare(
-          `SELECT group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at
+          `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
            FROM members
            WHERE group_id = ?
            ORDER BY joined_at ASC, user_id ASC`,
@@ -670,6 +672,11 @@ export async function getOrComputeGroupState(
       };
     }
 
+    const memberEmails: Record<string, string | null> = {};
+    for (const m of members) {
+      memberEmails[m.user_id] = m.google_email ?? null;
+    }
+
     const cachedState: CachedGroupState = {
       schema_version: SCHEMA_VERSION,
       group_id: groupRow.group_id,
@@ -678,6 +685,7 @@ export async function getOrComputeGroupState(
       computed_at: nowIso,
       valid_until: validUntilIso,
       members_online: membersOnline,
+      member_emails: memberEmails,
       per_user: perUser,
     };
 
@@ -786,17 +794,23 @@ export async function getOrComputeBreakdown(
 
     const items: BreakdownItem[] = [];
     const daily: DailyTrendItem[] = [];
+    const ttlMs = Math.max(300, groupConfig.fairness.state_cache_seconds) * 1000;
+    let validUntilMs = nowMs + ttlMs;
 
     for (const poolId of POOLS) {
       const w7 = win7dMap.get(poolId);
-      const startIso = w7
+      const t7 = w7
         ? computeWindowEffectiveTiming(
             w7,
             '7d',
             nowMs,
             groupConfig.fairness.tail_7d_enabled ? groupConfig.fairness.tail_7d_hours * 3600 : 0,
-          ).effectiveStartIso
-        : toUtcIso(nowMs - 7 * 86400 * 1000);
+          )
+        : null;
+      const startIso = t7 ? t7.effectiveStartIso : toUtcIso(nowMs - 7 * 86400 * 1000);
+      if (t7?.nextBoundaryMs && t7.nextBoundaryMs > nowMs && t7.nextBoundaryMs < validUntilMs) {
+        validUntilMs = t7.nextBoundaryMs;
+      }
 
       // Q2: pool_7d_breakdown
       const q2Res = await db
@@ -831,38 +845,55 @@ export async function getOrComputeBreakdown(
         });
       }
 
-      // Q12: pool_7d_daily
+      // Q12: pool_7d_daily (15m UTC buckets on covering index -> group_timezone local date!)
       const q12Res = await db
         .prepare(
-          `SELECT substr(event_ts, 1, 10) AS day,
+          `SELECT substr(event_ts, 1, 14) || CASE
+                    WHEN CAST(substr(event_ts, 15, 2) AS INTEGER) < 15 THEN '00'
+                    WHEN CAST(substr(event_ts, 15, 2) AS INTEGER) < 30 THEN '15'
+                    WHEN CAST(substr(event_ts, 15, 2) AS INTEGER) < 45 THEN '30'
+                    ELSE '45'
+                  END || ':00Z' AS bucket_utc,
                   SUM(api_usd) AS api_usd,
                   SUM(quota_usd) AS quota_usd,
                   SUM(input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens) AS total_tokens
            FROM usage_events
            WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
-           GROUP BY day`,
+           GROUP BY bucket_utc`,
         )
         .bind(groupId, poolId, startIso)
-        .all<Omit<DailyTrendItem, 'pool_id'>>();
+        .all<{ bucket_utc: string; api_usd: number; quota_usd: number; total_tokens: number }>();
 
+      const localDayMap = new Map<string, { api_usd: number; quota_usd: number; total_tokens: number }>();
       for (const row of q12Res.results ?? []) {
+        const localDay = formatUtcDateInTimezone(row.bucket_utc, groupConfig.group_timezone);
+        const cur = localDayMap.get(localDay) ?? { api_usd: 0, quota_usd: 0, total_tokens: 0 };
+        cur.api_usd += Number(row.api_usd);
+        cur.quota_usd += Number(row.quota_usd);
+        cur.total_tokens += Number(row.total_tokens);
+        localDayMap.set(localDay, cur);
+      }
+
+      for (const [day, agg] of localDayMap.entries()) {
         daily.push({
-          day: row.day,
+          day,
           pool_id: poolId,
-          api_usd: round2(Number(row.api_usd)),
-          quota_usd: round2(Number(row.quota_usd)),
-          total_tokens: Number(row.total_tokens),
+          api_usd: round2(agg.api_usd),
+          quota_usd: round2(agg.quota_usd),
+          total_tokens: agg.total_tokens,
         });
       }
     }
 
     daily.sort((a, b) => (a.day === b.day ? a.pool_id.localeCompare(b.pool_id) : a.day.localeCompare(b.day)));
 
-    const ttlMs = Math.max(300, groupConfig.fairness.state_cache_seconds) * 1000;
+    if (validUntilMs <= nowMs) {
+      validUntilMs = nowMs + 1000;
+    }
     const response: BreakdownResponse = {
       group_id: groupId,
       computed_at: nowIso,
-      valid_until: toUtcIso(nowMs + ttlMs),
+      valid_until: toUtcIso(validUntilMs),
       items,
       daily,
       model_rates: modelRates,

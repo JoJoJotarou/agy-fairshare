@@ -10,7 +10,7 @@ export const PLAN_TIER_LABELS: Record<PlanTier, string> = {
   ultra_20x: 'Ultra 20x',
   ultra_5x: 'Ultra 5x',
   pro_1x: 'Pro 1x',
-  custom: 'Ultra 5x',
+  custom: '自定义',
 };
 
 export const COMMON_TIMEZONES = [
@@ -70,6 +70,7 @@ export function formatCountdown(resetAt: string | null): string {
   const diffSec = Math.max(0, Math.floor((Date.parse(resetAt) - Date.now()) / 1000));
   if (!Number.isFinite(diffSec)) return '未知';
   if (diffSec === 0) return '即将重置';
+  if (diffSec < 60) return '< 1 分钟后重置';
   const days = Math.floor(diffSec / 86400);
   const hours = Math.floor((diffSec % 86400) / 3600);
   const mins = Math.floor((diffSec % 3600) / 60);
@@ -106,9 +107,9 @@ export async function copyText(text: string): Promise<boolean> {
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand('copy');
+      const copied = document.execCommand('copy');
       document.body.removeChild(ta);
-      return true;
+      return Boolean(copied);
     } catch {
       return false;
     }
