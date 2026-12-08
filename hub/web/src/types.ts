@@ -1,0 +1,199 @@
+export type PoolId = 'gemini' | '3p';
+export type WindowType = '5h' | '7d';
+export type MemberStatus = 'active' | 'paused' | 'removed';
+export type MemberRole = 'admin' | 'member';
+export type AlertStatus = 'OK' | 'WARN_80' | 'WARN_95' | 'OVER_100' | 'OVER_REPEAT' | 'N_A';
+export type CapSource = 'preset' | 'auto_median' | 'admin_override';
+export type RemainingReason =
+  | 'normal'
+  | 'personal_7d_exhausted'
+  | 'pool_squeezed'
+  | 'tail_borrow'
+  | 'paused_or_zero_weight';
+export type ClientApp =
+  | 'antigravity-app'
+  | 'antigravity-ide'
+  | 'antigravity-cli'
+  | 't3-code'
+  | 'acp-other';
+
+export interface MemberOnline {
+  user_id: string;
+  display_name: string;
+  status: MemberStatus;
+  last_seen_at: string | null;
+  logs_flushed_until: string | null;
+}
+
+export interface TokenStats {
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  output_tokens: number;
+}
+
+export interface WindowSnapshot {
+  idle: boolean;
+  cap_usd: number;
+  cap_source: CapSource;
+  official_remaining_pct: number | null;
+  logged_group_used_pct: number;
+  unexplained_pct: number | null;
+  tail_borrow_open: boolean;
+  shared_borrow_usd: number;
+  reset_at: string | null;
+  observed_at: string | null;
+  user_api_usd: number;
+  user_quota_usd: number;
+  user_pool_pct: number;
+  user_fair_share_pct: number;
+  user_share_progress_pct: number | null;
+  user_remaining_quota_usd: number;
+  remaining_reason: RemainingReason;
+  status: AlertStatus;
+  tokens?: TokenStats;
+}
+
+export interface PoolSnapshot {
+  w5h: WindowSnapshot;
+  w7d: WindowSnapshot;
+  member_7d_exhausted: boolean;
+}
+
+export interface GroupSummary {
+  group_id: string;
+  group_name: string;
+  plan_tier: 'pro_1x' | 'ultra_5x' | 'ultra_20x' | 'custom';
+  member_count: number;
+  role: MemberRole;
+}
+
+export interface LocalStateCache {
+  schema_version: string;
+  group_id: string;
+  group_name: string;
+  state_version: number;
+  synced_at: string;
+  valid_until: string;
+  user_id: string;
+  status: AlertStatus;
+  advisory_markdown: string;
+  members_online: MemberOnline[];
+  pools: Record<PoolId, PoolSnapshot>;
+}
+
+/** Per-member summary row rendered in the family board (derived from group state or per-member views). */
+export interface FamilyMemberPoolRow {
+  user_id: string;
+  display_name: string;
+  member_status: MemberStatus;
+  w5h: WindowSnapshot;
+  w7d: WindowSnapshot;
+  member_7d_exhausted: boolean;
+}
+
+export interface BreakdownItem {
+  user_id: string;
+  pool_id: PoolId;
+  client_app: ClientApp;
+  model: string;
+  step_count: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  output_tokens: number;
+  api_usd: number;
+  quota_usd: number;
+  unpriced_count: number;
+}
+
+export interface BreakdownResponse {
+  computed_at: string;
+  valid_until: string;
+  items: BreakdownItem[];
+}
+
+export interface MemberRecord {
+  user_id: string;
+  display_name: string;
+  role: MemberRole;
+  status: MemberStatus;
+  share_weight: number;
+  joined_at: string;
+}
+
+export interface DeviceRecord {
+  device_id: string;
+  user_id: string;
+  status: 'active' | 'revoked';
+  os: 'macos' | 'windows' | 'linux';
+  agent_version: string;
+  enrolled_at: string;
+  last_seen_at: string;
+  logs_flushed_until: string;
+  clock_skew_ms: number;
+}
+
+export interface QuotaWindowRecord {
+  pool_id: PoolId;
+  window_type: WindowType;
+  cap_usd: number;
+  cap_source: CapSource;
+  remaining_pct: number | null;
+  reset_at: string | null;
+  accounting_started_at: string | null;
+  source: 't3_cache' | 'agy_cli' | 'admin_override' | null;
+  observed_at: string | null;
+}
+
+export interface ModelRateEntry {
+  pool_id: PoolId;
+  input_per_1m_usd: number;
+  cache_read_per_1m_usd: number;
+  cache_creation_per_1m_usd: number;
+  output_per_1m_usd: number;
+  quota_multiplier: number;
+}
+
+export interface ModelRates {
+  schema_version: string;
+  updated_at: string;
+  effort_suffix_regex: string;
+  ignored_patterns: string[];
+  fallback_rate: ModelRateEntry;
+  aliases: Record<string, string>;
+  models: Record<string, ModelRateEntry>;
+}
+
+export interface GroupConfig {
+  schema_version: string;
+  group_name: string;
+  group_timezone: string;
+  plan_tier: 'pro_1x' | 'ultra_5x' | 'ultra_20x' | 'custom';
+  fairness: {
+    tail_5h_minutes: number;
+    tail_7d_hours: number;
+    pool_low_pct: number;
+    warn_pct: number;
+    near_limit_pct: number;
+    overspend_step_pct: number;
+    overspend_repeat_minutes: number;
+    state_cache_seconds: number;
+  };
+  calibration: {
+    auto_median_samples: 3;
+    min_drop_pct: number;
+    quiet_margin_seconds: number;
+    redrift_threshold_pct: 25.0;
+  };
+  retention_days: number;
+  notifiers: Record<string, Record<string, unknown>>;
+}
+
+export interface AdminOverview {
+  members: MemberRecord[];
+  devices: DeviceRecord[];
+  windows: QuotaWindowRecord[];
+  group_config: GroupConfig;
+  model_rates: ModelRates;
+}

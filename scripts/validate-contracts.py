@@ -531,7 +531,11 @@ def validate_svgs():
 
 
 def validate_markdown_links():
-    md_files = sorted(glob.glob("**/*.md", recursive=True))
+    ignored_dirs = {"node_modules", "dist", ".wrangler", ".git"}
+    md_files = sorted(
+        p for p in glob.glob("**/*.md", recursive=True)
+        if not (set(os.path.normpath(p).split(os.sep)) & ignored_dirs)
+    )
     link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
     broken = []
     for md in md_files:
