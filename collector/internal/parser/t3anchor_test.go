@@ -240,3 +240,47 @@ func TestDiscoverT3Instances_SkipsProxyAndAPIKeyAndNeverReaddsDisabledDefault(t 
 		}
 	}
 }
+
+func TestParseT3Cache_RealUsageLimitsWindowsSchema(t *testing.T) {
+	raw := `{
+	  "displayName": "Ultra",
+	  "enabled": true,
+	  "status": "ready",
+	  "checkedAt": "2026-12-08T11:43:06.785Z",
+	  "instanceId": "china0001-20x",
+	  "driver": "antigravity",
+	  "models": [{"slug": "gemini-4-neon", "name": "Gemini 4 Neon"}],
+	  "usageLimits": {
+	    "checkedAt": "2026-12-08T11:40:59.418Z",
+	    "windows": [
+	      {"id": "3p-5h", "kind": "session", "label": "Claude and GPT models · 5-hour", "usedPercent": 0, "windowDurationMins": 300},
+	      {"id": "gemini-5h", "kind": "session", "label": "Gemini Models · 5-hour", "usedPercent": 23.68202805519104, "resetsAt": "2026-12-08T13:07:13.000Z", "windowDurationMins": 300},
+	      {"id": "3p-weekly", "kind": "weekly", "label": "Claude and GPT models · Weekly", "usedPercent": 5.0259411334991455, "resetsAt": "2026-12-14T11:20:20.000Z", "windowDurationMins": 10080},
+	      {"id": "gemini-weekly", "kind": "weekly", "label": "Gemini Models · Weekly", "usedPercent": 30.899125337600708, "resetsAt": "2026-12-14T02:07:13.000Z", "windowDurationMins": 10080}
+	    ]
+	  }
+	}`
+
+	snap, err := ParseT3CacheBytes([]byte(raw), "china0001-20x", time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ParseT3CacheBytes failed on real T3 usageLimits schema: %v", err)
+	}
+	if len(snap.Anchors) != 4 {
+		t.Fatalf("expected 4 anchors, got %d: %+v", len(snap.Anchors), snap.Anchors)
+	}
+	if snap.ObservedAt.Format("2006-01-02T15:04:05Z") != "2026-12-08T11:40:59Z" {
+		t.Fatalf("expected usageLimits.checkedAt observed_at 2026-12-08T11:40:59Z, got %s", snap.ObservedAt.Format(time.RFC3339))
+	}
+	if math.Abs(snap.Anchors[0].RemainingPct-(100-23.68202805519104)) > 1e-12 {
+		t.Fatalf("unexpected gemini 5h remaining_pct: %.14f", snap.Anchors[0].RemainingPct)
+	}
+	if math.Abs(snap.Anchors[1].RemainingPct-(100-30.899125337600708)) > 1e-12 {
+		t.Fatalf("unexpected gemini 7d remaining_pct: %.14f", snap.Anchors[1].RemainingPct)
+	}
+	if snap.Anchors[2].PoolID != "3p" || snap.Anchors[2].WindowType != "5h" || snap.Anchors[2].RemainingPct != 100.0 {
+		t.Fatalf("unexpected 3p 5h anchor: %+v", snap.Anchors[2])
+	}
+	if math.Abs(snap.Anchors[3].RemainingPct-(100-5.0259411334991455)) > 1e-12 {
+		t.Fatalf("unexpected 3p 7d remaining_pct: %.14f", snap.Anchors[3].RemainingPct)
+	}
+}

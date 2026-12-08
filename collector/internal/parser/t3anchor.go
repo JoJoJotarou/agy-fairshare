@@ -83,7 +83,7 @@ func ParseT3CacheBytes(data []byte, fallbackInstanceID string, fallbackObservedA
 		if b, ok := extractBool(m, "isGcpTos", "is_gcp_tos", "lastLoginIsGcpTos", "gcpTos", "gcp_tos"); ok && b {
 			snap.IsGcpTos = true
 		}
-		for _, k := range []string{"observedAt", "observed_at", "fetchedAt", "fetched_at", "updatedAt", "updated_at", "timestamp", "cachedAt", "cached_at"} {
+		for _, k := range []string{"observedAt", "observed_at", "checkedAt", "checked_at", "fetchedAt", "fetched_at", "updatedAt", "updated_at", "timestamp", "cachedAt", "cached_at"} {
 			if v, exists := m[k]; exists && v != nil {
 				ts, ok := parseFlexibleTime(v)
 				if !ok {
@@ -320,7 +320,7 @@ func isProxyOrAPIKeyInstance(cfg map[string]any) bool {
 
 func unwrapAnchorContainers(root map[string]any) []map[string]any {
 	out := []map[string]any{root}
-	for _, key := range []string{"data", "payload", "usage", "result", "quota", "quotas", "limits", "rateLimits", "rate_limits"} {
+	for _, key := range []string{"data", "payload", "usage", "usageLimits", "usage_limits", "result", "quota", "quotas", "limits", "rateLimits", "rate_limits"} {
 		if m, ok := asMap(root[key]); ok {
 			out = append(out, m)
 		}
