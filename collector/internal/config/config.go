@@ -1,0 +1,386 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
+)
+
+const (
+	DefaultConfigFilename = "device-config.json"
+	DefaultTokensFilename = "tokens.json"
+)
+
+// DeviceConfig matches schema/json/device-config.schema.json (additionalProperties: false).
+type DeviceConfig struct {
+	SchemaVersion        string                `json:"schema_version"`
+	OS                   string                `json:"os"`
+	PluginHooksInstalled bool                  `json:"plugin_hooks_installed"`
+	Upload               UploadConfig          `json:"upload"`
+	QuotaProbe           QuotaProbeConfig      `json:"quota_probe"`
+	T3AutoDiscovery      T3AutoDiscoveryConfig `json:"t3_auto_discovery"`
+	WatchRoots           []WatchRoot           `json:"watch_roots"`
+	Groups               []GroupBinding        `json:"groups"`
+}
+
+// UploadConfig configures debounce, batching, and state polling cadence.
+type UploadConfig struct {
+	DebounceSeconds  int `json:"debounce_seconds"`
+	MaxBatchSeconds  int `json:"max_batch_seconds"`
+	StatePollSeconds int `json:"state_poll_seconds"`
+}
+
+// QuotaProbeConfig configures anchor polling intervals.
+type QuotaProbeConfig struct {
+	NormalPollMinutes          int `json:"normal_poll_minutes"`
+	LowPoolPollMinutes         int `json:"low_pool_poll_minutes"`
+	T3CacheMinIntervalSeconds  int `json:"t3_cache_min_interval_seconds"`
+	GroupSkipMinutes           int `json:"group_skip_minutes"`
+}
+
+// T3AutoDiscoveryConfig configures automatic discovery of T3 Code Antigravity instances and caches.
+type T3AutoDiscoveryConfig struct {
+	Enabled                      bool   `json:"enabled"`
+	UserdataDir                  string `json:"userdata_dir"`
+	CachesDir                    string `json:"caches_dir"`
+	SkipProxyAndAPIKeyInstances  bool   `json:"skip_proxy_and_api_key_instances"`
+	ReadT3LimitsCache            bool   `json:"read_t3_limits_cache"`
+	EnableUsageHomeProbe         bool   `json:"enable_usage_home_probe"`
+}
+
+// WatchRoot represents a local Antigravity brain log directory.
+type WatchRoot struct {
+	SourceRootID  string  `json:"source_root_id"`
+	ClientApp     string  `json:"client_app"`
+	Path          string  `json:"path"`
+	Enabled       bool    `json:"enabled"`
+	AgyBinaryPath *string `json:"agy_binary_path"`
+}
+
+// GroupBinding binds this device to one family group hub.
+// Device bearer tokens are stored separately in a 0600 tokens.json file so device-config.json
+// strictly conforms to device-config.schema.json (additionalProperties: false).
+type GroupBinding struct {
+	GroupID        string        `json:"group_id"`
+	HubURL         string        `json:"hub_url"`
+	UserID         string        `json:"user_id"`
+	DeviceID       string        `json:"device_id"`
+	EnrolledAt     string        `json:"enrolled_at"`
+	StateCachePath string        `json:"state_cache_path"`
+	AccountFilter  AccountFilter `json:"account_filter"`
+}
+
+// AccountFilter is strictly local and never uploaded to Hub.
+type AccountFilter struct {
+	Enabled              bool     `json:"enabled"`
+	FamilyEmails         []string `json:"family_emails"`
+	T3Instances          []string `json:"t3_instances,omitempty"`
+	IgnoreGcpTosAccounts bool     `json:"ignore_gcp_tos_accounts"`
+	AppStoragePath       *string  `json:"app_storage_path,omitempty"`
+	CLIOAuthTokenPaths   []string `json:"cli_oauth_token_paths,omitempty"`
+	IDEVSCDBPath         *string  `json:"ide_vscdb_path,omitempty"`
+}
+
+// TokenStore maps group_id -> device_token in a separate 0600 JSON file.
+type TokenStore struct {
+	Tokens map[string]string `json:"tokens"`
+}
+
+// NormalizeOS maps Go's runtime.GOOS to the schema enum ("macos", "windows", "linux").
+func NormalizeOS(goos string) string {
+	switch strings.ToLower(goos) {
+	case "darwin", "macos":
+		return "macos"
+	case "windows":
+		return "windows"
+	default:
+		return "linux"
+	}
+}
+
+// DefaultConfigDir returns ~/.agy-fairshare (resolved to an absolute path).
+func DefaultConfigDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user home dir: %w", err)
+	}
+	return filepath.Join(home, ".agy-fairshare"), nil
+}
+
+// DefaultConfigPath returns ~/.agy-fairshare/device-config.json.
+func DefaultConfigPath() (string, error) {
+	dir, err := DefaultConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, DefaultConfigFilename), nil
+}
+
+// TokensPathForConfig returns the sibling 0600 tokens.json path for a given config file path.
+func TokensPathForConfig(configPath string) string {
+	return filepath.Join(filepath.Dir(configPath), DefaultTokensFilename)
+}
+
+// DefaultStateCachePath returns an absolute path for a group's local state cache.
+func DefaultStateCachePath(configDir, groupID string) string {
+	return filepath.Join(configDir, fmt.Sprintf("state-%s.json", groupID))
+}
+
+// DefaultConfig builds a cross-platform default DeviceConfig for the given homeDir and OS.
+func DefaultConfig(homeDir, goos string) DeviceConfig {
+	normOS := NormalizeOS(goos)
+
+	join := filepath.Join
+	if normOS == "windows" {
+		join = func(elem ...string) string {
+			return strings.ReplaceAll(filepath.Join(elem...), "/", `\`)
+		}
+	}
+
+	agyBin := defaultAgyBinaryPath(homeDir, normOS)
+	var agyBinPtr *string
+	if agyBin != "" {
+		agyBinPtr = &agyBin
+	}
+
+	return DeviceConfig{
+		SchemaVersion:        model.SchemaVersion,
+		OS:                   normOS,
+		PluginHooksInstalled: false,
+		Upload: UploadConfig{
+			DebounceSeconds:  2,
+			MaxBatchSeconds:  15,
+			StatePollSeconds: 60,
+		},
+		QuotaProbe: QuotaProbeConfig{
+			NormalPollMinutes:         15,
+			LowPoolPollMinutes:        5,
+			T3CacheMinIntervalSeconds: 120,
+			GroupSkipMinutes:          10,
+		},
+		T3AutoDiscovery: T3AutoDiscoveryConfig{
+			Enabled:                     true,
+			UserdataDir:                 join(homeDir, ".t3", "userdata"),
+			CachesDir:                   join(homeDir, ".t3", "caches"),
+			SkipProxyAndAPIKeyInstances: true,
+			ReadT3LimitsCache:           true,
+			EnableUsageHomeProbe:        true,
+		},
+		WatchRoots: []WatchRoot{
+			{
+				SourceRootID:  "agy_app",
+				ClientApp:     "antigravity-app",
+				Path:          join(homeDir, ".gemini", "antigravity", "brain"),
+				Enabled:       true,
+				AgyBinaryPath: nil,
+			},
+			{
+				SourceRootID:  "agy_ide",
+				ClientApp:     "antigravity-ide",
+				Path:          join(homeDir, ".gemini", "antigravity-ide", "brain"),
+				Enabled:       true,
+				AgyBinaryPath: nil,
+			},
+			{
+				SourceRootID:  "agy_cli",
+				ClientApp:     "antigravity-cli",
+				Path:          join(homeDir, ".gemini", "antigravity-cli", "brain"),
+				Enabled:       true,
+				AgyBinaryPath: agyBinPtr,
+			},
+		},
+		Groups: []GroupBinding{},
+	}
+}
+
+// DefaultAccountFilter builds OS-specific local credential/email hint paths.
+func DefaultAccountFilter(homeDir, goos string, emails, t3Instances []string) AccountFilter {
+	normOS := NormalizeOS(goos)
+	appStorage := defaultAppStoragePath(homeDir, normOS)
+	ideVSCDB := defaultIDEVSCDBPath(homeDir, normOS)
+
+	cleanEmails := normalizeStringSlice(emails, true)
+	cleanInstances := normalizeStringSlice(t3Instances, false)
+
+	f := AccountFilter{
+		Enabled:              true,
+		FamilyEmails:         cleanEmails,
+		T3Instances:          cleanInstances,
+		IgnoreGcpTosAccounts: true,
+		CLIOAuthTokenPaths: []string{
+			filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+			filepath.Join(homeDir, ".gemini", "jetski-standalone-oauth-token"),
+		},
+	}
+	if appStorage != "" {
+		f.AppStoragePath = &appStorage
+	}
+	if ideVSCDB != "" {
+		f.IDEVSCDBPath = &ideVSCDB
+	}
+	return f
+}
+
+func defaultAgyBinaryPath(homeDir, normOS string) string {
+	switch normOS {
+	case "windows":
+		return filepath.Join(homeDir, ".local", "bin", "agy.exe")
+	default:
+		return filepath.Join(homeDir, ".local", "bin", "agy")
+	}
+}
+
+func defaultAppStoragePath(homeDir, normOS string) string {
+	switch normOS {
+	case "macos":
+		return filepath.Join(homeDir, "Library", "Application Support", "Antigravity", "app_storage.json")
+	case "windows":
+		return filepath.Join(homeDir, "AppData", "Roaming", "Antigravity", "app_storage.json")
+	default:
+		return filepath.Join(homeDir, ".config", "Antigravity", "app_storage.json")
+	}
+}
+
+func defaultIDEVSCDBPath(homeDir, normOS string) string {
+	switch normOS {
+	case "macos":
+		return filepath.Join(homeDir, "Library", "Application Support", "Antigravity IDE", "User", "globalStorage", "state.vscdb")
+	case "windows":
+		return filepath.Join(homeDir, "AppData", "Roaming", "Antigravity IDE", "User", "globalStorage", "state.vscdb")
+	default:
+		return filepath.Join(homeDir, ".config", "Antigravity IDE", "User", "globalStorage", "state.vscdb")
+	}
+}
+
+func normalizeStringSlice(in []string, lower bool) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		v := strings.TrimSpace(s)
+		if lower {
+			v = strings.ToLower(v)
+		}
+		if v == "" {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+// UpsertGroup adds or updates a GroupBinding by group_id.
+func (c *DeviceConfig) UpsertGroup(binding GroupBinding) {
+	for i := range c.Groups {
+		if c.Groups[i].GroupID == binding.GroupID {
+			c.Groups[i] = binding
+			return
+		}
+	}
+	c.Groups = append(c.Groups, binding)
+}
+
+// FindGroup returns a pointer to the GroupBinding matching groupID, or nil.
+func (c *DeviceConfig) FindGroup(groupID string) *GroupBinding {
+	for i := range c.Groups {
+		if c.Groups[i].GroupID == groupID {
+			return &c.Groups[i]
+		}
+	}
+	return nil
+}
+
+// LoadConfig loads a DeviceConfig from disk.
+func LoadConfig(path string) (*DeviceConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+	var cfg DeviceConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
+	if cfg.OS == "" {
+		cfg.OS = NormalizeOS(runtime.GOOS)
+	}
+	if cfg.SchemaVersion == "" {
+		cfg.SchemaVersion = model.SchemaVersion
+	}
+	return &cfg, nil
+}
+
+// SaveConfig atomically writes DeviceConfig with 0600 permissions.
+func SaveConfig(path string, cfg *DeviceConfig) error {
+	if cfg == nil {
+		return errors.New("nil config")
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	data = append(data, '\n')
+	return fsutil.WriteFileAtomic(path, data, 0o600)
+}
+
+// LoadTokens loads the 0600 group_id -> device_token store. If the file does not exist,
+// returns an empty initialized TokenStore with nil error.
+func LoadTokens(path string) (*TokenStore, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &TokenStore{Tokens: make(map[string]string)}, nil
+		}
+		return nil, fmt.Errorf("read tokens %q: %w", path, err)
+	}
+	var store TokenStore
+	if err := json.Unmarshal(raw, &store); err != nil {
+		return nil, fmt.Errorf("parse tokens %q: %w", path, err)
+	}
+	if store.Tokens == nil {
+		store.Tokens = make(map[string]string)
+	}
+	return &store, nil
+}
+
+// SaveTokens atomically writes TokenStore with 0600 permissions.
+func SaveTokens(path string, store *TokenStore) error {
+	if store == nil {
+		return errors.New("nil token store")
+	}
+	if store.Tokens == nil {
+		store.Tokens = make(map[string]string)
+	}
+	data, err := json.MarshalIndent(store, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal tokens: %w", err)
+	}
+	data = append(data, '\n')
+	return fsutil.WriteFileAtomic(path, data, 0o600)
+}
+
+// Set stores a device token for groupID.
+func (s *TokenStore) Set(groupID, token string) {
+	if s.Tokens == nil {
+		s.Tokens = make(map[string]string)
+	}
+	s.Tokens[groupID] = token
+}
+
+// Get retrieves the device token for groupID.
+func (s *TokenStore) Get(groupID string) (string, bool) {
+	if s == nil || s.Tokens == nil {
+		return "", false
+	}
+	tok, ok := s.Tokens[groupID]
+	return tok, ok && tok != ""
+}

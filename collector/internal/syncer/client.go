@@ -1,0 +1,413 @@
+package syncer
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
+)
+
+const (
+	MaxIngestBatchEvents = 200
+	MaxIngestBatchBytes  = 256 * 1024
+)
+
+var (
+	// ErrUnauthorized indicates HTTP 401 (revoked device token or removed member).
+	// Callers MUST immediately mark that group binding revoked and halt polling for it.
+	ErrUnauthorized = errors.New("unauthorized: device revoked or member removed")
+
+	// ErrPayloadTooLarge indicates HTTP 413 from Hub.
+	ErrPayloadTooLarge = errors.New("payload too large")
+)
+
+// HTTPStatusError represents an unexpected non-2xx HTTP response from Hub.
+type HTTPStatusError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("hub http %d: %s", e.StatusCode, e.Body)
+}
+
+// IngestSummary aggregates results across one or more chunked POST /v1/ingest calls.
+type IngestSummary struct {
+	BatchesSent    int
+	EventsSent     int
+	AcceptedCount  int
+	DuplicateCount int
+	IgnoredCount   int
+	Rejected       []model.IngestRejectedItem
+	ServerTimeUTC  string
+	ClockSkewMs    int64
+}
+
+// StateFetchResult represents the outcome of GET /v1/state with ETag caching.
+type StateFetchResult struct {
+	NotModified bool
+	ETag        string
+	RawJSON     []byte
+	State       *model.LocalStateCache
+}
+
+// Client communicates with one or more agy-fairshare Hub endpoints.
+type Client struct {
+	HTTPClient   *http.Client
+	AgentVersion string
+	NowFunc      func() time.Time
+}
+
+// NewClient creates a Hub HTTP client with sensible timeouts.
+func NewClient(agentVersion string) *Client {
+	if agentVersion == "" {
+		agentVersion = model.DefaultAgentVersion
+	}
+	return &Client{
+		HTTPClient:   &http.Client{Timeout: 30 * time.Second},
+		AgentVersion: agentVersion,
+		NowFunc:      func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c != nil && c.HTTPClient != nil {
+		return c.HTTPClient
+	}
+	return http.DefaultClient
+}
+
+func (c *Client) now() time.Time {
+	if c != nil && c.NowFunc != nil {
+		return c.NowFunc().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (c *Client) agentVersion() string {
+	if c != nil && c.AgentVersion != "" {
+		return c.AgentVersion
+	}
+	return model.DefaultAgentVersion
+}
+
+// Enroll exchanges a single-use enroll code for a scoped device bearer token via POST /v1/enroll.
+func (c *Client) Enroll(ctx context.Context, hubURL string, req model.EnrollRequest) (*model.EnrollResponse, error) {
+	if req.AgentVersion == "" {
+		req.AgentVersion = c.agentVersion()
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal enroll request: %w", err)
+	}
+
+	endpoint := strings.TrimRight(hubURL, "/") + "/v1/enroll"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("User-Agent", "agy-fairshare/"+c.agentVersion())
+
+	resp, err := c.httpClient().Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
+	}
+
+	var out model.EnrollResponse
+	if err := json.Unmarshal(respBytes, &out); err != nil {
+		return nil, fmt.Errorf("decode enroll response: %w", err)
+	}
+	return &out, nil
+}
+
+// ChunkEvents splits events into batches that strictly respect MaxIngestBatchEvents (200)
+// and MaxIngestBatchBytes (256KB) for the full serialized IngestBatch JSON envelope.
+func ChunkEvents(events []model.UsageEvent, template model.IngestBatch) ([][]model.UsageEvent, error) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	template.Events = []model.UsageEvent{}
+	baseBytes, err := json.Marshal(template)
+	if err != nil {
+		return nil, fmt.Errorf("marshal batch envelope template: %w", err)
+	}
+	// Reserve a small safety margin (64 bytes) for timestamp variation.
+	envelopeOverhead := len(baseBytes) + 64
+
+	var chunks [][]model.UsageEvent
+	var current []model.UsageEvent
+	currentBytes := envelopeOverhead
+
+	for _, ev := range events {
+		evBytes, err := json.Marshal(ev)
+		if err != nil {
+			return nil, fmt.Errorf("marshal usage event: %w", err)
+		}
+		itemCost := len(evBytes)
+		if len(current) > 0 {
+			itemCost++ // comma separator
+		}
+
+		if len(current) > 0 && (len(current) >= MaxIngestBatchEvents || currentBytes+itemCost > MaxIngestBatchBytes) {
+			chunks = append(chunks, current)
+			current = nil
+			currentBytes = envelopeOverhead
+			itemCost = len(evBytes)
+		}
+		if envelopeOverhead+len(evBytes) > MaxIngestBatchBytes {
+			return nil, fmt.Errorf("%w: single event exceeds 256KB limit", ErrPayloadTooLarge)
+		}
+		current = append(current, ev)
+		currentBytes += itemCost
+	}
+	if len(current) > 0 {
+		chunks = append(chunks, current)
+	}
+	return chunks, nil
+}
+
+// IngestBatch sends a single POST /v1/ingest request.
+func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch model.IngestBatch) (*model.IngestBatchResponse, error) {
+	if len(batch.Events) == 0 {
+		return &model.IngestBatchResponse{}, nil
+	}
+	if batch.SchemaVersion == "" {
+		batch.SchemaVersion = model.SchemaVersion
+	}
+	if batch.AgentVersion == "" {
+		batch.AgentVersion = c.agentVersion()
+	}
+	if batch.ClientSentAt == "" {
+		batch.ClientSentAt = c.now().Format("2006-01-02T15:04:05Z")
+	}
+	if batch.LogsFlushedUntil == "" {
+		batch.LogsFlushedUntil = batch.ClientSentAt
+	}
+
+	body, err := json.Marshal(batch)
+	if err != nil {
+		return nil, fmt.Errorf("marshal ingest batch: %w", err)
+	}
+	if len(batch.Events) > MaxIngestBatchEvents || len(body) > MaxIngestBatchBytes {
+		return nil, ErrPayloadTooLarge
+	}
+
+	endpoint := strings.TrimRight(hubURL, "/") + "/v1/ingest"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("User-Agent", "agy-fairshare/"+c.agentVersion())
+
+	resp, err := c.httpClient().Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var out model.IngestBatchResponse
+		if err := json.Unmarshal(respBytes, &out); err != nil {
+			return nil, fmt.Errorf("decode ingest response: %w", err)
+		}
+		return &out, nil
+	case http.StatusUnauthorized:
+		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
+	case http.StatusRequestEntityTooLarge:
+		return nil, ErrPayloadTooLarge
+	default:
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
+	}
+}
+
+// IngestEvents chunks events at <=200 items and <=256KB per request and uploads all chunks.
+// Partial HTTP 200 rejected[] items are collected into IngestSummary without aborting valid chunks.
+func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events []model.UsageEvent, logsFlushedUntil time.Time, isBackfill bool) (*IngestSummary, error) {
+	summary := &IngestSummary{}
+	if len(events) == 0 {
+		return summary, nil
+	}
+	if logsFlushedUntil.IsZero() {
+		logsFlushedUntil = c.now()
+	}
+
+	template := model.IngestBatch{
+		SchemaVersion:    model.SchemaVersion,
+		ClientSentAt:     c.now().Format("2006-01-02T15:04:05Z"),
+		LogsFlushedUntil: logsFlushedUntil.UTC().Format("2006-01-02T15:04:05Z"),
+		AgentVersion:     c.agentVersion(),
+		IsBackfill:       isBackfill,
+	}
+
+	chunks, err := ChunkEvents(events, template)
+	if err != nil {
+		return summary, err
+	}
+
+	for _, chunk := range chunks {
+		batch := template
+		batch.ClientSentAt = c.now().Format("2006-01-02T15:04:05Z")
+		batch.Events = chunk
+
+		resp, err := c.IngestBatch(ctx, hubURL, token, batch)
+		if err != nil {
+			return summary, err
+		}
+		summary.BatchesSent++
+		summary.EventsSent += len(chunk)
+		summary.AcceptedCount += resp.AcceptedCount
+		summary.DuplicateCount += resp.DuplicateCount
+		summary.IgnoredCount += resp.IgnoredCount
+		summary.Rejected = append(summary.Rejected, resp.Rejected...)
+		summary.ServerTimeUTC = resp.ServerTimeUTC
+		summary.ClockSkewMs = resp.ClockSkewMs
+	}
+
+	return summary, nil
+}
+
+// Anchor submits account-verified official quota window snapshots to POST /v1/anchor.
+func (c *Client) Anchor(ctx context.Context, hubURL, token string, batch model.QuotaAnchorBatch) (*model.AnchorResponse, error) {
+	if len(batch.Anchors) < 1 || len(batch.Anchors) > 4 {
+		return nil, fmt.Errorf("anchor batch must have 1..4 items, got %d", len(batch.Anchors))
+	}
+	seen := make(map[string]struct{}, len(batch.Anchors))
+	for _, a := range batch.Anchors {
+		if !a.AccountVerified {
+			return nil, errors.New("refusing to upload anchor with account_verified != true")
+		}
+		key := a.PoolID + ":" + a.WindowType
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("duplicate anchor pair %s", key)
+		}
+		seen[key] = struct{}{}
+	}
+	if batch.SchemaVersion == "" {
+		batch.SchemaVersion = model.SchemaVersion
+	}
+
+	body, err := json.Marshal(batch)
+	if err != nil {
+		return nil, fmt.Errorf("marshal anchor batch: %w", err)
+	}
+
+	endpoint := strings.TrimRight(hubURL, "/") + "/v1/anchor"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("User-Agent", "agy-fairshare/"+c.agentVersion())
+
+	resp, err := c.httpClient().Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var out model.AnchorResponse
+		if err := json.Unmarshal(respBytes, &out); err != nil {
+			return nil, fmt.Errorf("decode anchor response: %w", err)
+		}
+		return &out, nil
+	case http.StatusUnauthorized:
+		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
+	default:
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
+	}
+}
+
+// FetchState polls GET /v1/state with optional If-None-Match ETag caching.
+func (c *Client) FetchState(ctx context.Context, hubURL, token, etag string) (*StateFetchResult, error) {
+	endpoint := strings.TrimRight(hubURL, "/") + "/v1/state"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("User-Agent", "agy-fairshare/"+c.agentVersion())
+	if etag != "" {
+		httpReq.Header.Set("If-None-Match", etag)
+	}
+
+	resp, err := c.httpClient().Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		newETag := resp.Header.Get("ETag")
+		if newETag == "" {
+			newETag = etag
+		}
+		return &StateFetchResult{
+			NotModified: true,
+			ETag:        newETag,
+		}, nil
+	}
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
+	}
+
+	var parsed model.LocalStateCache
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return nil, fmt.Errorf("decode local state cache: %w", err)
+	}
+	return &StateFetchResult{
+		NotModified: false,
+		ETag:        resp.Header.Get("ETag"),
+		RawJSON:     respBytes,
+		State:       &parsed,
+	}, nil
+}
+
+// WriteStateAtomic atomically writes the state JSON snapshot to path with 0600 permissions.
+func WriteStateAtomic(path string, rawJSON []byte) error {
+	return fsutil.WriteFileAtomic(path, rawJSON, 0o600)
+}

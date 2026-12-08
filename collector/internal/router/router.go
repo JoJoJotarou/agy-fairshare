@@ -1,0 +1,133 @@
+package router
+
+import (
+	"strings"
+
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
+)
+
+// Router deterministically routes local usage events and quota anchors to the
+// single matching family group binding, or returns nil to drop unmatched / personal / GCP ToS events.
+type Router struct {
+	groups []compiledGroup
+}
+
+type compiledGroup struct {
+	binding     config.GroupBinding
+	emails      map[string]struct{}
+	t3Instances map[string]struct{}
+}
+
+// New constructs a deterministic multi-group Router preserving the order of groups.
+func New(groups []config.GroupBinding) *Router {
+	compiled := make([]compiledGroup, 0, len(groups))
+	for _, g := range groups {
+		cg := compiledGroup{
+			binding:     g,
+			emails:      make(map[string]struct{}, len(g.AccountFilter.FamilyEmails)),
+			t3Instances: make(map[string]struct{}, len(g.AccountFilter.T3Instances)),
+		}
+		for _, e := range g.AccountFilter.FamilyEmails {
+			norm := strings.ToLower(strings.TrimSpace(e))
+			if norm != "" {
+				cg.emails[norm] = struct{}{}
+			}
+		}
+		for _, inst := range g.AccountFilter.T3Instances {
+			norm := strings.TrimSpace(inst)
+			if norm != "" {
+				cg.t3Instances[norm] = struct{}{}
+			}
+		}
+		compiled = append(compiled, cg)
+	}
+	return &Router{groups: compiled}
+}
+
+// Route matches (clientApp, accountEmail, t3InstanceID, isGcpTos) to a GroupBinding,
+// or returns nil if the event must be silently dropped locally.
+func (r *Router) Route(clientApp, accountEmail, t3InstanceID string, isGcpTos bool) *config.GroupBinding {
+	g, _ := r.RouteVerified(clientApp, accountEmail, t3InstanceID, isGcpTos)
+	return g
+}
+
+// RouteVerified returns both the matched GroupBinding and whether the account was
+// explicitly verified against a group's local allowlist (family_emails or t3_instances).
+// Calibration anchors MUST only be submitted when verified == true.
+func (r *Router) RouteVerified(clientApp, accountEmail, t3InstanceID string, isGcpTos bool) (*config.GroupBinding, bool) {
+	if r == nil || len(r.groups) == 0 {
+		return nil, false
+	}
+
+	normEmail := strings.ToLower(strings.TrimSpace(accountEmail))
+	normInst := strings.TrimSpace(t3InstanceID)
+	_ = clientApp // reserved for future per-client rules; routing is driven by local account/instance allowlists.
+
+	// 1. Explicit T3 instance allowlist match (highest specificity for T3 Code instances).
+	if normInst != "" {
+		for i := range r.groups {
+			cg := &r.groups[i]
+			if !cg.binding.AccountFilter.Enabled {
+				continue
+			}
+			if _, ok := cg.t3Instances[normInst]; ok {
+				if isGcpTos && cg.binding.AccountFilter.IgnoreGcpTosAccounts {
+					return nil, false
+				}
+				// Prevent cross-group leakage if a known email explicitly belongs to another group.
+				if normEmail != "" && !cg.hasEmail(normEmail) && r.emailBelongsToOtherGroup(normEmail, i) {
+					return nil, false
+				}
+				b := cg.binding
+				return &b, true
+			}
+		}
+	}
+
+	// 2. Case-insensitive local family_emails allowlist match.
+	if normEmail != "" {
+		for i := range r.groups {
+			cg := &r.groups[i]
+			if !cg.binding.AccountFilter.Enabled {
+				continue
+			}
+			if cg.hasEmail(normEmail) {
+				if isGcpTos && cg.binding.AccountFilter.IgnoreGcpTosAccounts {
+					return nil, false
+				}
+				b := cg.binding
+				return &b, true
+			}
+		}
+	}
+
+	// 3. Fallback ONLY when a single group explicitly disables account filtering and is not GCP ToS blocked.
+	// Verified remains false so unverified anchors are never submitted.
+	if len(r.groups) == 1 && !r.groups[0].binding.AccountFilter.Enabled {
+		cg := &r.groups[0]
+		if isGcpTos && cg.binding.AccountFilter.IgnoreGcpTosAccounts {
+			return nil, false
+		}
+		b := cg.binding
+		return &b, false
+	}
+
+	return nil, false
+}
+
+func (cg *compiledGroup) hasEmail(normEmail string) bool {
+	_, ok := cg.emails[normEmail]
+	return ok
+}
+
+func (r *Router) emailBelongsToOtherGroup(normEmail string, excludeIdx int) bool {
+	for i := range r.groups {
+		if i == excludeIdx {
+			continue
+		}
+		if r.groups[i].hasEmail(normEmail) {
+			return true
+		}
+	}
+	return false
+}
