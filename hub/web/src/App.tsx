@@ -379,159 +379,200 @@ export function App() {
   ).length;
   const allSynced = activeOnline.length === 0 || syncedCount === activeOnline.length;
   const activeMyDeviceCount = myDevices.filter((d) => d.status === 'active').length;
+  const inGlobalView = isOperator && (tab === 'groups' || tab === 'rates');
 
   return (
     <>
-      {/* ── Unified Mobbin Header (Admin & Member, ZERO Sidebar) ───────────── */}
+      {/* ── Unified Mobbin Header (Group 3-Tab View vs Global View with Back Button) ── */}
       <div class="header-wrap" ref={headerRef}>
         <header class="header">
           <div class="header-left">
-            <BrandMark />
+            {inGlobalView ? (
+              <>
+                {hasActiveGroup ? (
+                  <button
+                    type="button"
+                    class="group-trigger"
+                    onClick={() => setTab('overview')}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                      <path d="M8.75 3.5L5.25 7L8.75 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span>返回 {currentGroup!.group_name}</span>
+                  </button>
+                ) : (
+                  <BrandMark />
+                )}
 
-            {/* Group Switcher (Admin, only when >=1 active group) or Static Group Pill (Member) */}
-            {isOperator ? (
-              hasActiveGroup ? (
-                <>
-                  <span class="header-slash">/</span>
-                  <div class="group-switcher">
-                    <button
-                      type="button"
-                      class="group-trigger"
-                      onClick={() => setOpenMenu((m) => (m === 'group' ? 'none' : 'group'))}
-                      aria-expanded={openMenu === 'group'}
-                    >
-                      <span>{currentGroup!.group_name}</span>
-                      <span class="tier-tag">
-                        {PLAN_TIER_LABELS[currentGroup!.plan_tier] || currentGroup!.plan_tier}
-                      </span>
-                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                        <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-                      </svg>
-                    </button>
+                <span class="header-divider" aria-hidden="true" />
 
-                    {openMenu === 'group' && (
-                      <div class="popover-menu">
-                        <div class="popover-heading">切换家庭组</div>
-                        {activeGroups.map((g) => (
-                          <button
-                            key={g.group_id}
-                            type="button"
-                            class={`popover-item ${g.group_id === activeGroupId ? 'active' : ''}`}
-                            onClick={() => {
-                              setActiveGroupId(g.group_id);
-                              setOpenMenu('none');
-                              if (tab === 'groups') setTab('overview');
-                            }}
-                          >
-                            <span class="popover-item-title">{g.group_name}</span>
-                            <span class="popover-item-sub">
-                              {PLAN_TIER_LABELS[g.plan_tier]} · {g.member_count}人
-                            </span>
-                          </button>
-                        ))}
-                        <div class="popover-divider" />
-                        <button
-                          type="button"
-                          class="popover-item"
-                          onClick={() => {
-                            setOpenMenu('none');
-                            setShowCreateGroup(true);
-                          }}
-                        >
-                          <span class="popover-item-title" style={{ fontSize: '12.5px' }}>
-                            + 新建家庭组
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          class="popover-item"
-                          onClick={() => {
-                            setOpenMenu('none');
-                            setTab('groups');
-                          }}
-                        >
-                          <span class="popover-item-sub">管理所有家庭组</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </>
-              ) : null
+                <nav class="nav" aria-label="全局管理导航">
+                  <button
+                    type="button"
+                    class={`nav-item ${tab === 'groups' ? 'active' : ''}`}
+                    onClick={() => setTab('groups')}
+                  >
+                    家庭组管理
+                  </button>
+                  <button
+                    type="button"
+                    class={`nav-item ${tab === 'rates' ? 'active' : ''}`}
+                    onClick={() => setTab('rates')}
+                  >
+                    全局模型倍率
+                  </button>
+                </nav>
+              </>
             ) : (
-              currentGroup && (
-                <>
-                  <span class="header-slash">/</span>
-                  <span class="group-trigger" style={{ cursor: 'default' }}>
-                    <span>{currentGroup.group_name}</span>
-                    <span class="tier-tag">
-                      {PLAN_TIER_LABELS[currentGroup.plan_tier] || currentGroup.plan_tier}
-                    </span>
-                  </span>
-                </>
-              )
+              <>
+                <BrandMark />
+
+                {/* Group Switcher (Admin, only when >=1 active group) or Static Group Pill (Member) */}
+                {isOperator ? (
+                  hasActiveGroup ? (
+                    <>
+                      <span class="header-slash">/</span>
+                      <div class="group-switcher">
+                        <button
+                          type="button"
+                          class="group-trigger"
+                          onClick={() => setOpenMenu((m) => (m === 'group' ? 'none' : 'group'))}
+                          aria-expanded={openMenu === 'group'}
+                        >
+                          <span>{currentGroup!.group_name}</span>
+                          <span class="tier-tag">
+                            {PLAN_TIER_LABELS[currentGroup!.plan_tier] || currentGroup!.plan_tier}
+                          </span>
+                          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                            <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                          </svg>
+                        </button>
+
+                        {openMenu === 'group' && (
+                          <div class="popover-menu">
+                            <div class="popover-heading">切换家庭组</div>
+                            {activeGroups.map((g) => (
+                              <button
+                                key={g.group_id}
+                                type="button"
+                                class={`popover-item ${g.group_id === activeGroupId ? 'active' : ''}`}
+                                onClick={() => {
+                                  setActiveGroupId(g.group_id);
+                                  setOpenMenu('none');
+                                }}
+                              >
+                                <span class="popover-item-title">{g.group_name}</span>
+                                <span class="popover-item-sub">
+                                  {PLAN_TIER_LABELS[g.plan_tier]} · {g.member_count}人
+                                </span>
+                              </button>
+                            ))}
+                            <div class="popover-divider" />
+                            <button
+                              type="button"
+                              class="popover-item"
+                              onClick={() => {
+                                setOpenMenu('none');
+                                setShowCreateGroup(true);
+                              }}
+                            >
+                              <span class="popover-item-title" style={{ fontSize: '12.5px' }}>
+                                + 新建家庭组
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              class="popover-item"
+                              onClick={() => {
+                                setOpenMenu('none');
+                                setTab('groups');
+                              }}
+                            >
+                              <span class="popover-item-sub">管理所有家庭组</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  ) : null
+                ) : (
+                  currentGroup && (
+                    <>
+                      <span class="header-slash">/</span>
+                      <span class="group-trigger" style={{ cursor: 'default' }}>
+                        <span>{currentGroup.group_name}</span>
+                        <span class="tier-tag">
+                          {PLAN_TIER_LABELS[currentGroup.plan_tier] || currentGroup.plan_tier}
+                        </span>
+                      </span>
+                    </>
+                  )
+                )}
+
+                <span class="header-divider" aria-hidden="true" />
+
+                {/* Role-Specific Group Navigation (Always 3 Tabs) */}
+                <nav class="nav" aria-label="主导航">
+                  {isOperator ? (
+                    <>
+                      <button
+                        type="button"
+                        class={`nav-item ${tab === 'overview' ? 'active' : ''}`}
+                        disabled={!hasActiveGroup}
+                        onClick={() => setTab('overview')}
+                      >
+                        总览
+                      </button>
+                      <button
+                        type="button"
+                        class={`nav-item ${tab === 'breakdown' ? 'active' : ''}`}
+                        disabled={!hasActiveGroup}
+                        onClick={() => setTab('breakdown')}
+                      >
+                        消费明细
+                      </button>
+                      <button
+                        type="button"
+                        class={`nav-item ${tab === 'manage' ? 'active' : ''}`}
+                        disabled={!hasActiveGroup}
+                        onClick={() => setTab('manage')}
+                      >
+                        组设置
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        class={`nav-item ${tab === 'overview' ? 'active' : ''}`}
+                        onClick={() => setTab('overview')}
+                      >
+                        总览
+                      </button>
+                      <button
+                        type="button"
+                        class={`nav-item ${tab === 'breakdown' ? 'active' : ''}`}
+                        onClick={() => setTab('breakdown')}
+                      >
+                        消费明细
+                      </button>
+                      <button
+                        type="button"
+                        class={`nav-item ${tab === 'my-devices' ? 'active' : ''}`}
+                        onClick={() => setTab('my-devices')}
+                      >
+                        我的设备
+                      </button>
+                    </>
+                  )}
+                </nav>
+              </>
             )}
-
-            <span class="header-divider" aria-hidden="true" />
-
-            {/* Role-Specific Primary Navigation (Strictly Group-Scoped 3 Tabs; Global Items Live in Account Menu) */}
-            <nav class="nav" aria-label="主导航">
-              {isOperator ? (
-                <>
-                  <button
-                    type="button"
-                    class={`nav-item ${tab === 'overview' ? 'active' : ''}`}
-                    disabled={!hasActiveGroup}
-                    onClick={() => setTab('overview')}
-                  >
-                    总览
-                  </button>
-                  <button
-                    type="button"
-                    class={`nav-item ${tab === 'breakdown' ? 'active' : ''}`}
-                    disabled={!hasActiveGroup}
-                    onClick={() => setTab('breakdown')}
-                  >
-                    消费明细
-                  </button>
-                  <button
-                    type="button"
-                    class={`nav-item ${tab === 'manage' ? 'active' : ''}`}
-                    disabled={!hasActiveGroup}
-                    onClick={() => setTab('manage')}
-                  >
-                    组设置
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    class={`nav-item ${tab === 'overview' ? 'active' : ''}`}
-                    onClick={() => setTab('overview')}
-                  >
-                    总览
-                  </button>
-                  <button
-                    type="button"
-                    class={`nav-item ${tab === 'breakdown' ? 'active' : ''}`}
-                    onClick={() => setTab('breakdown')}
-                  >
-                    消费明细
-                  </button>
-                  <button
-                    type="button"
-                    class={`nav-item ${tab === 'my-devices' ? 'active' : ''}`}
-                    onClick={() => setTab('my-devices')}
-                  >
-                    我的设备
-                  </button>
-                </>
-              )}
-            </nav>
           </div>
 
           <div class="header-right">
-            {/* Sync Status Pill */}
+            {/* Sync Status Pill (shown in group view) */}
+            {!inGlobalView && (
             <div class="group-switcher">
               <button
                 type="button"
@@ -597,6 +638,7 @@ export function App() {
                 </div>
               )}
             </div>
+            )}
 
             {/* Dedicated Account Menu (Logout lives HERE, never in Group Switcher) */}
             <div class="account-wrap">
