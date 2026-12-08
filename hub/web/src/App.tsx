@@ -46,9 +46,10 @@ function BrandMark() {
   return (
     <div class="brand-mark">
       <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-        <rect x="1.5" y="1.5" width="17" height="17" rx="5" fill="currentColor" />
-        <path d="M6 12.8V7.2h5.2v1.6H7.8v1.1h2.9v1.5H7.8v1.4H6Z" fill="var(--inv)" />
-        <circle cx="13.4" cy="12.2" r="1.4" fill="var(--inv)" />
+        <circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="2.2" stroke-opacity="0.18" />
+        <path d="M10 2.5A7.5 7.5 0 0 1 17.5 10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+        <path d="M10 17.5A7.5 7.5 0 0 1 2.5 10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+        <circle cx="10" cy="10" r="2.2" fill="currentColor" />
       </svg>
       <span class="brand-text">FairShare</span>
     </div>
