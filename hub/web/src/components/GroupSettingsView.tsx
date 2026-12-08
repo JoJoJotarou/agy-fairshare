@@ -39,11 +39,14 @@ export function GroupSettingsView({
   const [capDrafts, setCapDrafts] = useState<Record<string, string>>({});
   const [winBusyKey, setWinBusyKey] = useState<string | null>(null);
 
-  // Card 3: Thresholds, 7d Surplus Sharing & Notifications
-  const [warnPct, setWarnPct] = useState(String(groupConfig.fairness.warn_pct));
-  const [nearPct, setNearPct] = useState(String(groupConfig.fairness.near_limit_pct));
+  // Card 3: 7d Surplus Sharing
   const [tail7dOn, setTail7dOn] = useState(Boolean(groupConfig.fairness.tail_7d_enabled));
   const [tail7dHours, setTail7dHours] = useState(String(groupConfig.fairness.tail_7d_hours ?? 24));
+  const [surplusBusy, setSurplusBusy] = useState(false);
+
+  // Card 4: Thresholds & Notifications
+  const [warnPct, setWarnPct] = useState(String(groupConfig.fairness.warn_pct));
+  const [nearPct, setNearPct] = useState(String(groupConfig.fairness.near_limit_pct));
 
   const [wecomOn, setWecomOn] = useState(Boolean(groupConfig.notifiers.wecom_webhook?.enabled));
   const [wecomUrl, setWecomUrl] = useState(groupConfig.notifiers.wecom_webhook?.webhook_url || '');
@@ -171,17 +174,36 @@ export function GroupSettingsView({
     }
   }
 
+  async function saveSurplusSharing(e: Event) {
+    e.preventDefault();
+    const t7h = Number(tail7dHours);
+    if (!Number.isInteger(t7h) || t7h < 1 || t7h > 72) {
+      notify('开启时长须为 1 - 72 的整数小时');
+      return;
+    }
+    setSurplusBusy(true);
+    try {
+      await hubApi.updateGroup(groupId, {
+        fairness: {
+          tail_7d_enabled: tail7dOn,
+          tail_7d_hours: t7h,
+        },
+      });
+      notify('已保存 7 日末期余量共享设置');
+      await onRefresh();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : '保存失败');
+    } finally {
+      setSurplusBusy(false);
+    }
+  }
+
   async function saveAlerts(e: Event) {
     e.preventDefault();
     const w = Number(warnPct);
     const n = Number(nearPct);
-    const t7h = Number(tail7dHours);
     if (!Number.isFinite(w) || !Number.isFinite(n) || w < 70 || w > 89 || n < 90 || n > 99 || w >= n) {
       notify('预警阈值须为 70-89%，临界告警须为 90-99%');
-      return;
-    }
-    if (!Number.isInteger(t7h) || t7h < 1 || t7h > 72) {
-      notify('7 日末期余量共享开启时长须为 1 - 72 的整数小时');
       return;
     }
     setAlertBusy(true);
@@ -190,8 +212,6 @@ export function GroupSettingsView({
         fairness: {
           warn_pct: w,
           near_limit_pct: n,
-          tail_7d_enabled: tail7dOn,
-          tail_7d_hours: t7h,
         },
         notifiers: {
           wecom_webhook: {
@@ -219,7 +239,7 @@ export function GroupSettingsView({
           },
         },
       });
-      notify('已保存公平规则与通知配置');
+      notify('已保存预警阈值与通知配置');
       await onRefresh();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '保存失败');
@@ -436,11 +456,46 @@ export function GroupSettingsView({
         </div>
       </div>
 
-      {/* Card 3: Thresholds, 7d Surplus Sharing & Notifications */}
+      {/* Card 3: 7d Surplus Sharing */}
+      <form class="panel-card settings-card" onSubmit={saveSurplusSharing}>
+        <div class="settings-card-head">
+          <h3>7 日末期余量共享</h3>
+          <p>仅作用于 7 日窗口（5 小时窗口不生效）。开启后，在 7 日周期重置前指定小时内放开个人上限，让成员共同使用全组剩余额度，避免清零浪费。</p>
+        </div>
+        <div class="notifier-list">
+          <label class="checkbox-row">
+            <input
+              type="checkbox"
+              checked={tail7dOn}
+              onChange={(e) => setTail7dOn((e.target as HTMLInputElement).checked)}
+            />
+            <span>开启 7 日末期余量共享</span>
+          </label>
+          {tail7dOn && (
+            <div class="field indent-field">
+              <label>距离 7 日重置剩余多少小时内开启（1 - 72 小时）</label>
+              <input
+                type="number"
+                min="1"
+                max="72"
+                value={tail7dHours}
+                onInput={(e) => setTail7dHours((e.target as HTMLInputElement).value)}
+              />
+            </div>
+          )}
+        </div>
+        <div class="settings-card-foot">
+          <button type="submit" class="btn btn-primary btn-sm" disabled={surplusBusy}>
+            {surplusBusy ? '保存中...' : '保存共享设置'}
+          </button>
+        </div>
+      </form>
+
+      {/* Card 4: Thresholds & Notifications */}
       <form class="panel-card settings-card" onSubmit={saveAlerts}>
         <div class="settings-card-head">
-          <h3>预警阈值、末期共享与通知</h3>
-          <p>配置个人份额预警线、7 日周期末余量共享策略，以及直接填写各平台 Webhook 通知地址。</p>
+          <h3>预警阈值与通知</h3>
+          <p>个人份额触达阈值时触发状态提示，并向已配置的 Webhook / Bot 渠道推送消息。</p>
         </div>
         <div class="settings-grid">
           <div class="field">
@@ -463,32 +518,6 @@ export function GroupSettingsView({
               onInput={(e) => setNearPct((e.target as HTMLInputElement).value)}
             />
           </div>
-        </div>
-
-        <div class="notifier-list">
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={tail7dOn}
-              onChange={(e) => setTail7dOn((e.target as HTMLInputElement).checked)}
-            />
-            <span>开启 7 日末期余量共享（默认关闭）</span>
-          </label>
-          <p class="field-hint indent-field" style={{ marginTop: '-2px', marginBottom: '6px' }}>
-            仅作用于 7 日窗口（5 小时窗口不生效）。开启后，在 7 日周期重置前指定小时内放开个人 7 日上限，允许成员共同消耗全组剩余额度，避免清零浪费。
-          </p>
-          {tail7dOn && (
-            <div class="field indent-field">
-              <label>距离 7 日重置剩余多少小时内开启（1 - 72 小时）</label>
-              <input
-                type="number"
-                min="1"
-                max="72"
-                value={tail7dHours}
-                onInput={(e) => setTail7dHours((e.target as HTMLInputElement).value)}
-              />
-            </div>
-          )}
         </div>
 
         <div class="notifier-list">
@@ -600,7 +629,7 @@ export function GroupSettingsView({
             {testBusy ? '发送中...' : '发送测试通知'}
           </button>
           <button type="submit" class="btn btn-primary btn-sm" disabled={alertBusy}>
-            {alertBusy ? '保存中...' : '保存规则与通知'}
+            {alertBusy ? '保存中...' : '保存通知设置'}
           </button>
         </div>
       </form>
