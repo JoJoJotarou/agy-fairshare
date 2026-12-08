@@ -3,12 +3,15 @@ package syncer
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -78,15 +81,33 @@ type Client struct {
 }
 
 // NewClient creates a Hub HTTP client with sensible timeouts and strict same-origin redirect policy.
+// If AGY_FAIRSHARE_CA_CERT is set to a PEM file path, that CA bundle is appended to the system root pool.
 func NewClient(agentVersion string) *Client {
 	if agentVersion == "" {
 		agentVersion = model.DefaultAgentVersion
 	}
+	httpClient := &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: sameOriginRedirectPolicy,
+	}
+	if caPath := strings.TrimSpace(os.Getenv("AGY_FAIRSHARE_CA_CERT")); caPath != "" {
+		if pemBytes, err := os.ReadFile(caPath); err == nil {
+			pool, err := x509.SystemCertPool()
+			if err != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
+			if pool.AppendCertsFromPEM(pemBytes) {
+				tr := http.DefaultTransport.(*http.Transport).Clone()
+				tr.TLSClientConfig = &tls.Config{
+					MinVersion: tls.VersionTLS12,
+					RootCAs:    pool,
+				}
+				httpClient.Transport = tr
+			}
+		}
+	}
 	return &Client{
-		HTTPClient: &http.Client{
-			Timeout:       30 * time.Second,
-			CheckRedirect: sameOriginRedirectPolicy,
-		},
+		HTTPClient:   httpClient,
 		AgentVersion: agentVersion,
 		NowFunc:      func() time.Time { return time.Now().UTC() },
 	}

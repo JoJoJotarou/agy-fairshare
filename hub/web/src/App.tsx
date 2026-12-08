@@ -1,6 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { ApiError, hubApi } from './api';
 import { DEMO_GROUPS, DEMO_SCENARIO_LABELS, buildDemoBundle, type DemoScenarioId } from './mockData';
-import type { AlertStatus, ClientApp, MemberStatus, PoolId, RemainingReason, TokenStats, WindowType } from './types';
+import type {
+  AdminOverview,
+  AlertStatus,
+  BreakdownResponse,
+  ClientApp,
+  DashboardResponse,
+  GroupSummary,
+  MemberRole,
+  MemberStatus,
+  PoolId,
+  RemainingReason,
+  TokenStats,
+  WindowType,
+} from './types';
 
 type TabId = 'overview' | 'breakdown' | 'settings';
 type SettingsSection = 'members' | 'devices' | 'rates' | 'windows';
@@ -246,6 +260,22 @@ function MultiSelectDropdown({
 }
 
 export function App() {
+  const [mode, setMode] = useState<'boot' | 'auth' | 'live' | 'demo'>(() => {
+    if (typeof window !== 'undefined') {
+      const p = new URLSearchParams(window.location.search);
+      if (p.get('demo') === '1') return 'demo';
+    }
+    return 'boot';
+  });
+  const [loginToken, setLoginToken] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  const [liveGroups, setLiveGroups] = useState<GroupSummary[]>([]);
+  const [liveDashboard, setLiveDashboard] = useState<DashboardResponse | null>(null);
+  const [liveBreakdown, setLiveBreakdown] = useState<BreakdownResponse | null>(null);
+  const [liveAdmin, setLiveAdmin] = useState<AdminOverview | null>(null);
+
   const [groupId, setGroupId] = useState<string>(DEMO_GROUPS[0].group_id);
   const [scenario, setScenario] = useState<DemoScenarioId>('normal');
   const [tab, setTab] = useState<TabId>('overview');
@@ -270,6 +300,11 @@ export function App() {
   const [syncMenuOpen, setSyncMenuOpen] = useState(false);
   const [dockOpen, setDockOpen] = useState(true);
 
+  const [newUserId, setNewUserId] = useState('');
+  const [newDisplayName, setNewDisplayName] = useState('');
+  const [newRole, setNewRole] = useState<MemberRole>('member');
+  const [newWeightPct, setNewWeightPct] = useState('33');
+
   const [multipliers, setMultipliers] = useState<Record<string, number>>({
     'gemini-4-carbon': 3.0,
     'gemini-4-neon': 1.0,
@@ -285,6 +320,113 @@ export function App() {
 
   const headerRef = useRef<HTMLDivElement>(null);
 
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+  }, []);
+
+  const loadLiveGroup = useCallback(async (gid: string, role: MemberRole) => {
+    try {
+      const [dash, brk, adm] = await Promise.all([
+        hubApi.getDashboard(gid),
+        hubApi.getBreakdown(gid),
+        role === 'admin' ? hubApi.getAdminOverview(gid).catch(() => null) : Promise.resolve(null),
+      ]);
+      setLiveDashboard(dash);
+      setLiveBreakdown(brk);
+      setLiveAdmin(adm);
+      if (brk.model_rates?.models) {
+        const nextMult: Record<string, number> = {};
+        for (const [mid, entry] of Object.entries(brk.model_rates.models)) {
+          nextMult[mid] = entry.quota_multiplier;
+        }
+        setMultipliers(nextMult);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setMode('auth');
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (mode !== 'boot') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+        const urlToken = hashParams.get('token')?.trim() || params.get('token')?.trim();
+        if (urlToken) {
+          await hubApi.loginWithToken(urlToken);
+          params.delete('token');
+          hashParams.delete('token');
+          const cleanQ = params.toString();
+          const cleanH = hashParams.toString();
+          const nextUrl = window.location.pathname + (cleanQ ? `?${cleanQ}` : '') + (cleanH ? `#${cleanH}` : '');
+          window.history.replaceState({}, '', nextUrl);
+        }
+        const { groups } = await hubApi.listGroups();
+        if (cancelled) return;
+        if (groups.length === 0) {
+          setMode('auth');
+          return;
+        }
+        setLiveGroups(groups);
+        setGroupId(groups[0].group_id);
+        setMode('live');
+        await loadLiveGroup(groups[0].group_id, groups[0].role);
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          setMode('auth');
+        } else {
+          setMode('demo');
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, loadLiveGroup]);
+
+  useEffect(() => {
+    if (mode !== 'live') return;
+    const curGroup = liveGroups.find((g) => g.group_id === groupId);
+    if (!curGroup) return;
+    void loadLiveGroup(curGroup.group_id, curGroup.role);
+    const id = window.setInterval(() => {
+      void loadLiveGroup(curGroup.group_id, curGroup.role);
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [mode, groupId, liveGroups, loadLiveGroup]);
+
+  const handleLogin = async (e: Event) => {
+    e.preventDefault();
+    const tok = loginToken.trim();
+    if (tok.length < 16) {
+      setLoginError('请输入有效的访问凭证（至少 16 位）');
+      return;
+    }
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      await hubApi.loginWithToken(tok);
+      const { groups } = await hubApi.listGroups();
+      setLiveGroups(groups);
+      if (groups.length > 0) {
+        setGroupId(groups[0].group_id);
+        setMode('live');
+        await loadLiveGroup(groups[0].group_id, groups[0].role);
+      }
+      setLoginToken('');
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : '登录失败，请检查凭证');
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
       if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
@@ -296,11 +438,6 @@ export function App() {
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
-  const notify = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
-  };
-
   const copyText = (text: string, label: string) => {
     if (navigator.clipboard) {
       navigator.clipboard.writeText(text).catch(() => {});
@@ -308,7 +445,26 @@ export function App() {
     notify(`已复制${label}`);
   };
 
-  const bundle = useMemo(() => buildDemoBundle(groupId, scenario), [groupId, scenario]);
+  const demoBundle = useMemo(() => buildDemoBundle(groupId, scenario), [groupId, scenario]);
+  const isLive = mode === 'live' && liveDashboard !== null && liveBreakdown !== null;
+  const availableGroups = isLive ? liveGroups : DEMO_GROUPS;
+  const activeGroupSummary =
+    availableGroups.find((g) => g.group_id === groupId) ?? availableGroups[0] ?? demoBundle.summary;
+
+  const bundle = useMemo(() => {
+    if (isLive) {
+      return {
+        summary: activeGroupSummary,
+        state: liveDashboard!.state,
+        memberRows: liveDashboard!.member_rows,
+        breakdown: liveBreakdown!,
+        admin: liveAdmin ?? demoBundle.admin,
+      };
+    }
+    return demoBundle;
+  }, [isLive, activeGroupSummary, liveDashboard, liveBreakdown, liveAdmin, demoBundle]);
+
+  const publicRates = bundle.breakdown.model_rates ?? bundle.admin.model_rates;
   const isAdmin = bundle.summary.role === 'admin';
   const activePoolState = bundle.state.pools[pool];
   const activeSnap = win === '5h' ? activePoolState.w5h : activePoolState.w7d;
@@ -430,6 +586,51 @@ export function App() {
   const breakdownTotalTokens = sumTokens(breakdownTokens);
   const breakdownCacheHit = cacheHitPct(breakdownTokens);
 
+  if (mode === 'auth') {
+    return (
+      <main class="page">
+        <form class="auth-gate" onSubmit={handleLogin}>
+          <div class="brand-mark">
+            <svg width="22" height="22" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="2.2" stroke-opacity="0.18" />
+              <path d="M10 2.5A7.5 7.5 0 0 1 17.5 10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+              <path d="M10 17.5A7.5 7.5 0 0 1 2.5 10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+              <circle cx="10" cy="10" r="2.2" fill="currentColor" />
+            </svg>
+            <span>FairShare</span>
+          </div>
+          <div>
+            <h1 class="section-title" style={{ fontSize: '18px' }}>登录家庭配额看板</h1>
+            <p class="section-hint" style={{ marginTop: '4px' }}>
+              粘贴管理员发给你的免密凭证或管理员 Token，或直接打开免密链接。
+            </p>
+          </div>
+          <input
+            type="password"
+            class="auth-input mono"
+            placeholder="输入访问凭证..."
+            value={loginToken}
+            onInput={(e) => setLoginToken((e.target as HTMLInputElement).value)}
+          />
+          {loginError && <p style={{ fontSize: '12.5px', color: 'var(--danger)' }}>{loginError}</p>}
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <button type="submit" class="btn-ink" disabled={loginBusy} style={{ flex: 1, padding: '10px 16px' }}>
+              {loginBusy ? '验证中...' : '登录'}
+            </button>
+            <button
+              type="button"
+              class="btn-soft"
+              style={{ padding: '10px 14px' }}
+              onClick={() => setMode('demo')}
+            >
+              体验演示
+            </button>
+          </div>
+        </form>
+      </main>
+    );
+  }
+
   return (
     <>
       {/* ── Sticky Left-Anchored Mobbin Header ────────────────────────────── */}
@@ -467,7 +668,7 @@ export function App() {
               {groupMenuOpen && (
                 <div class="popover-menu">
                   <div class="popover-heading">切换家庭组</div>
-                  {DEMO_GROUPS.map((g) => (
+                  {availableGroups.map((g) => (
                     <button
                       key={g.group_id}
                       class={`popover-item ${g.group_id === groupId ? 'active' : ''}`}
@@ -493,6 +694,22 @@ export function App() {
                       )}
                     </button>
                   ))}
+                  {isLive && (
+                    <button
+                      class="popover-item"
+                      style={{ marginTop: '4px', borderTop: '1px solid var(--line)', borderRadius: '8px' }}
+                      onClick={async () => {
+                        setGroupMenuOpen(false);
+                        await hubApi.logout().catch(() => {});
+                        setLiveDashboard(null);
+                        setLiveBreakdown(null);
+                        setLiveAdmin(null);
+                        setMode('auth');
+                      }}
+                    >
+                      <span class="popover-item-sub" style={{ color: 'var(--danger)' }}>退出登录</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1215,7 +1432,7 @@ export function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {Object.entries(bundle.admin.model_rates.models).map(([id, rate]) => {
+                    {Object.entries(publicRates.models).map(([id, rate]) => {
                       const mult = multipliers[id] ?? rate.quota_multiplier;
                       return (
                         <tr key={id}>
@@ -1256,9 +1473,12 @@ export function App() {
                 <button
                   class="btn-ink"
                   style={{ marginTop: '6px' }}
-                  onClick={() => setGroupId(DEMO_GROUPS[0].group_id)}
+                  onClick={() => {
+                    const adminGroup = availableGroups.find((g) => g.role === 'admin');
+                    if (adminGroup) setGroupId(adminGroup.group_id);
+                  }}
                 >
-                  切回主家庭组（管理员）
+                  切回管理员家庭组
                 </button>
               </div>
             ) : (
@@ -1294,6 +1514,78 @@ export function App() {
                         </div>
                       </div>
 
+                      {isLive && (
+                        <form
+                          class="inline-add-bar"
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            const uid = newUserId.trim().toLowerCase();
+                            const name = newDisplayName.trim() || uid;
+                            const weight = Math.max(0, Math.min(1, Number(newWeightPct) / 100));
+                            if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(uid)) {
+                              notify('成员 ID 需为小写字母/数字开头');
+                              return;
+                            }
+                            try {
+                              const res = await hubApi.createMember(groupId, {
+                                user_id: uid,
+                                display_name: name,
+                                role: newRole,
+                                status: 'active',
+                                share_weight: weight,
+                                issue_enroll_code: true,
+                                rotate_web_token: true,
+                              });
+                              setNewUserId('');
+                              setNewDisplayName('');
+                              if (res.enroll_code) {
+                                setIssuedCode({
+                                  name,
+                                  userId: uid,
+                                  code: res.enroll_code,
+                                  link: res.web_login_url || window.location.origin,
+                                });
+                              }
+                              notify(`已添加成员 ${name}`);
+                              await loadLiveGroup(groupId, bundle.summary.role);
+                            } catch (err) {
+                              notify(err instanceof Error ? err.message : '添加失败');
+                            }
+                          }}
+                        >
+                          <input
+                            class="inline-text-input mono"
+                            placeholder="成员 ID (如 david)"
+                            value={newUserId}
+                            onInput={(e) => setNewUserId((e.target as HTMLInputElement).value)}
+                          />
+                          <input
+                            class="inline-text-input"
+                            placeholder="显示名 (如 David)"
+                            value={newDisplayName}
+                            onInput={(e) => setNewDisplayName((e.target as HTMLInputElement).value)}
+                          />
+                          <select
+                            class="clean-select"
+                            value={newRole}
+                            onChange={(e) => setNewRole((e.target as HTMLSelectElement).value as MemberRole)}
+                          >
+                            <option value="member">成员</option>
+                            <option value="admin">管理员</option>
+                          </select>
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            class="clean-num tnum"
+                            title="份额占比 (%)"
+                            value={newWeightPct}
+                            onInput={(e) => setNewWeightPct((e.target as HTMLInputElement).value)}
+                          />
+                          <button type="submit" class="btn-ink">新增成员</button>
+                        </form>
+                      )}
+
                       <div class="data-table-wrap">
                         <table class="data-table tnum">
                           <thead>
@@ -1307,7 +1599,7 @@ export function App() {
                           </thead>
                           <tbody>
                             {bundle.admin.members.map((m) => {
-                              const curSt = memberStatuses[m.user_id] ?? m.status;
+                              const curSt = isLive ? m.status : (memberStatuses[m.user_id] ?? m.status);
                               return (
                                 <tr key={m.user_id}>
                                   <td style={{ fontWeight: 600 }}>{m.display_name}</td>
@@ -1316,9 +1608,19 @@ export function App() {
                                     <select
                                       class="clean-select"
                                       value={curSt}
-                                      onChange={(e) => {
+                                      onChange={async (e) => {
                                         const next = (e.target as HTMLSelectElement).value as MemberStatus;
-                                        setMemberStatuses((p) => ({ ...p, [m.user_id]: next }));
+                                        if (isLive) {
+                                          try {
+                                            await hubApi.patchMember(groupId, m.user_id, { status: next });
+                                            await loadLiveGroup(groupId, bundle.summary.role);
+                                          } catch (err) {
+                                            notify(err instanceof Error ? err.message : '更新状态失败');
+                                            return;
+                                          }
+                                        } else {
+                                          setMemberStatuses((p) => ({ ...p, [m.user_id]: next }));
+                                        }
                                         notify(
                                           `已将 ${m.display_name} 状态调整为${
                                             next === 'active' ? '正常' : next === 'paused' ? '暂停份额' : '已移出'
@@ -1335,15 +1637,30 @@ export function App() {
                                   <td class="num">
                                     <button
                                       class="btn-soft"
-                                      onClick={() => {
-                                        const code = `AGY-${m.user_id.toUpperCase()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-                                        setIssuedCode({
-                                          name: m.display_name,
-                                          userId: m.user_id,
-                                          code,
-                                          link: `https://family.example.workers.dev/?token=web_${m.user_id}_${Math.random().toString(36).slice(2, 10)}`,
-                                        });
-                                        notify(`已为 ${m.display_name} 生成一次性邀请`);
+                                      onClick={async () => {
+                                        if (isLive) {
+                                          try {
+                                            const res = await hubApi.issueEnrollCode(groupId, m.user_id, true);
+                                            setIssuedCode({
+                                              name: m.display_name,
+                                              userId: m.user_id,
+                                              code: res.enroll_code,
+                                              link: res.web_login_url || window.location.origin,
+                                            });
+                                            notify(`已为 ${m.display_name} 生成一次性邀请`);
+                                          } catch (err) {
+                                            notify(err instanceof Error ? err.message : '生成邀请失败');
+                                          }
+                                        } else {
+                                          const code = `AGY-${m.user_id.toUpperCase()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+                                          setIssuedCode({
+                                            name: m.display_name,
+                                            userId: m.user_id,
+                                            code,
+                                            link: `https://family.example.workers.dev/?token=web_${m.user_id}_${Math.random().toString(36).slice(2, 10)}`,
+                                          });
+                                          notify(`已为 ${m.display_name} 生成一次性邀请`);
+                                        }
                                       }}
                                     >
                                       生成邀请
@@ -1364,13 +1681,13 @@ export function App() {
                           </div>
                           <div class="copy-row">
                             <span class="copy-code mono">
-                              agy-fairshare enroll --group {groupId} --code {issuedCode.code}
+                              agy-fairshare enroll --hub "{isLive ? window.location.origin : 'https://family.example.workers.dev'}" --group {groupId} --code {issuedCode.code}
                             </span>
                             <button
                               class="btn-ink"
                               onClick={() =>
                                 copyText(
-                                  `agy-fairshare enroll --group ${groupId} --code ${issuedCode.code}`,
+                                  `agy-fairshare enroll --hub "${isLive ? window.location.origin : 'https://family.example.workers.dev'}" --group ${groupId} --code ${issuedCode.code}`,
                                   '终端接入命令',
                                 )
                               }
@@ -1430,8 +1747,18 @@ export function App() {
                                     ) : (
                                       <button
                                         class="btn-ghost-danger"
-                                        onClick={() => {
-                                          setRevokedIds((p) => ({ ...p, [d.device_id]: true }));
+                                        onClick={async () => {
+                                          if (isLive) {
+                                            try {
+                                              await hubApi.revokeDevice(groupId, d.device_id);
+                                              await loadLiveGroup(groupId, bundle.summary.role);
+                                            } catch (err) {
+                                              notify(err instanceof Error ? err.message : '吊销失败');
+                                              return;
+                                            }
+                                          } else {
+                                            setRevokedIds((p) => ({ ...p, [d.device_id]: true }));
+                                          }
                                           notify(`已吊销 ${d.device_id}`);
                                         }}
                                       >
@@ -1486,10 +1813,27 @@ export function App() {
                                     max="20"
                                     class="clean-num mono"
                                     value={multipliers[id] ?? rate.quota_multiplier}
-                                    onChange={(e) => {
+                                    onChange={async (e) => {
                                       const v = Number((e.target as HTMLInputElement).value);
                                       if (v > 0) {
                                         setMultipliers((p) => ({ ...p, [id]: v }));
+                                        if (isLive) {
+                                          try {
+                                            const nextRates = {
+                                              ...bundle.admin.model_rates,
+                                              updated_at: new Date().toISOString().slice(0, 19) + 'Z',
+                                              models: {
+                                                ...bundle.admin.model_rates.models,
+                                                [id]: { ...rate, quota_multiplier: v },
+                                              },
+                                            };
+                                            await hubApi.updateRates(groupId, nextRates);
+                                            await loadLiveGroup(groupId, bundle.summary.role);
+                                          } catch (err) {
+                                            notify(err instanceof Error ? err.message : '更新倍率失败');
+                                            return;
+                                          }
+                                        }
                                         notify(`已将 ${id} 扣池倍率更新为 ${v}×`);
                                       }
                                     }}
@@ -1514,7 +1858,19 @@ export function App() {
                         </div>
                         <button
                           class="btn-ink"
-                          onClick={() => notify('已向群机器人发送一条测试通知')}
+                          onClick={async () => {
+                            if (isLive) {
+                              try {
+                                const res = await hubApi.testNotify(groupId);
+                                const okCount = res.results.filter((r) => r.ok).length;
+                                notify(`通知测试完成：${okCount}/${res.results.length} 个通道发送成功`);
+                              } catch (err) {
+                                notify(err instanceof Error ? err.message : '发送测试通知失败');
+                              }
+                            } else {
+                              notify('已向群机器人发送一条测试通知');
+                            }
+                          }}
                         >
                           发送测试通知
                         </button>
@@ -1533,13 +1889,35 @@ export function App() {
                             <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '4px' }}>
                               <button
                                 class="btn-soft"
-                                onClick={() => notify(`已推进 ${w.pool_id} ${w.window_type} 起算点`)}
+                                onClick={async () => {
+                                  if (isLive) {
+                                    try {
+                                      await hubApi.resetWindow(groupId, w.pool_id, w.window_type);
+                                      await loadLiveGroup(groupId, bundle.summary.role);
+                                    } catch (err) {
+                                      notify(err instanceof Error ? err.message : '重置失败');
+                                      return;
+                                    }
+                                  }
+                                  notify(`已推进 ${w.pool_id} ${w.window_type} 起算点`);
+                                }}
                               >
                                 重置起算点
                               </button>
                               <button
                                 class="btn-soft"
-                                onClick={() => notify(`已开启 ${w.pool_id} ${w.window_type} 新一轮自动校准`)}
+                                onClick={async () => {
+                                  if (isLive) {
+                                    try {
+                                      await hubApi.recalibrateWindow(groupId, w.pool_id, w.window_type);
+                                      await loadLiveGroup(groupId, bundle.summary.role);
+                                    } catch (err) {
+                                      notify(err instanceof Error ? err.message : '开启校准失败');
+                                      return;
+                                    }
+                                  }
+                                  notify(`已开启 ${w.pool_id} ${w.window_type} 新一轮自动校准`);
+                                }}
                               >
                                 重新校准满池
                               </button>
@@ -1555,35 +1933,37 @@ export function App() {
           </div>
         )}
 
-        {/* ── Unobtrusive Bottom Scenario Dock (Collapsible) ───────────────── */}
-        <div class="demo-dock-wrap">
-          {dockOpen ? (
-            <div class="demo-dock" role="toolbar" aria-label="演示场景切换">
-              <span class="dock-label">场景</span>
-              {(Object.keys(DEMO_SCENARIO_LABELS) as DemoScenarioId[]).map((id) => (
+        {/* ── Unobtrusive Bottom Scenario Dock (Demo Mode Only) ────────────── */}
+        {!isLive && (
+          <div class="demo-dock-wrap">
+            {dockOpen ? (
+              <div class="demo-dock" role="toolbar" aria-label="演示场景切换">
+                <span class="dock-label">演示</span>
+                {(Object.keys(DEMO_SCENARIO_LABELS) as DemoScenarioId[]).map((id) => (
+                  <button
+                    key={id}
+                    class={`dock-btn ${scenario === id ? 'active' : ''}`}
+                    title={DEMO_SCENARIO_LABELS[id].desc}
+                    onClick={() => setScenario(id)}
+                  >
+                    {DEMO_SCENARIO_LABELS[id].label}
+                  </button>
+                ))}
                 <button
-                  key={id}
-                  class={`dock-btn ${scenario === id ? 'active' : ''}`}
-                  title={DEMO_SCENARIO_LABELS[id].desc}
-                  onClick={() => setScenario(id)}
+                  class="dock-close"
+                  aria-label="收起场景条"
+                  onClick={() => setDockOpen(false)}
                 >
-                  {DEMO_SCENARIO_LABELS[id].label}
+                  ×
                 </button>
-              ))}
-              <button
-                class="dock-close"
-                aria-label="收起场景条"
-                onClick={() => setDockOpen(false)}
-              >
-                ×
+              </div>
+            ) : (
+              <button class="dock-reopen" onClick={() => setDockOpen(true)}>
+                切换演示场景
               </button>
-            </div>
-          ) : (
-            <button class="dock-reopen" onClick={() => setDockOpen(true)}>
-              切换演示场景
-            </button>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </main>
 
       {toast && <div class="toast">{toast}</div>}

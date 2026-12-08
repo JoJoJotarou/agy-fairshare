@@ -1404,6 +1404,56 @@ button, input, select {
   gap: 12px;
 }
 
+.auth-gate {
+  max-width: 400px;
+  margin: 12vh auto 0;
+  padding: 28px;
+  border-radius: 24px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.auth-input {
+  width: 100%;
+  border: 1px solid var(--line);
+  background: var(--elevated);
+  border-radius: 12px;
+  padding: 11px 14px;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+.auth-input:focus {
+  outline: 2px solid var(--ink);
+  outline-offset: -1px;
+}
+
+.inline-add-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  background: var(--surface);
+  border-radius: 16px;
+  padding: 12px 14px;
+}
+
+.inline-text-input {
+  border: none;
+  background: var(--elevated);
+  border-radius: 10px;
+  padding: 7px 11px;
+  font-size: 13px;
+  color: var(--ink);
+  min-width: 110px;
+  flex: 1 1 110px;
+}
+.inline-text-input:focus {
+  outline: 2px solid var(--ink);
+  outline-offset: -1px;
+}
+
 /* ── Unobtrusive Bottom Prototype Dock (Never Overlaps Content) ─────────────── */
 .demo-dock-wrap {
   display: flex;

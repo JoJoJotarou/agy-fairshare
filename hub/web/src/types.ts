@@ -107,10 +107,26 @@ export interface BreakdownItem {
   unpriced_count: number;
 }
 
+export interface DailyTrendItem {
+  day: string;
+  pool_id: PoolId;
+  api_usd: number;
+  quota_usd: number;
+  total_tokens: number;
+}
+
 export interface BreakdownResponse {
+  group_id?: string;
   computed_at: string;
   valid_until: string;
   items: BreakdownItem[];
+  daily?: DailyTrendItem[];
+  model_rates?: ModelRates;
+}
+
+export interface DashboardResponse {
+  state: LocalStateCache;
+  member_rows: Record<PoolId, FamilyMemberPoolRow[]>;
 }
 
 export interface MemberRecord {

@@ -1,4 +1,26 @@
-import type { AdminOverview, BreakdownResponse, GroupSummary, LocalStateCache, PoolId, WindowType } from './types';
+import type {
+  AdminOverview,
+  BreakdownResponse,
+  DashboardResponse,
+  GroupSummary,
+  LocalStateCache,
+  MemberRole,
+  MemberStatus,
+  ModelRates,
+  PoolId,
+  WindowType,
+} from './types';
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -9,16 +31,26 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({ error: 'http_error', message: res.statusText }));
-    throw new Error(body.message || `HTTP ${res.status}`);
-  }
   if (res.status === 204) return undefined as T;
+  const ct = res.headers.get('content-type') || '';
+  if (!res.ok) {
+    if (ct.includes('application/json')) {
+      const body = await res.json().catch(() => ({ error: 'http_error', message: res.statusText }));
+      throw new ApiError(res.status, body.error || 'http_error', body.message || `HTTP ${res.status}`);
+    }
+    throw new ApiError(res.status, 'http_error', res.statusText || `HTTP ${res.status}`);
+  }
+  if (!ct.includes('application/json')) {
+    throw new ApiError(502, 'non_json', 'Non-JSON response from backend');
+  }
   return res.json() as Promise<T>;
 }
 
 export const hubApi = {
   listGroups: () => requestJson<{ groups: GroupSummary[] }>('/v1/groups'),
+
+  getDashboard: (groupId: string) =>
+    requestJson<DashboardResponse>(`/v1/dashboard?group_id=${encodeURIComponent(groupId)}`),
 
   getState: (groupId: string, userId?: string) => {
     const q = new URLSearchParams({ group_id: groupId });
@@ -30,20 +62,50 @@ export const hubApi = {
     requestJson<BreakdownResponse>(`/v1/breakdown?group_id=${encodeURIComponent(groupId)}`),
 
   loginWithToken: (token: string) =>
-    requestJson<{ user_id: string; role: 'admin' | 'member'; expires_at: string }>('/v1/auth/session', {
-      method: 'POST',
-      body: JSON.stringify({ token }),
-    }),
+    requestJson<{ group_id: string | null; user_id: string; role: MemberRole; expires_at: string }>(
+      '/v1/auth/session',
+      {
+        method: 'POST',
+        body: JSON.stringify({ token }),
+      },
+    ),
 
   logout: () => requestJson<void>('/v1/auth/session', { method: 'DELETE' }),
 
   getAdminOverview: (groupId: string) =>
     requestJson<AdminOverview>(`/v1/admin/overview?group_id=${encodeURIComponent(groupId)}`),
 
-  saveMember: (groupId: string, payload: Record<string, unknown>) =>
+  createMember: (
+    groupId: string,
+    payload: {
+      user_id: string;
+      display_name: string;
+      role: MemberRole;
+      status: MemberStatus;
+      share_weight: number;
+      issue_enroll_code?: boolean;
+      rotate_web_token?: boolean;
+    },
+  ) =>
     requestJson<{ member: unknown; enroll_code: string | null; web_login_url: string | null }>(
       `/v1/admin/members?group_id=${encodeURIComponent(groupId)}`,
       { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  patchMember: (
+    groupId: string,
+    userId: string,
+    payload: { display_name?: string; role?: MemberRole; status?: MemberStatus; share_weight?: number },
+  ) =>
+    requestJson<{ member: unknown }>(
+      `/v1/admin/members/${encodeURIComponent(userId)}?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
+
+  issueEnrollCode: (groupId: string, userId: string, rotateWebToken = true) =>
+    requestJson<{ enroll_code: string; web_login_url: string | null; expires_at: string }>(
+      `/v1/admin/members/${encodeURIComponent(userId)}/enroll-code?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'POST', body: JSON.stringify({ rotate_web_token: rotateWebToken }) },
     ),
 
   revokeDevice: (groupId: string, deviceId: string) =>
@@ -52,30 +114,27 @@ export const hubApi = {
       { method: 'POST' },
     ),
 
-  updateConfig: (groupId: string, payload: Record<string, unknown>) =>
+  updateRates: (groupId: string, modelRates: ModelRates) =>
     requestJson<{ updated_at: string; state_version: number }>(
-      `/v1/admin/config?group_id=${encodeURIComponent(groupId)}`,
-      { method: 'PUT', body: JSON.stringify(payload) },
+      `/v1/admin/rates?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'PUT', body: JSON.stringify(modelRates) },
     ),
 
-  overrideWindow: (
-    groupId: string,
-    payload: {
-      pool_id: PoolId;
-      window_type: WindowType;
-      cap_usd?: number;
-      reset_accounting_now?: boolean;
-      trigger_auto_recalibrate?: boolean;
-    },
-  ) =>
+  resetWindow: (groupId: string, pool: PoolId, win: WindowType) =>
     requestJson<{ window: unknown; state_version: number }>(
-      `/v1/admin/windows/override?group_id=${encodeURIComponent(groupId)}`,
-      { method: 'POST', body: JSON.stringify(payload) },
+      `/v1/admin/windows/${pool}/${win}/reset?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'POST' },
+    ),
+
+  recalibrateWindow: (groupId: string, pool: PoolId, win: WindowType) =>
+    requestJson<{ window: unknown; state_version: number }>(
+      `/v1/admin/windows/${pool}/${win}/recalibrate?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'POST' },
     ),
 
   testNotify: (groupId: string) =>
     requestJson<{ results: Array<{ channel: string; ok: boolean; error: string | null }> }>(
-      `/v1/admin/notify-test?group_id=${encodeURIComponent(groupId)}`,
+      `/v1/admin/notify/test?group_id=${encodeURIComponent(groupId)}`,
       { method: 'POST' },
     ),
 };

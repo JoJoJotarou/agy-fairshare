@@ -363,8 +363,10 @@ export function buildDemoBundle(groupId: string, scenario: DemoScenarioId): Demo
         '3p': p3RowsPro,
       },
       breakdown: {
+        group_id: 'friends-pro',
         computed_at: nowIso,
         valid_until: validUntilIso,
+        model_rates: DEFAULT_MODEL_RATES,
         items: [
           { user_id: 'alice', pool_id: 'gemini', client_app: 't3-code', model: 'gemini-4-carbon', step_count: 14, input_tokens: 245_000, cache_read_tokens: 2_840_000, cache_creation_tokens: 48_000, output_tokens: 78_000, api_usd: 3.3, quota_usd: 9.9, unpriced_count: 0 },
           { user_id: 'alice', pool_id: 'gemini', client_app: 'antigravity-cli', model: 'gemini-4-neon', step_count: 42, input_tokens: 820_000, cache_read_tokens: 9_120_000, cache_creation_tokens: 110_000, output_tokens: 262_000, api_usd: 8.1, quota_usd: 8.1, unpriced_count: 0 },
@@ -856,8 +858,10 @@ export function buildDemoBundle(groupId: string, scenario: DemoScenarioId): Demo
     },
     memberRows: { gemini: gRowsFinal, '3p': p3RowsFinal },
     breakdown: {
+      group_id: 'home-ultra',
       computed_at: nowIso,
       valid_until: validUntilIso,
+      model_rates: DEFAULT_MODEL_RATES,
       items: [
         { user_id: 'alice', pool_id: 'gemini', client_app: 't3-code', model: 'gemini-4-carbon', step_count: 88, input_tokens: 7_600_000, cache_read_tokens: 96_400_000, cache_creation_tokens: 1_250_000, output_tokens: 2_660_000, api_usd: 108.0, quota_usd: 324.0, unpriced_count: 0 },
         { user_id: 'alice', pool_id: 'gemini', client_app: 'antigravity-cli', model: 'gemini-4-neon', step_count: 142, input_tokens: 11_400_000, cache_read_tokens: 132_000_000, cache_creation_tokens: 1_600_000, output_tokens: 3_810_000, api_usd: 116.0, quota_usd: 116.0, unpriced_count: 0 },

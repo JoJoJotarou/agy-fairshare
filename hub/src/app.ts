@@ -1127,6 +1127,91 @@ export function createApp(options: AppOptions = {}) {
   });
 
   // -------------------------------------------------------------------------
+  // GET /v1/dashboard (Web Dashboard view: state + all family member rows from same cache)
+  // -------------------------------------------------------------------------
+  app.get('/v1/dashboard', async (c) => {
+    const nowMs = getNow().getTime();
+    const nowIso = toUtcIso(nowMs);
+    const auth = await authenticateAny(c.req.raw, c.env, nowIso);
+    if (!auth) {
+      return jsonError(c, 401, 'unauthorized', 'Authentication required');
+    }
+
+    const groupRes = await resolveTargetGroupId(c.env.DB, auth, c.req.query('group_id'));
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+    const groupId = groupRes.groupId;
+
+    const cached = await getOrComputeGroupState(c.env.DB, groupId, nowMs);
+    if (!cached) {
+      return jsonError(c, 404, 'not_found', `Active group '${groupId}' not found`);
+    }
+
+    let targetUserId = auth.userId;
+    if (!targetUserId || !cached.per_user[targetUserId]) {
+      const firstActive =
+        cached.members_online.find((m) => m.status === 'active') ?? cached.members_online[0];
+      targetUserId = firstActive?.user_id ?? null;
+    }
+    if (!targetUserId || !cached.per_user[targetUserId]) {
+      return jsonError(c, 404, 'not_found', 'Target member not found in group');
+    }
+
+    const etag = `W/"dash-${cached.group_id}-${targetUserId}-v${cached.state_version}-${cached.computed_at}-${cached.valid_until}"`;
+    c.header('ETag', etag);
+    c.header('Cache-Control', 'private, no-cache');
+    c.header('Vary', 'Authorization, Cookie');
+
+    const ifNoneMatch = c.req.header('if-none-match')?.trim();
+    if (ifNoneMatch && ifNoneMatch === etag) {
+      return c.body(null, 304);
+    }
+
+    const state = projectUserState(cached, targetUserId)!;
+    const memberRows: Record<
+      PoolId,
+      Array<{
+        user_id: string;
+        display_name: string;
+        member_status: MemberStatus;
+        w5h: ReturnType<typeof projectUserState> extends infer S
+          ? S extends { pools: { gemini: { w5h: infer W } } }
+            ? W
+            : never
+          : never;
+        w7d: ReturnType<typeof projectUserState> extends infer S
+          ? S extends { pools: { gemini: { w7d: infer W } } }
+            ? W
+            : never
+          : never;
+        member_7d_exhausted: boolean;
+      }>
+    > = { gemini: [], '3p': [] };
+
+    for (const poolId of ['gemini', '3p'] as const) {
+      for (const m of cached.members_online) {
+        const entry = cached.per_user[m.user_id];
+        if (!entry) continue;
+        const p = entry.pools[poolId];
+        if (m.status === 'removed' && p.w5h.user_quota_usd <= 0 && p.w7d.user_quota_usd <= 0) {
+          continue;
+        }
+        memberRows[poolId].push({
+          user_id: m.user_id,
+          display_name: m.display_name,
+          member_status: m.status,
+          w5h: p.w5h,
+          w7d: p.w7d,
+          member_7d_exhausted: p.member_7d_exhausted,
+        });
+      }
+    }
+
+    return c.json({ state, member_rows: memberRows });
+  });
+
+  // -------------------------------------------------------------------------
   // GET /v1/breakdown (visible to ALL authenticated members!)
   // -------------------------------------------------------------------------
   app.get('/v1/breakdown', async (c) => {

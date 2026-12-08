@@ -1,0 +1,14 @@
+{
+  "name": "agy-fairshare",
+  "version": "0.1.0",
+  "description": "Optional <50ms Fail-Open Antigravity PreInvocation quota advisory hook reading local state.json cached by the Go collector.",
+  "hooks": {
+    "PreInvocation": [
+      {
+        "command": "hooks/pre-invocation.sh",
+        "timeout_ms": 1000,
+        "fail_open": true
+      }
+    ]
+  }
+}
