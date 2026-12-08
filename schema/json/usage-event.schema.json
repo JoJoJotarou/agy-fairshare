@@ -2,41 +2,29 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/schema/json/usage-event.schema.json",
   "title": "UsageEvent",
-  "description": "Single finalized model usage telemetry event from Antigravity .system_generated/logs/transcript.jsonl (source=MODEL, status=DONE, tokens>0; ignores transcript_full.jsonl and logs/chunks/). Enforces additionalProperties=false. user_id and device_id are derived by Hub from DeviceBearerAuth; pool_id and api_equiv_usd are derived authoritatively by Hub from model + resolved_prices.",
+  "description": "Single finalized model usage telemetry event from Antigravity transcript.jsonl (source=MODEL, status=DONE, tokens>0; ignores transcript_full.jsonl and logs/chunks/). Strictly anonymized: user_id, device_id, pool_id, api_usd, quota_multiplier, and quota_usd are derived authoritatively by Hub.",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "schema_version",
     "event_id",
-    "source_root_id",
     "os",
-    "surface",
     "client_app",
     "model",
     "input_tokens",
     "cache_read_tokens",
     "cache_creation_tokens",
     "output_tokens",
-    "thinking_tokens",
-    "event_ts",
-    "is_subagent",
-    "is_cron",
-    "cache_cliff"
+    "event_ts"
   ],
   "properties": {
-    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$" },
+    "schema_version": { "type": "string", "pattern": "^2\\.[0-9]+\\.[0-9]+$" },
     "event_id": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
-      "description": "SHA-256 hex digest of (root_fingerprint + '|' + conversation_id + '|' + step_index + '|' + step_type), where step_type comes from transcript JSON 'type' field (omits device_id/user_id so device re-enrollment never double-counts)."
-    },
-    "source_root_id": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-      "description": "Anonymized watch_root slug (never raw filesystem paths)."
+      "description": "Deterministic SHA-256 hex digest of (root_fingerprint + '|' + conversation_id + '|' + step_index + '|' + step_type). Omits device_id/user_id so device re-enrollment and manual backfill never double-count."
     },
     "os": { "type": "string", "enum": ["macos", "windows", "linux"] },
-    "surface": { "type": "string", "enum": ["app", "ide", "cli", "acp"] },
     "client_app": {
       "type": "string",
       "enum": ["antigravity-app", "antigravity-ide", "antigravity-cli", "t3-code", "acp-other"],
@@ -46,31 +34,24 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "description": "Raw model slug from transcript.jsonl; Hub strips effort suffix, resolves model_aliases, filters ignored_models (BYOM), and derives pool_id + api_equiv_usd."
+      "description": "Raw model slug from transcript.jsonl; Hub strips effort suffix, resolves aliases, ignores *BYOM*, and derives pool_id, api_usd, quota_multiplier, and quota_usd."
     },
     "input_tokens": { "type": "integer", "minimum": 0 },
     "cache_read_tokens": { "type": "integer", "minimum": 0 },
     "cache_creation_tokens": {
       "type": "integer",
       "minimum": 0,
-      "description": "Cache write tokens if emitted (e.g. Claude prompt cache creation); 0 when absent."
+      "description": "Cache write tokens when emitted (e.g. Claude prompt cache creation); 0 when absent."
     },
-    "output_tokens": { "type": "integer", "minimum": 0 },
-    "thinking_tokens": {
+    "output_tokens": {
       "type": "integer",
       "minimum": 0,
-      "description": "0 when output_tokens already includes reasoning; capped cleanly against output_tokens to avoid double counting."
+      "description": "Total output tokens (already includes reasoning/thinking tokens on Antigravity)."
     },
     "event_ts": {
       "type": "string",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
-      "description": "Normalized zero-offset UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)."
-    },
-    "is_subagent": { "type": "boolean" },
-    "is_cron": { "type": "boolean" },
-    "cache_cliff": {
-      "type": "boolean",
-      "description": "Passive troubleshooting marker recorded for Web Dashboard diagnostics."
+      "description": "Normalized zero-offset UTC timestamp parsed via RFC3339Nano -> .UTC() (never naive string slicing)."
     }
   }
 }

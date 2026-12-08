@@ -1,35 +1,42 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "hub_url": "https://agy-fairshare.example.workers.dev",
   "user_id": "alice",
   "device_id": "alice-macbook-pro",
   "os": "macos",
-  "device_enrolled_at": "2026-12-06T12:00:00Z",
+  "enrolled_at": "2026-12-07T04:00:00Z",
   "plugin_hooks_installed": true,
-  "agy_usage_poll_minutes": 15,
   "state_cache_path": "/Users/alice/.agy-fairshare/state.json",
+  "upload": {
+    "debounce_seconds": 2,
+    "max_batch_seconds": 15,
+    "state_poll_seconds": 60
+  },
+  "quota_probe": {
+    "normal_poll_minutes": 15,
+    "low_pool_poll_minutes": 5,
+    "t3_cache_min_interval_seconds": 120,
+    "group_skip_minutes": 10
+  },
   "account_filter": {
     "enabled": true,
-    "family_email_hmacs": [
-      "1111111111111111111111111111111111111111111111111111111111111111",
-      "2222222222222222222222222222222222222222222222222222222222222222",
-      "3333333333333333333333333333333333333333333333333333333333333333"
+    "family_emails": [
+      "alice@gmail.com",
+      "bob@gmail.com",
+      "carol@gmail.com"
     ],
     "ignore_gcp_tos_accounts": true,
-    "cli_email_resolution_mode": "auto_id_token_email",
-    "cli_oauth_token_path": "/Users/alice/.gemini/antigravity-cli/antigravity-oauth-token",
-    "cli_statusline_enabled": true,
-    "app_storage_path": "/Users/alice/Library/Application Support/antigravity/app_storage.json",
-    "app_storage_username_key": "agy.onboarding.lastLoginUsername",
-    "app_storage_gcp_tos_key": "agy.onboarding.lastLoginIsGcpTos",
-    "ide_vscdb_path": "/Users/alice/Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb",
-    "ide_vscdb_email_key": "antigravityUnifiedStateSync.userStatus",
-    "unverified_policy": "track_unattributed_only"
+    "app_storage_path": "/Users/alice/Library/Application Support/Antigravity/app_storage.json",
+    "cli_oauth_token_paths": [
+      "/Users/alice/.gemini/antigravity-cli/antigravity-oauth-token",
+      "/Users/alice/.gemini/jetski-standalone-oauth-token"
+    ],
+    "ide_vscdb_path": "/Users/alice/Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb"
   },
   "t3_auto_discovery": {
     "enabled": true,
     "userdata_dir": "/Users/alice/.t3/userdata",
-    "email_resolution_mode": "auto_id_token_email",
+    "caches_dir": "/Users/alice/.t3/caches",
     "skip_proxy_and_api_key_instances": true,
     "read_t3_limits_cache": true,
     "enable_usage_home_probe": true
@@ -37,36 +44,24 @@
   "watch_roots": [
     {
       "source_root_id": "agy_app",
-      "surface": "app",
       "client_app": "antigravity-app",
       "path": "/Users/alice/.gemini/antigravity/brain",
       "enabled": true,
-      "calibration_probe": null
+      "agy_binary_path": null
     },
     {
       "source_root_id": "agy_ide",
-      "surface": "ide",
       "client_app": "antigravity-ide",
       "path": "/Users/alice/.gemini/antigravity-ide/brain",
       "enabled": true,
-      "calibration_probe": null,
-      "notes": "Antigravity IDE workspace sessions."
+      "agy_binary_path": null
     },
     {
       "source_root_id": "agy_cli",
-      "surface": "cli",
       "client_app": "antigravity-cli",
       "path": "/Users/alice/.gemini/antigravity-cli/brain",
       "enabled": true,
-      "calibration_probe": {
-        "enabled": true,
-        "binary_path": "/Users/alice/.local/bin/agy",
-        "args": ["usage", "--json"],
-        "env": {},
-        "require_account_match": true,
-        "account_verification_mode": "auto_id_token_email",
-        "oauth_token_path": "/Users/alice/.gemini/antigravity-cli/antigravity-oauth-token"
-      }
+      "agy_binary_path": "/Users/alice/.local/bin/agy"
     }
   ]
 }

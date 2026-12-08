@@ -1,24 +1,25 @@
-# 数据契约目录 / Contract-First Schemas
+# 数据契约说明（v2 极简高稳版）
 
-本目录是 `agy-fairshare` 的**单一事实来源（Single Source of Truth）**，覆盖 **2~6 人**家庭组、`admin + member` 权限、**可用模型正价表（`resolved_prices`）**、**Hub 权威归池**、**T3 Code 自动发现与缓存优先校准**、**`AFTER INSERT` 触发器防重聚合**、**全 4 端范围**及 **加权注水时间缓释公平算法**。
+本目录保存 `agy-fairshare` 所有前后端与端侧共用的结构定义。每个文件都直接对应一个明确用途，没有冗余表和重复定义。
 
-## 契约清单 / Schema Catalog
+## 文件清单
 
-| 文件路径 | 格式 / 标准 | 用途 | 关键约束 |
+| 文件 | 格式 | 干什么用的 | 核心规则 |
 | :--- | :--- | :--- | :--- |
-| [`json/usage-event.schema.json`](./json/usage-event.schema.json) | JSON Schema 2020-12 | 单条终态模型消耗上报事件 | `"additionalProperties": false`；不含 `user_id`/`device_id`/`pool_id`（Hub 推导）；规范 UTC 秒格式 |
-| [`json/ingest-batch.schema.json`](./json/ingest-batch.schema.json) | JSON Schema 2020-12 | 端侧批量上报请求与响应 | 上限 200 条 / 256KB；含单条隔离 `rejected[]` |
-| [`json/calibration-anchor.schema.json`](./json/calibration-anchor.schema.json) | JSON Schema 2020-12 | 账户验真 T3 缓存 / `agy usage --json` 校准批 | 1 次支持 2 池 × 2 窗；`source` 支持 `t3_limits_cache` 与 `agy_usage_cli`；强制 `account_email_verified: true` |
-| [`json/local-state-cache.schema.json`](./json/local-state-cache.schema.json) | JSON Schema 2020-12 | 本地原子快照 `state.json` | 含 `advisory_code` 多语言参数、双标尺、`<50ms` / `1s` Fail-Open |
-| [`json/model-prices.schema.json`](./json/model-prices.schema.json) | JSON Schema 2020-12 | GitHub Actions 预处理可用模型正价表 | 仅收集 Antigravity 可用模型（`google`/`anthropic`），含完整长上下文阶梯价与 `cache_write` |
-| [`json/device-config.schema.json`](./json/device-config.schema.json) | JSON Schema 2020-12 | 采集器与插件配置 | 含 `t3_auto_discovery`、绝对路径 `state_cache_path`、统一账户验真 `calibration_probe`（v1 不含 `cache_ttl_guard`） |
-| [`json/group-config.schema.json`](./json/group-config.schema.json) | JSON Schema 2020-12 | 2~6 人家庭组全量规则 | 权重 `>=0`、全套 `fairness` 参数、冷启动差分 EWMA 参数、`backfill_mode: "none"` |
-| [`json/notification-event.schema.json`](./json/notification-event.schema.json) | JSON Schema 2020-12 | 微信/飞书/Telegram 通知事件 | 含 `dedupe_key` 冷却防抖与规范 UTC 时间 |
-| [`openapi/hub-api.v1.yaml`](./openapi/hub-api.v1.yaml) | OpenAPI 3.1.0 | Workers Hub API + Web 看板 (`GET /`) | 含按用户隔离 ETag、Cookie CSRF 校验、`device_enroll`/`web_login` 邀请隔离及完整管理端 Schema |
-| [`d1/0001_initial.sql`](./d1/0001_initial.sql) | SQLite / D1 DDL | 12 张核心表 + `AFTER INSERT` 原子触发器 | 含 `member_pool_state`、`window_7d_state`、`invites.purpose`；外键 `ON DELETE RESTRICT` |
-| [`d1/queries.sql`](./d1/queries.sql) | SQLite Query Suite | 16 条热点 SQL 与索引校验基准 | 含精确 5h + 7d 混合边界查询与待结算校准扫表；全量经 `EXPLAIN QUERY PLAN` 零 `SCAN` 断言 |
+| [`d1/0001_initial.sql`](./d1/0001_initial.sql) | SQLite / D1 | 6 张数据库表（0 触发器） | `members`、`devices`、`web_sessions`、`usage_events`、`quota_windows`、`config_kv` |
+| [`d1/queries.sql`](./d1/queries.sql) | SQL | 9 条常用查询 | 单条覆盖索引 SQL 同时算出 7d 与 5h，全部零全表扫描（0 `SCAN`） |
+| [`openapi/hub-api.v1.yaml`](./openapi/hub-api.v1.yaml) | OpenAPI 3.1 | 后端接口定义 | 看板 `GET /`、注册、上报、水位快照、状态拉取、会话与管理接口 |
+| [`json/usage-event.schema.json`](./json/usage-event.schema.json) | JSON Schema | 单条模型消耗记录 | 只含 10 个纯数值/标签字段，绝不含聊天内容、代码或文件路径 |
+| [`json/ingest-batch.schema.json`](./json/ingest-batch.schema.json) | JSON Schema | 批量上报与手动补报 | 每批最多 200 条 / 256KB；支持 `is_backfill` 补报标记与单条错误隔离 |
+| [`json/calibration-anchor.schema.json`](./json/calibration-anchor.schema.json) | JSON Schema | 官方剩余水位快照 | 携带 15 位浮点 `remaining_pct` 与官方 `reset_at`（T3 缓存优先 / CLI 兜底） |
+| [`json/model-prices.schema.json`](./json/model-prices.schema.json) | JSON Schema | 模型单价与平台倍率表 | 双轨计费：`api_usd`（估算金额）与 `quota_usd = api_usd × quota_multiplier`（Carbon 默认 `3.0×`） |
+| [`json/local-state-cache.schema.json`](./json/local-state-cache.schema.json) | JSON Schema | 本机状态快照 `state.json` | 供可选插件 `<50ms` 本地只读显示，含 5h/7d 进度与严格提醒状态 |
+| [`json/device-config.schema.json`](./json/device-config.schema.json) | JSON Schema | 单台电脑采集配置 | 4 端目录 + T3 自动发现 + 纯本地家庭邮箱白名单（不上传） |
+| [`json/group-config.schema.json`](./json/group-config.schema.json) | JSON Schema | 家庭组规则配置 | 套餐预设、2 个尾期借用参数、严格 80%/95%/100%/+3% 提醒与 3 样本自动校准 |
+| [`json/notification-event.schema.json`](./json/notification-event.schema.json) | JSON Schema | 群通知消息格式 | 覆盖预警、触顶、续用追告、全池低水位与周报 |
 
-## 一键校验 / Validate
+## 一键校验
+
 ```bash
 python3 scripts/validate-contracts.py
 ```

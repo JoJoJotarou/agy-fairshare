@@ -1,15 +1,15 @@
-# 合规与边界说明
+# 合规与使用边界说明
 
-`agy-fairshare` 面向 Google One 家庭组（2~6 人）亲友间的合法共享订阅协同与透明计量：
+`agy-fairshare` 仅面向 2~6 人 Google One 家庭组亲友之间的合法共享记账与额度提醒。
 
-## 1. 全 4 端本地只读边界
+## 1. 本地只读边界（不代理、不破解）
 
-- **日志来源**：只读解析 4 种本地客户端的 `.system_generated/logs/transcript.jsonl`（严格跳过 `transcript_full.jsonl` 与 `logs/chunks/`，仅统计 `source=MODEL, status=DONE, tokens>0`）。
-- **状态识别与校准**：主要依托官方 CLI `agy usage --json` 与 T3 新鲜 `usageLimits` 缓存（仅在核验命中家庭账号后提交）与可选链式 `statusLine`；对桌面端 `app_storage.json`、IDE `state.vscdb`、CLI/T3 `id_token_email`（均可切至零触碰模式 `statusline_only` / `instance_id_allowlist`）及 T3 Code `settings.json` 等未公开文档化的本地辅助状态仅作只读识别（版本迭代时可通过配置热适配），绝不逆向私人后台 RPC、不代理 HTTPS 流量、不绕过限流。
-- **可观测透明性**：未验明身份的消耗计数（`unverified_events_24h`）直接体现在状态与看板上，不做静默屏蔽或误记他人。
+- **只读本地日志**：读取本机 4 种客户端（App / IDE / CLI / T3 Code）的 `.system_generated/logs/transcript.jsonl`，仅提取终态 `DONE` 步的模型名与 Token 数量。
+- **复用官方水位**：优先只读本机 T3 Code 缓存文件 `~/.t3/caches/<instanceId>.json`，无缓存或过期时调用官方命令行 `agy usage --json`（仅在核验采样实例/CLI 命中本机家庭邮箱或 T3 实例白名单后才提交，归属未知一律跳过；绝不逆向私有 RPC、不架设 HTTPS 代理、不绕过官方限流）。
+- **纯本地账号过滤**：仅在本机内存核对本地登录邮箱是否属于家庭白名单（T3 也支持直接按实例名白名单过滤，完全不打开认证文件）。若某台设备未装采集器或长期离线，差额单独展示为「未上报差额 `%`」，不误算给其他成员。
 
-## 2. 通知渠道、权限与订阅范围
+## 2. 通知、权限与适用范围
 
-- 企业微信、飞书 Webhook（建议开签名）、Telegram Bot API 与 Server酱/PushPlus 全部使用官方开放 HTTP 接口。
-- 设备接入使用单次高熵邀请码与可吊销/可轮换设备 Bearer Token；支持管理员软删成员与吊销设备。
-- 明确排除商业转租、多租户拼车及付费 AI Credits 计量（建议管理员在 Google 账户中关闭 AI Credit 超额开关）。
+- 通知仅调用企业微信、飞书、Telegram 及通用 Webhook 的标准开放接口。
+- 每台设备持有独立可吊销的 Bearer Token；管理员可随时软删除成员或一键吊销丢失设备。
+- 本工具仅统计共享订阅的 5h / 7d 池，不适用于商业转租、多租户拼车，也不包含付费 AI Credits（建议管理员在 Google 账户中按需关闭超额付费开关）。

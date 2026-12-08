@@ -95,8 +95,8 @@
   </style>
 
   <rect x="8" y="8" width="864" height="374" rx="16" class="bg-card"/>
-  <text x="32" y="40" class="txt-title">7 天配额周期：独立保底份额 + 尾期闲置释放（无借用区 · 无跨周欠账）</text>
-  <text x="32" y="60" class="txt-sub">适用 2~6 人家庭组（支持权重 w_i）：前 6 天互保各自份额；周 reset_at 前最后 24~36h 自动开放预计闲置余量</text>
+  <text x="32" y="40" class="txt-title">7 天配额周期：平时守份额 + 最后 24 小时尾期借用（无跨周欠账）</text>
+  <text x="32" y="60" class="txt-sub">适用 2~6 人家庭组（支持权重 w_i）：前 6 天互保各自份额；周 reset_at 前最后 24h 自动开放剩余池共享借用</text>
 
   <!-- Timeline Header -->
   <g class="day-marker-1">
@@ -105,7 +105,7 @@
   </g>
   <g class="day-marker-2">
     <rect x="442" y="78" width="406" height="36" rx="8" class="head-2"/>
-    <text x="458" y="101" class="txt-h" fill="#059669">最后 24~36 小时：尾期释放预计闲置池（过期前尽量用满）</text>
+    <text x="458" y="101" class="txt-h" fill="#059669">最后 24 小时：尾期开放剩余池共享借用（过期前尽量用满）</text>
   </g>
 
   <!-- 3 Sample Guaranteed Lanes -->
@@ -133,7 +133,7 @@
   <!-- Overflow Pool -->
   <rect x="610" y="132" width="238" height="186" rx="14" class="overflow-pool"/>
   <text x="630" y="160" class="txt-h" fill="#059669">尾期公共溢出池</text>
-  <text x="630" y="179" class="txt-b">仅在周 reset_at 前最后 24~36h 激活</text>
+  <text x="630" y="179" class="txt-b">仅在周 reset_at 前最后 24h 激活</text>
   <rect x="630" y="196" width="198" height="22" rx="8" fill="#D1FAE5"/>
   <rect x="630" y="196" width="198" height="22" rx="8" class="overflow-fill"/>
   <text x="630" y="242" class="txt-b">• 群 Bot 播报可自由使用额度</text>

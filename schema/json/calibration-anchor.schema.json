@@ -1,53 +1,62 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/schema/json/calibration-anchor.schema.json",
-  "title": "CalibrationAnchorBatch",
-  "description": "Automatic account-verified quota calibration anchor batch (2 pools x 2 windows) from T3 fresh limits cache (zero-subprocess primary) or agy usage --json CLI probe (fallback). Hub derives reporter_user_id and reporter_device_id exclusively from DeviceBearerAuth. Admin overrides use /v1/admin/calibrations/override.",
+  "title": "QuotaAnchorBatch",
+  "description": "Account-verified official Antigravity quota window snapshot batch (POST /v1/anchor, at most 1 entry per (pool_id, window_type)) read from T3 Code caches (~/.t3/caches/<id>.json, zero-subprocess primary) or agy usage --json (fallback). Unverified or non-family accounts MUST NOT be submitted.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "anchors"],
+  "required": ["schema_version", "logs_flushed_until", "anchors"],
   "properties": {
-    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$" },
+    "schema_version": { "type": "string", "pattern": "^2\\.[0-9]+\\.[0-9]+$" },
+    "logs_flushed_until": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+      "description": "UTC watermark up to which this device has flushed local usage logs."
+    },
     "anchors": {
       "type": "array",
       "minItems": 1,
       "maxItems": 4,
-      "items": { "$ref": "#/$defs/CalibrationAnchorItem" }
+      "description": "At most one snapshot per unique (pool_id, window_type) pair; Hub rejects duplicate pairs with HTTP 400.",
+      "items": { "$ref": "#/$defs/QuotaAnchorItem" }
     }
   },
   "$defs": {
-    "CalibrationAnchorItem": {
+    "QuotaAnchorItem": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "pool_id",
         "window_type",
-        "reported_remaining_pct",
+        "remaining_pct",
+        "reset_at",
         "observed_at",
-        "had_active_sessions",
-        "is_baseline",
         "source",
-        "account_email_verified"
+        "account_verified"
       ],
       "properties": {
         "pool_id": { "type": "string", "enum": ["gemini", "3p"] },
         "window_type": { "type": "string", "enum": ["5h", "7d"] },
-        "reported_remaining_pct": { "type": "number", "minimum": 0, "maximum": 100 },
-        "reported_reset_at": {
+        "remaining_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Full float64 remaining percentage (100 - usedPercent or remaining_fraction * 100)."
+        },
+        "reset_at": {
           "type": ["string", "null"],
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+          "description": "Official UTC reset time; null when window is idle (unused / full 100%)."
         },
         "observed_at": {
           "type": "string",
           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
         },
-        "had_active_sessions": { "type": "boolean" },
-        "is_baseline": { "type": "boolean" },
-        "source": { "type": "string", "enum": ["agy_usage_cli", "t3_limits_cache"] },
-        "account_email_verified": {
+        "source": { "type": "string", "enum": ["t3_cache", "agy_cli"] },
+        "account_verified": {
           "type": "boolean",
           "const": true,
-          "description": "Collector MUST verify the probed account matches family_email_hmacs (via in-memory id_token_email HMAC, statusLine, or explicit instance_id_allowlist) before submitting."
+          "description": "Collector MUST confirm the sampled T3 instance or CLI belongs to local family_emails (or explicit T3 include_instance_ids) before submitting."
         }
       }
     }

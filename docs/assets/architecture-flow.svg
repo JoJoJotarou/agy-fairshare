@@ -76,7 +76,7 @@
   <circle cx="48" cy="108" r="8" fill="#3B82F6"/>
   <text x="64" y="113" class="txt-h">成员 A (Mac + T3 Code ACP)</text>
   <text x="42" y="133" class="txt-b">Go 服务 + T3 自动发现 (settings.json)</text>
-  <text x="42" y="151" class="txt-b">按 sha256(id) 与邮箱 HMAC 隔离</text>
+  <text x="42" y="151" class="txt-b">按 sha256(id) 与本地白名单隔离</text>
   <rect x="194" y="96" width="60" height="20" rx="10" fill="#DBEAFE"/>
   <text x="204" y="110" class="txt-tag" fill="#1D4ED8">脱敏推送</text>
 
@@ -92,7 +92,7 @@
   <circle cx="48" cy="316" r="8" fill="#EC4899"/>
   <text x="64" y="321" class="txt-h">成员 C..F (最多 6 人 × N 台机)</text>
   <text x="42" y="341" class="txt-b">原子写入绝对路径 state.json</text>
-  <text x="42" y="359" class="txt-b">4 端 (App/IDE/CLI/T3) HMAC 过滤</text>
+  <text x="42" y="359" class="txt-b">4 端 (App/IDE/CLI/T3) 本地过滤</text>
   <rect x="194" y="304" width="60" height="20" rx="10" fill="#FCE7F3"/>
   <text x="204" y="318" class="txt-tag" fill="#BE185D">脱敏推送</text>
 
@@ -110,9 +110,9 @@
   <text x="424" y="144" class="txt-tag" fill="#FFFFFF">Cloudflare Workers + D1</text>
   <text x="404" y="176" class="txt-h">协调中心 &amp; 内置 Web 站点</text>
   <text x="404" y="196" class="txt-b">• Token 鉴权 + 邀请码 + 会话</text>
-  <text x="404" y="214" class="txt-b">• 精确 5h + 触发器防重 7d 预聚合</text>
+  <text x="404" y="214" class="txt-b">• 6 表极简结构 · 单 SQL 算 7d+5h</text>
   <text x="404" y="232" class="txt-b">• 5h 加权注水 + 7d 尾期释放</text>
-  <text x="404" y="250" class="txt-b">• 冷启动差分 EWMA &amp; 可用模型正价</text>
+  <text x="404" y="250" class="txt-b">• 3 样本自动锁容量 &amp; Carbon 3× 倍率</text>
   <text x="404" y="268" class="txt-b">• 30 天明细 + 永久客户端日汇总</text>
   <text x="404" y="286" class="txt-b">• 分钟级 ETag 缓存 + 通知防抖</text>
   <rect x="404" y="304" width="176" height="34" rx="8" class="box-hub-pill"/>
@@ -145,5 +145,5 @@
   <circle cx="830" cy="314" r="5" class="pkt-out" style="transform-origin: 830px 314px;"/>
 
   <!-- Footer legend -->
-  <text x="32" y="405" class="txt-b">注：全链路 Fail-Open 绝不卡死写代码；不追踪付费 AI Credits，不设借用区。</text>
+  <text x="32" y="405" class="txt-b">注：全链路 Fail-Open 绝不卡死写代码；不追踪付费 AI Credits，仅 5h 末 1h / 7d 末 24h 开放尾期借用。</text>
 </svg>

@@ -1,26 +1,50 @@
 # 隐私边界与数据流说明
 
-`agy-fairshare` 的核心红线是：**源码、对话文本与登录秘钥（Refresh/Access Token、Keychain、Cookie、`secrets/`）绝不持久化、不上传、不外泄**。
+使用家庭组共享工具最担心的就是隐私泄露。`agy-fairshare` 的底线很明确：**你的代码、聊天记录、文件路径、Google 登录凭证和邮箱明文，永远不会离开你的电脑。**
 
-## 1. 全 4 端白名单边界与最小化读取
+<div align="center">
+  <img src="./assets/privacy-boundary.svg" alt="隐私边界示意图" width="840"/>
+</div>
 
-所有上传事件受 [`usage-event.schema.json`](../schema/json/usage-event.schema.json) 的 `"additionalProperties": false` 约束，**不含** `user_id`、`device_id`、`pool_id`、`conversation_id` 或本地目录；用户与设备身份统一由 Hub 从 `DeviceBearerAuth` 反推，配额池与等效正价由 Hub 从 `model` 权威推导。
+---
 
-为区分家庭组 Gmail 与同机公司/个人账号，端侧按客户端类型采用最小化局部核验：
-1. **Antigravity CLI（`antigravity-cli`）**：支持两种模式（因 `agy usage --json` 不返回邮箱）：
-   - **`auto_id_token_email`（默认统一模式）**：仅在内存中解析 `~/.gemini/antigravity-cli/antigravity-oauth-token` 的 `id_token_email` 字段计算群密钥 HMAC 后立即释放句柄，绝不读取/日志输出/传输任何 Token；
-   - **`statusline_only`（零触碰认证文件模式）**：完全不打开认证文件，仅通过链式 `statusLine` 获取当前会话 `email`（兼容用户现有脚本）。
-2. **Antigravity App（`antigravity-app`）**：只读 `0644` 的 `app_storage.json`（核对可配置用户名与 GCP ToS 标志）。
-3. **Antigravity IDE（`antigravity-ide`）**：只读配置指定的 `User/globalStorage/state.vscdb`（仅提取邮箱同步字段，严禁读取 Token 键）。
-4. **T3 Code（`t3-code`）**：监听 `<t3_userdata>/settings.json` 的 `providerInstances` map 自动发现启用（`enabled !== false`）的 `antigravity` 实例并排除代理/API Key 实例，提供两种可选邮箱识别模式：
-   - **`auto_id_token_email`（默认零手选）**：仅在内存中解析 `<instance_dir>/antigravity-acp/antigravity-oauth-token`（或旧版 `acp_token.json`）的 `id_token_email` 字段并立即计算群密钥 HMAC 后关闭，绝不读取/日志输出/传输 `access_token`、`refresh_token` 或 `client_secret`；
-   - **`instance_id_allowlist`（零触碰认证文件模式）**：严格合规环境下完全不打开任何认证文件，改用人类可读的实例名称白名单过滤。
+## 1. 哪些数据会上传？哪些绝对不会？
 
-> **本地状态快照**：后台服务写入绝对路径 `state_cache_path`（默认 `~/.agy-fairshare/state.json`，可通过 `AGY_FAIRSHARE_STATE` 覆盖），可选 Plugin Hook 仅本地只读该快照，不连外网。
+| 会上传到你们自己的 Cloudflare（仅纯数字和标签） | 绝对不上传（只留在本机） |
+| :--- | :--- |
+| 去重哈希 `event_id`（无法反推对话内容） | 对话提示词（Prompt）与 AI 回复正文 |
+| 客户端类型（`app` / `ide` / `cli` / `t3-code`）与系统类型 | 源代码、终端命令输出、截图或附件 |
+| 模型名（如 `gemini-4-neon-high`） | 本地文件夹路径、项目名、`conversation_id` |
+| 4 类 Token 数量（输入 / 缓存读取 / 缓存写入 / 输出） | Google OAuth Token、Cookie、系统钥匙串 |
+| 发生时间（UTC 秒级时间戳） | 个人或家庭 Gmail 邮箱地址 |
+| 官方剩余百分比与重置时间（4 个窗口快照） | 切到个人号、公司号或 BYOM 时产生的一切记录 |
 
-## 2. 群内元数据可见性、加盐 HMAC 与双层留存
+服务端对所有上报接口启用了严格字段白名单（`"additionalProperties": false`），多传任何未定义字段都会直接拒绝。
 
-- **邮箱标识加盐保护**：`email_hmac` 使用家庭组共享秘钥计算 `HMAC-SHA256`（`group_hmac_key` 存放在 Worker Secret，不入明文配置表），防止字典逆推邮箱；`oauth_email` 仅在管理员可选开启 Google OAuth 登录 Web 看板时存储于 `members` 表供登录校验。
-- **群内可见统计边界**：同组家庭成员在 Web 看板与汇总中可彼此查看聚合层面统计（UTC 时间戳、使用模型、客户端类型 `client_app`、Token 总量与等效 API 估值），但**看不到**任何代码内容、对话主题、文件路径或 `conversation_id`。
-- **无法验明事件的可观测处理**：当某些会话暂无法核验账号归属时，端侧不上报具体内容，仅通过心跳递增 `unverified_events_24h` 暴露给群看板，提示检查配置。
-- **双层留存与软删除**：原始 `usage_events` 在 D1 保留 30 天（驱动精确 5h 统计与 `AFTER INSERT` 触发器更新 `usage_hourly`）；`usage_daily_rollups` 永久留存。移除成员采用 `status = 'removed'` **软删除**，不破坏历史统计。
+---
+
+## 2. 本机怎么判断「现在登的是不是家庭号」？
+
+为了避免把同一台电脑上的个人号、公司号混算进家庭账本，本机程序只读取「当前登录账号的邮箱」和本地配置的 `family_emails` 白名单比对，**比对全程只在内存里完成，邮箱不上传也不写日志**：
+
+1. **Antigravity App**：只读本地 `app_storage.json` 里的登录用户名字段和企业账号标记（检测到 GCP 企业号自动跳过）。
+2. **Antigravity IDE**：只读本地 `state.vscdb` 里的账号状态键，不读取任何 Token 键。
+3. **Antigravity CLI**：只读本地认证文件（`antigravity-oauth-token` 或 `jetski-standalone-oauth-token`）中的 `id_token_email` 字段，不读取 `access_token` 或 `refresh_token`。
+4. **T3 Code**：
+   - 自动读 `settings.json` 里已启用的 `antigravity` 实例，自动跳过代理和自带 API Key 的实例；
+   - 支持两种过滤方式：默认内存核对 `id_token_email`，也可以改成**零触碰认证文件模式**（直接填 `include_instance_ids` 实例名白名单，连认证文件都不打开）。
+
+---
+
+## 3. 家庭成员之间能看到什么？
+
+- 同组 2~6 位成员打开私有网页看板后，可以通过 `/v1/state` 和 `/v1/breakdown` 查看**汇总后的数字**：每人各用了多少估算美元、占共享池百分之几、近 7 天各客户端/模型汇总、设备最近一次在线与日志同步时间。
+- 彼此**看不到**对方在写什么项目、聊了什么内容、用了哪个文件夹。
+
+---
+
+## 4. 数据保留多久？退出家庭组怎么办？
+
+- 原始逐条消耗记录在 D1 数据库中按群配置 `retention_days`（默认 **30 天**，允许 `7~90 天`）保留，由每日定时任务按索引分批清理；手动 `backfill` 也只接受该保留期内的历史记录。
+- 如果有成员退出家庭组，管理员将其状态改为 `removed`（软删除）：该成员的所有设备和网页会话**立刻在认证查询中被拒**，但他在当前 5 小时 / 7 天周期里已经花掉的额度仍会准确计入物理总消耗，避免剩余成员看到虚高的假额度；下个周期刷新后自动归零。
+- 如果某台电脑丢失，管理员在后台一键吊销（`Revoke`）该设备 Token，设备收到 `401` 后立即停止轮询。

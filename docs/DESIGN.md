@@ -1,71 +1,100 @@
-# 架构设计文档 / Architecture & Design Specification
+# 设计说明：不看代码也能看懂的全部逻辑
 
-## 1. 系统拓扑与安装形态
-
-![架构数据流图](./assets/architecture-flow.svg)
-
-`agy-fairshare` 面向 **2~6 人 × N 台电脑**（macOS / Windows / Linux / 远程 SSH），采用三组件架构：
-
-1. **核心 Go 后台服务（每机必装）**：零 CGO 静态二进制 `agy-fairshare` 常驻后台（`<20MB` 内存），负责 4 端增量采集、T3 Code 自动发现、本地断点队列、账户验真校准，以及**原子写入本地状态快照 `~/.agy-fairshare/state.json`**（配置与 `hooks.json` 内保存绝对路径，支持 `AGY_FAIRSHARE_STATE` 环境变量覆盖）。v1 不引入有状态的 `cache_ttl_guard`，保持端侧极简可靠。
-   - **什么是 `state.json`？**：后台服务从云端同步到本地的状态快照，可选插件 Hook 直接只读它，零网络延迟。
-2. **可选 Antigravity Plugin（命名空间隔离）**：全局安装至 `~/.gemini/config/plugins/agy-fairshare/`（T3 实例安装至 `<instance_dir>/config/plugins/agy-fairshare/`），按原生插件规范将 `plugin.json` 与 `hooks.json` 置于插件根目录；仅在 `PreInvocation` 阶段（`<50ms`、`1s` 超时 Fail-Open）只读解析本地快照，通过 `metadata.user_markdown` 零 Token 渲染提示。
-3. **Cloudflare Workers + D1 Hub 与内置 Web 看板（`GET /`）**：全组仅部署 1 份，承载 REST API、按目标用户隔离的分钟级 ETag 缓存、`AFTER INSERT` 原子防重触发器、精确 5h + 混合 7d 查询及 PC/手机 Web 看板（选型与 D1 Free 约束见 [ADR-0001](./adr/0001-serverless-cloudflare-d1.md)）。
+这篇文档把 `agy-fairshare` 的每一条规则拆成直白的话和具体数字。看完后不用翻代码，也能弄清楚它怎么记账、怎么算百分比、怎么防漏算和怎么提醒。
 
 ---
 
-## 2. 计量基准、可用模型正价与差分校准
+## 1. 系统长什么样？
 
-![预扣回退与稳健终态记账对比](./assets/prededuct-reconcile.svg)
+![系统架构数据流](./assets/architecture-flow.svg)
 
-### 2.1 官方可用模型正价流水线与 Hub 权威归池
-- **GitHub Actions 每日预处理（`models.dev` 仅抽取可用模型）**：由 GitHub Actions 每日仅从 `models.dev/api.json` 的 `allowed_providers`（当前 `["google", "anthropic"]`，`first_party_providers_only: true`）抽取 **Antigravity 实际可用模型** 标准正价（`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-argon`、`claude-opus-5-5`、`claude-sonnet-5-5`，含 `cache_write` 及模型存在时的完整长上下文阶梯价），产出紧凑 `<10KB` 的 [`resolved-prices.json`](../schema/json/model-prices.schema.json)（失败保留上一版，入库事件即冻结 `api_equiv_usd`）。
-- **Hub 单一事实源匹配顺序**：
-  端侧上报 [`UsageEvent`](../schema/json/usage-event.schema.json) 仅传原始 `model` 与 Token 计数（不含 `pool_id`）；Hub 严格按顺序求值：`ignored_models`（先豁免 `*BYOM*`）→ `overrides` → `effort_suffix_regex` 剥离推理后缀（不剥离 `-orchestrator`）→ `model_aliases`（`antigravity-default`、`gemini-pro-orchestrator-neon*`、`gemini-pro-orchestrator-argon*`、`gemini-pro-orchestrator*` → `google/gemini-4-carbon` 等）→ `resolved_prices` → 大小写不敏感 glob `pool_rules`（归入 **`gemini`** 或 **`3p`**）+ `default_fallback`（未命中池则告警 `unpriced`，不误归入 `gemini`）。
-- **组内公平 vs 回本参考**：公平比对依据同池内的官方 `%`，等效 `$`（忽略活动/批处理折扣，保留标准 `cache_read` / `cache_write` 价）仅作非扣费订阅回本参考。
+整套系统只有 3 块，目标是 **0 服务器费用、0 隐私外泄、尽量简单不出故障**：
 
-### 2.2 终态采集与全 4 端覆盖（含 T3 Code 自动发现）
+1. **本机采集程序（`agy-fairshare`，Go 静态单文件）**：装在每位成员的电脑上（macOS / Windows / Linux / SSH），常驻内存 `<20MB`。负责盯住本机 4 个客户端的日志、读取官方剩余水位、断网续传、以及把最新状态写到本地 `state.json`。
+2. **云端服务（Cloudflare Workers + D1，TypeScript + Hono）**：全组只部署 1 份，免费层足够 2~6 人用。只有 **6 张数据库表、0 个触发器**，负责入库去重、折算金额、计算 5h/7d 公平额度、发群提醒。
+3. **内置网页看板（`GET /`，Preact + Vite）+ 可选对话插件**：网页看板直接打包在同一个 Worker 里，电脑手机都能打开；对话插件可选装，发消息前只读本地 `state.json`（`<50ms`），不联网、不耗 Token。
 
-| `client_app` | 适用端 | 日志与发现方式 |
+---
+
+## 2. Token 是怎么一步步变成 5h / 7d 百分比的？
+
+Antigravity 日志里**没有官方扣费金额**，只有每步回复的模型名和 Token 数量；官方配额接口也只给**全家一共还剩多少 `%`**（底层是精确到小数点后 15 位的浮点数，比如 `usedPercent = 4.474377632141113`），不会告诉你每个人各用了多少。
+
+我们分 **4 步小学算术** 把个人 Token 折算成 5h / 7d 百分比（以 3 人平分家庭组、满池容量 `C = $600` 为例）：
+
+### 第 1 步：Token → 估算金额（`api_usd`）
+按公开 API 标价（内置 6 个 Antigravity 可用模型最新正价，管理员随时可改）把输入、缓存读取、缓存写入、输出 Token 折算成美元。
+- 作用：**按公开 API 单价估算的金额，用于家庭记账和计算额度**，比直接看几千万 Token 容易理解得多。
+
+### 第 2 步：乘上平台倍率 → 计额金额（`quota_usd`）
+社区与网关实测发现，Antigravity 内部对不同模型的扣池倍率并不完全等于 API 标价——例如 **`Gemini 4 Carbon` 按标价的 `3×` 扣池**，而 `Neon`、`Hydrogen`、`Claude` 按 `1×` 扣池。
+- 所以我们把两者分开存：**`quota_usd = api_usd × quota_multiplier`**（默认 `gemini-4-carbon = 3.0`，其它 `1.0`，后台随时可调）。
+- 例：Alice 用 Carbon 标价 `$60` → 估算金额显示 `$60`，但计入共享池的计额金额是 `$60 × 3 = $180`；Bob 用 Neon 标价 `$90` → 计额金额就是 `$90`。
+
+### 第 3 步：除以满池容量 `C` → 占总池 `%`
+$$\text{某人占总池 \%} = \frac{\text{他的计额金额 } \text{quota\_usd}}{\text{满池容量 } C} \times 100\%$$
+- 接着上面的例子（7 天满池容量 `C = $600`，每人约定份额 = `33.3% = $200`）：
+  - Alice 花了 `$180` → `$180 ÷ $600 =` **`30.0%`** 总池（达到她个人份额的 `30.0% ÷ 33.3% =` **`90%`** → 🟡 提前预警）；
+  - Bob 花了 `$90` → `$90 ÷ $600 =` **`15.0%`** 总池（个人份额 `45%` → 🟢 正常）。
+
+### 第 4 步：满池容量 `C` 怎么来？为什么不用「直接按比例切官方 `%`」？
+- **为什么一定要有尺子 `C`？** 如果直接拿官方掉的 `%` 按日志比例硬分给每个人，只要有成员的设备未接入或暂未同步，那部分消耗就会被算到已接入成员头上。有了固定尺子 `C`，每人只为自己的 `quota_usd ÷ C` 负责；官方已用与全组账本的差值（可能来自未接入设备、短时预扣或预设偏差），单独显示为 **「未上报差额 `%`」**。
+- **`C` 第 1 天怎么定？后面怎么自动变准？**
+  1. **开箱预设**：部署时按家庭套餐选初始值（Pro `1×`：Gemini 5h `$30` / 7d `$120`；Ultra `5×`：`$150` / `$600`；Ultra `20×`：`$600` / `$2,400`；3P 池按同档预设）。
+  2. **3 段干净样本自动取中位数锁定**：后台自动找 3 段不重叠的干净区间（同一刷新周期、首尾全组静默 `≥2 分钟` 且无退额度回弹、无未定价模型、官方真实掉幅 `≥2%`、所有活跃成员的设备日志均已同步到终点时刻），每段算出一个 `Δquota_usd ÷ Δ官方已用%`，取 **3 个数的中位数** 把 `C` 自动锁定。
+  3. **锁完不再乱飘**：平时绝不天天滚动修改 `C`；只有连续 3 段新干净样本同方向严格偏离锁定值超过 `25%`（比如家庭升级了套餐或官方改了池子大小），才自动重锁，管理员也可以随时在后台手动改。
+
+---
+
+## 3. 5 小时与 7 天怎么公平分配？（2 参数双窗平齐）
+
+核心规则一句话就能给家人讲懂：**「先守住每周 7 天份额，再用 7 天剩下的额度给 5 小时封顶；平时各自保底、额度不乱跳；只在快到期前开放剩余额度借用。」**
+
+![7天份额与尾期借用示意](./assets/fairness-7d-week-release.svg)
+
+整套公平计算只有 **2 个尾期参数**（详细数学定义见 [ADR-0007](./adr/0007-window-semantics-and-fairness-math.md)）：
+- **5 小时尾期借用**：重置前最后 **60 分钟**（可调）
+- **7 天尾期借用**：重置前最后 **24 小时**（可调）
+
+### 两步顺序计算（保证 7d 用完时，5h 绝不超过）
+1. **第一步：先算每个人的 7 天剩余可用额 `W`**
+   - 平时每人上限是自己的 7 天约定份额（如 3 人组各 `$200`）。如果有人本周超支了（比如 Alice 已经花了 `$260`，全组真实只剩 `$340`），Alice 剩余额度立刻归零（`W_Alice = $0`），剩余 `$340` 平齐分给 Bob 和 Carol（各 `$170`），总分配严格 `≤ 100%`。
+   - **重要特性**：只要大家都在建议范围内消费，别人用自己的额度时，**你看到的剩余额度纹丝不动**，不会莫名其妙突然腰斩。
+2. **第二步：再算本轮 5 小时可用额 `A`（强制 `A ≤ W`）**
+   - 如果 Alice 本周 7 天已经用完（`W = $0`），哪怕新 5 小时刚刚刷新满血，她的 5 小时可用额依然是 **`$0`**，且不占坑位，剩余 5 小时池自动按权重重分给还有 7 天额度的家人（例如 3 人平分 `$150` 池时，Bob 与 Carol 各分 `$75`，且仍受各自 7 天剩余封顶）。
+   - 如果 Alice 本周 7 天只剩 `$5`（`W = $5`），她在新 5 小时里最多也只能领 **`$5`**。
+   - **即使 5 小时进入了最后 1 小时借用期，依然受 7 天剩余 `W` 限制**；只有 7 天自己也进入最后 24 小时尾期且全组 7 天有余量时，才会放开共享借用。
+
+### 严格三级提醒（非尾期生效）
+每个窗口按该窗口自己的尾期状态和**个人份额进度 `p`** 单独判断（如果个人没超额、只是因他人用完池子导致剩余归零，系统标为「全池受挤」，绝不误判为个人超额）：
+- **`p < 80%`**：🟢 正常，不打扰；
+- **`80% ≤ p < 95%`**：🟡 **提前预警**，提醒注意节奏；
+- **`95% ≤ p < 100%`**：🟠 **临近红线提醒**；
+- **`p ≥ 100%`**：🔴 **立刻触顶告警**；若之后仍在继续消耗，每多超 **`+3%` 个人份额**（3 人组仅占全池 `1%`）或每持续使用 **`10 分钟`**，**再次追告**（在每批上报时即时校验，不等 5 分钟看板缓存）。
+- 另外当官方全池剩余 `< 20%` 时，全组发一次低水位提醒（需持续 `≥2 分钟` 确认，避免预扣瞬间误报）。
+
+---
+
+## 4. 7 个常见边界情况怎么处理？
+
+| 真实场景 | 系统怎么处理 |
+| :--- | :--- |
+| **1. 官方预扣再退回（`90% → 92%`）** | ![预扣与终态记账](./assets/prededuct-reconcile.svg) 个人账本只读本地终态日志，完全不受影响；官方水位允许回弹显示 `92%`；自动校准和低水位告警要求静默 `≥2 分钟` 无回弹，绝不被预扣带偏。 |
+| **2. 官方临时重置（重开周期 vs 周期内清零）** | `reset_at` 变了或变 `null` → 自动切新周期清零；若像 Claude 那样 `reset_at` 原地不动（7d 剩余天数不变）但官方把已用清零 → 管理员在看板点 1 下「重置本窗起算点」，只推进记账起点、保留原 `reset_at` 倒计时。 |
+| **3. 成员分布在不同时区** | 采集端一律按带时区格式解析后转标准 UTC 存储；网页看板自动按访问者浏览器时区显示当地时间和倒计时；群通知按配置的 `group_timezone`（如 `Asia/Shanghai`）显示。 |
+| **4. 用完立刻合盖休眠 / 断网** | 平时每步结束 **停 2 秒后开始发送**；来不及传的记录留在本地游标和离线队列，下次开盖联网约 5 秒后开始尝试按**原始发生时间**补传，不丢单、不串窗。 |
+| **5. 周中上线想补报前面几天的记录** | 默认首次安装只从安装后开始记；如果确认某时刻后一直用的是家庭号，可手动运行 `agy-fairshare backfill --since "2026-12-07T10:00:00+08:00"`（支持 `--dry-run` 预览、幂等去重、不发历史告警轰炸）。 |
+| **6. 四端同时开 & 多子代理 `/swarm`** | 默认同时监听 App / IDE / CLI / T3 Code；4 端目录独立，合并算到同一个人名下且绝不重复；监听采用 `fsnotify` + 每 5~10 秒目录兜底扫，防止子代理新建多层目录漏采。 |
+| **7. 成员休假/退组 & 防打爆免费额度** | 休假（`paused`）或退组（`removed`）成员在本周期已花掉的钱继续计入物理已用，只是不再分配未来额度；设备被吊销收到 `401` 立刻停轮询，网络异常指数退避，防止刷爆 Cloudflare 免费层。 |
+
+---
+
+## 5. 电脑上报什么数据？频率多高？
+
+全链路只传 3 类纯数字 JSON，没有任何隐私字段：
+
+| 请求 | 内容 | 频率 |
 | :--- | :--- | :--- |
-| `antigravity-app` | Antigravity 2.0 桌面端 | 监听 `~/.gemini/antigravity/brain/` |
-| `antigravity-ide` | Antigravity IDE（VS Code 系） | 监听 `~/.gemini/antigravity-ide/brain/` |
-| `antigravity-cli` | `agy` CLI（建议 `≥ 1.5.22`） | 监听 `~/.gemini/antigravity-cli/brain/` |
-| `t3-code` | T3 Code ACP 多账号实例 | **`t3_auto_discovery` 自动识别（4 步）**：读 `<t3_userdata>/settings.json` 的 `providerInstances` map 取 `driver=="antigravity" && enabled!==false`（含内置默认 `antigravity` 实例）并排除代理/API Key，算 `sha256(id)` 定位目录，按 `id_token_email` 内存 HMAC 核对家庭号（或切换实例名白名单） |
-
-**采集硬规则**：
-- 遍历 `.system_generated/logs/`，**仅精确读取 `transcript.jsonl`**（严格禁止通配 `*.jsonl`，不读 `transcript_full.jsonl` 与 `logs/chunks/`），通过 `(inode, size)` 处理文件截断/重写。
-- 过滤 `source == "MODEL" && status == "DONE" && (input_tokens + cache_read_tokens + output_tokens) > 0`（自动跳过 0-Token `GENERIC` 步；当前 Antigravity `output_tokens` 已含推理时 `thinking_tokens` 恒为 `0`，绝不重复计费）。
-- `event_id = SHA-256(root_fingerprint + '|' + conversation_id + '|' + step_index + '|' + step_type)`（`step_type` 取日志 `type` 字段，不含 `device_id`/`user_id`，重装设备不重复入账）。
-- 上传的 [`UsageEvent`](../schema/json/usage-event.schema.json) 严格不含 `user_id`/`device_id`/`pool_id`，全部由 Hub 权威推导；单批异常数据通过 `rejected[]` 隔离，不毒死离线队列；D1 入库按每句 ≤ 5 行切分进 `db.batch()`，由 `trg_usage_events_after_insert` 原子更新 `usage_hourly` 与 `usage_daily_rollups`。
-
-### 2.3 统一账户验真、T3 缓存优先校准与冷启动差分 EWMA
-- 因实测 `agy usage --json` 不返回邮箱，CLI 与 T3 统一采用内存解析 `id_token_email` 计算群 HMAC 完成归属验真（或切 `statusline_only` / `instance_id_allowlist` 零触碰认证文件模式），验证通过后方可提交 [`CalibrationAnchorBatch`](../schema/json/calibration-anchor.schema.json)。
-- **T3 缓存优先、CLI 兜底**：已验真 T3 实例优先只读新鲜 `~/.t3/caches/<instanceId>.json` 中的 `usageLimits`（零子进程，`source: "t3_limits_cache"`）；缓存缺失或过期时，再以 `HOME=<usage-home>` 调用 `agy usage --json`（`>= 1.5.22`，零复制凭证，`source: "agy_usage_cli"`）。
-- 采用 [ADR-0007](./adr/0007-window-semantics-and-fairness-math.md) 定义的**冷启动直跳（快速收敛 AI Ultra 5x~20x）+ 30 分钟延迟精确差分 EWMA**（按 `observed_at` 配对同周期锚点、查精确 `usage_events` 区间 $\Delta\text{usd}$、稳态边界 `[0.7x, 1.3x]`），弃用 `429` 校准。
-
-### 2.4 中途接入基线
-按 `group_adopted_at`（全组）/ `member_joined_at`（成员）/ `device_enrolled_at`（设备）清晰分离口径，`backfill_mode` 锁定为 `none`；首次上线记下当前已耗 `pre_adoption_*_pct`，统一折算有效容量 $C^{\text{eff}} = C(1 - \text{baseline})$（5h 基线随 5h 刷新清零，7d 基线随周刷新清零）。
-
----
-
-## 3. 公平算法与级别状态机（完整数学见 ADR-0007）
-
-![5小时时间缓释公平曲线](./assets/fairness-5h-dynamic.svg)
-![7天保底份额与尾期释放动画](./assets/fairness-7d-week-release.svg)
-
-1. **激活触发式 5h / 7d 三态机（无人用时不计时）**：运行 `idle`（满额待机，`p_t=0`）→ `provisional_active`（全组首条请求激活并暂定 `+5h`/`+7d`）→ `calibrated_active`（官方 `reset_at` 精确锁定；到期回落 `idle`）。5h 消耗直查 `usage_events` 覆盖索引精确到秒，7d 走 `usage_hourly` + 首小时边界切片。
-2. **5h 时间缓释 + 7d 耗尽重分配 + 加权注水守恒**：
-   - 先扣除历史基线得有效容量 $C^{\text{eff}}$，并计算每个成员的有效 7d 剩余额度 $R_{7\text{d}, k}^{\text{eff}}$（尾期释放 `overflow_active == true` 时开放组内剩余 7d 总池）；
-   - 本周 7d 已耗尽成员置 `member_7d_exhausted = true`、5h 新增预算 `$0`、`weekly_limit_reached` 且**不占任何 5h 离线保底**，仅在可分配集合 $E$ 内重归一化权重 $\hat{w}_i^{(E)}$（支持 $w_i \ge 0$ 与 `0` 休假暂停）；
-   - 仅对离线成员保护**未用完且不超过其 7d 余量的 5h 剩余份额**；多活跃成员采用 **加权注水算法（Weighted Water-Filling）** 分配 $A_{\text{total}}$，即使有人先前独用超支也严格守恒 $\le 100\%$。
-3. **7d 尾期释放与双窗合成**：前 6 天互保 $\hat{w}_i$，尾期开放剩余池；真实可用余量取 $\min(\text{rem}_{5\text{h}}, \text{rem}_{7\text{d}})$，明确排除跨周借用区与付费 AI Credits。
-4. **级别与诊断字段**：由最大消耗比率触发 `L0_GREEN .. L4_RED`（依托 `member_pool_state` 持久化 `hysteresis_drop_pct` 降级迟滞与 `congestion_shift` 基线、可选 `opt_in_soft_gate`），突发流速（`burn_rate_anomaly`）与未归属原因（`unattributed_reason`）全部参数化定义。
-
----
-
-## 4. 多渠道安全边界与 Web 认证
-
-![隐私边界防火墙动画](./assets/privacy-boundary.svg)
-
-- **全 4 端白名单与安全机制（详见 [PRIVACY.md](./PRIVACY.md) & [ADR-0006](./adr/0006-midstream-adoption-and-multi-account.md)）**：采用群密钥 `HMAC-SHA256`（密钥存 Worker Secret）；按对话首次出现锁定账号；无法验明归属的事件记入 `unverified_events_24h` 上报看板而不丢弃；支持企业微信、Server酱/PushPlus、飞书（可选签名）及 Telegram。
-- **Web 认证与数据管理**：`invites.purpose` 严格隔离 `device_enroll` 与 `web_login`；D1 `web_sessions` 支撑专用登录链接、管理员口令及可选 Google OAuth（仅 `openid email` + PKCE/state/aud/verified 校验）；所有 Cookie 写接口强制 `Origin`/`Sec-Fetch-Site: same-origin` CSRF 校验；支持多管理员 Token 轮换与成员软删除（保留历史聚合）。
+| **`POST /v1/ingest`** | 去重 ID、客户端名、模型名、4 类 Token 数、UTC 时间、系统名（可选 `is_backfill`） | 完成回复后 **2 秒防抖** 上传，高频连发每 **15 秒** 打包 1 批；**空闲 0 请求** |
+| **`POST /v1/anchor`** | 2 池 × 2 窗的官方 15 位浮点剩余 `%`、`reset_at`、采样时间、来源（`t3_cache` / `agy_cli`） | **T3 缓存**变更即报（节流 `≥2 分钟`，零子进程）；**CLI 兜底**常态 `15 分钟` / 低水位 `5 分钟`（组内 `10 分钟` 内有人报过自动跳过） |
+| **`GET /v1/state`** | 带 ETag 拉取本机快照 `state.json`（供可选插件读） | 每 **60 秒**（及刚上报后顺带拉 1 次）；全组共享 `5 分钟` 缓存，未变化返回空包 `304` |

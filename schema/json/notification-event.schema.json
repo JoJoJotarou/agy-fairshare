@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/schema/json/notification-event.schema.json",
   "title": "NotificationEvent",
-  "description": "Canonical notification payload dispatched to WeChat (WeCom/ServerChan/PushPlus), Feishu, Telegram, and generic webhooks.",
+  "description": "Canonical minimalist notification payload for WeCom, Feishu, Telegram, and generic webhook adapters (dedupe state stored in config_kv).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -15,43 +15,30 @@
     "summary_markdown",
     "target_user_id",
     "pool_id",
-    "metrics",
+    "window_type",
     "created_at"
   ],
   "properties": {
-    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$" },
+    "schema_version": { "type": "string", "pattern": "^2\\.[0-9]+\\.[0-9]+$" },
     "notif_id": { "type": "string", "minLength": 8, "maxLength": 64 },
     "dedupe_key": { "type": "string", "minLength": 4, "maxLength": 128 },
-    "severity": {
-      "type": "string",
-      "enum": ["info", "advisory", "warning", "urgent"]
-    },
+    "severity": { "type": "string", "enum": ["info", "warning", "urgent"] },
     "category": {
       "type": "string",
       "enum": [
-        "level_threshold",
-        "burn_rate_anomaly",
-        "congestion_shift",
-        "week_tail_release",
-        "daily_digest",
-        "calibration_update"
+        "member_warn_80",
+        "member_warn_95",
+        "member_over_100",
+        "member_over_repeat",
+        "pool_low",
+        "weekly_summary"
       ]
     },
     "title": { "type": "string", "minLength": 1, "maxLength": 120 },
     "summary_markdown": { "type": "string", "minLength": 1, "maxLength": 2000 },
     "target_user_id": { "type": ["string", "null"] },
     "pool_id": { "type": ["string", "null"], "enum": ["gemini", "3p", null] },
-    "metrics": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["user_5h_pct", "user_7d_pct", "group_5h_pct", "active_members"],
-      "properties": {
-        "user_5h_pct": { "type": "number", "minimum": 0 },
-        "user_7d_pct": { "type": "number", "minimum": 0 },
-        "group_5h_pct": { "type": "number", "minimum": 0, "maximum": 100 },
-        "active_members": { "type": "integer", "minimum": 0, "maximum": 6 }
-      }
-    },
+    "window_type": { "type": ["string", "null"], "enum": ["5h", "7d", null] },
     "created_at": {
       "type": "string",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"

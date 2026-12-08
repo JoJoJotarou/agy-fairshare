@@ -1,96 +1,37 @@
 {
-  "schema_version": "1.0.0",
-  "group_name": "Family Group (2-6 Members Example)",
-  "members": [
-    {
-      "user_id": "alice",
-      "display_name": "Alice",
-      "role": "admin",
-      "status": "active",
-      "share_weight": 0.3334,
-      "email_hmac": "1111111111111111111111111111111111111111111111111111111111111111",
-      "oauth_email": "alice@gmail.com"
-    },
-    {
-      "user_id": "bob",
-      "display_name": "Bob",
-      "role": "member",
-      "status": "active",
-      "share_weight": 0.3333,
-      "email_hmac": "2222222222222222222222222222222222222222222222222222222222222222",
-      "oauth_email": "bob@gmail.com"
-    },
-    {
-      "user_id": "carol",
-      "display_name": "Carol",
-      "role": "member",
-      "status": "active",
-      "share_weight": 0.3333,
-      "email_hmac": "3333333333333333333333333333333333333333333333333333333333333333",
-      "oauth_email": "carol@gmail.com"
-    }
-  ],
-  "web_auth": {
-    "mode": "google_oauth_optional",
-    "google_oauth": {
-      "enabled": true,
-      "client_id_env": "GOOGLE_CLIENT_ID",
-      "client_secret_env": "GOOGLE_CLIENT_SECRET",
-      "scopes": ["openid", "email"]
-    }
-  },
-  "retention": {
-    "raw_events_days": 30,
-    "daily_rollups_days": 0
-  },
-  "adoption": {
-    "group_adopted_at": "2026-12-06T12:00:00Z",
-    "backfill_mode": "none"
-  },
+  "schema_version": "2.0.0",
+  "group_name": "Family Group (2-6 Members)",
+  "group_timezone": "Asia/Shanghai",
+  "plan_tier": "ultra_5x",
   "fairness": {
-    "active_window_minutes": 45,
-    "active_hysteresis_minutes": 10,
-    "window_5h_grace_ratio": 0.4,
-    "window_5h_tail_ratio": 0.9,
-    "window_5h_early_flex_ratio": 0.15,
-    "window_5h_min_reserve_ratio": 0.2,
-    "week_tail_release_hours": 24,
-    "ewma_alpha": 0.25,
-    "ewma_min_delta_pct": 3.0,
-    "ewma_bootstrap_min_delta_pct": 5.0,
-    "ewma_settle_delay_minutes": 30,
-    "burn_rate_alert_pct": 30.0,
-    "hysteresis_drop_pct": 10.0,
-    "congestion_shift_drop_pct": 15.0,
-    "cooldown_minutes": 30
+    "tail_5h_minutes": 60,
+    "tail_7d_hours": 24,
+    "pool_low_pct": 20,
+    "warn_pct": 80,
+    "near_limit_pct": 95,
+    "overspend_step_pct": 3,
+    "overspend_repeat_minutes": 10,
+    "state_cache_seconds": 300
   },
-  "cache_cliff_diagnostics": {
-    "enabled": true,
-    "prev_cache_read_min_tokens": 20000,
-    "current_input_min_tokens": 20000,
-    "cache_drop_ratio": 0.3
+  "calibration": {
+    "auto_median_samples": 3,
+    "min_drop_pct": 2.0,
+    "quiet_margin_seconds": 120,
+    "redrift_threshold_pct": 25.0
   },
+  "retention_days": 30,
   "notifiers": {
     "wecom_webhook": {
       "enabled": true,
       "webhook_url_env": "WECOM_WEBHOOK_URL"
     },
-    "serverchan": {
-      "enabled": false,
-      "sendkey_env": "SERVERCHAN_SENDKEY"
-    },
-    "pushplus": {
-      "enabled": false,
-      "token_env": "PUSHPLUS_TOKEN",
-      "topic": "agy-fairshare"
-    },
     "feishu_webhook": {
-      "enabled": true,
+      "enabled": false,
       "webhook_url_env": "FEISHU_WEBHOOK_URL",
       "signing_secret_env": "FEISHU_SIGNING_SECRET"
     },
     "telegram_bot": {
-      "enabled": true,
+      "enabled": false,
       "bot_token_env": "TELEGRAM_BOT_TOKEN",
       "chat_id": "-1001234567890"
     },

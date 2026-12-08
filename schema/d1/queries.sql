@@ -1,117 +1,97 @@
--- Canonical hot-path D1 queries for agy-fairshare.
+-- Canonical hot-path D1 queries for agy-fairshare (v2 Minimalist High-Stability Architecture).
 -- Every query below is asserted by scripts/validate-contracts.py via EXPLAIN QUERY PLAN
 -- to hit SEARCH ... USING [COVERING] INDEX with ZERO full-table SCANs.
 
--- Q1: Exact-to-the-second 5h pool aggregation from usage_events (covering index, ~50-500 rows)
--- Avoids up to 59-minute cross-window leakage from hourly bucketing.
--- name: pool_5h_exact_sum
-SELECT user_id, SUM(api_equiv_usd) AS total_usd
+-- Q1: Single-pass dual-window (7d + 5h) pool aggregation + post-snapshot spend (covering index)
+-- Uses min(start_7d, start_5h) in WHERE so independent admin resets on either window remain exact.
+-- Includes ALL members (active, paused, removed) so already-spent physical quota never disappears.
+-- name: pool_dual_window_sum
+SELECT user_id,
+       SUM(CASE WHEN event_ts >= '2026-12-01T02:07:13Z' THEN quota_usd ELSE 0 END) AS quota_usd_7d,
+       SUM(CASE WHEN event_ts >= '2026-12-01T02:07:13Z' THEN api_usd ELSE 0 END)   AS api_usd_7d,
+       SUM(CASE WHEN event_ts >  '2026-12-06T14:30:00Z' THEN quota_usd ELSE 0 END) AS quota_usd_after_7d_obs,
+       SUM(CASE WHEN event_ts >= '2026-12-06T12:00:00Z' THEN quota_usd ELSE 0 END) AS quota_usd_5h,
+       SUM(CASE WHEN event_ts >= '2026-12-06T12:00:00Z' THEN api_usd ELSE 0 END)   AS api_usd_5h,
+       SUM(CASE WHEN event_ts >  '2026-12-06T14:30:00Z' AND event_ts >= '2026-12-06T12:00:00Z' THEN quota_usd ELSE 0 END) AS quota_usd_after_5h_obs
 FROM usage_events
-WHERE pool_id = 'gemini' AND event_ts >= '2026-12-06T11:24:00Z'
+WHERE pool_id = 'gemini' AND event_ts >= '2026-12-01T02:07:13Z'
 GROUP BY user_id;
 
--- Q2: Fast 7d full-hour pool aggregation from usage_hourly (bounded to <= 2,016 rows/query)
--- name: pool_7d_hourly_sum
-SELECT user_id, SUM(api_equiv_usd) AS total_usd
-FROM usage_hourly
-WHERE pool_id = 'gemini' AND hour_utc >= '2026-12-01T03:00:00Z'
-GROUP BY user_id;
-
--- Q3: Exact 7d partial first-hour boundary slice from usage_events (paired with Q2 for second-exact 7d sum)
--- name: pool_7d_boundary_sum
-SELECT user_id, SUM(api_equiv_usd) AS total_usd
+-- Q2: 7d breakdown by member, client_app, and model for GET /v1/breakdown (indexed range scan,
+-- fetches table rows so Hub caches this view separately with a 5-10m TTL and accounts for it in read budget).
+-- name: pool_7d_breakdown
+SELECT user_id, client_app, model, COUNT(*) AS step_count,
+       SUM(api_usd) AS api_usd, SUM(quota_usd) AS quota_usd, SUM(is_unpriced) AS unpriced_count
 FROM usage_events
-WHERE pool_id = 'gemini' AND event_ts >= '2026-12-01T02:07:13Z' AND event_ts < '2026-12-01T03:00:00Z'
-GROUP BY user_id;
+WHERE pool_id = 'gemini' AND event_ts >= '2026-12-01T02:07:13Z'
+GROUP BY user_id, client_app, model;
 
--- Q4: Active member detection within active_window_minutes (+ hysteresis window)
--- name: active_members_recent
-SELECT user_id, MAX(event_ts) AS last_event_ts
+-- Q3: Instant per-user dual-window quota_usd check on POST /v1/ingest for strict 80%/95%/100%/+3% alerting
+-- Decoupled from 5-minute group dashboard cache, covering index reads only this member's rows.
+-- name: user_pool_dual_window_sum
+SELECT SUM(CASE WHEN event_ts >= '2026-12-01T02:07:13Z' THEN quota_usd ELSE 0 END) AS quota_usd_7d,
+       SUM(CASE WHEN event_ts >= '2026-12-06T12:00:00Z' THEN quota_usd ELSE 0 END) AS quota_usd_5h
 FROM usage_events
-WHERE pool_id = 'gemini' AND event_ts >= '2026-12-06T11:15:00Z'
-GROUP BY user_id;
+WHERE user_id = 'alice' AND pool_id = 'gemini' AND event_ts >= '2026-12-01T02:07:13Z';
 
--- Q5: 10-minute burn-rate anomaly check & differential EWMA exact Delta-USD interval query
--- name: interval_pool_usd
-SELECT SUM(api_equiv_usd) AS total_usd
+-- Q4: Single-pass covering-index calibration check for BOTH endpoint quiet margins [t1-120s,t1+120s],
+-- [t2-120s,t2+120s] AND exact inner interval (t1, t2] delta_quota_usd + unpriced_count
+-- Clean sample requires: quiet1_events = 0 AND quiet2_events = 0 AND unpriced_count = 0 AND delta_quota_usd > 0.
+-- name: interval_pool_calibration_check
+SELECT COALESCE(SUM(CASE WHEN event_ts >= '2026-12-06T11:28:00Z' AND event_ts <= '2026-12-06T11:32:00Z' THEN 1 ELSE 0 END), 0) AS quiet1_events,
+       COALESCE(SUM(CASE WHEN event_ts >= '2026-12-06T12:13:00Z' AND event_ts <= '2026-12-06T12:17:00Z' THEN 1 ELSE 0 END), 0) AS quiet2_events,
+       COALESCE(SUM(CASE WHEN event_ts >  '2026-12-06T11:30:00Z' AND event_ts <= '2026-12-06T12:15:00Z' THEN quota_usd ELSE 0 END), 0.0) AS delta_quota_usd,
+       COALESCE(SUM(CASE WHEN event_ts >  '2026-12-06T11:30:00Z' AND event_ts <= '2026-12-06T12:15:00Z' THEN is_unpriced ELSE 0 END), 0) AS unpriced_count
 FROM usage_events
-WHERE pool_id = 'gemini' AND event_ts > '2026-12-06T12:00:00Z' AND event_ts <= '2026-12-06T12:10:00Z';
+WHERE pool_id = 'gemini' AND event_ts >= '2026-12-06T11:28:00Z' AND event_ts <= '2026-12-06T12:17:00Z';
 
--- Q6: Per-user client breakdown from permanent usage_daily_rollups
--- name: rollup_user_clients
-SELECT client_app, SUM(api_equiv_usd) AS total_usd
-FROM usage_daily_rollups
-WHERE user_id = 'alice' AND date_utc >= '2026-12-01'
-GROUP BY client_app;
-
--- Q7: Group-wide client breakdown from usage_daily_rollups
--- name: rollup_group_clients
-SELECT client_app, SUM(api_equiv_usd) AS total_usd
-FROM usage_daily_rollups
-WHERE date_utc >= '2026-12-01'
-GROUP BY client_app;
-
--- Q8: Authenticate DeviceBearerAuth token
+-- Q5: Authenticate DeviceBearerAuth token AND verify member is not removed
 -- name: auth_device_by_token
-SELECT device_id, user_id, status, token_expires_at
-FROM devices
-WHERE token_hash = 'tok_a';
+SELECT d.device_id, d.user_id, d.status AS device_status, m.status AS member_status, m.role
+FROM devices d
+JOIN members m ON m.user_id = d.user_id
+WHERE d.token_hash = 'tok_a'
+  AND d.status = 'active'
+  AND m.status != 'removed';
 
--- Q9: Authenticate WebSessionCookieAuth cookie
+-- Q6: Authenticate WebSessionCookieAuth cookie AND verify member is not removed (returns current role)
 -- name: auth_web_session
-SELECT user_id, auth_method, expires_at
-FROM web_sessions
-WHERE session_hash = 'sess_a' AND expires_at > '2026-12-06T12:00:00Z';
+SELECT s.user_id, s.auth_method, s.expires_at, m.status AS member_status, m.role
+FROM web_sessions s
+JOIN members m ON m.user_id = s.user_id
+WHERE s.session_hash = 'sess_a'
+  AND s.expires_at > '2026-12-06T12:00:00Z'
+  AND m.status != 'removed';
 
--- Q10: Atomic single-use invite lookup (scoped by purpose)
--- name: lookup_invite
-SELECT user_id, purpose, expires_at, used_at
-FROM invites
-WHERE invite_code_hash = 'inv_a';
-
--- Q11: Fetch latest calibration anchors chronologically by observed_at
--- name: latest_calibration_anchors
-SELECT anchor_id, reported_remaining_pct, reported_reset_at, observed_at, settled_at, had_active_sessions, source
-FROM calibration_anchors
-WHERE pool_id = 'gemini' AND window_type = '5h'
-ORDER BY observed_at DESC
-LIMIT 5;
-
--- Q12: Cron sweep for unsettled clean calibration anchors past settle delay
--- name: pending_calibration_anchors
-SELECT anchor_id, pool_id, window_type, reported_remaining_pct, reported_reset_at, observed_at
-FROM calibration_anchors
-WHERE settled_at IS NULL
-  AND had_active_sessions = 0
-  AND source IN ('agy_usage_cli', 't3_limits_cache')
-  AND observed_at <= '2026-12-06T13:50:00Z'
-ORDER BY observed_at ASC
-LIMIT 20;
-
--- Q13: Active device health & unverified_events_24h diagnostic scan (covering index)
+-- Q7: Active device health & logs_flushed_until watermark scan (covering index)
 -- name: active_devices_health
-SELECT user_id, last_seen_at, unverified_events_24h
+SELECT user_id, last_seen_at, logs_flushed_until
 FROM devices
 WHERE status = 'active'
 ORDER BY last_seen_at DESC;
 
--- Q14: Notification cooldown deduplication lookup
--- name: notification_cooldown_check
-SELECT sent_at
-FROM notification_log
-WHERE dedupe_key = 'level:alice:gemini:L3_ORANGE'
-ORDER BY sent_at DESC
-LIMIT 1;
+-- Q8: Fetch quota window row by primary key (pool_id, window_type)
+-- name: get_quota_window
+SELECT cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+FROM quota_windows
+WHERE pool_id = 'gemini' AND window_type = '5h';
 
--- Q15: Daily retention prune on 30-day raw usage_events
--- name: prune_old_raw_events
-SELECT event_id
-FROM usage_events
-WHERE event_ts < '2026-11-06T00:00:00Z'
-LIMIT 500;
-
--- Q16: Time-bucketed ETag state_version single-row lookup
--- name: get_state_version
-SELECT value_json
+-- Q9: Single-row config_kv lookup (state_version / state_cache / group_config / model_rates / enroll:<hash>)
+-- name: get_config_kv
+SELECT value_json, updated_at
 FROM config_kv
 WHERE key = 'state_version';
+
+-- Q10: Indexed batched retention prune on usage_events (loop in daily Cron until meta.changes < 500)
+-- name: prune_old_events_batch
+DELETE FROM usage_events
+WHERE rowid IN (
+    SELECT rowid FROM usage_events
+    WHERE event_ts < '2026-11-06T00:00:00Z'
+    LIMIT 500
+);
+
+-- Q11: Daily indexed cleanup of expired browser sessions
+-- name: prune_expired_sessions
+DELETE FROM web_sessions
+WHERE expires_at <= '2026-12-06T12:00:00Z';

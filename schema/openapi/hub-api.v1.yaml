@@ -1,800 +1,572 @@
 openapi: 3.1.0
 info:
-  title: agy-fairshare Hub API & Built-In Web Dashboard
-  version: 1.0.0
-  description: |
-    Zero-cost coordination API and Built-in Web Dashboard (PC & Mobile) running on Cloudflare Workers + D1
-    for 2-6 family group members. Uses pre-built Official Standard API List Prices synced strictly from models.dev
-    (only Antigravity-usable models from google & anthropic) and account-verified T3 limits-cache / `agy usage --json`
-    differential EWMA calibration across Antigravity's `gemini` and `3p` pools.
-    Hub authoritatively derives `pool_id` and `api_equiv_usd` from `model`. All mutating routes accepting
-    `WebSessionCookieAuth` enforce `Origin` / `Sec-Fetch-Site: same-origin` CSRF verification.
-    Explicitly excludes paid AI Credits and cross-week borrowing ledgers.
-  license:
-    name: MIT
-    url: https://opensource.org/licenses/MIT
+  title: agy-fairshare Hub API
+  version: 2.0.0
+  description: >
+    Minimalist Cloudflare Workers + D1 API for 2-6 member Google One Family Groups
+    sharing Antigravity quota across App, IDE, CLI, and T3 Code.
+    6 tables, 0 triggers, dual-track USD valuation (api_usd + quota_usd with Carbon 3.0x),
+    3-sample auto-median pool capacity calibration, and 2-parameter dual-window fairness.
 servers:
-  - url: https://{worker_subdomain}.workers.dev
-    description: Cloudflare Workers HTTPS Endpoint
+  - url: https://{worker}.workers.dev
+    variables:
+      worker:
+        default: agy-fairshare
+
 security:
   - DeviceBearerAuth: []
-paths:
-  /:
-    get:
-      summary: Built-in lightweight Web Dashboard (PC & Mobile responsive HTML)
-      description: |
-        Serves the Hub HTML dashboard showing Two-Ruler gauges, client breakdown, model trends,
-        and admin console. Supports token/invite session login and optional Sign in with Google.
-      security:
-        - WebSessionCookieAuth: []
-        - {}
-      responses:
-        "200":
-          description: HTML Web Dashboard
-          content:
-            text/html:
-              schema: { type: string }
-
-  /auth/token-login:
-    post:
-      summary: Exchange an admin token or single-use web_login link secret for a D1-backed WebSessionCookieAuth cookie
-      description: |
-        Accepts either a valid ADMIN_TOKENS entry or an unused invite with purpose='web_login' (rejects device_enroll invites).
-        Rate-limited against brute-force guessing; issues an HttpOnly, Secure, SameSite=Lax session cookie stored in web_sessions.
-      security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [secret]
-              properties:
-                secret: { type: string, minLength: 16 }
-      responses:
-        "204":
-          description: HttpOnly session cookie issued and stored in web_sessions
-        "401":
-          $ref: "#/components/responses/UnauthorizedError"
-        "429":
-          $ref: "#/components/responses/RateLimitError"
-
-  /auth/google/login:
-    get:
-      summary: "[Optional] Redirect to Google OAuth consent screen with openid email scopes and PKCE"
-      description: Active when GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are configured (Testing mode for 2-6 test users).
-      security: []
-      responses:
-        "302":
-          description: Redirect to Google OAuth authorization endpoint with state and code_challenge
-        "404":
-          description: Optional Google OAuth disabled
-
-  /auth/google/callback:
-    get:
-      summary: "[Optional] Verify PKCE, state, aud, email_verified, match members.oauth_email, and issue WebSessionCookieAuth"
-      security: []
-      parameters:
-        - name: code
-          in: query
-          required: true
-          schema: { type: string }
-        - name: state
-          in: query
-          required: true
-          schema: { type: string }
-      responses:
-        "302":
-          description: Signed in as allowlisted member/admin and redirected to /
-        "403":
-          $ref: "#/components/responses/ForbiddenError"
-
-  /auth/logout:
-    post:
-      summary: Delete D1 web_sessions row and clear browser cookie
-      security:
-        - WebSessionCookieAuth: []
-      responses:
-        "204":
-          description: Logged out
-
-  /v1/health:
-    get:
-      summary: Health check and canonical UTC server clock
-      security: []
-      responses:
-        "200":
-          description: Healthy
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [status, server_time_utc, schema_version]
-                properties:
-                  status: { type: string, const: ok }
-                  server_time_utc:
-                    type: string
-                    pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
-                  schema_version: { type: string }
-
-  /v1/devices/enroll:
-    post:
-      summary: Exchange an admin-issued single-use invite code (>=128-bit) for a scoped device Bearer token and client config
-      security: []
-      description: |
-        Redeems invites atomically via UPDATE ... WHERE purpose = 'device_enroll' AND used_at IS NULL AND expires_at > now (changes() == 1).
-        Rate-limited against brute-force guessing; rejects duplicate active device_id with 409 Conflict.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [invite_code, device_id, os, agent_version]
-              properties:
-                invite_code: { type: string, minLength: 24 }
-                device_id: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" }
-                os: { type: string, enum: [macos, windows, linux] }
-                agent_version: { type: string }
-      responses:
-        "201":
-          description: Device enrolled with scoped token, expiration, and initial client_config
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [user_id, device_id, device_token, device_enrolled_at, token_expires_at, client_config]
-                properties:
-                  user_id: { type: string }
-                  device_id: { type: string }
-                  device_token: { type: string }
-                  device_enrolled_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-                  token_expires_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-                  client_config:
-                    $ref: "#/components/schemas/ClientConfigPayload"
-        "401":
-          $ref: "#/components/responses/UnauthorizedError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-        "429":
-          $ref: "#/components/responses/RateLimitError"
-
-  /v1/devices/rotate-token:
-    post:
-      summary: Rotate an active device's expiring Bearer token
-      security:
-        - DeviceBearerAuth: []
-      responses:
-        "200":
-          description: New device token issued and old token hash invalidated
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [device_id, device_token, token_expires_at]
-                properties:
-                  device_id: { type: string }
-                  device_token: { type: string }
-                  token_expires_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-        "401":
-          $ref: "#/components/responses/UnauthorizedError"
-
-  /v1/config/client:
-    get:
-      summary: Fetch dynamic group client config (HMAC allowlist, fairness & diagnostic thresholds)
-      security:
-        - DeviceBearerAuth: []
-      parameters:
-        - name: If-None-Match
-          in: header
-          required: false
-          schema: { type: string }
-      responses:
-        "200":
-          description: Latest client configuration
-          headers:
-            ETag:
-              schema: { type: string }
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ClientConfigPayload"
-        "304":
-          description: Config unchanged
-        "401":
-          $ref: "#/components/responses/UnauthorizedError"
-
-  /v1/events/ingest:
-    post:
-      summary: Idempotent batch upload of finalized transcript usage events
-      description: |
-        Hub derives user_id and device_id exclusively from DeviceBearerAuth (never trusted from payload),
-        and authoritatively resolves model -> pool_id + api_equiv_usd via resolved_prices (skipping ignored_models such as *BYOM*).
-        Rejects requests over 200 items or 256KB with HTTP 413; isolates invalid/out-of-range items into rejected[]
-        rather than poisoning valid events; inserts via chunked db.batch() respecting D1's 100-bind-param limit so
-        trg_usage_events_after_insert atomically updates usage_hourly and usage_daily_rollups without duplicate double-counting.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "../json/ingest-batch.schema.json"
-      responses:
-        "200":
-          description: Batch processed idempotently with per-item rejected[] isolation
-          content:
-            application/json:
-              schema:
-                $ref: "../json/ingest-batch.schema.json#/$defs/IngestBatchResponse"
-        "400":
-          $ref: "#/components/responses/ValidationError"
-        "401":
-          $ref: "#/components/responses/UnauthorizedError"
-        "413":
-          $ref: "#/components/responses/PayloadTooLargeError"
-
-  /v1/devices/heartbeat:
-    post:
-      summary: Update device presence, clock skew, and unverified-account event counter
-      description: Hub derives user_id and device_id strictly from DeviceBearerAuth (returns 403 on mismatched identity claims).
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [os, agent_version, client_time_utc, unverified_events_24h]
-              properties:
-                os: { type: string, enum: [macos, windows, linux] }
-                agent_version: { type: string }
-                client_time_utc:
-                  type: string
-                  pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
-                unverified_events_24h:
-                  type: integer
-                  minimum: 0
-      responses:
-        "200":
-          description: Heartbeat acknowledged
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [server_time_utc, clock_skew_ms, clock_skew_warning]
-                properties:
-                  server_time_utc:
-                    type: string
-                    pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
-                  clock_skew_ms: { type: integer }
-                  clock_skew_warning: { type: boolean }
-        "403":
-          $ref: "#/components/responses/ForbiddenError"
-
-  /v1/state:
-    get:
-      summary: Fetch computed Two-Ruler fair-share snapshot for local state cache or Web Dashboard
-      description: |
-        Derives caller user_id from DeviceBearerAuth or WebSessionCookieAuth (optional ?user_id query parameter
-        is honored only for AdminBearerAuth or admin WebSessionCookieAuth; returns 403 otherwise).
-        Time-bucketed per-user ETag W/"<target_user_id>-<state_version>-<floor(now/60s)>" (with Vary: Authorization, Cookie
-        and Cache-Control: private, no-cache) prevents cross-user 304 collisions and keeps 304 checks to a 1-row config_kv read.
-        Computes 5h sums directly from usage_events (second-exact) and 7d sums from usage_hourly + partial first-hour usage_events.
-      security:
-        - DeviceBearerAuth: []
-        - WebSessionCookieAuth: []
-        - AdminBearerAuth: []
-      parameters:
-        - name: user_id
-          in: query
-          required: false
-          description: Optional member target (Admin callers only).
-          schema: { type: string }
-        - name: If-None-Match
-          in: header
-          required: false
-          schema: { type: string }
-      responses:
-        "200":
-          description: Fresh LocalStateCache snapshot computed from exact 5h usage_events + 7d usage_hourly/boundary
-          headers:
-            ETag:
-              schema: { type: string }
-            Cache-Control:
-              schema: { type: string, const: "private, no-cache" }
-            Vary:
-              schema: { type: string, const: "Authorization, Cookie" }
-          content:
-            application/json:
-              schema:
-                $ref: "../json/local-state-cache.schema.json"
-        "304":
-          description: Unchanged within current 60s bucket and state_version (1-row config_kv lookup)
-        "401":
-          $ref: "#/components/responses/UnauthorizedError"
-        "403":
-          $ref: "#/components/responses/ForbiddenError"
-
-  /v1/analytics/rollups:
-    get:
-      summary: Query permanent daily rollups (client_app, model, pool breakdown) for Web Dashboard or CLI
-      security:
-        - WebSessionCookieAuth: []
-        - DeviceBearerAuth: []
-        - AdminBearerAuth: []
-      parameters:
-        - name: days
-          in: query
-          required: false
-          schema: { type: integer, minimum: 1, maximum: 3650, default: 30 }
-        - name: user_id
-          in: query
-          required: false
-          schema: { type: string }
-      responses:
-        "200":
-          description: Aggregated client, model, and daily trend rollups
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [days, by_client_app, by_model, by_member]
-                properties:
-                  days: { type: integer }
-                  by_client_app: { type: array, items: { type: object } }
-                  by_model: { type: array, items: { type: object } }
-                  by_member: { type: array, items: { type: object } }
-
-  /v1/calibrations:
-    post:
-      summary: Submit account-verified T3 limits-cache or `agy usage --json` anchor batch for deferred differential EWMA calibration
-      description: Hub derives reporter_user_id and reporter_device_id exclusively from DeviceBearerAuth.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "../json/calibration-anchor.schema.json"
-      responses:
-        "201":
-          description: Anchors accepted for 30-minute settled differential EWMA evaluation
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [accepted_anchors, stability_guarded]
-                properties:
-                  accepted_anchors:
-                    type: array
-                    items:
-                      type: object
-                      required: [anchor_id, pool_id, window_type, status]
-                      properties:
-                        anchor_id: { type: string }
-                        pool_id: { type: string, enum: [gemini, 3p] }
-                        window_type: { type: string, enum: [5h, 7d] }
-                        status: { type: string, enum: [pending_settle, settled, ignored_small_delta] }
-                  stability_guarded: { type: boolean }
-        "400":
-          $ref: "#/components/responses/ValidationError"
-
-  /v1/prices:
-    get:
-      summary: Fetch compact (<10KB) pre-built Standard API List Price table (Antigravity-usable models only) synced from GitHub Actions artifact
-      parameters:
-        - name: If-None-Match
-          in: header
-          required: false
-          schema: { type: string }
-      responses:
-        "200":
-          description: Current ModelPrices configuration with resolved_prices
-          headers:
-            ETag:
-              schema: { type: string }
-          content:
-            application/json:
-              schema:
-                $ref: "../json/model-prices.schema.json"
-        "304":
-          description: Prices unchanged
-
-  /v1/admin/calibrations/override:
-    post:
-      summary: "[Admin Only] Manually set pool capacity or reset timestamp override"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [pool_id, window_type, remaining_pct]
-              properties:
-                pool_id: { type: string, enum: [gemini, 3p] }
-                window_type: { type: string, enum: [5h, 7d] }
-                remaining_pct: { type: number, minimum: 0, maximum: 100 }
-                reset_at: { type: ["string", "null"], pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-                estimated_cap_usd: { type: ["number", "null"], exclusiveMinimum: 0 }
-      responses:
-        "200":
-          description: Admin calibration override applied
-
-  /v1/admin/members:
-    get:
-      summary: "[Admin Only] List all family group members and statuses"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      responses:
-        "200":
-          description: Member list
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [members]
-                properties:
-                  members:
-                    type: array
-                    items: { $ref: "#/components/schemas/MemberRecord" }
-    post:
-      summary: "[Admin Only] Add a member (max 6 active members)"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [user_id, display_name, role, share_weight]
-              properties:
-                user_id: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" }
-                display_name: { type: string, minLength: 1, maxLength: 32 }
-                role: { type: string, enum: [admin, member] }
-                share_weight: { type: number, minimum: 0, maximum: 1 }
-                email_hmac: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" }
-                oauth_email: { type: ["string", "null"], format: email }
-      responses:
-        "201":
-          description: Member created
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/MemberRecord" }
-        "400":
-          $ref: "#/components/responses/ValidationError"
-        "409":
-          $ref: "#/components/responses/ConflictError"
-
-  /v1/admin/members/{user_id}:
-    patch:
-      summary: "[Admin Only] Update member role, status (active/paused), share_weight, or email identity"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      parameters:
-        - name: user_id
-          in: path
-          required: true
-          schema: { type: string }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              properties:
-                display_name: { type: string, minLength: 1, maxLength: 32 }
-                role: { type: string, enum: [admin, member] }
-                status: { type: string, enum: [active, paused] }
-                share_weight: { type: number, minimum: 0, maximum: 1 }
-                email_hmac: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" }
-                oauth_email: { type: ["string", "null"], format: email }
-      responses:
-        "200":
-          description: Member updated
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/MemberRecord" }
-        "400":
-          $ref: "#/components/responses/ValidationError"
-    delete:
-      summary: "[Admin Only] Soft-delete member (sets status='removed' while preserving historical rollups)"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      parameters:
-        - name: user_id
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: Member soft-deleted
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [user_id, status]
-                properties:
-                  user_id: { type: string }
-                  status: { type: string, const: removed }
-
-  /v1/admin/invites:
-    get:
-      summary: "[Admin Only] List active and redeemed invites (device_enroll and web_login)"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      responses:
-        "200":
-          description: Invite list
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [invites]
-                properties:
-                  invites:
-                    type: array
-                    items:
-                      type: object
-                      required: [invite_code_hash, purpose, user_id, expires_at, created_at]
-                      properties:
-                        invite_code_hash: { type: string }
-                        purpose: { type: string, enum: [device_enroll, web_login] }
-                        user_id: { type: string }
-                        expires_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-                        used_at: { type: ["string", "null"], pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-                        created_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-    post:
-      summary: "[Admin Only] Issue a single-use >=128-bit invite code (scoped to device_enroll or web_login)"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [user_id, purpose, ttl_hours]
-              properties:
-                user_id: { type: string }
-                purpose: { type: string, enum: [device_enroll, web_login] }
-                ttl_hours: { type: integer, minimum: 1, maximum: 168 }
-      responses:
-        "201":
-          description: Single-use invite code generated
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [invite_code, purpose, user_id, expires_at]
-                properties:
-                  invite_code: { type: string, minLength: 24 }
-                  purpose: { type: string, enum: [device_enroll, web_login] }
-                  user_id: { type: string }
-                  expires_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-
-  /v1/admin/invites/{invite_code_hash}:
-    delete:
-      summary: "[Admin Only] Revoke an unused invite code"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      parameters:
-        - name: invite_code_hash
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: Invite revoked
-
-  /v1/admin/devices:
-    get:
-      summary: "[Admin Only] List enrolled devices, last_seen_at, clock skew, and unverified event diagnostics"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      responses:
-        "200":
-          description: Device inventory
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [devices]
-                properties:
-                  devices:
-                    type: array
-                    items:
-                      type: object
-                      required: [device_id, user_id, status, os, agent_version, last_seen_at, clock_skew_ms, unverified_events_24h]
-                      properties:
-                        device_id: { type: string }
-                        user_id: { type: string }
-                        status: { type: string, enum: [active, revoked] }
-                        os: { type: string, enum: [macos, windows, linux] }
-                        agent_version: { type: string }
-                        last_seen_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-                        clock_skew_ms: { type: integer }
-                        unverified_events_24h: { type: integer, minimum: 0 }
-
-  /v1/admin/devices/{device_id}:
-    delete:
-      summary: "[Admin Only] Revoke a member's lost or retired device token"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      parameters:
-        - name: device_id
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: Device revoked
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [device_id, status]
-                properties:
-                  device_id: { type: string }
-                  status: { type: string, const: revoked }
-
-  /v1/admin/group-config:
-    put:
-      summary: "[Admin Only] Update 2-6 member group weights, retention policy, fairness pacing, and notifiers"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "../json/group-config.schema.json"
-      responses:
-        "200":
-          description: Group configuration updated
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [updated_at]
-                properties:
-                  updated_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-
-  /v1/admin/notify-test:
-    post:
-      summary: "[Admin Only] Send a test ping across enabled WeChat/Feishu/Telegram channels"
-      security:
-        - AdminBearerAuth: []
-        - WebSessionCookieAuth: []
-      responses:
-        "200":
-          description: Delivery summary per channel
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [results]
-                properties:
-                  results:
-                    type: array
-                    items:
-                      type: object
-                      required: [channel, ok]
-                      properties:
-                        channel: { type: string }
-                        ok: { type: boolean }
-                        error: { type: string }
 
 components:
   securitySchemes:
     DeviceBearerAuth:
       type: http
       scheme: bearer
-      description: Per-device scoped Bearer token (D1 stores SHA-256 hash; rotates via /v1/devices/rotate-token).
-    WebSessionCookieAuth:
-      type: apiKey
-      in: cookie
-      name: agy_fairshare_session
-      description: HttpOnly, Secure, SameSite=Lax session cookie backed by D1 web_sessions table. All non-GET/HEAD requests MUST pass Origin / Sec-Fetch-Site same-origin CSRF verification.
+      description: Per-device scoped bearer token; Hub verifies devices.status='active' AND members.status!='removed'.
     AdminBearerAuth:
       type: http
       scheme: bearer
-      description: Rotatable ADMIN_TOKENS secret list stored in Cloudflare Worker Secrets with actor_user_id audit trail.
+      description: Admin token stored in Cloudflare Worker Secret ADMIN_TOKENS.
+    WebSessionCookie:
+      type: apiKey
+      in: cookie
+      name: agy_session
+      description: >
+        HttpOnly; SameSite=Lax; Secure session cookie. Hub verifies web_sessions.expires_at > now
+        AND members.status != 'removed' (plus members.role == 'admin' on /v1/admin/*).
+        All cookie-authenticated mutating routes enforce Origin / Sec-Fetch-Site: same-origin CSRF check.
+
   schemas:
+    UsageEvent:
+      $ref: ../json/usage-event.schema.json
+    IngestBatch:
+      $ref: ../json/ingest-batch.schema.json
+    IngestBatchResponse:
+      $ref: ../json/ingest-batch.schema.json#/$defs/IngestBatchResponse
+    QuotaAnchorBatch:
+      $ref: ../json/calibration-anchor.schema.json
+    LocalStateCache:
+      $ref: ../json/local-state-cache.schema.json
+    ModelRates:
+      $ref: ../json/model-prices.schema.json
+    GroupConfig:
+      $ref: ../json/group-config.schema.json
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          enum:
+            - bad_request
+            - unauthorized
+            - forbidden
+            - csrf_rejected
+            - not_found
+            - conflict
+            - payload_too_large
+            - internal_error
+        message: { type: string }
     MemberRecord:
       type: object
       additionalProperties: false
-      required: [user_id, display_name, role, status, share_weight, member_joined_at]
+      required: [user_id, display_name, role, status, share_weight, joined_at]
       properties:
-        user_id: { type: string }
-        display_name: { type: string }
+        user_id: { type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,31}$' }
+        display_name: { type: string, minLength: 1, maxLength: 32 }
         role: { type: string, enum: [admin, member] }
         status: { type: string, enum: [active, paused, removed] }
         share_weight: { type: number, minimum: 0, maximum: 1 }
-        email_hmac: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" }
-        oauth_email: { type: ["string", "null"], format: email }
-        member_joined_at: { type: string, pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$" }
-    ClientConfigPayload:
+        joined_at: { type: string, pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$' }
+    DeviceRecord:
       type: object
       additionalProperties: false
-      required:
-        - family_email_hmacs
-        - group_hmac_key
-        - group_adopted_at
-        - fairness
-        - cache_cliff_diagnostics
+      required: [device_id, user_id, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms]
       properties:
-        family_email_hmacs:
-          type: array
-          items: { type: string, pattern: "^[0-9a-f]{64}$" }
-        group_hmac_key:
-          type: string
-          minLength: 32
-        group_adopted_at:
-          type: string
-          pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
-        fairness:
-          type: object
-        cache_cliff_diagnostics:
-          type: object
-    ErrorPayload:
+        device_id: { type: string }
+        user_id: { type: string }
+        status: { type: string, enum: [active, revoked] }
+        os: { type: string, enum: [macos, windows, linux] }
+        agent_version: { type: string }
+        enrolled_at: { type: string }
+        last_seen_at: { type: string }
+        logs_flushed_until: { type: string }
+        clock_skew_ms: { type: integer }
+    QuotaWindowRecord:
       type: object
-      required: [error_code, message]
+      additionalProperties: false
+      required: [pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at]
       properties:
-        error_code: { type: string }
-        message: { type: string }
-  responses:
-    ValidationError:
-      description: Request violated strict schema contract (e.g. unexpected field rejected by additionalProperties=false)
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/ErrorPayload"
-    UnauthorizedError:
-      description: Missing, expired, or revoked credentials
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/ErrorPayload"
-    ForbiddenError:
-      description: Caller identity mismatch (token vs claimed user/device) or insufficient privilege
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/ErrorPayload"
-    ConflictError:
-      description: Duplicate device_id or already-redeemed invite
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/ErrorPayload"
-    PayloadTooLargeError:
-      description: Batch exceeded 200 items or 256KB request limit
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/ErrorPayload"
-    RateLimitError:
-      description: Endpoint safety rate limit exceeded (e.g. brute-force protection on /v1/devices/enroll)
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/ErrorPayload"
+        pool_id: { type: string, enum: [gemini, 3p] }
+        window_type: { type: string, enum: [5h, 7d] }
+        cap_usd: { type: number, exclusiveMinimum: 0 }
+        cap_source: { type: string, enum: [preset, auto_median, admin_override] }
+        remaining_pct: { type: ['number', 'null'], minimum: 0, maximum: 100 }
+        reset_at: { type: ['string', 'null'] }
+        accounting_started_at: { type: ['string', 'null'] }
+        source: { type: ['string', 'null'], enum: [t3_cache, agy_cli, admin_override, null] }
+        observed_at: { type: ['string', 'null'] }
+    BreakdownItem:
+      type: object
+      additionalProperties: false
+      required: [user_id, pool_id, client_app, model, step_count, api_usd, quota_usd, unpriced_count]
+      properties:
+        user_id: { type: string }
+        pool_id: { type: string, enum: [gemini, 3p] }
+        client_app: { type: string, enum: [antigravity-app, antigravity-ide, antigravity-cli, t3-code, acp-other] }
+        model: { type: string }
+        step_count: { type: integer, minimum: 0 }
+        api_usd: { type: number, minimum: 0 }
+        quota_usd: { type: number, minimum: 0 }
+        unpriced_count: { type: integer, minimum: 0 }
+
+paths:
+  /:
+    get:
+      summary: Built-in Preact + Vite responsive Web Dashboard (PC & mobile)
+      security: []
+      responses:
+        '200':
+          description: Single-Worker dashboard HTML
+          content:
+            text/html:
+              schema: { type: string }
+
+  /v1/enroll:
+    post:
+      summary: Atomically enroll a member device using a single-use enroll code from Admin
+      description: >
+        Runs enroll code verification/deletion ('enroll:<sha256>' in config_kv), member status check
+        (status != 'removed'), and device creation in ONE D1 db.batch() transaction. Concurrent calls
+        succeed at most once; device_id conflict rolls back cleanly without burning the enroll code.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enroll_code, device_id, os, agent_version]
+              properties:
+                enroll_code: { type: string, minLength: 16 }
+                device_id: { type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,63}$' }
+                os: { type: string, enum: [macos, windows, linux] }
+                agent_version: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        '200':
+          description: Device enrolled with scoped Bearer token
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [user_id, device_id, device_token, enrolled_at]
+                properties:
+                  user_id: { type: string }
+                  device_id: { type: string }
+                  device_token: { type: string }
+                  enrolled_at: { type: string }
+        '401':
+          description: Invalid, expired, or already-used enroll code (or removed member)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: device_id already registered (enroll code preserved)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/ingest:
+    post:
+      summary: Batch-ingest finalized usage events (max 200 events / 256KB; supports manual backfill)
+      description: >
+        Returns HTTP 400 only for malformed JSON or invalid outer envelope, HTTP 413 if >200 events
+        or >256KB, and HTTP 200 with per-item rejected[] isolation otherwise. Writes usage_events
+        (chunked <= 5 rows/statement in 1 db.batch()), updates devices.last_seen_at & logs_flushed_until,
+        advances state_version atomically, and runs instant per-user strict alert checks via Q3.
+      security:
+        - DeviceBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IngestBatch' }
+      responses:
+        '200':
+          description: Batch processed with per-item rejected[] isolation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IngestBatchResponse' }
+        '400':
+          description: Malformed outer batch envelope
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: Invalid/revoked device token or removed member (collector MUST halt polling)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '413':
+          description: Batch exceeds 200 events or 256KB
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/anchor:
+    post:
+      summary: Submit account-verified official Antigravity quota snapshots (T3 cache primary or agy CLI fallback)
+      description: >
+        Accepts at most 1 item per unique (pool_id, window_type) with account_verified=true.
+        Updates quota_windows, records devices.logs_flushed_until, ignores out-of-order snapshots,
+        and atomically evaluates 3-sample auto-median calibration without clobbering admin_override.
+      security:
+        - DeviceBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QuotaAnchorBatch' }
+      responses:
+        '200':
+          description: Official window snapshots processed
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [updated_windows, ignored_out_of_order, server_time_utc]
+                properties:
+                  updated_windows: { type: integer, minimum: 0, maximum: 4 }
+                  ignored_out_of_order: { type: integer, minimum: 0, maximum: 4 }
+                  server_time_utc: { type: string }
+        '400':
+          description: Invalid payload, duplicate (pool_id, window_type), or account_verified != true
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/state:
+    get:
+      summary: Fetch group-cached state snapshot (per-user boundary-aware ETag; 304 reads 1 config_kv row)
+      description: >
+        Recomputes full group SQL at most once per state_cache_seconds (min 300s) OR when crossing
+        valid_until (next reset_at / tail_borrow boundary). ETag format:
+        W/"<target_user_id>-<cache_computed_at>-<valid_until>".
+      security:
+        - DeviceBearerAuth: []
+        - WebSessionCookie: []
+        - AdminBearerAuth: []
+      parameters:
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
+        - name: user_id
+          in: query
+          required: false
+          description: Admin-only optional target user view (returns HTTP 403 for non-admins).
+          schema: { type: string }
+      responses:
+        '200':
+          description: Current state snapshot for the requesting (or admin-selected) member
+          headers:
+            ETag:
+              schema: { type: string }
+            Cache-Control:
+              schema: { type: string, example: 'private, no-cache' }
+            Vary:
+              schema: { type: string, example: 'Authorization, Cookie' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LocalStateCache' }
+        '304':
+          description: Unchanged state snapshot
+        '403':
+          description: Non-admin attempted to query another user_id
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/breakdown:
+    get:
+      summary: Fetch 7d group breakdown by member, client_app, and model (visible to all authenticated family members)
+      description: Cached separately for 5-10 minutes in config_kv to bound D1 table-row reads.
+      security:
+        - DeviceBearerAuth: []
+        - WebSessionCookie: []
+        - AdminBearerAuth: []
+      responses:
+        '200':
+          description: Cached 7d breakdown across both pools
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [computed_at, valid_until, items]
+                properties:
+                  computed_at: { type: string }
+                  valid_until: { type: string }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/BreakdownItem' }
+
+  /v1/auth/session:
+    post:
+      summary: Exchange an admin token or passwordless member web link token into an HttpOnly session cookie
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, minLength: 16 }
+      responses:
+        '200':
+          description: Session cookie issued
+          headers:
+            Set-Cookie:
+              description: HttpOnly; SameSite=Lax; Secure; Path=/ session cookie (`agy_session`).
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [user_id, role, expires_at]
+                properties:
+                  user_id: { type: string }
+                  role: { type: string, enum: [admin, member] }
+                  expires_at: { type: string }
+        '401':
+          description: Invalid token or removed member
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+    delete:
+      summary: Clear active web session cookie (Origin / Sec-Fetch-Site same-origin CSRF checked)
+      security:
+        - WebSessionCookie: []
+      responses:
+        '204':
+          description: Logged out
+        '403':
+          description: CSRF origin check failed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/admin/overview:
+    get:
+      summary: Admin view of members, devices, quota windows, group config, and model rates
+      security:
+        - AdminBearerAuth: []
+        - WebSessionCookie: []
+      responses:
+        '200':
+          description: Admin dashboard payload
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [members, devices, windows, group_config, model_rates]
+                properties:
+                  members:
+                    type: array
+                    items: { $ref: '#/components/schemas/MemberRecord' }
+                  devices:
+                    type: array
+                    items: { $ref: '#/components/schemas/DeviceRecord' }
+                  windows:
+                    type: array
+                    items: { $ref: '#/components/schemas/QuotaWindowRecord' }
+                  group_config: { $ref: '#/components/schemas/GroupConfig' }
+                  model_rates: { $ref: '#/components/schemas/ModelRates' }
+        '403':
+          description: Requires admin role
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/admin/members:
+    post:
+      summary: Create or update a member in the members table (single source of truth for status & weights)
+      description: >
+        Enforces at least one active member with share_weight > 0. Cookie-authenticated calls enforce
+        admin role + Origin/Sec-Fetch-Site same-origin CSRF check. Optionally issues a single-use
+        enroll_code (stored under 'enroll:<sha256>' in config_kv) or rotates passwordless web_token.
+      security:
+        - AdminBearerAuth: []
+        - WebSessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [user_id, display_name, role, status, share_weight]
+              properties:
+                user_id: { type: string, pattern: '^[a-z0-9][a-z0-9_-]{0,31}$' }
+                display_name: { type: string, minLength: 1, maxLength: 32 }
+                role: { type: string, enum: [admin, member] }
+                status: { type: string, enum: [active, paused, removed] }
+                share_weight: { type: number, minimum: 0, maximum: 1 }
+                issue_enroll_code: { type: boolean }
+                rotate_web_token: { type: boolean }
+      responses:
+        '200':
+          description: Member saved
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [member, enroll_code, enroll_code_expires_at, web_login_url]
+                properties:
+                  member: { $ref: '#/components/schemas/MemberRecord' }
+                  enroll_code: { type: ['string', 'null'] }
+                  enroll_code_expires_at: { type: ['string', 'null'] }
+                  web_login_url: { type: ['string', 'null'] }
+        '400':
+          description: Validation error (e.g. would leave zero active members with positive weight)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: Requires admin role and same-origin CSRF check
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/admin/devices/{device_id}/revoke:
+    post:
+      summary: Revoke a lost or retired device immediately (admin + CSRF checked)
+      security:
+        - AdminBearerAuth: []
+        - WebSessionCookie: []
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Device revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [device_id, status, revoked_at]
+                properties:
+                  device_id: { type: string }
+                  status: { type: string, enum: [revoked] }
+                  revoked_at: { type: string }
+        '404':
+          description: Device not found
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/admin/config:
+    put:
+      summary: Update group policy settings or model API rates & quota_multiplier (admin + CSRF checked)
+      security:
+        - AdminBearerAuth: []
+        - WebSessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                group_config: { $ref: '#/components/schemas/GroupConfig' }
+                model_rates: { $ref: '#/components/schemas/ModelRates' }
+      responses:
+        '200':
+          description: Configuration saved and group cache invalidated
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [updated_at, state_version]
+                properties:
+                  updated_at: { type: string }
+                  state_version: { type: integer }
+        '400':
+          description: Invalid policy bounds (e.g. warn_pct >= near_limit_pct)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /v1/admin/windows/override:
+    post:
+      summary: Manually set pool cap_usd, trigger auto re-calibration, or advance accounting_started_at on official mid-window reset
+      security:
+        - AdminBearerAuth: []
+        - WebSessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [pool_id, window_type]
+              properties:
+                pool_id: { type: string, enum: [gemini, 3p] }
+                window_type: { type: string, enum: [5h, 7d] }
+                cap_usd: { type: number, exclusiveMinimum: 0 }
+                reset_accounting_now: { type: boolean }
+                trigger_auto_recalibrate: { type: boolean }
+      responses:
+        '200':
+          description: Window state updated
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [window, state_version]
+                properties:
+                  window: { $ref: '#/components/schemas/QuotaWindowRecord' }
+                  state_version: { type: integer }
+
+  /v1/admin/notify-test:
+    post:
+      summary: Send a test notification through configured channels (admin + CSRF checked)
+      security:
+        - AdminBearerAuth: []
+        - WebSessionCookie: []
+      responses:
+        '200':
+          description: Test notification results per enabled channel
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [channel, ok, error]
+                      properties:
+                        channel: { type: string }
+                        ok: { type: boolean }
+                        error: { type: ['string', 'null'] }

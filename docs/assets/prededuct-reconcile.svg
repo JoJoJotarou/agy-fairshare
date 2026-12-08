@@ -64,7 +64,7 @@
 
   <rect x="8" y="8" width="864" height="374" rx="16" class="bg-card"/>
   <text x="32" y="40" class="txt-title">为什么官方额度会“先猛掉再回退”？以及 agy-fairshare 如何应对</text>
-  <text x="32" y="60" class="txt-sub">组内 CLI 探针先核验家庭账号邮箱后调用 agy usage --json，再由 Hub 差分 EWMA 校准</text>
+  <text x="32" y="60" class="txt-sub">先核验家庭账号再读 T3 缓存或 agy usage --json，3 段干净样本中位数自动锁定满池容量 C</text>
 
   <!-- Top Chart: Official Pre-hold & Reconcile -->
   <rect x="28" y="82" width="540" height="132" rx="12" class="box-warn"/>
@@ -100,5 +100,5 @@
   <text x="606" y="286" class="txt-b">• <tspan font-weight="700">终态记账</tspan>：无视中途预扣抖动</text>
   <text x="606" y="306" class="txt-b">• <tspan font-weight="700">账号验真探针</tspan>：核对邮箱匹配后</text>
   <text x="618" y="323" class="txt-b">才提交，严防工作号污染家庭池</text>
-  <text x="606" y="343" class="txt-b">• <tspan font-weight="700">差分 EWMA</tspan>：延迟 30m 结算 Δusd/Δpct</text>
+  <text x="606" y="343" class="txt-b">• <tspan font-weight="700">3 样本中位数锁定</tspan>：静默确认无回弹后锁 C</text>
 </svg>

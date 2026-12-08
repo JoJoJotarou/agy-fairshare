@@ -1,27 +1,42 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
+  "logs_flushed_until": "2026-12-07T14:29:55Z",
   "anchors": [
     {
       "pool_id": "gemini",
       "window_type": "5h",
-      "reported_remaining_pct": 44.6,
-      "reported_reset_at": "2026-12-06T18:30:00Z",
-      "observed_at": "2026-12-06T14:18:00Z",
-      "had_active_sessions": false,
-      "is_baseline": false,
-      "source": "agy_usage_cli",
-      "account_email_verified": true
+      "remaining_pct": 64.02562236785889,
+      "reset_at": "2026-12-07T17:07:13Z",
+      "observed_at": "2026-12-07T14:30:00Z",
+      "source": "t3_cache",
+      "account_verified": true
     },
     {
       "pool_id": "gemini",
       "window_type": "7d",
-      "reported_remaining_pct": 70.0,
-      "reported_reset_at": "2026-12-13T02:07:13Z",
-      "observed_at": "2026-12-06T14:18:00Z",
-      "had_active_sessions": false,
-      "is_baseline": false,
-      "source": "agy_usage_cli",
-      "account_email_verified": true
+      "remaining_pct": 62.012451171875,
+      "reset_at": "2026-12-13T08:07:13Z",
+      "observed_at": "2026-12-07T14:30:00Z",
+      "source": "t3_cache",
+      "account_verified": true
+    },
+    {
+      "pool_id": "3p",
+      "window_type": "5h",
+      "remaining_pct": 100.0,
+      "reset_at": null,
+      "observed_at": "2026-12-07T14:30:00Z",
+      "source": "t3_cache",
+      "account_verified": true
+    },
+    {
+      "pool_id": "3p",
+      "window_type": "7d",
+      "remaining_pct": 100.0,
+      "reset_at": null,
+      "observed_at": "2026-12-07T14:30:00Z",
+      "source": "t3_cache",
+      "account_verified": true
     }
   ]
 }
