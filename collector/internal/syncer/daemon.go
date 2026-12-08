@@ -85,6 +85,7 @@ type groupRuntime struct {
 // submission, ETag state caching, conversation ownership isolation, and persistent 401 revocation.
 type Daemon struct {
 	cfg              *config.DeviceConfig
+	configPath       string
 	tokens           *config.TokenStore
 	router           *router.Router
 	spool            *spool.Spool
@@ -111,6 +112,11 @@ type DaemonOption func(*Daemon)
 // WithClient overrides the HTTP Client used by Daemon.
 func WithClient(c *Client) DaemonOption {
 	return func(d *Daemon) { d.client = c }
+}
+
+// WithConfigPath enables persisting device-config.json when Hub updates member google_email.
+func WithConfigPath(path string) DaemonOption {
+	return func(d *Daemon) { d.configPath = strings.TrimSpace(path) }
 }
 
 // WithLogger overrides the diagnostic logger (never logs emails, tokens, prompts, or file paths).
@@ -388,7 +394,12 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 	if err := d.ScanAndSubmitT3Anchors(ctx, true); err != nil {
 		errs = append(errs, err)
 	}
-	d.PollStates(ctx, true)
+	if d.pollStatesInternal(ctx, true) {
+		if err := d.ScanAndSubmitT3Anchors(ctx, true); err != nil {
+			errs = append(errs, err)
+		}
+		d.pollStatesInternal(ctx, true)
+	}
 	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
 		errs = append(errs, err)
 	}
@@ -1198,11 +1209,16 @@ func updateStateObservationsLocked(gr *groupRuntime, st *model.LocalStateCache) 
 
 // PollStates fetches GET /v1/state for each active group whose state_poll_seconds interval has elapsed.
 func (d *Daemon) PollStates(ctx context.Context, force bool) {
+	_ = d.pollStatesInternal(ctx, force)
+}
+
+func (d *Daemon) pollStatesInternal(ctx context.Context, force bool) bool {
 	pollEvery := time.Duration(d.cfg.Upload.StatePollSeconds) * time.Second
 	if pollEvery <= 0 {
 		pollEvery = 60 * time.Second
 	}
 	now := d.now()
+	anyEmailUpdated := false
 
 	for _, groupID := range d.groupOrder {
 		d.mu.Lock()
@@ -1218,16 +1234,19 @@ func (d *Daemon) PollStates(ctx context.Context, force bool) {
 		if !due || backoffBlocked {
 			continue
 		}
-		d.pollGroupState(ctx, groupID)
+		if d.pollGroupState(ctx, groupID) {
+			anyEmailUpdated = true
+		}
 	}
+	return anyEmailUpdated
 }
 
-func (d *Daemon) pollGroupState(ctx context.Context, groupID string) {
+func (d *Daemon) pollGroupState(ctx context.Context, groupID string) bool {
 	d.mu.Lock()
 	gr := d.groups[groupID]
 	if gr == nil || gr.revoked || gr.token == "" {
 		d.mu.Unlock()
-		return
+		return false
 	}
 	hubURL := gr.binding.HubURL
 	token := gr.token
@@ -1244,7 +1263,7 @@ func (d *Daemon) pollGroupState(ctx context.Context, groupID string) {
 			d.recordGroupFailure(groupID, now)
 			d.logger.Printf("state poll error for group %s: %v", groupID, err)
 		}
-		return
+		return false
 	}
 
 	// P1-17: Commit updated ETag in memory ONLY AFTER WriteStateAtomic succeeds!
@@ -1252,10 +1271,11 @@ func (d *Daemon) pollGroupState(ctx context.Context, groupID string) {
 		if err := WriteStateAtomic(statePath, res.RawJSON); err != nil {
 			d.logger.Printf("write state cache error for group %s: %v", groupID, err)
 			d.recordGroupFailure(groupID, now)
-			return
+			return false
 		}
 	}
 
+	emailUpdated := false
 	d.mu.Lock()
 	if gr := d.groups[groupID]; gr != nil {
 		gr.etag = res.ETag
@@ -1265,8 +1285,36 @@ func (d *Daemon) pollGroupState(ctx context.Context, groupID string) {
 		if res.State != nil {
 			updateStateObservationsLocked(gr, res.State)
 		}
+		if res.MemberEmail != "" && !containsFold(gr.binding.AccountFilter.FamilyEmails, res.MemberEmail) {
+			if d.cfg.FindEmailConflict(gr.binding.HubURL, gr.binding.GroupID, res.MemberEmail) == nil {
+				gr.binding.AccountFilter.FamilyEmails = []string{res.MemberEmail}
+				gr.binding.AccountFilter.Enabled = true
+				d.cfg.UpsertGroup(gr.binding)
+				d.router = router.New(d.cfg.Groups)
+				emailUpdated = true
+			}
+		}
 	}
+	cfgPath := d.configPath
 	d.mu.Unlock()
+
+	if emailUpdated && cfgPath != "" {
+		if err := config.SaveConfig(cfgPath, d.cfg); err != nil {
+			d.logger.Printf("persist synced member email failed: %v", err)
+		} else {
+			d.logger.Printf("synced updated member Google email from Hub")
+		}
+	}
+	return emailUpdated
+}
+
+func containsFold(slice []string, want string) bool {
+	for _, s := range slice {
+		if strings.EqualFold(strings.TrimSpace(s), want) {
+			return true
+		}
+	}
+	return false
 }
 
 // Backfill implements manual `agy-fairshare backfill --since <rfc3339> [--group <id>] [--dry-run]`.

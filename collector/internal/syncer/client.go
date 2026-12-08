@@ -68,6 +68,7 @@ type IngestSummary struct {
 type StateFetchResult struct {
 	NotModified bool
 	ETag        string
+	MemberEmail string
 	RawJSON     []byte
 	State       *model.LocalStateCache
 }
@@ -555,6 +556,8 @@ func (c *Client) FetchState(ctx context.Context, hubURL, token, etag string) (*S
 	}
 	defer resp.Body.Close()
 
+	memberEmail := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Fairshare-Member-Email")))
+
 	if resp.StatusCode == http.StatusNotModified {
 		newETag := resp.Header.Get("ETag")
 		if newETag == "" {
@@ -563,6 +566,7 @@ func (c *Client) FetchState(ctx context.Context, hubURL, token, etag string) (*S
 		return &StateFetchResult{
 			NotModified: true,
 			ETag:        newETag,
+			MemberEmail: memberEmail,
 		}, nil
 	}
 
@@ -584,6 +588,7 @@ func (c *Client) FetchState(ctx context.Context, hubURL, token, etag string) (*S
 	return &StateFetchResult{
 		NotModified: false,
 		ETag:        resp.Header.Get("ETag"),
+		MemberEmail: memberEmail,
 		RawJSON:     respBytes,
 		State:       &parsed,
 	}, nil

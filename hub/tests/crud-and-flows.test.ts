@@ -313,6 +313,51 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     });
     expect(unbindRes.status).toBe(200);
 
+    // Same user (Bob) re-enrolling his OWN previously-revoked device_id MUST succeed (no 409!)
+    const meEnroll2 = await req('/v1/me/enroll-code', {
+      method: 'POST',
+      cookie: bobCookie,
+      sameOrigin: true,
+    });
+    const meCode2 = ((await meEnroll2.json()) as { enroll_code: string }).enroll_code;
+    const reEnrollRes = await req('/v1/enroll', {
+      method: 'POST',
+      body: {
+        enroll_code: meCode2,
+        device_id: 'bob-mbp',
+        os: 'macos',
+        agent_version: '2.1.0',
+      },
+    });
+    expect(reEnrollRes.status).toBe(200);
+    const reEnrolled = (await reEnrollRes.json()) as { device_token: string };
+
+    // GET /v1/state returns X-Fairshare-Member-Email header for automatic CLI email sync!
+    const stateRes = await req('/v1/state', { bearer: reEnrolled.device_token });
+    expect(stateRes.status).toBe(200);
+    expect(stateRes.headers.get('x-fairshare-member-email')).toBe('bob@gmail.com');
+
+    // Different user (Me) trying to claim Bob's device_id -> 409 showing human-readable group name!
+    const meAdminCode = await req(`/v1/admin/members/${meUserId}/enroll-code?group_id=${group.group_id}`, {
+      method: 'POST',
+      cookie: adminCookie,
+      sameOrigin: true,
+    });
+    const meAdminCodeStr = ((await meAdminCode.json()) as { enroll_code: string }).enroll_code;
+    const hijackRes = await req('/v1/enroll', {
+      method: 'POST',
+      body: {
+        enroll_code: meAdminCodeStr,
+        device_id: 'bob-mbp',
+        os: 'macos',
+        agent_version: '2.1.0',
+      },
+    });
+    expect(hijackRes.status).toBe(409);
+    const hijackJson = (await hijackRes.json()) as { message: string };
+    expect(hijackJson.message).toContain('Home Ultra');
+    expect(hijackJson.message).not.toContain(group.group_id);
+
     // Admin revokes Bob's web link -> Bob's cookie is immediately invalidated
     const revokeLink = await req(`/v1/admin/members/${bobUserId}/web-link?group_id=${group.group_id}`, {
       method: 'DELETE',

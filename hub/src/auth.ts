@@ -400,7 +400,15 @@ export async function redeemEnrollCodeAtomic(
            AND EXISTS (
              SELECT 1 FROM groups
              WHERE group_id = ? AND status = 'active'
-           )`,
+           )
+           ON CONFLICT(group_id, device_id) DO UPDATE SET
+             token_hash = excluded.token_hash,
+             status = 'active',
+             os = excluded.os,
+             agent_version = excluded.agent_version,
+             enrolled_at = excluded.enrolled_at,
+             last_seen_at = excluded.last_seen_at
+           WHERE devices.user_id = excluded.user_id`,
         )
         .bind(
           groupId,
@@ -433,6 +441,24 @@ export async function redeemEnrollCodeAtomic(
 
     const insertedChanges = results[0]?.meta?.changes ?? 0;
     if (insertedChanges !== 1) {
+      // Distinguish conflict with another member's device_id (preserve enroll code -> 409)
+      const ownerRow = await db
+        .prepare(
+          `SELECT d.user_id, g.name AS group_name
+           FROM devices d
+           JOIN groups g ON g.group_id = d.group_id
+           WHERE d.group_id = ? AND d.device_id = ?`,
+        )
+        .bind(groupId, params.deviceId)
+        .first<{ user_id: string; group_name: string }>();
+      if (ownerRow && ownerRow.user_id !== userId) {
+        return {
+          ok: false,
+          status: 409,
+          error: 'conflict',
+          message: `device_id '${params.deviceId}' is already registered by another member in group '${ownerRow.group_name}' (enroll code preserved)`,
+        };
+      }
       return {
         ok: false,
         status: 401,

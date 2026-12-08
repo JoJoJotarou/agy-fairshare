@@ -267,11 +267,11 @@ export function OverviewView({
       {showNoDeviceBanner && (
         <div class="onboarding-strip">
           <div>
-            <strong>尚未连接本机设备</strong>
+            <strong>尚未连接设备</strong>
             <span class="strip-desc">
               {myGoogleEmail
-                ? ` — 连接后将自动统计 ${myGoogleEmail} 在本组的用量`
-                : ' — 连接本机 CLI 后即可自动汇总你的用量'}
+                ? ` — 连接设备后将自动统计 ${myGoogleEmail} 在本组的用量`
+                : ' — 连接设备并运行 CLI 后即可自动汇总你的用量'}
             </span>
           </div>
           <button type="button" class="btn-ink" onClick={onGoConnectDevice}>

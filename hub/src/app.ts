@@ -1231,6 +1231,15 @@ export function createApp(options: AppOptions = {}) {
       });
     }
 
+    const memberEmailRow = await c.env.DB.prepare(
+      `SELECT google_email FROM members WHERE group_id = ? AND user_id = ?`,
+    )
+      .bind(groupId, targetUserId)
+      .first<{ google_email: string | null }>();
+    if (memberEmailRow?.google_email) {
+      c.header('X-Fairshare-Member-Email', memberEmailRow.google_email);
+    }
+
     const etag = buildStateEtag(targetUserId, cached);
     c.header('ETag', etag);
     c.header('Cache-Control', 'private, no-cache');

@@ -335,7 +335,7 @@ export function MembersSharesView({
         <div>
           <h2 class="page-title">成员与份额</h2>
           <p class="page-sub">
-            为每位成员绑定 Google 邮箱并管理配额占比；发给家人仅需 1 个专属链接，成员可在看板内自助连接本机。
+            为每位成员绑定 Google 邮箱并管理配额占比；发给家人仅需 1 个专属链接，成员可在看板内自助连接设备。
           </p>
         </div>
         <button type="button" class="btn btn-primary" onClick={() => setShowAdd(true)}>
@@ -453,7 +453,7 @@ export function MembersSharesView({
                             class="btn btn-ghost btn-xs"
                             onClick={() => handleDirectBind(m)}
                           >
-                            绑本机
+                            绑定设备
                           </button>
                         </div>
                       </td>
@@ -523,7 +523,7 @@ export function MembersSharesView({
                   placeholder="bob@gmail.com"
                 />
                 <div class="field-hint">
-                  成员在本机运行 CLI 绑定后，将自动锁定并只采集此 Google 邮箱的用量，忽略其个人账号。
+                  成员在电脑上运行 CLI 绑定后，将自动锁定并只采集此 Google 邮箱的用量，忽略其个人账号。
                 </div>
               </div>
               {addErr && <div class="form-error">{addErr}</div>}
@@ -616,7 +616,7 @@ export function MembersSharesView({
             </div>
             <div class="modal-body">
               <p class="modal-desc">
-                发给成员这 <strong>1 个链接</strong>即可。打开后自动免密进入看板，可在「我的设备」里自助绑定本机电脑。
+                发给成员这 <strong>1 个链接</strong>即可。打开后自动免密进入看板，可在「我的设备」里自助绑定电脑设备。
               </p>
 
               {linkModal.url ? (
@@ -678,14 +678,14 @@ export function MembersSharesView({
         <div class="modal-backdrop" onClick={() => setBindModal(null)}>
           <div class="modal-card" onClick={(e) => e.stopPropagation()}>
             <div class="modal-head">
-              <h3>为「{bindModal.member.display_name}」绑定本机设备</h3>
+              <h3>为「{bindModal.member.display_name}」绑定设备</h3>
               <button type="button" class="icon-btn" onClick={() => setBindModal(null)}>
                 ×
               </button>
             </div>
             <div class="modal-body">
               <p class="modal-desc">
-                在本机终端运行下面这 1 条命令（10 分钟内有效，仅限使用一次）：
+                在要统计用量的电脑终端运行下面这 1 条命令（10 分钟内有效，仅限使用一次）：
               </p>
               <div class="code-box">
                 <code class="mono">{buildEnrollCommand(bindModal.code)}</code>
@@ -702,7 +702,7 @@ export function MembersSharesView({
               </div>
               <div class="field-hint">
                 {bindModal.member.google_email
-                  ? `CLI 将自动锁定本机登录的 ${bindModal.member.google_email}，自动忽略其他个人账号；同时加入多个家庭组时也不会冲突。`
+                  ? `CLI 将自动锁定该设备上登录的 ${bindModal.member.google_email}，自动忽略其他个人账号；同时加入多个家庭组时也不会冲突。`
                   : '建议先在「编辑」中为该成员填写 Google 邮箱，以便 CLI 自动匹配账号。'}
               </div>
               <div class="modal-actions">

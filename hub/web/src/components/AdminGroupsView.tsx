@@ -32,7 +32,7 @@ export function CreateGroupModal({ onClose, onCreated, notify }: CreateGroupModa
         return;
       }
       if (!selfEmail.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(selfEmail.trim())) {
-        setErr('请输入有效的 Google 邮箱（用于本机 CLI 自动识别）');
+        setErr('请输入有效的 Google 邮箱（用于 CLI 自动识别账号）');
         return;
       }
     }
@@ -120,7 +120,7 @@ export function CreateGroupModal({ onClose, onCreated, notify }: CreateGroupModa
               checked={addSelf}
               onChange={(e) => setAddSelf((e.target as HTMLInputElement).checked)}
             />
-            <span>同时将我加入为本组成员（方便直接绑定本机电脑统计用量）</span>
+            <span>同时将我加入为本组成员（方便直接绑定设备统计用量）</span>
           </label>
 
           {addSelf && (

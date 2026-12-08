@@ -21,6 +21,7 @@ import (
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/parser"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/syncer"
 )
@@ -268,6 +269,7 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "Config: %s\n", cfgPath)
 	fmt.Fprintf(stdout, "State cache: %s\n", binding.StateCachePath)
+	warnUnmatchedBindings(cfg, stderr)
 	return 0
 }
 
@@ -320,6 +322,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	daemon, err := syncer.NewDaemon(cfg, tokens, dataDir,
 		syncer.WithClient(newClientFunc()),
 		syncer.WithLogger(logger),
+		syncer.WithConfigPath(cfgPath),
 	)
 	if err != nil {
 		fmt.Fprintf(stderr, "init daemon failed: %v\n", err)
@@ -335,6 +338,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		fmt.Fprintln(stdout, "Sync pass completed.")
+		warnUnmatchedBindings(cfg, stderr)
 		return 0
 	}
 
@@ -601,4 +605,94 @@ func defaultDeviceID() string {
 		clean = clean[:64]
 	}
 	return clean
+}
+
+func detectLocalAccountEmails(cfg *config.DeviceConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	add := func(em string) {
+		norm := strings.ToLower(strings.TrimSpace(em))
+		if norm != "" && strings.Contains(norm, "@") {
+			seen[norm] = struct{}{}
+		}
+	}
+
+	if cfg.T3AutoDiscovery.Enabled && cfg.T3AutoDiscovery.UserdataDir != "" {
+		if instances, err := parser.DiscoverT3Instances(
+			cfg.T3AutoDiscovery.UserdataDir,
+			cfg.T3AutoDiscovery.CachesDir,
+			cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
+		); err == nil {
+			for _, inst := range instances {
+				add(inst.AccountEmail)
+				if inst.OAuthTokenPath != "" {
+					if h, err := parser.ReadOAuthTokenHint(inst.OAuthTokenPath); err == nil {
+						add(h.Email)
+					}
+				}
+			}
+		}
+	}
+
+	for _, g := range cfg.Groups {
+		af := g.AccountFilter
+		if af.AppStoragePath != nil && *af.AppStoragePath != "" {
+			if h, err := parser.ReadAppStorageHint(*af.AppStoragePath); err == nil {
+				add(h.Email)
+			}
+		}
+		if af.IDEVSCDBPath != nil && *af.IDEVSCDBPath != "" {
+			if h, err := parser.ReadIDEVSCDBHint(*af.IDEVSCDBPath); err == nil {
+				add(h.Email)
+			}
+		}
+		for _, tokPath := range af.CLIOAuthTokenPaths {
+			if h, err := parser.ReadOAuthTokenHint(tokPath); err == nil {
+				add(h.Email)
+			}
+		}
+	}
+
+	out := make([]string, 0, len(seen))
+	for em := range seen {
+		out = append(out, em)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func warnUnmatchedBindings(cfg *config.DeviceConfig, stderr io.Writer) {
+	if cfg == nil || stderr == nil {
+		return
+	}
+	detected := detectLocalAccountEmails(cfg)
+	if len(detected) == 0 {
+		return
+	}
+	detectedSet := make(map[string]struct{}, len(detected))
+	for _, em := range detected {
+		detectedSet[em] = struct{}{}
+	}
+	for _, g := range cfg.Groups {
+		if !g.AccountFilter.Enabled || len(g.AccountFilter.FamilyEmails) == 0 {
+			continue
+		}
+		matched := false
+		for _, want := range g.AccountFilter.FamilyEmails {
+			if _, ok := detectedSet[strings.ToLower(strings.TrimSpace(want))]; ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			fmt.Fprintf(
+				stderr,
+				"warning: bound Google email %v does not match locally logged-in account(s) %v; update the member's email in Web UI (next sync auto-updates) or log in with the matching account\n",
+				g.AccountFilter.FamilyEmails,
+				detected,
+			)
+		}
+	}
 }

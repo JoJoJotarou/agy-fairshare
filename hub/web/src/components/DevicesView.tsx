@@ -271,7 +271,7 @@ export function DevicesView({
               <h3>
                 {enrollModal.memberName
                   ? `为「${enrollModal.memberName}」连接设备`
-                  : '连接本机设备'}
+                  : '连接设备'}
               </h3>
               <button type="button" class="icon-btn" onClick={() => setEnrollModal(null)}>
                 ×
@@ -279,7 +279,7 @@ export function DevicesView({
             </div>
             <div class="modal-body">
               <p class="modal-desc">
-                在本机终端运行下面这 1 条命令（10 分钟内有效，仅限使用一次）：
+                在要统计用量的电脑终端运行下面这 1 条命令（10 分钟内有效，仅限使用一次）：
               </p>
               <div class="code-box">
                 <code class="mono">{buildEnrollCommand(enrollModal.code)}</code>
@@ -296,7 +296,7 @@ export function DevicesView({
               </div>
               <div class="field-hint">
                 {enrollModal.email
-                  ? `CLI 将自动识别本机登录的 ${enrollModal.email}，自动忽略其他个人账号；同时加入其他家庭组时可在同一台电脑重复执行对方命令，互不冲突。`
+                  ? `CLI 将自动识别该设备上登录的 ${enrollModal.email}，自动忽略其他个人账号；同时加入其他家庭组时可在同一台电脑重复执行对方命令，互不冲突。`
                   : '绑定完成后执行 agy-fairshare run 即可自动同步用量。'}
               </div>
               <div class="modal-actions">
