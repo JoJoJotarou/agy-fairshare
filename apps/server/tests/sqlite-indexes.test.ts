@@ -166,7 +166,7 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
         {
           name: 'Q2_POOL_7D_BREAKDOWN',
           sql: SQL_Q2_POOL_7D_BREAKDOWN,
-          binds: ['grp-alpha', 'gemini', '2026-12-01T12:00:00Z'],
+          binds: ['grp-alpha', 'gemini', '2026-12-01T12:00:00Z', '2026-12-08T12:00:00Z'],
         },
         {
           name: 'Q3_USER_POOL_DUAL_WINDOW_SUM',
@@ -249,7 +249,7 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
         {
           name: 'Q12_POOL_7D_DAILY',
           sql: SQL_Q12_POOL_7D_DAILY,
-          binds: ['grp-alpha', 'gemini', '2026-12-01T12:00:00Z'],
+          binds: ['grp-alpha', 'gemini', '2026-12-01T12:00:00Z', '2026-12-08T12:00:00Z'],
         },
         {
           name: 'GROUPS_LIST_OPERATOR_ACTIVE',

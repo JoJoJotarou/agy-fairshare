@@ -1,6 +1,7 @@
 import { Archive, RotateCcw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
+import { BreakdownView } from '@/components/breakdown/BreakdownView';
 import { CreateGroupModal } from '@/components/CreateGroupModal';
 import { DevicesView } from '@/components/DevicesView';
 import { GroupSettingsView } from '@/components/GroupSettingsView';
@@ -9,7 +10,7 @@ import { BrandMark, Header } from '@/components/Header';
 import { LoginScreen } from '@/components/LoginScreen';
 import { MembersSharesView } from '@/components/MembersSharesView';
 import { ModelRatesView } from '@/components/ModelRatesView';
-import { BreakdownView, OverviewView } from '@/components/OverviewAndBreakdown';
+import { OverviewView } from '@/components/overview/OverviewView';
 import {
   ActionIconButton,
   ConfirmDialog,
@@ -348,11 +349,20 @@ function AppShell({
             {ws.tab === 'breakdown' && gid && (
               <BreakdownView
                 key={gid}
+                groupId={gid}
+                groupTimezone={
+                  ws.currentGroup?.group_timezone ?? adminOverview?.group_config?.group_timezone
+                }
                 breakdown={breakdown}
+                breakdownRange={ws.breakdownRange}
+                onRangeChange={ws.setBreakdownRange}
                 breakdownError={ws.breakdownError}
                 breakdownLoading={ws.breakdownQ.isValidating}
                 onRetryBreakdown={ws.retryBreakdown}
                 memberNames={ws.memberNameMap}
+                members={(adminOverview?.members ?? dashboard?.state?.members_online ?? [])
+                  .filter((m) => m.status === 'active')
+                  .map((m) => ({ user_id: m.user_id, display_name: m.display_name }))}
                 canManageGroup={ws.canManageGroup}
                 activeSubTab={ws.breakdownSub}
                 onSubTabChange={ws.setBreakdownSub}

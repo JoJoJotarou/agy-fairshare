@@ -6,7 +6,12 @@ import {
   type RecentEventsResponse,
 } from '@agy-fairshare/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { toUtcIso } from '../src/defaults.js';
+import {
+  formatUtcDateInTimezone,
+  getLocalMidnightMs,
+  getNextLocalMidnightMs,
+  toUtcIso,
+} from '../src/defaults.js';
 import { buildBumpStateVersionStatements } from '../src/state.js';
 import {
   ADMIN_TOKEN,
@@ -404,7 +409,9 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
       'user_id=',
       'cursor=not-valid-base64!!!',
       `cursor=${Buffer.from('{"event_ts":"bad","event_id":"123"}').toString('base64url')}`,
-      `cursor=${Buffer.from('{"event_ts":"2026-12-08T17:00:00Z"}').toString('base64url')}`,
+      `cursor=${Buffer.from('{"event_ts":"2026-12-08T17:00:00Z","event_id":"123"}').toString('base64url')}`,
+      `cursor=${Buffer.from('{"event_ts":"2026-12-08T17:00:00Z","event_id":"123","window_start":"2026-12-08T18:00:00Z","window_end":"2026-12-08T17:00:00Z","range":"today"}').toString('base64url')}`,
+      `cursor=${Buffer.from('{"event_ts":"2026-12-08T17:00:00Z","event_id":"123","window_start":"2026-12-08T16:00:00Z","window_end":"2026-12-08T18:00:00Z","range":"7d"}').toString('base64url')}&range=today`,
     ]) {
       const badRes = await h.req(`/v1/events/recent?group_id=home-ultra&${badQuery}`, {
         bearer: ADMIN_TOKEN,
@@ -470,5 +477,171 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
     expect(filtered.events.every((e) => e.user_id === 'bob' && e.pool_id === '3p')).toBe(true);
     expect(filtered.has_more).toBe(false);
     expect(filtered.next_cursor).toBeNull();
+  });
+
+  it('resolves DST spring-forward midnight skip (America/Santiago 2026-09-06 -> 04:00:00Z) in getLocalMidnightMs and getNextLocalMidnightMs', () => {
+    // In America/Santiago, 2026-09-05 23:59:59 (UTC-4, 2026-09-06T03:59:59Z) jumps to 2026-09-06 01:00:00 (UTC-3, 2026-09-06T04:00:00Z)
+    const duringDayMs = Date.parse('2026-09-06T12:00:00Z');
+    const resolvedMidnightMs = getLocalMidnightMs(duringDayMs, 'America/Santiago');
+    expect(new Date(resolvedMidnightMs).toISOString()).toBe('2026-09-06T04:00:00.000Z');
+    expect(formatUtcDateInTimezone(toUtcIso(resolvedMidnightMs), 'America/Santiago')).toBe(
+      '2026-09-06',
+    );
+    expect(formatUtcDateInTimezone(toUtcIso(resolvedMidnightMs - 1000), 'America/Santiago')).toBe(
+      '2026-09-05',
+    );
+
+    // Pre-midnight on 2026-09-05 local (2026-09-06T03:30:00Z is 2026-09-05 23:30 in Santiago)
+    const beforeSkipMs = Date.parse('2026-09-06T03:30:00Z');
+    const nextMidnightMs = getNextLocalMidnightMs(beforeSkipMs, 'America/Santiago');
+    expect(new Date(nextMidnightMs).toISOString()).toBe('2026-09-06T04:00:00.000Z');
+
+    // Backward DST rollback across midnight (Antarctica/Casey 2010-03-05 starts at 2010-03-04T13:00Z,
+    // rolls back to March 4 at 15:00Z, then restarts March 5 at 16:00Z): must pick FIRST start (13:00Z)
+    const caseyMar5Ms = Date.parse('2010-03-05T06:00:00Z');
+    expect(new Date(getLocalMidnightMs(caseyMar5Ms, 'Antarctica/Casey', 0)).toISOString()).toBe(
+      '2010-03-04T13:00:00.000Z',
+    );
+    const caseyMar4Ms = Date.parse('2010-03-04T12:00:00Z');
+    expect(new Date(getNextLocalMidnightMs(caseyMar4Ms, 'Antarctica/Casey')).toISOString()).toBe(
+      '2010-03-04T13:00:00.000Z',
+    );
+  });
+
+  it('excludes +2s future-skewed events across local midnight from today breakdown and daily[]', async () => {
+    // 2026-12-08T15:59:59Z = 2026-12-08 23:59:59 in Asia/Shanghai (local day 2026-12-08)
+    h.setNowMs(Date.parse('2026-12-08T15:59:59Z'));
+    const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra');
+
+    // Ingest one event inside today (15:59:50Z -> local 2026-12-08) and one +2s across midnight (16:00:01Z -> local 2026-12-09)
+    const ingRes = await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: '2026-12-08T15:59:59Z',
+        logs_flushed_until: '2026-12-08T15:59:59Z',
+        agent_version: '2.1.0',
+        is_backfill: false,
+        events: [
+          makeTestUsageEvent(101, 'gemini-4-neon', 1000, '2026-12-08T15:59:50Z'),
+          makeTestUsageEvent(102, 'gemini-4-hydrogen', 2000, '2026-12-08T16:00:01Z'),
+        ],
+      }),
+    });
+    expect(ingRes.status).toBe(200);
+
+    const bdRes = await h.req('/v1/breakdown?group_id=home-ultra&range=today', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(bdRes.status).toBe(200);
+    const bd = (await bdRes.json()) as BreakdownResponse;
+    expect(bd.window_start).toBe('2026-12-07T16:00:00Z');
+    expect(bd.window_end).toBe('2026-12-08T15:59:59Z');
+    expect(bd.items.map((i) => i.model)).toEqual(['gemini-4-neon']);
+    expect(bd.daily.map((d) => d.day)).toEqual(['2026-12-08']);
+  });
+
+  it('freezes window bounds inside GET /v1/events/recent cursor across local midnight', async () => {
+    const { aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // 2026-12-08T15:59:59Z = 1 second before Asia/Shanghai midnight (2026-12-08T16:00:00Z)
+    h.setNowMs(Date.parse('2026-12-08T15:59:59Z'));
+
+    // Seed 3 events in local 2026-12-08 (between 14:00Z and 15:59:58Z)
+    insertUsageEventRow({
+      eventId: makeEventId(201),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 1,
+      quotaMultiplier: 1,
+      quotaUsd: 1,
+      eventTs: '2026-12-08T15:59:58Z',
+    });
+    insertUsageEventRow({
+      eventId: makeEventId(202),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 1,
+      quotaMultiplier: 1,
+      quotaUsd: 1,
+      eventTs: '2026-12-08T15:30:00Z',
+    });
+    insertUsageEventRow({
+      eventId: makeEventId(203),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 1,
+      quotaMultiplier: 1,
+      quotaUsd: 1,
+      eventTs: '2026-12-08T15:00:00Z',
+    });
+
+    // Page 1 fetched 1s before midnight with limit=2 -> has_more: true
+    const p1Res = await h.req('/v1/events/recent?group_id=home-ultra&range=today&limit=2', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(p1Res.status).toBe(200);
+    const p1 = (await p1Res.json()) as RecentEventsResponse;
+    expect(p1.events.map((e) => e.event_id)).toEqual([makeEventId(201), makeEventId(202)]);
+    expect(p1.has_more).toBe(true);
+    expect(p1.next_cursor).toBeTruthy();
+    expect(p1.window_start).toBe('2026-12-07T16:00:00Z');
+    expect(p1.window_end).toBe('2026-12-08T15:59:59Z');
+
+    // Advance clock past midnight (2026-12-08T16:00:05Z -> new today starts at 16:00:00Z)
+    h.setNowMs(Date.parse('2026-12-08T16:00:05Z'));
+
+    // Page 2 using next_cursor still freezes the original window and returns the remaining row!
+    const p2Res = await h.req(
+      `/v1/events/recent?group_id=home-ultra&range=today&limit=2&cursor=${encodeURIComponent(p1.next_cursor!)}`,
+      { bearer: ADMIN_TOKEN },
+    );
+    expect(p2Res.status).toBe(200);
+    const p2 = (await p2Res.json()) as RecentEventsResponse;
+    expect(p2.events.map((e) => e.event_id)).toEqual([makeEventId(203)]);
+    expect(p2.has_more).toBe(false);
+    expect(p2.next_cursor).toBeNull();
+    expect(p2.window_start).toBe('2026-12-07T16:00:00Z');
+    expect(p2.window_end).toBe('2026-12-08T15:59:59Z');
+  });
+
+  it('recomputes legacy breakdown_cache entries missing range/window_start/window_end', async () => {
+    await h.seedGroupWithMembers('home-ultra');
+    const nowIso = toUtcIso(h.getNowMs());
+    const futureValidUntil = toUtcIso(h.getNowMs() + 300_000);
+
+    // Seed pre-upgrade breakdown_cache payload lacking range, window_start, and window_end
+    const legacyPayload = {
+      group_id: 'home-ultra',
+      computed_at: nowIso,
+      valid_until: futureValidUntil,
+      items: [],
+      daily: [],
+      model_rates: { schema_version: '2.1.0', models: {} },
+    };
+    await h.db
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         VALUES ('home-ultra', 'breakdown_cache:today', ?, ?)
+         ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .bind(JSON.stringify(legacyPayload), nowIso)
+      .run();
+
+    const res = await h.req('/v1/breakdown?group_id=home-ultra&range=today', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as BreakdownResponse;
+    expect(body.range).toBe('today');
+    expect(body.window_start).toBe('2026-12-08T16:00:00Z');
+    expect(body.window_end).toBe('2026-12-08T18:00:00Z');
   });
 });

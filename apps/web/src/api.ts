@@ -1,5 +1,6 @@
 import type {
   AdminOverview,
+  BreakdownRange,
   BreakdownResponse,
   DashboardResponse,
   DeviceRecord,
@@ -14,6 +15,7 @@ import type {
   NotifyResult,
   PlanTier,
   PoolId,
+  RecentEventsResponse,
   ShareMode,
   WindowType,
 } from '@agy-fairshare/shared';
@@ -109,8 +111,29 @@ export const hubApi = {
   getDashboard: (groupId: string) =>
     requestJson<DashboardResponse>(`/v1/dashboard?group_id=${encodeURIComponent(groupId)}`),
 
-  getBreakdown: (groupId: string) =>
-    requestJson<BreakdownResponse>(`/v1/breakdown?group_id=${encodeURIComponent(groupId)}`),
+  getBreakdown: (groupId: string, range: BreakdownRange = '7d') =>
+    requestJson<BreakdownResponse>(
+      `/v1/breakdown?group_id=${encodeURIComponent(groupId)}&range=${encodeURIComponent(range)}`,
+    ),
+
+  getRecentEvents: (params: {
+    groupId?: string;
+    range?: BreakdownRange;
+    limit?: number;
+    cursor?: string;
+    userId?: string;
+    poolId?: PoolId;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.groupId) qs.set('group_id', params.groupId);
+    if (params.range) qs.set('range', params.range);
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params.cursor) qs.set('cursor', params.cursor);
+    if (params.userId) qs.set('user_id', params.userId);
+    if (params.poolId) qs.set('pool_id', params.poolId);
+    const query = qs.toString();
+    return requestJson<RecentEventsResponse>(`/v1/events/recent${query ? `?${query}` : ''}`);
+  },
 
   getAdminOverview: (groupId: string) =>
     requestJson<AdminOverview>(`/v1/admin/overview?group_id=${encodeURIComponent(groupId)}`),

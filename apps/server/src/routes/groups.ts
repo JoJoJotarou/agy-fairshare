@@ -129,11 +129,18 @@ export function createGroupRoutes(deps: RouteDeps) {
         }>();
 
       if (row) {
+        const planTier = normalizePlanTier(row.plan_tier);
+        const cfg = await getGroupConfig(c.env.DB, row.group_id, {
+          name: row.group_name,
+          plan_tier: planTier,
+        });
         groups.push({
           group_id: row.group_id,
           group_name: row.group_name,
-          plan_tier: normalizePlanTier(row.plan_tier),
+          plan_tier: planTier,
           status: row.status,
+          group_timezone: cfg.group_timezone,
+          share_mode: cfg.share_mode,
           member_count: Number(row.member_count ?? 0),
           device_count: Number(row.device_count ?? 0),
           role: auth.role,

@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import {
+  formatDailyLabel,
+  formatEventTimestamp,
+  formatWindowSpan,
+} from '@/components/breakdown/rangeUtils';
 import { parseNavSearch, serializeNavUrl } from '@/hooks/useHubData';
 import {
   buildEqualMemberShares,
@@ -56,6 +61,13 @@ describe('Web Pure Logic Helpers', () => {
       breakdownSub: 'rates',
     });
 
+    expect(parseNavSearch('?group=grp_1&tab=breakdown&sub=events')).toEqual({
+      groupId: 'grp_1',
+      tab: 'breakdown',
+      settingsSub: 'general',
+      breakdownSub: 'events',
+    });
+
     // Unknown tab/sub fall back to defaults
     expect(parseNavSearch('?tab=bogus&sub=unknown&group=')).toEqual({
       groupId: null,
@@ -103,6 +115,49 @@ describe('Web Pure Logic Helpers', () => {
         '/app',
       ),
     ).toBe('/app?group=home-ultra&tab=breakdown&sub=rates');
+
+    expect(
+      serializeNavUrl({
+        groupId: 'home-ultra',
+        tab: 'breakdown',
+        settingsSub: 'general',
+        breakdownSub: 'events',
+      }),
+    ).toBe('/?group=home-ultra&tab=breakdown&sub=events');
+  });
+
+  it('formatWindowSpan, formatEventTimestamp, and formatDailyLabel format breakdown spans accurately', () => {
+    expect(
+      formatWindowSpan('2026-12-08T21:28:00Z', '2026-12-09T02:28:00Z', '5h', 'Asia/Shanghai'),
+    ).toBe('12/09 05:28 – 10:28');
+
+    expect(
+      formatWindowSpan('2026-12-08T16:00:00Z', '2026-12-09T02:28:00Z', 'today', 'Asia/Shanghai'),
+    ).toBe('12/09 00:00 – 10:28');
+
+    // Cross-day 5h window in Asia/Shanghai
+    expect(
+      formatWindowSpan('2026-12-08T14:00:00Z', '2026-12-08T19:00:00Z', '5h', 'Asia/Shanghai'),
+    ).toBe('12/08 22:00 – 12/09 03:00');
+
+    expect(
+      formatWindowSpan('2026-12-03T00:00:00Z', '2026-12-09T02:28:00Z', '7d', 'Asia/Shanghai'),
+    ).toBe('12/03 – 12/09');
+
+    expect(
+      formatWindowSpan('2026-11-10T00:00:00Z', '2026-12-09T02:28:00Z', '30d', 'Asia/Shanghai'),
+    ).toBe('11/10 – 12/09');
+
+    expect(formatEventTimestamp('2026-12-09T02:28:00Z', 'Asia/Shanghai')).toBe('12/09 10:28');
+    expect(formatDailyLabel('2026-12-09')).toBe('12/09');
+
+    // Missing or invalid timeZone falls back to UTC (matching server fallback)
+    expect(formatEventTimestamp('2026-12-08T23:30:00Z', undefined)).toBe('12/08 23:30');
+    expect(formatEventTimestamp('2026-12-08T23:30:00Z', null)).toBe('12/08 23:30');
+    expect(formatEventTimestamp('2026-12-08T23:30:00Z', 'Invalid/Timezone')).toBe('12/08 23:30');
+    expect(
+      formatWindowSpan('2026-12-08T18:30:00Z', '2026-12-08T23:30:00Z', '5h', 'Invalid/Timezone'),
+    ).toBe('12/08 18:30 – 23:30');
   });
 
   it('buildEqualMemberShares and normalizeMemberSharesTo100 conserve 100.0% and zero out inactive members', () => {

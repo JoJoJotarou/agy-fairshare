@@ -47,7 +47,7 @@ export const SQL_Q2_POOL_7D_BREAKDOWN = `SELECT user_id, client_app, model, COUN
         SUM(output_tokens) AS output_tokens,
         SUM(api_usd) AS api_usd, SUM(quota_usd) AS quota_usd, SUM(is_unpriced) AS unpriced_count
  FROM usage_events
- WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
+ WHERE group_id = ? AND pool_id = ? AND event_ts >= ? AND event_ts <= ?
  GROUP BY user_id, client_app, model`;
 
 // Q3: Instant per-user dual-window sum on POST /v1/ingest (covering idx_events_group_user_pool_ts)
@@ -133,7 +133,7 @@ export const SQL_Q12_POOL_7D_DAILY = `SELECT substr(event_ts, 1, 14) || CASE
         SUM(quota_usd) AS quota_usd,
         SUM(input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens) AS total_tokens
  FROM usage_events
- WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
+ WHERE group_id = ? AND pool_id = ? AND event_ts >= ? AND event_ts <= ?
  GROUP BY bucket_utc`;
 
 // Additional hot runtime queries covered by 0-SCAN index verification

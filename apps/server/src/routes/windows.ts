@@ -50,18 +50,23 @@ import type {
 const EventsCursorSchema = z.strictObject({
   event_ts: UtcIsoSchema,
   event_id: z.string().min(1).max(128),
+  window_start: UtcIsoSchema,
+  window_end: UtcIsoSchema,
+  range: BreakdownRangeSchema,
 });
 
-function encodeEventsCursor(eventTs: string, eventId: string): string {
-  const json = JSON.stringify({ event_ts: eventTs, event_id: eventId });
+type EventsCursor = z.infer<typeof EventsCursorSchema>;
+
+function encodeEventsCursor(cursor: EventsCursor): string {
+  const json = JSON.stringify(cursor);
   const bytes = new TextEncoder().encode(json);
   let bin = '';
   for (const b of bytes) bin += String.fromCharCode(b);
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function decodeEventsCursor(raw: string): { event_ts: string; event_id: string } | null {
-  if (!raw || raw.length > 512 || !/^[A-Za-z0-9_-]+={0,2}$/.test(raw)) {
+function decodeEventsCursor(raw: string): EventsCursor | null {
+  if (!raw || raw.length > 1024 || !/^[A-Za-z0-9_-]+={0,2}$/.test(raw)) {
     return null;
   }
   const normalized = raw.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
@@ -73,7 +78,9 @@ function decodeEventsCursor(raw: string): { event_ts: string; event_id: string }
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
     const parsed = EventsCursorSchema.safeParse(JSON.parse(json));
-    return parsed.success ? parsed.data : null;
+    if (!parsed.success) return null;
+    if (parsed.data.window_start > parsed.data.window_end) return null;
+    return parsed.data;
   } catch {
     return null;
   }
@@ -463,11 +470,14 @@ export function createWindowRoutes(deps: RouteDeps) {
     }
 
     const rawCursor = c.req.query('cursor');
-    let cursor: { event_ts: string; event_id: string } | null = null;
+    let cursor: EventsCursor | null = null;
     if (rawCursor !== undefined) {
       cursor = decodeEventsCursor(rawCursor);
       if (!cursor) {
         return jsonError(c, 400, 'bad_request', 'Malformed cursor');
+      }
+      if (cursor.range !== range) {
+        return jsonError(c, 400, 'bad_request', 'Cursor range does not match requested range');
       }
     }
 
@@ -480,12 +490,17 @@ export function createWindowRoutes(deps: RouteDeps) {
       return jsonError(c, 404, 'not_found', `Active group '${groupId}' not found`);
     }
 
-    const groupConfig = await getGroupConfig(c.env.DB, groupId, groupRow);
-    const { windowStartIso, windowEndIso } = resolveBreakdownWindow(
-      range,
-      nowMs,
-      groupConfig.group_timezone,
-    );
+    let windowStartIso: string;
+    let windowEndIso: string;
+    if (cursor) {
+      windowStartIso = cursor.window_start;
+      windowEndIso = cursor.window_end;
+    } else {
+      const groupConfig = await getGroupConfig(c.env.DB, groupId, groupRow);
+      const win = resolveBreakdownWindow(range, nowMs, groupConfig.group_timezone);
+      windowStartIso = win.windowStartIso;
+      windowEndIso = win.windowEndIso;
+    }
 
     const effectiveEndIso =
       cursor && cursor.event_ts < windowEndIso ? cursor.event_ts : windowEndIso;
@@ -545,7 +560,15 @@ export function createWindowRoutes(deps: RouteDeps) {
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
     const lastRow = pageRows[pageRows.length - 1];
     const nextCursor =
-      hasMore && lastRow ? encodeEventsCursor(lastRow.event_ts, lastRow.event_id) : null;
+      hasMore && lastRow
+        ? encodeEventsCursor({
+            event_ts: lastRow.event_ts,
+            event_id: lastRow.event_id,
+            window_start: windowStartIso,
+            window_end: windowEndIso,
+            range,
+          })
+        : null;
 
     const events: RecentEventItem[] = pageRows.map((r) => ({
       event_id: r.event_id,

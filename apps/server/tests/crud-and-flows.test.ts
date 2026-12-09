@@ -305,12 +305,15 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     expect(bobLogin.status).toBe(200);
     const bobCookie = extractSessionCookie(bobLogin);
 
-    // Bob's /v1/groups includes his profile (display_name + google_email) and is_operator=false
+    // Bob's /v1/groups includes his profile (display_name + google_email), group_timezone, and is_operator=false
     const bobGroups = (await (await req('/v1/groups', { cookie: bobCookie })).json()) as {
       is_operator: boolean;
+      groups: Array<{ group_id: string; group_timezone?: string; share_mode?: string }>;
       me: { display_name: string; google_email: string };
     };
     expect(bobGroups.is_operator).toBe(false);
+    expect(bobGroups.groups[0]?.group_timezone).toBe('Asia/Shanghai');
+    expect(bobGroups.groups[0]?.share_mode).toBe('custom');
     expect(bobGroups.me.display_name).toBe('Bob');
     expect(bobGroups.me.google_email).toBe('bob@gmail.com');
 

@@ -776,8 +776,19 @@ export async function getOrComputeBreakdown(
 
   if (!forceRecompute) {
     const cached = await getConfigKv<BreakdownResponse>(db, groupId, cacheKey);
-    if (cached && nowIso < cached.value.valid_until) {
-      return cached.value;
+    const val = cached?.value;
+    if (
+      val &&
+      typeof val === 'object' &&
+      typeof val.valid_until === 'string' &&
+      nowIso < val.valid_until &&
+      val.range === range &&
+      typeof val.window_start === 'string' &&
+      val.window_start.length > 0 &&
+      typeof val.window_end === 'string' &&
+      val.window_end.length > 0
+    ) {
+      return val;
     }
   }
 
@@ -865,9 +876,9 @@ export async function getOrComputeBreakdown(
         const [q2Res, q12Res] = await Promise.all([
           db
             .prepare(SQL_Q2_POOL_7D_BREAKDOWN)
-            .bind(groupId, poolId, startIso)
+            .bind(groupId, poolId, startIso, windowEndIso)
             .all<Omit<BreakdownItem, 'pool_id'>>(),
-          db.prepare(SQL_Q12_POOL_7D_DAILY).bind(groupId, poolId, startIso).all<{
+          db.prepare(SQL_Q12_POOL_7D_DAILY).bind(groupId, poolId, startIso, windowEndIso).all<{
             bucket_utc: string;
             api_usd: number;
             quota_usd: number;

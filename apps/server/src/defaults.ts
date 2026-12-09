@@ -159,7 +159,8 @@ function getZonedWallClockParts(
 
 /**
  * Compute UTC epoch ms for local midnight (00:00:00) `daysAgo` calendar days before `nowMs`
- * in the given IANA timezone (DST-safe via two-pass fixed-point offset lookup).
+ * in the given IANA timezone, resolving the first valid instant of that local date so
+ * DST spring-forward midnight skips (e.g. America/Santiago 00:00 -> 01:00) resolve cleanly.
  */
 export function getLocalMidnightMs(nowMs: number, timeZone: string, daysAgo = 0): number {
   try {
@@ -182,13 +183,56 @@ export function getLocalMidnightMs(nowMs: number, timeZone: string, daysAgo = 0)
       0,
       0,
     );
+    const targetUtcDate = new Date(targetAsUtc);
+    const targetDateStr = `${String(targetUtcDate.getUTCFullYear()).padStart(4, '0')}-${String(
+      targetUtcDate.getUTCMonth() + 1,
+    ).padStart(2, '0')}-${String(targetUtcDate.getUTCDate()).padStart(2, '0')}`;
+
+    const formatLocalDate = (ms: number) => {
+      const p = getZonedWallClockParts(ms, formatter);
+      return `${String(p.year).padStart(4, '0')}-${String(p.month).padStart(2, '0')}-${String(
+        p.day,
+      ).padStart(2, '0')}`;
+    };
+
     const offsetAt = (ms: number) => {
       const p = getZonedWallClockParts(ms, formatter);
       const localAsUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
       return localAsUtc - Math.floor(ms / 1000) * 1000;
     };
     const guess1 = targetAsUtc - offsetAt(targetAsUtc);
-    return targetAsUtc - offsetAt(guess1);
+    const estMs = targetAsUtc - offsetAt(guess1);
+    const estSec = Math.floor(estMs / 1000);
+
+    // Scan forward from well before estSec (handling backward DST midnight rollbacks like
+    // Antarctica/Casey where a date starts twice) in 15-minute steps to bracket the FIRST
+    // instant whose local date reaches targetDateStr, then binary-search to 1s precision.
+    const STEP_SEC = 900;
+    let loSec = estSec - 6 * 3600;
+    for (let i = 0; i < 16 && formatLocalDate(loSec * 1000) >= targetDateStr; i++) {
+      loSec -= 6 * 3600;
+    }
+    if (formatLocalDate(loSec * 1000) >= targetDateStr) {
+      return estMs;
+    }
+    let hiSec = loSec;
+    for (let i = 0; i < 200 && formatLocalDate(hiSec * 1000) < targetDateStr; i++) {
+      loSec = hiSec;
+      hiSec += STEP_SEC;
+    }
+    if (formatLocalDate(hiSec * 1000) < targetDateStr) {
+      return estMs;
+    }
+
+    while (loSec + 1 < hiSec) {
+      const midSec = loSec + Math.floor((hiSec - loSec) / 2);
+      if (formatLocalDate(midSec * 1000) < targetDateStr) {
+        loSec = midSec;
+      } else {
+        hiSec = midSec;
+      }
+    }
+    return hiSec * 1000;
   } catch {
     const d = new Date(nowMs);
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - daysAgo, 0, 0, 0);

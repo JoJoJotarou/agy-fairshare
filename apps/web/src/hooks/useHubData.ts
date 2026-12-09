@@ -11,6 +11,7 @@ import useSWR, { SWRConfig, useSWRConfig, type SWRConfiguration } from 'swr';
 import { ApiError, hubApi } from '@/api';
 import type {
   AdminOverview,
+  BreakdownRange,
   BreakdownResponse,
   DashboardResponse,
   DeviceRecord,
@@ -20,7 +21,7 @@ import type {
 export type AuthState = 'booting' | 'authed' | 'guest';
 export type TopTab = 'overview' | 'breakdown' | 'my-devices' | 'settings';
 export type SettingsSubTab = 'members' | 'devices' | 'rules' | 'general' | 'rates';
-export type BreakdownSubTab = 'usage' | 'rates';
+export type BreakdownSubTab = 'usage' | 'events' | 'rates';
 
 export interface NavState {
   groupId: string | null;
@@ -37,7 +38,7 @@ const VALID_SETTINGS_SUBS = new Set<SettingsSubTab>([
   'rules',
   'rates',
 ]);
-const VALID_BREAKDOWN_SUBS = new Set<BreakdownSubTab>(['usage', 'rates']);
+const VALID_BREAKDOWN_SUBS = new Set<BreakdownSubTab>(['usage', 'events', 'rates']);
 
 const DEFAULT_NAV: NavState = {
   groupId: null,
@@ -175,10 +176,14 @@ export function useDashboard(groupId: string | null, config?: SWRConfiguration<D
   );
 }
 
-export function useBreakdown(groupId: string | null, config?: SWRConfiguration<BreakdownResponse>) {
+export function useBreakdown(
+  groupId: string | null,
+  range: BreakdownRange = '7d',
+  config?: SWRConfiguration<BreakdownResponse>,
+) {
   return useSWR<BreakdownResponse>(
-    groupId ? (['breakdown', groupId] as const) : null,
-    ([, gid]: readonly ['breakdown', string]) => hubApi.getBreakdown(gid),
+    groupId ? (['breakdown', groupId, range] as const) : null,
+    ([, gid, r]: readonly ['breakdown', string, BreakdownRange]) => hubApi.getBreakdown(gid, r),
     config,
   );
 }
@@ -240,6 +245,7 @@ export function useHubWorkspace({
   const { mutate: globalMutate } = useSWRConfig();
   const clearCache = useClearHubCache();
   const [nav, setNav] = useState<NavState>(() => readNavFromLocation());
+  const [breakdownRange, setBreakdownRange] = useState<BreakdownRange>('7d');
   const [prefetchedBreakdownGroupId, setPrefetchedBreakdownGroupId] = useState<string | null>(null);
   const navRef = useRef<NavState>(nav);
   navRef.current = nav;
@@ -293,6 +299,7 @@ export function useHubWorkspace({
     if (authState === 'guest') {
       void clearCache();
       setPrefetchedBreakdownGroupId(null);
+      setBreakdownRange('7d');
       setNav(DEFAULT_NAV);
       writeNavHistory(DEFAULT_NAV, true);
     }
@@ -342,9 +349,11 @@ export function useHubWorkspace({
   );
   const needMyDevices = Boolean(gid && !isOperator && (tab === 'overview' || tab === 'my-devices'));
 
+  const activeBreakdownRange: BreakdownRange = tab === 'breakdown' ? breakdownRange : '7d';
+
   const dashboardQ = useDashboard(needDashboard ? gid : null, { refreshInterval: pollMs });
-  const breakdownQ = useBreakdown(needBreakdown ? gid : null, {
-    refreshInterval: tab === 'breakdown' ? pollMs : 0,
+  const breakdownQ = useBreakdown(needBreakdown ? gid : null, activeBreakdownRange, {
+    refreshInterval: tab === 'breakdown' && breakdownSub === 'usage' ? pollMs : 0,
     shouldRetryOnError: (err) =>
       tab === 'breakdown' && !(err instanceof ApiError && err.status === 401),
     errorRetryCount: 2,
@@ -405,7 +414,20 @@ export function useHubWorkspace({
       groupsQ.mutate(),
       needDashboard ? dashboardQ.mutate() : null,
       needBreakdown
-        ? breakdownQ.mutate()
+        ? Promise.all([
+            breakdownQ.mutate(),
+            gid
+              ? globalMutate(
+                  (key) =>
+                    Array.isArray(key) &&
+                    key[0] === 'breakdown' &&
+                    key[1] === gid &&
+                    key[2] !== activeBreakdownRange,
+                  undefined,
+                  { revalidate: false },
+                )
+              : null,
+          ])
         : gid
           ? globalMutate(
               (key) => Array.isArray(key) && key[0] === 'breakdown' && key[1] === gid,
@@ -436,6 +458,7 @@ export function useHubWorkspace({
     onSetSessionReady(false);
     onSetExplicitGuest(true);
     setPrefetchedBreakdownGroupId(null);
+    setBreakdownRange('7d');
     void clearCache();
     navigate(DEFAULT_NAV, { replace: true });
     notify('已退出登录');
@@ -456,6 +479,8 @@ export function useHubWorkspace({
     setSettingsSub,
     breakdownSub,
     setBreakdownSub,
+    breakdownRange,
+    setBreakdownRange,
     selectedGroupId,
     setSelectedGroupId,
     navigate,
