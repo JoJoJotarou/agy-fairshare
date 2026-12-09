@@ -46,6 +46,15 @@ export const PLAN_TIER_LABELS: Record<PlanTier, string> = {
   pro_1x: 'Pro',
 };
 
+export function formatRateUsd(n: number | null | undefined): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return '$0.00';
+  const fixed = n.toFixed(6);
+  const [intPart, fracPart = ''] = fixed.split('.');
+  const trimmedFrac = fracPart.replace(/0+$/, '');
+  const paddedFrac = trimmedFrac.length >= 2 ? trimmedFrac : trimmedFrac.padEnd(2, '0');
+  return `$${intPart}.${paddedFrac}`;
+}
+
 export function buildEnrollCommand(enrollCode: string): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://your-hub';
   return `agy-fairshare enroll --hub "${origin}" --code "${enrollCode}"`;

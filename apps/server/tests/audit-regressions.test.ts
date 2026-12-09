@@ -1,6 +1,7 @@
 import { NotificationEventSchema } from '@agy-fairshare/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp, runScheduledCleanup } from '../src/app.js';
+import { sha256Hex } from '../src/auth.js';
 import { processAnchorForWindow } from '../src/calibration.js';
 import {
   createDefaultGroupConfig,
@@ -134,7 +135,8 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
           rotate_web_token: true,
         }),
       })
-    ).json()) as { enroll_code: string; web_login_url: string };
+    ).json()) as { enroll_code: string; web_login_url: string | null };
+    expect(alice.web_login_url).toBeNull();
 
     const bob = (await (
       await req(`/v1/admin/members?group_id=${groupId}`, {
@@ -165,7 +167,6 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
     ).json()) as { device_token: string; device_id: string };
 
     return {
-      aliceWebToken: alice.web_login_url.split('#token=')[1],
       bobWebToken: bob.web_login_url.split('#token=')[1],
       aliceDeviceToken: aliceDev.device_token,
       aliceDeviceId: aliceDev.device_id,
@@ -293,8 +294,7 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
   // P1-1: TOCTOU after device revocation / member removal / admin session revoke
   // -------------------------------------------------------------------------
   it('P1-1: atomic TOCTOU guard rejects revoked device on concurrent ingest & anchor (401, 0 writes) and revoked admin session on mutations', async () => {
-    const { aliceDeviceToken, aliceDeviceId, aliceWebToken } =
-      await seedGroupWithMembers('home-ultra');
+    const { aliceDeviceToken, aliceDeviceId } = await seedGroupWithMembers('home-ultra');
 
     // Intercept db.batch to simulate device revocation racing AFTER authenticateDevice() but BEFORE batch commit!
     const origBatch = db.batch.bind(db);
@@ -376,24 +376,33 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
       .get() as { observed_at: string | null };
     expect(win.observed_at).toBeNull();
 
-    // Test concurrent admin demotion during PUT /v1/admin/config batch -> 403, 0 writes
+    // Test member_link login rejection for role='admin' AND concurrent admin session revocation during PUT /v1/admin/config -> 401, 0 writes
+    const seededAdminToken = 'agy_web_p1_1_legacy_admin_test_token';
+    db.sqlite
+      .prepare(
+        `UPDATE members SET web_token_hash = ? WHERE group_id = 'home-ultra' AND user_id = 'alice'`,
+      )
+      .run(await sha256Hex(seededAdminToken));
+    const blockedAdminLinkLogin = await req('/v1/auth/session', {
+      method: 'POST',
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ token: seededAdminToken }),
+    });
+    expect(blockedAdminLinkLogin.status).toBe(401);
+
     const loginRes = await req('/v1/auth/session', {
       method: 'POST',
       headers: SAME_ORIGIN_HEADERS,
-      body: JSON.stringify({ token: aliceWebToken }),
+      body: JSON.stringify({ token: ADMIN_TOKEN }),
     });
     expect(loginRes.status).toBe(200);
-    const aliceCookie = loginRes.headers.get('set-cookie')!.split(';')[0];
+    const opCookie = loginRes.headers.get('set-cookie')!.split(';')[0];
 
-    let demoteOnNextBatch = true;
+    let revokeSessionOnNextBatch = true;
     db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
-      if (demoteOnNextBatch) {
-        demoteOnNextBatch = false;
-        db.sqlite
-          .prepare(
-            `UPDATE members SET role = 'member' WHERE group_id = 'home-ultra' AND user_id = 'alice'`,
-          )
-          .run();
+      if (revokeSessionOnNextBatch) {
+        revokeSessionOnNextBatch = false;
+        db.sqlite.prepare(`DELETE FROM web_sessions`).run();
       }
       return origBatch<T>(stmts);
     }) as typeof db.batch;
@@ -401,11 +410,11 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
     const cfg = createDefaultGroupConfig('Hijacked Name', 'ultra_5x', 'home-ultra');
     const cfgRes = await req('/v1/admin/config?group_id=home-ultra', {
       method: 'PUT',
-      cookie: aliceCookie,
+      cookie: opCookie,
       headers: SAME_ORIGIN_HEADERS,
       body: JSON.stringify({ group_config: cfg }),
     });
-    expect(cfgRes.status).toBe(403);
+    expect(cfgRes.status).toBe(401);
     const gRow = db.sqlite
       .prepare(`SELECT name FROM groups WHERE group_id = 'home-ultra'`)
       .get() as { name: string };
@@ -426,7 +435,7 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
   // P1-2: Login CSRF & session invalidation on credential rotation
   // -------------------------------------------------------------------------
   it('P1-2: blocks login CSRF (cross-origin 403, text/plain 415) and invalidates sessions on web_token_hash & ADMIN_TOKENS rotation', async () => {
-    const { aliceWebToken } = await seedGroupWithMembers('home-ultra');
+    const { bobWebToken } = await seedGroupWithMembers('home-ultra');
 
     // Cross-origin login -> 403
     expect(
@@ -434,7 +443,7 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
         await req('/v1/auth/session', {
           method: 'POST',
           headers: { Origin: 'https://evil.example.com', 'Sec-Fetch-Site': 'cross-site' },
-          body: JSON.stringify({ token: aliceWebToken }),
+          body: JSON.stringify({ token: bobWebToken }),
         })
       ).status,
     ).toBe(403);
@@ -444,7 +453,7 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
       (
         await req('/v1/auth/session', {
           method: 'POST',
-          body: JSON.stringify({ token: aliceWebToken }),
+          body: JSON.stringify({ token: bobWebToken }),
         })
       ).status,
     ).toBe(403);
@@ -455,7 +464,7 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
         await req('/v1/auth/session', {
           method: 'POST',
           headers: { ...SAME_ORIGIN_HEADERS, 'Content-Type': 'text/plain' },
-          body: JSON.stringify({ token: aliceWebToken }),
+          body: JSON.stringify({ token: bobWebToken }),
         })
       ).status,
     ).toBe(415);
@@ -464,20 +473,20 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
     const mLogin = await req('/v1/auth/session', {
       method: 'POST',
       headers: SAME_ORIGIN_HEADERS,
-      body: JSON.stringify({ token: aliceWebToken }),
+      body: JSON.stringify({ token: bobWebToken }),
     });
     expect(mLogin.status).toBe(200);
     const memberCookie = mLogin.headers.get('set-cookie')!.split(';')[0];
     expect((await req('/v1/state', { cookie: memberCookie })).status).toBe(200);
 
-    // Rotate Alice's web_token_hash -> old member session immediately fails with 401!
+    // Rotate Bob's web_token_hash -> old member session immediately fails with 401!
     const rotRes = await req('/v1/admin/members?group_id=home-ultra', {
       method: 'POST',
       bearer: ADMIN_TOKEN,
       body: JSON.stringify({
-        user_id: 'alice',
-        display_name: 'Alice',
-        role: 'admin',
+        user_id: 'bob',
+        display_name: 'Bob',
+        role: 'member',
         status: 'active',
         share_weight: 0.5,
         rotate_web_token: true,
@@ -503,19 +512,33 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
   // -------------------------------------------------------------------------
   // P1-3: Group-scoped admin blocked from POST /v1/admin/groups
   // -------------------------------------------------------------------------
-  it('P1-3: rejects group-scoped member_link admin from POST /v1/admin/groups (403) while allowing operator admin_token session (201)', async () => {
-    const { aliceWebToken } = await seedGroupWithMembers('home-ultra');
+  it('P1-3: rejects member_link login for role=admin (401) and member session from POST /v1/admin/groups (403) while allowing operator admin_token session (201)', async () => {
+    const { bobWebToken } = await seedGroupWithMembers('home-ultra');
+    const seededAdminToken = 'agy_web_p1_3_legacy_admin_test_token';
+    db.sqlite
+      .prepare(
+        `UPDATE members SET web_token_hash = ? WHERE group_id = 'home-ultra' AND user_id = 'alice'`,
+      )
+      .run(await sha256Hex(seededAdminToken));
 
     const aliceLogin = await req('/v1/auth/session', {
       method: 'POST',
       headers: SAME_ORIGIN_HEADERS,
-      body: JSON.stringify({ token: aliceWebToken }),
+      body: JSON.stringify({ token: seededAdminToken }),
     });
-    const aliceCookie = aliceLogin.headers.get('set-cookie')!.split(';')[0];
+    expect(aliceLogin.status).toBe(401);
+
+    const bobLogin = await req('/v1/auth/session', {
+      method: 'POST',
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ token: bobWebToken }),
+    });
+    expect(bobLogin.status).toBe(200);
+    const bobCookie = bobLogin.headers.get('set-cookie')!.split(';')[0];
 
     const blocked = await req('/v1/admin/groups', {
       method: 'POST',
-      cookie: aliceCookie,
+      cookie: bobCookie,
       headers: SAME_ORIGIN_HEADERS,
       body: JSON.stringify({ group_id: 'rogue-group', name: 'Rogue', plan_tier: 'pro_1x' }),
     });
@@ -1560,7 +1583,7 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
       web_login_url: string | null;
     };
     expect(mBody.enroll_code).toBeTruthy();
-    expect(mBody.web_login_url).toContain('/#token=');
+    expect(mBody.web_login_url).toBeNull();
 
     // 4. Removing ADMIN_TOKENS from env STILL immediately revokes the operator session!
     env.ADMIN_TOKENS = 'different_admin_token_1234567890';
@@ -1571,8 +1594,21 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
   // -------------------------------------------------------------------------
   // Deep Audit Regressions (Session Guards, Admin Isolation, Notifiers, D1 Budget, State & Shares)
   // -------------------------------------------------------------------------
-  it('Audit-1: revoked-session DELETE guard, operator survival, group-admin isolation, /v1/me/* & recalibrate', async () => {
-    const { aliceWebToken, aliceDeviceToken } = await seedGroupWithMembers('home-ultra', 'pro_1x');
+  it('Audit-1: revoked-session DELETE guard, operator survival, member isolation, /v1/me/* & recalibrate', async () => {
+    const { aliceDeviceToken, bobWebToken } = await seedGroupWithMembers('home-ultra', 'pro_1x');
+    const seededAdminToken = 'agy_web_audit1_legacy_admin_test_token';
+    db.sqlite
+      .prepare(
+        `UPDATE members SET web_token_hash = ? WHERE group_id = 'home-ultra' AND user_id = 'alice'`,
+      )
+      .run(await sha256Hex(seededAdminToken));
+    const blockedAdminLogin = await req('/v1/auth/session', {
+      method: 'POST',
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ token: seededAdminToken }),
+    });
+    expect(blockedAdminLogin.status).toBe(401);
+
     const login = async (token: string) =>
       (
         await req('/v1/auth/session', {
@@ -1585,19 +1621,19 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
         .split(';')[0];
 
     const opCookie = await login(ADMIN_TOKEN);
-    const aliceCookie = await login(aliceWebToken);
+    const bobCookie = await login(bobWebToken);
 
-    // Group-scoped admin: /v1/groups reports role='admin', PATCH syncs preset caps, blocks archive (403) & self-delete (400)
-    const gBody = (await (await req('/v1/groups', { cookie: aliceCookie })).json()) as {
-      me: { role: string };
+    // Operator PATCH syncs preset caps, overrides & recalibrates; member cannot archive or manage members (403)
+    const gBody = (await (await req('/v1/groups', { cookie: opCookie })).json()) as {
+      is_operator: boolean;
     };
-    expect(gBody.me.role).toBe('admin');
+    expect(gBody.is_operator).toBe(true);
 
     expect(
       (
         await req('/v1/admin/groups/home-ultra', {
           method: 'PATCH',
-          cookie: aliceCookie,
+          cookie: opCookie,
           headers: SAME_ORIGIN_HEADERS,
           body: JSON.stringify({ plan_tier: 'ultra_20x' }),
         })
@@ -1618,7 +1654,7 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
       (
         await req('/v1/admin/windows/override?group_id=home-ultra', {
           method: 'POST',
-          cookie: aliceCookie,
+          cookie: opCookie,
           headers: SAME_ORIGIN_HEADERS,
           body: JSON.stringify({ pool_id: 'gemini', window_type: '5h', cap_usd: 999 }),
         })
@@ -1629,7 +1665,7 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
       (
         await req('/v1/admin/windows/gemini/5h/recalibrate?group_id=home-ultra', {
           method: 'POST',
-          cookie: aliceCookie,
+          cookie: opCookie,
           headers: SAME_ORIGIN_HEADERS,
         })
       ).status,
@@ -1640,7 +1676,7 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
       (
         await req('/v1/admin/groups/home-ultra', {
           method: 'PATCH',
-          cookie: aliceCookie,
+          cookie: bobCookie,
           headers: SAME_ORIGIN_HEADERS,
           body: JSON.stringify({ status: 'archived' }),
         })
@@ -1650,7 +1686,7 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
       (
         await req('/v1/admin/members/alice?group_id=home-ultra', {
           method: 'DELETE',
-          cookie: aliceCookie,
+          cookie: opCookie,
           headers: SAME_ORIGIN_HEADERS,
         })
       ).status,
@@ -1676,14 +1712,24 @@ describe('Codex 6.2 Sol Audit Regressions (P0, P1, P2)', () => {
       (
         await req('/v1/me/devices/ghost', {
           method: 'DELETE',
-          cookie: aliceCookie,
+          cookie: bobCookie,
           headers: SAME_ORIGIN_HEADERS,
         })
       ).status,
     ).toBe(404);
     expect(getVer()).toBe(verBefore);
 
-    // Operator removes Alice -> Alice's device revoked; operator archives group -> operator session stays 200
+    // Operator demotes Alice first, then removes Alice -> Alice's device revoked; operator session stays 200
+    expect(
+      (
+        await req('/v1/admin/members/alice?group_id=home-ultra', {
+          method: 'PATCH',
+          cookie: opCookie,
+          headers: SAME_ORIGIN_HEADERS,
+          body: JSON.stringify({ role: 'member' }),
+        })
+      ).status,
+    ).toBe(200);
     expect(
       (
         await req('/v1/admin/members/alice?group_id=home-ultra', {

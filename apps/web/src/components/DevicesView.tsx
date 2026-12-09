@@ -7,7 +7,6 @@ import {
   ConfirmDialog,
   DialogBody,
   EmptyStateCard,
-  SimpleSelect,
   UserAvatar,
 } from '@/components/shared/AppPrimitives';
 import { OsPlatformIcon } from '@/components/shared/BrandIcons';
@@ -59,7 +58,6 @@ export function DevicesView({
     expiresAt?: string;
   } | null>(null);
   const [enrollBusy, setEnrollBusy] = useState(false);
-  const [selectedMemberId, setSelectedMemberId] = useState<string>('');
   const [revoking, setRevoking] = useState<DeviceRecord | null>(null);
   const [revokeBusy, setRevokeBusy] = useState(false);
 
@@ -67,10 +65,10 @@ export function DevicesView({
   const renameErrId = useId();
 
   const memberNameById = new Map(members.map((m) => [m.user_id, m.display_name]));
-  const activeMembers = members.filter((m) => m.status !== 'removed');
-  const effectiveSelectedMemberId = activeMembers.some((m) => m.user_id === selectedMemberId)
-    ? selectedMemberId
-    : (activeMembers[0]?.user_id ?? '');
+  const adminMember =
+    mode === 'admin'
+      ? (members.find((m) => m.status === 'active' && m.role === 'admin') ?? null)
+      : null;
   const visibleDevices = showRevoked ? devices : devices.filter((d) => d.status === 'active');
 
   async function handleConnectDevice() {
@@ -84,16 +82,15 @@ export function DevicesView({
           expiresAt: res.enroll_code_expires_at,
         });
       } else {
-        const targetId = effectiveSelectedMemberId;
-        if (!targetId) {
-          notify('请先在「成员与份额」中添加成员');
+        if (!adminMember) {
+          notify('先在「成员与份额」将自己标记为管理员账号后，即可绑定本机设备');
           return;
         }
-        const res = await hubApi.issueAdminEnrollCode(groupId, targetId, 10);
+        const res = await hubApi.issueAdminEnrollCode(groupId, adminMember.user_id, 10);
         setEnrollModal({
           code: res.enroll_code,
-          email: res.google_email,
-          memberName: memberNameById.get(targetId) || targetId,
+          email: res.google_email ?? adminMember.google_email ?? null,
+          memberName: adminMember.display_name,
           expiresAt: res.enroll_code_expires_at,
         });
       }
@@ -163,32 +160,24 @@ export function DevicesView({
               ? myGoogleEmail
                 ? `绑定 Google 账号：${myGoogleEmail}。支持在多台电脑上同时安装并自动汇总用量。`
                 : '在这里自助生成绑定命令，管理已连接的电脑设备。'
-              : '查看家庭组内所有已连接设备的心跳状态，支持重命名、解绑或直接签发绑定命令。'}
+              : '查看家庭组内所有已连接设备的心跳状态，支持重命名或解绑；可在此生成管理员本机绑定命令（其他成员可通过各自专属链接自助绑定）。'}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {mode === 'admin' && activeMembers.length > 0 && (
-            <SimpleSelect
-              variant="compact"
-              value={effectiveSelectedMemberId}
-              options={activeMembers.map((m) => ({
-                value: m.user_id,
-                label: `为 ${m.display_name} 绑定`,
-              }))}
-              onValueChange={setSelectedMemberId}
-              ariaLabel="选择要绑定的成员"
-              className="w-auto min-w-40"
-            />
-          )}
+        <div className="flex flex-col items-start gap-1.5 sm:items-end">
           <Button
             type="button"
             size="sm"
             onClick={handleConnectDevice}
-            disabled={enrollBusy || (mode === 'admin' && activeMembers.length === 0)}
+            disabled={enrollBusy || (mode === 'admin' && !adminMember)}
           >
-            {enrollBusy ? '生成中…' : '+ 连接新设备'}
+            {enrollBusy ? '生成中…' : mode === 'admin' ? '+ 连接我的设备' : '+ 连接新设备'}
           </Button>
+          {mode === 'admin' && !adminMember && (
+            <p className="text-xs text-muted-foreground">
+              先在「成员与份额」将自己标记为管理员账号后，即可绑定本机设备
+            </p>
+          )}
         </div>
       </div>
 
@@ -214,12 +203,14 @@ export function DevicesView({
             description={
               mode === 'member'
                 ? '获取 1 条终端命令并在电脑上执行，即可自动汇总 4 端用量与官方配额快照。'
-                : '在右上角选择成员并点击「+ 连接新设备」，即可生成一次性绑定命令。'
+                : adminMember
+                  ? '点击「+ 连接我的设备」即可为自己生成本机绑定命令；其他成员可通过各自专属链接自助绑定。'
+                  : '先在「成员与份额」将自己标记为管理员账号后，即可绑定本机设备；家庭成员可通过各自专属链接自助绑定。'
             }
             action={
-              (mode === 'member' || activeMembers.length > 0) && (
+              (mode === 'member' || Boolean(adminMember)) && (
                 <Button type="button" size="sm" onClick={handleConnectDevice} disabled={enrollBusy}>
-                  {enrollBusy ? '生成中…' : '+ 连接新设备'}
+                  {enrollBusy ? '生成中…' : mode === 'admin' ? '+ 连接我的设备' : '+ 连接新设备'}
                 </Button>
               )
             }

@@ -545,7 +545,9 @@ export function Header({
                         {me.display_name}
                       </div>
                       <div className="mono mt-0.5 truncate text-xs text-muted-foreground">
-                        {me.google_email || myDevicesEmail || '家庭成员'}
+                        {me.google_email ||
+                          myDevicesEmail ||
+                          (isOperator ? '平台管理员' : '家庭成员')}
                       </div>
                     </div>
                     <div className="my-1 h-px bg-border" />
@@ -589,7 +591,12 @@ export function Header({
             <Tabs value={tab} onValueChange={(val) => onTabChange(val as TopTab)}>
               <TabsList variant="nav" aria-label="主导航">
                 {navItems.map((item) => (
-                  <TabsTrigger key={item.value} value={item.value}>
+                  <TabsTrigger
+                    key={item.value}
+                    value={item.value}
+                    onMouseEnter={item.value === 'breakdown' ? onPrefetchBreakdown : undefined}
+                    onFocus={item.value === 'breakdown' ? onPrefetchBreakdown : undefined}
+                  >
                     {item.label}
                   </TabsTrigger>
                 ))}

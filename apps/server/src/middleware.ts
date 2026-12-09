@@ -182,20 +182,9 @@ export function buildAdminSessionGuardClause(
   return {
     sql: ` AND EXISTS (
       SELECT 1 FROM web_sessions s
-      LEFT JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id
-      LEFT JOIN groups g ON g.group_id = s.group_id
       WHERE s.session_hash = ?
         AND s.expires_at > ?
-        AND (
-          s.auth_method = 'admin_token'
-          OR (
-            m.status IS NOT NULL AND m.status != 'removed'
-            AND g.status = 'active'
-            AND m.role = 'admin'
-            AND m.web_token_hash IS NOT NULL
-            AND s.credential_hash = m.web_token_hash
-          )
-        )
+        AND s.auth_method = 'admin_token'
     )`,
     binds: [auth.sessionHash, nowIso],
   };
@@ -215,20 +204,7 @@ export function buildAdminSessionVerifyStmt(
        SET expires_at = expires_at
        WHERE session_hash = ?
          AND expires_at > ?
-         AND (
-           auth_method = 'admin_token'
-           OR EXISTS (
-             SELECT 1 FROM members m
-             JOIN groups g ON g.group_id = m.group_id
-             WHERE m.group_id = web_sessions.group_id
-               AND m.user_id = web_sessions.user_id
-               AND m.status != 'removed'
-               AND g.status = 'active'
-               AND m.role = 'admin'
-               AND m.web_token_hash IS NOT NULL
-               AND web_sessions.credential_hash = m.web_token_hash
-           )
-         )`,
+         AND auth_method = 'admin_token'`,
     )
     .bind(auth.sessionHash, nowIso);
 }

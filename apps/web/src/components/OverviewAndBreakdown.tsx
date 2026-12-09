@@ -1,4 +1,13 @@
-import { CalendarDays, ChevronDown, Clock, FilterX, Users, X } from 'lucide-react';
+import {
+  AlertCircle,
+  CalendarDays,
+  ChevronDown,
+  Clock,
+  FilterX,
+  RefreshCw,
+  Users,
+  X,
+} from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
 import {
   EmptyStateCard,
@@ -809,10 +818,19 @@ export function OverviewView({
                 />
               </div>
 
-              <div className="tnum mt-3 text-sm font-medium text-muted-foreground">
-                {myFairUsd > 0 && !heroHeadline.isPaused
-                  ? `估算约剩 ~${formatUsd(activeSnap.user_remaining_quota_usd)} / ~${formatUsd(myFairUsd)} 约定份额`
-                  : '当前不参与本轮分配'}
+              <div className="tnum mt-3 flex flex-col gap-1">
+                <div className="text-sm font-medium text-muted-foreground">
+                  {myFairUsd > 0 && !heroHeadline.isPaused
+                    ? `估算约剩 ~${formatUsd(activeSnap.user_remaining_quota_usd)} / ~${formatUsd(myFairUsd)} 约定份额`
+                    : '当前不参与本轮分配'}
+                </div>
+                <div className="text-xs text-muted-foreground">
+                  {heroHeadline.isPaused
+                    ? `已暂停 · 占全池 ${activeSnap.user_pool_pct.toFixed(1)}%`
+                    : heroHeadline.usedPct !== null
+                      ? `个人已用 ${heroHeadline.usedPct.toFixed(1)}% · 占全池 ${activeSnap.user_pool_pct.toFixed(1)}%`
+                      : `暂无个人份额数据 · 占全池 ${activeSnap.user_pool_pct.toFixed(1)}%`}
+                </div>
               </div>
               {heroNote && (
                 <p className="tnum mt-3 text-xs leading-relaxed text-muted-foreground">
@@ -1048,6 +1066,8 @@ export function OverviewView({
                     : 'var(--foreground)';
 
             const st = rowStatusLabel(snap.status, snap.remaining_reason);
+            const isRowPaused =
+              snap.remaining_reason === 'paused_or_zero_weight' || snap.status === 'N_A';
             const tok = snap.tokens ?? ZERO_TOKENS;
             const tokTotal = sumTokens(tok);
             const hit = cacheHitPct(tok);
@@ -1104,13 +1124,16 @@ export function OverviewView({
                     </div>
                     <div className="tnum mt-1.5 flex items-center justify-between gap-2 text-xs text-muted-foreground">
                       <span>
-                        占全池 {snap.user_pool_pct.toFixed(1)}% · 份额{' '}
-                        {snap.user_fair_share_pct.toFixed(1)}%
+                        {isRowPaused
+                          ? `已暂停 · 占全池 ${snap.user_pool_pct.toFixed(1)}%`
+                          : snap.user_share_progress_pct !== null
+                            ? `个人已用 ${Math.round(snap.user_share_progress_pct)}% · 占全池 ${snap.user_pool_pct.toFixed(1)}%`
+                            : `暂无数据 · 占全池 ${snap.user_pool_pct.toFixed(1)}%`}
                       </span>
                       <span>
-                        {snap.user_share_progress_pct !== null
-                          ? `已用份额 ${Math.round(snap.user_share_progress_pct)}%`
-                          : '不参与分配'}
+                        {isRowPaused
+                          ? '不参与分配'
+                          : `份额 ${snap.user_fair_share_pct.toFixed(0)}%`}
                       </span>
                     </div>
                   </div>
@@ -1208,6 +1231,9 @@ export function OverviewView({
 
 interface BreakdownViewProps {
   breakdown: BreakdownResponse | null;
+  breakdownError?: unknown;
+  breakdownLoading?: boolean;
+  onRetryBreakdown?: () => void | Promise<void>;
   memberNames: Record<string, string>;
   canManageGroup?: boolean;
   activeSubTab?: BreakdownSubTab;
@@ -1217,6 +1243,9 @@ interface BreakdownViewProps {
 
 export function BreakdownView({
   breakdown,
+  breakdownError,
+  breakdownLoading = false,
+  onRetryBreakdown,
   memberNames,
   canManageGroup = false,
   activeSubTab,
@@ -1343,6 +1372,39 @@ export function BreakdownView({
   }, [filteredBreakdown, shareDim, memberNames, modelRatesMap]);
 
   if (!breakdown) {
+    if (breakdownError) {
+      const errDesc =
+        breakdownError instanceof Error && breakdownError.message
+          ? breakdownError.message
+          : '请检查网络连接后重试加载近 7 天消费明细。';
+      return (
+        <div className="mx-auto max-w-130 py-4">
+          <h1 className="sr-only">消费明细</h1>
+          <EmptyStateCard
+            icon={<AlertCircle className="size-5 text-destructive" aria-hidden="true" />}
+            title="消费明细加载失败"
+            description={errDesc}
+            action={
+              onRetryBreakdown && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={breakdownLoading}
+                  onClick={() => void onRetryBreakdown()}
+                >
+                  <RefreshCw
+                    className={cn('size-3.5', breakdownLoading && 'animate-spin')}
+                    aria-hidden="true"
+                  />
+                  {breakdownLoading ? '加载中…' : '重新加载'}
+                </Button>
+              )
+            }
+          />
+        </div>
+      );
+    }
     return <BreakdownSkeleton />;
   }
 
@@ -1539,9 +1601,7 @@ export function BreakdownView({
                         {item.label}
                       </span>
                       {item.multiplier !== null && (
-                        <Badge variant="muted" size="xs">
-                          {item.multiplier}×
-                        </Badge>
+                        <MultiplierBadge multiplier={item.multiplier} size="xs" />
                       )}
                     </span>
                     <span className="flex shrink-0 items-center gap-2.5">

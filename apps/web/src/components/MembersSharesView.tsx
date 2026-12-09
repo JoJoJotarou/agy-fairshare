@@ -1,7 +1,6 @@
-import { Link2, Pencil, Terminal, Users } from 'lucide-react';
+import { Link2, Pencil, Users } from 'lucide-react';
 import { type FormEvent, useEffect, useId, useMemo, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
-import { EnrollCommandModal } from '@/components/GuideAndEnrollModals';
 import {
   ActionIconButton,
   ConfirmDialog,
@@ -23,6 +22,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import type { GroupConfig, MemberRecord, MemberStatus, ShareMode } from '@/types';
@@ -32,6 +32,7 @@ interface MembersSharesViewProps {
   groupId: string;
   members: MemberRecord[];
   groupConfig: GroupConfig;
+  currentUserId?: string | null;
   onRefresh: () => Promise<void>;
   notify: (msg: string) => void;
 }
@@ -40,6 +41,7 @@ export function MembersSharesView({
   groupId,
   members,
   groupConfig,
+  currentUserId,
   onRefresh,
   notify,
 }: MembersSharesViewProps) {
@@ -53,6 +55,7 @@ export function MembersSharesView({
   const [showAdd, setShowAdd] = useState(false);
   const [addName, setAddName] = useState('');
   const [addEmail, setAddEmail] = useState('');
+  const [addIsAdmin, setAddIsAdmin] = useState(false);
   const [addBusy, setAddBusy] = useState(false);
   const [addErr, setAddErr] = useState<string | null>(null);
 
@@ -61,6 +64,7 @@ export function MembersSharesView({
   const [editName, setEditName] = useState('');
   const [editEmail, setEditEmail] = useState('');
   const [editStatus, setEditStatus] = useState<MemberStatus>('active');
+  const [editIsAdmin, setEditIsAdmin] = useState(false);
   const [editBusy, setEditBusy] = useState(false);
   const [editErr, setEditErr] = useState<string | null>(null);
   const [deletingMember, setDeletingMember] = useState<MemberRecord | null>(null);
@@ -71,18 +75,13 @@ export function MembersSharesView({
   );
   const [linkBusy, setLinkBusy] = useState(false);
 
-  // Direct bind-device modal (for admin binding own machine without switching accounts)
-  const [bindModal, setBindModal] = useState<{
-    member: MemberRecord;
-    code: string;
-    expiresAt: string;
-  } | null>(null);
-
   const addNameId = useId();
   const addEmailId = useId();
+  const addIsAdminId = useId();
   const editNameId = useId();
   const editEmailId = useId();
   const editStatusId = useId();
+  const editIsAdminId = useId();
 
   const visibleMembers = useMemo(() => members.filter((m) => m.status !== 'removed'), [members]);
   const activeMembers = useMemo(
@@ -130,7 +129,8 @@ export function MembersSharesView({
     editing &&
     (editName.trim() !== editing.display_name.trim() ||
       editEmail.trim().toLowerCase() !== (editing.google_email ?? '').trim().toLowerCase() ||
-      editStatus !== editing.status),
+      editStatus !== editing.status ||
+      editIsAdmin !== (editing.role === 'admin')),
   );
 
   function applyEqualDraft() {
@@ -261,9 +261,10 @@ export function MembersSharesView({
       const res = await hubApi.createMember(groupId, {
         display_name: dn,
         google_email: em,
+        role: addIsAdmin ? 'admin' : 'member',
         status: 'active',
         share_weight: initialWeight,
-        rotate_web_token: true,
+        rotate_web_token: !addIsAdmin,
       });
       // If group is in equal mode, automatically rebalance equal weights cleanly
       if (serverShareMode === 'equal') {
@@ -272,8 +273,11 @@ export function MembersSharesView({
       setShowAdd(false);
       setAddName('');
       setAddEmail('');
+      setAddIsAdmin(false);
       await onRefresh();
-      setLinkModal({ member: res.member, url: res.web_login_url });
+      if (!addIsAdmin && res.web_login_url) {
+        setLinkModal({ member: res.member, url: res.web_login_url });
+      }
       notify(
         serverShareMode === 'custom'
           ? `已添加成员「${dn}」（已按默认均分比例接入，可在下方微调自定义份额）`
@@ -291,6 +295,7 @@ export function MembersSharesView({
     setEditName(m.display_name);
     setEditEmail(m.google_email || '');
     setEditStatus(m.status);
+    setEditIsAdmin(m.role === 'admin');
     setEditErr(null);
   }
 
@@ -314,6 +319,7 @@ export function MembersSharesView({
       await hubApi.patchMember(groupId, editing.user_id, {
         display_name: dn,
         google_email: em || null,
+        role: editIsAdmin ? 'admin' : 'member',
         status: editStatus,
       });
       if (statusChanged && serverShareMode === 'equal') {
@@ -383,22 +389,10 @@ export function MembersSharesView({
     }
   }
 
-  async function handleDirectBind(m: MemberRecord) {
-    try {
-      const res = await hubApi.issueAdminEnrollCode(groupId, m.user_id, 10);
-      setBindModal({
-        member: m,
-        code: res.enroll_code,
-        expiresAt: res.enroll_code_expires_at,
-      });
-    } catch (err) {
-      notify(err instanceof ApiError ? err.message : '生成绑定命令失败，请稍后重试');
-    }
-  }
-
   function openAddModal() {
     setAddName('');
     setAddEmail('');
+    setAddIsAdmin(false);
     setAddErr(null);
     setShowAdd(true);
   }
@@ -473,6 +467,7 @@ export function MembersSharesView({
               <tbody className="divide-y divide-border">
                 {visibleMembers.map((m) => {
                   const isActive = m.status === 'active';
+                  const isMe = Boolean(currentUserId && m.user_id === currentUserId);
                   const displayPct =
                     shareMode === 'equal'
                       ? (m.effective_share_pct ?? 0).toFixed(1)
@@ -483,7 +478,14 @@ export function MembersSharesView({
                       <td className="px-4 py-3 font-semibold text-foreground">
                         <div className="flex items-center gap-2.5">
                           <UserAvatar name={m.display_name} size="sm" />
-                          <span className="truncate">{m.display_name}</span>
+                          <div className="flex min-w-0 items-center">
+                            <span className="truncate">{m.display_name}</span>
+                            {isMe && (
+                              <span className="shrink-0 text-xs font-normal text-muted-foreground">
+                                （我）
+                              </span>
+                            )}
+                          </div>
                         </div>
                       </td>
                       <td className="px-4 py-3">
@@ -526,15 +528,14 @@ export function MembersSharesView({
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center justify-end gap-1">
-                          <ActionIconButton label="专属链接" onClick={() => void openLinkModal(m)}>
-                            <Link2 className="size-3.5" />
-                          </ActionIconButton>
-                          <ActionIconButton
-                            label="设备绑定命令"
-                            onClick={() => void handleDirectBind(m)}
-                          >
-                            <Terminal className="size-3.5" />
-                          </ActionIconButton>
+                          {m.role !== 'admin' && (
+                            <ActionIconButton
+                              label="专属链接"
+                              onClick={() => void openLinkModal(m)}
+                            >
+                              <Link2 className="size-3.5" />
+                            </ActionIconButton>
+                          )}
                           <ActionIconButton label="编辑成员" onClick={() => openEditMember(m)}>
                             <Pencil className="size-3.5" />
                           </ActionIconButton>
@@ -625,6 +626,23 @@ export function MembersSharesView({
                   邮箱的用量，忽略其个人账号。
                 </p>
               </div>
+              <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
+                <div className="min-w-0 flex-1">
+                  <label htmlFor={addIsAdminId} className="text-sm font-medium text-foreground">
+                    标记为我（管理员本组账号）
+                  </label>
+                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                    开启后右上角与看板将以此成员显示你的个人配额
+                  </p>
+                </div>
+                <Switch
+                  id={addIsAdminId}
+                  size="sm"
+                  checked={addIsAdmin}
+                  onCheckedChange={setAddIsAdmin}
+                  className="mt-0.5 shrink-0"
+                />
+              </div>
               {addErr && (
                 <div className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15">
                   {addErr}
@@ -642,7 +660,7 @@ export function MembersSharesView({
                 取消
               </Button>
               <Button type="submit" size="sm" disabled={addBusy || addName.trim().length === 0}>
-                {addBusy ? '添加中…' : '添加并生成专属链接'}
+                {addBusy ? '添加中…' : addIsAdmin ? '添加成员' : '添加并生成专属链接'}
               </Button>
             </DialogFooter>
           </form>
@@ -707,6 +725,23 @@ export function MembersSharesView({
                   ]}
                   onValueChange={(val) => setEditStatus(val as MemberStatus)}
                   ariaLabel="配额状态"
+                />
+              </div>
+              <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
+                <div className="min-w-0 flex-1">
+                  <label htmlFor={editIsAdminId} className="text-sm font-medium text-foreground">
+                    标记为我（管理员本组账号）
+                  </label>
+                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                    开启后右上角与看板将以此成员显示你的个人配额
+                  </p>
+                </div>
+                <Switch
+                  id={editIsAdminId}
+                  size="sm"
+                  checked={editIsAdmin}
+                  onCheckedChange={setEditIsAdmin}
+                  className="mt-0.5 shrink-0"
                 />
               </div>
               {editErr && (
@@ -819,16 +854,6 @@ export function MembersSharesView({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      <EnrollCommandModal
-        open={Boolean(bindModal)}
-        enrollCode={bindModal?.code ?? ''}
-        email={bindModal?.member.google_email ?? null}
-        memberName={bindModal?.member.display_name}
-        expiresAt={bindModal?.expiresAt}
-        onClose={() => setBindModal(null)}
-        notify={notify}
-      />
 
       <ConfirmDialog
         open={Boolean(deletingMember)}

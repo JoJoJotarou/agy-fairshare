@@ -212,6 +212,7 @@ export async function authenticateWebSession(
       !row.user_id ||
       !row.member_status ||
       row.member_status === 'removed' ||
+      row.role === 'admin' ||
       row.group_status !== 'active' ||
       !row.credential_hash ||
       !row.web_token_hash ||

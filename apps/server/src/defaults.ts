@@ -109,21 +109,35 @@ export function formatUtcInTimezone(utcIso: string, timeZone: string): string {
   }
 }
 
-export function formatUtcDateInTimezone(utcIso: string, timeZone: string): string {
-  const ms = Date.parse(utcIso);
-  if (!Number.isFinite(ms)) return utcIso.slice(0, 10);
+export function createTimezoneDateFormatter(timeZone: string): (utcIso: string) => string {
+  let formatter: Intl.DateTimeFormat | null = null;
   try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
+    formatter = new Intl.DateTimeFormat('en-CA', {
       timeZone,
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
-    }).formatToParts(new Date(ms));
-    const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
-    return `${get('year')}-${get('month')}-${get('day')}`;
+    });
   } catch {
-    return utcIso.slice(0, 10);
+    formatter = null;
   }
+
+  return (utcIso: string): string => {
+    if (!formatter) return utcIso.slice(0, 10);
+    const ms = Date.parse(utcIso);
+    if (!Number.isFinite(ms)) return utcIso.slice(0, 10);
+    try {
+      const parts = formatter.formatToParts(new Date(ms));
+      const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
+      return `${get('year')}-${get('month')}-${get('day')}`;
+    } catch {
+      return utcIso.slice(0, 10);
+    }
+  };
+}
+
+export function formatUtcDateInTimezone(utcIso: string, timeZone: string): string {
+  return createTimezoneDateFormatter(timeZone)(utcIso);
 }
 
 export function stripHollowFairnessFields<T extends Record<string, unknown>>(fairness: T): T {

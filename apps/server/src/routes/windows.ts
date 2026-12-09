@@ -10,6 +10,7 @@ import { normalizePlanTier, TIER_PRESETS, toUtcIso } from '../defaults.js';
 import {
   buildAdminSessionGuardClause,
   buildAdminSessionVerifyStmt,
+  isWorkerOperator,
   jsonError,
   parseJsonBody,
   rejectRevokedAdminSession,
@@ -20,6 +21,7 @@ import {
 import {
   buildBumpStateVersionStatements,
   buildStateEtag,
+  type CachedGroupState,
   getOrComputeBreakdown,
   getOrComputeGroupState,
   projectUserState,
@@ -146,6 +148,38 @@ async function applyWindowOverride(
   });
 }
 
+async function resolveDefaultTargetUserId(
+  db: D1Database,
+  groupId: string,
+  auth: AuthContext,
+  cached: CachedGroupState,
+): Promise<string | null> {
+  if (!isWorkerOperator(auth)) {
+    return auth.userId && cached.per_user[auth.userId] ? auth.userId : null;
+  }
+
+  let adminUserId = cached.admin_user_id;
+  if (adminUserId === undefined) {
+    const adminRow = await db
+      .prepare(
+        `SELECT user_id FROM members
+         WHERE group_id = ? AND role = 'admin' AND status = 'active'
+         ORDER BY joined_at ASC, user_id ASC
+         LIMIT 1`,
+      )
+      .bind(groupId)
+      .first<{ user_id: string }>();
+    adminUserId = adminRow?.user_id ?? null;
+  }
+  if (adminUserId && cached.per_user[adminUserId]) {
+    return adminUserId;
+  }
+
+  const firstActive =
+    cached.members_online.find((m) => m.status === 'active') ?? cached.members_online[0];
+  return firstActive?.user_id ?? null;
+}
+
 export function createWindowRoutes(deps: RouteDeps) {
   const router = new Hono<{ Bindings: Env }>();
 
@@ -174,14 +208,9 @@ export function createWindowRoutes(deps: RouteDeps) {
       return jsonError(c, 404, 'not_found', `Active group '${groupId}' not found`);
     }
 
-    let targetUserId = requestedUserId ?? auth.userId;
-    if (!targetUserId || !cached.per_user[targetUserId]) {
-      if (auth.role === 'admin' && !requestedUserId) {
-        const firstActive =
-          cached.members_online.find((m) => m.status === 'active') ?? cached.members_online[0];
-        targetUserId = firstActive?.user_id ?? null;
-      }
-    }
+    const targetUserId = requestedUserId
+      ? requestedUserId
+      : await resolveDefaultTargetUserId(c.env.DB, groupId, auth, cached);
 
     if (!targetUserId || !cached.per_user[targetUserId]) {
       return jsonError(
@@ -241,12 +270,7 @@ export function createWindowRoutes(deps: RouteDeps) {
       return jsonError(c, 404, 'not_found', `Active group '${groupId}' not found`);
     }
 
-    let targetUserId = auth.userId;
-    if (!targetUserId || !cached.per_user[targetUserId]) {
-      const firstActive =
-        cached.members_online.find((m) => m.status === 'active') ?? cached.members_online[0];
-      targetUserId = firstActive?.user_id ?? null;
-    }
+    const targetUserId = await resolveDefaultTargetUserId(c.env.DB, groupId, auth, cached);
     if (!targetUserId || !cached.per_user[targetUserId]) {
       return c.json({
         empty_members: true,

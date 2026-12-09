@@ -92,6 +92,7 @@ export function createAnchorRoutes(deps: RouteDeps) {
     const groupConfig = await getGroupConfig(c.env.DB, auth.groupId);
 
     let updatedWindows = 0;
+    let updated7d = false;
     let ignoredOutOfOrder = 0;
     let authFailed = false;
     const updatedPools = new Set<PoolId>();
@@ -111,6 +112,7 @@ export function createAnchorRoutes(deps: RouteDeps) {
       }
       if (res.updated) {
         updatedWindows += 1;
+        if (anchor.window_type === '7d') updated7d = true;
         updatedPools.add(anchor.pool_id);
       }
       if (res.ignoredOutOfOrder) ignoredOutOfOrder += 1;
@@ -121,7 +123,14 @@ export function createAnchorRoutes(deps: RouteDeps) {
     }
 
     if (updatedWindows > 0) {
-      await c.env.DB.batch(buildBumpStateVersionStatements(c.env.DB, auth.groupId, nowIso, true));
+      await c.env.DB.batch(
+        buildBumpStateVersionStatements(
+          c.env.DB,
+          auth.groupId,
+          nowIso,
+          updated7d ? true : 'state_only',
+        ),
+      );
       const poolList = Array.from(updatedPools);
       if (poolList.length > 0) {
         const alertTask = runPoolLowAlerts(

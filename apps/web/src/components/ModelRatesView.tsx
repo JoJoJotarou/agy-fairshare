@@ -21,6 +21,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import type { ModelRateEntry, ModelRates, PoolId } from '@/types';
+import { formatRateUsd } from '@/utils';
 
 interface ModelRatesViewProps {
   groupId?: string;
@@ -129,6 +130,10 @@ export function ModelRatesView({
     const id = editing.modelId.trim().toLowerCase();
     if (!id) {
       setErr('请输入模型 ID');
+      return;
+    }
+    if ((editing.isNew || editing.originalId !== id) && Object.hasOwn(rates.models, id)) {
+      setErr(`模型 ID「${id}」已存在，请直接编辑原条目或更换 ID`);
       return;
     }
     const entry: ModelRateEntry = {
@@ -278,16 +283,16 @@ export function ModelRatesView({
                   <Badge variant="muted">{entry.pool_id === 'gemini' ? 'Gemini' : '3P'}</Badge>
                 </td>
                 <td className="tnum px-4 py-3 text-right text-muted-foreground">
-                  ${entry.input_per_1m_usd}
+                  {formatRateUsd(entry.input_per_1m_usd)}
                 </td>
                 <td className="tnum px-4 py-3 text-right text-muted-foreground">
-                  ${entry.cache_read_per_1m_usd}
+                  {formatRateUsd(entry.cache_read_per_1m_usd)}
                 </td>
                 <td className="tnum px-4 py-3 text-right text-muted-foreground">
-                  ${entry.cache_creation_per_1m_usd}
+                  {formatRateUsd(entry.cache_creation_per_1m_usd)}
                 </td>
                 <td className="tnum px-4 py-3 text-right text-muted-foreground">
-                  ${entry.output_per_1m_usd}
+                  {formatRateUsd(entry.output_per_1m_usd)}
                 </td>
                 <td className="tnum px-4 py-3 text-right">
                   <MultiplierBadge multiplier={entry.quota_multiplier} />

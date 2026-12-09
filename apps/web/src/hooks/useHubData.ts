@@ -337,13 +337,41 @@ export function useHubWorkspace({
   const dashboardQ = useDashboard(needDashboard ? gid : null, { refreshInterval: pollMs });
   const breakdownQ = useBreakdown(needBreakdown ? gid : null, {
     refreshInterval: tab === 'breakdown' ? pollMs : 0,
+    shouldRetryOnError: (err) =>
+      tab === 'breakdown' && !(err instanceof ApiError && err.status === 401),
+    errorRetryCount: 2,
+    errorRetryInterval: 2000,
   });
   const adminQ = useAdminOverview(needAdmin ? gid : null, { refreshInterval: pollMs });
   const myDevicesQ = useMyDevices(needMyDevices, { refreshInterval: pollMs });
 
+  const breakdownMutateRef = useRef(breakdownQ.mutate);
+  breakdownMutateRef.current = breakdownQ.mutate;
+  const breakdownErrorRef = useRef<unknown>(null);
+  breakdownErrorRef.current = breakdownQ.error;
+  const breakdownValidatingRef = useRef(false);
+  breakdownValidatingRef.current = breakdownQ.isValidating;
+
+  // Recover if an earlier hover-prefetch failed before the user switched to breakdown
+  useEffect(() => {
+    if (
+      tab === 'breakdown' &&
+      gid &&
+      breakdownErrorRef.current &&
+      !breakdownValidatingRef.current
+    ) {
+      void breakdownMutateRef.current();
+    }
+  }, [tab, gid]);
+
   const prefetchBreakdown = useCallback(() => {
     if (!gid) return;
     setPrefetchedBreakdownGroupId(gid);
+  }, [gid]);
+
+  const retryBreakdown = useCallback(async () => {
+    if (!gid) return;
+    await breakdownMutateRef.current();
   }, [gid]);
 
   const syncing =
@@ -364,7 +392,20 @@ export function useHubWorkspace({
   };
 
   const refreshAdmin = async () => {
-    await Promise.all([adminQ.mutate(), groupsQ.mutate()]);
+    await Promise.all([
+      adminQ.mutate(),
+      groupsQ.mutate(),
+      needDashboard ? dashboardQ.mutate() : null,
+      needBreakdown
+        ? breakdownQ.mutate()
+        : gid
+          ? globalMutate(
+              (key) => Array.isArray(key) && key[0] === 'breakdown' && key[1] === gid,
+              undefined,
+              { revalidate: false },
+            )
+          : null,
+    ]);
   };
 
   const handleLoginSuccess = async () => {
@@ -422,12 +463,14 @@ export function useHubWorkspace({
     groupsQ,
     dashboardQ,
     breakdownQ,
+    breakdownError: breakdownQ.error ?? null,
     adminQ,
     myDevicesQ,
     memberNameMap,
     refreshActive,
     refreshAdmin,
     prefetchBreakdown,
+    retryBreakdown,
     handleLoginSuccess,
     handleLogout,
   };

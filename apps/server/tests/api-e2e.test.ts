@@ -96,6 +96,8 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
       web_login_url: string;
     };
 
+    expect(aliceData.web_login_url).toBeNull();
+
     const bobRes = await req('/v1/admin/members?group_id=home-ultra', {
       method: 'POST',
       bearer: ADMIN_TOKEN,
@@ -137,7 +139,6 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
 
     return {
       aliceEnroll: aliceData.enroll_code,
-      aliceWebToken: aliceData.web_login_url.split('#token=')[1],
       bobEnroll: bobData.enroll_code,
       bobWebToken: bobData.web_login_url.split('#token=')[1],
       daveEnroll: daveData.enroll_code,
@@ -672,7 +673,7 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
   });
 
   it('immediately revokes BOTH device token and web session on member removal, and enforces CSRF on cookie mutations', async () => {
-    const { aliceWebToken, bobEnroll, bobWebToken } = await seedTwoGroups();
+    const { bobEnroll, bobWebToken } = await seedTwoGroups();
 
     // Enroll Bob's device
     const bDev = (await (
@@ -696,19 +697,19 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     expect(bobLogin.status).toBe(200);
     const bobCookie = bobLogin.headers.get('set-cookie')!.split(';')[0];
 
-    // Alice (admin) logs in via web token (with same-origin CSRF headers)
-    const aliceLogin = await req('/v1/auth/session', {
+    // Operator logs in via ADMIN_TOKEN (with same-origin CSRF headers)
+    const adminLogin = await req('/v1/auth/session', {
       method: 'POST',
       headers: { Origin: 'https://hub.example.test', 'Sec-Fetch-Site': 'same-origin' },
-      body: JSON.stringify({ token: aliceWebToken }),
+      body: JSON.stringify({ token: ADMIN_TOKEN, group_id: 'home-ultra' }),
     });
-    expect(aliceLogin.status).toBe(200);
-    const aliceCookie = aliceLogin.headers.get('set-cookie')!.split(';')[0];
+    expect(adminLogin.status).toBe(200);
+    const adminCookie = adminLogin.headers.get('set-cookie')!.split(';')[0];
 
     // Cookie-authenticated mutation WITHOUT Origin / Sec-Fetch-Site -> 403 csrf_rejected!
     const csrfBad = await req('/v1/admin/members/bob?group_id=home-ultra', {
       method: 'PATCH',
-      cookie: aliceCookie,
+      cookie: adminCookie,
       body: JSON.stringify({ status: 'removed' }),
     });
     expect(csrfBad.status).toBe(403);
@@ -717,7 +718,7 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     // Cross-origin CSRF attempt -> 403 csrf_rejected!
     const csrfEvil = await req('/v1/admin/members/bob?group_id=home-ultra', {
       method: 'PATCH',
-      cookie: aliceCookie,
+      cookie: adminCookie,
       headers: { Origin: 'https://evil.example.com', 'Sec-Fetch-Site': 'cross-site' },
       body: JSON.stringify({ status: 'removed' }),
     });
@@ -726,7 +727,7 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     // Valid same-origin admin cookie removes Bob -> 200
     const removeOk = await req('/v1/admin/members/bob?group_id=home-ultra', {
       method: 'PATCH',
-      cookie: aliceCookie,
+      cookie: adminCookie,
       headers: { Origin: 'https://hub.example.test', 'Sec-Fetch-Site': 'same-origin' },
       body: JSON.stringify({ status: 'removed' }),
     });
@@ -842,7 +843,7 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
   });
 
   it('concurrent enroll code redemption succeeds at most once; device delete, rates update, session logout, and 4 webhook channels work', async () => {
-    const { aliceWebToken } = await seedTwoGroups();
+    const { bobWebToken } = await seedTwoGroups();
 
     // Issue fresh enroll code via POST /v1/admin/members/:user_id/enroll-code
     const codeRes = await req('/v1/admin/members/alice/enroll-code?group_id=home-ultra', {
@@ -982,7 +983,7 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     const loginRes = await req('/v1/auth/session', {
       method: 'POST',
       headers: { Origin: 'https://hub.example.test', 'Sec-Fetch-Site': 'same-origin' },
-      body: JSON.stringify({ token: aliceWebToken }),
+      body: JSON.stringify({ token: bobWebToken }),
     });
     const cookie = loginRes.headers.get('set-cookie')!.split(';')[0];
     expect((await req('/v1/auth/session', { method: 'DELETE', cookie })).status).toBe(403);

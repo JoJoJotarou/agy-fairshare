@@ -247,8 +247,7 @@ function AppShell({
     ? (adminOverview?.members.find((m) => m.status === 'active' && m.role === 'admin') ?? null)
     : null;
   const headerMe =
-    ws.me ??
-    (adminMember
+    ws.isOperator && adminMember
       ? {
           user_id: adminMember.user_id,
           display_name: adminMember.display_name,
@@ -257,7 +256,8 @@ function AppShell({
           group_id: gid ?? '',
           google_email: adminMember.google_email ?? null,
         }
-      : null);
+      : ws.me;
+  const currentUserId = adminMember?.user_id ?? (!ws.isOperator ? (ws.me?.user_id ?? null) : null);
 
   return (
     <>
@@ -324,7 +324,7 @@ function AppShell({
                 dashboard={dashboard}
                 isOperator={ws.isOperator}
                 canManageGroup={ws.canManageGroup}
-                currentUserId={headerMe?.user_id ?? null}
+                currentUserId={currentUserId}
                 activeDeviceCount={
                   adminOverview
                     ? adminOverview.devices.filter((d) => d.status === 'active').length
@@ -349,6 +349,9 @@ function AppShell({
               <BreakdownView
                 key={gid}
                 breakdown={breakdown}
+                breakdownError={ws.breakdownError}
+                breakdownLoading={ws.breakdownQ.isValidating}
+                onRetryBreakdown={ws.retryBreakdown}
                 memberNames={ws.memberNameMap}
                 canManageGroup={ws.canManageGroup}
                 activeSubTab={ws.breakdownSub}
@@ -401,6 +404,7 @@ function AppShell({
                     groupId={gid}
                     members={adminOverview.members}
                     groupConfig={adminOverview.group_config}
+                    currentUserId={currentUserId}
                     onRefresh={ws.refreshAdmin}
                     notify={notify}
                   />

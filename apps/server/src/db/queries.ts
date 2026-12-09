@@ -168,7 +168,7 @@ export const SQL_ENROLL_LOOKUP_BY_KEY = `SELECT group_id, value_json FROM config
 export const SQL_MEMBER_WEB_TOKEN_LOOKUP = `SELECT m.group_id, m.user_id, m.role
  FROM members m
  JOIN groups g ON g.group_id = m.group_id
- WHERE m.web_token_hash = ? AND m.status != 'removed' AND g.status = 'active'`;
+ WHERE m.web_token_hash = ? AND m.status != 'removed' AND m.role != 'admin' AND g.status = 'active'`;
 
 export const SQL_WEB_SESSIONS_DELETE_USER = `DELETE FROM web_sessions WHERE group_id = ? AND user_id = ?`;
 

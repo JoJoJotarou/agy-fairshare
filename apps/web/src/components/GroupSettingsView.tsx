@@ -1,5 +1,5 @@
 import { Plus, RefreshCw, RotateCcw, X } from 'lucide-react';
-import { type FormEvent, type KeyboardEvent, useEffect, useId, useState } from 'react';
+import { type FormEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
 import {
   ActionIconButton,
@@ -191,6 +191,7 @@ export function GroupSettingsView({
   // Card 2: Window Caps & Confirmations
   const [capDrafts, setCapDrafts] = useState<Record<string, string>>({});
   const [capErrors, setCapErrors] = useState<Record<string, string>>({});
+  const prevSavedCapsRef = useRef<Record<string, string>>({});
   const [winBusyKey, setWinBusyKey] = useState<string | null>(null);
   const [winConfirm, setWinConfirm] = useState<{
     action: 'reset' | 'recalibrate';
@@ -259,6 +260,19 @@ export function GroupSettingsView({
     setTailHoursErr(null);
   }, [groupConfig.fairness.tail_7d_enabled, groupConfig.fairness.tail_7d_hours]);
 
+  function discardAlerts() {
+    setWarnPct(String(groupConfig.fairness.warn_pct));
+    setNearPct(String(groupConfig.fairness.near_limit_pct));
+    const nextThresholds = savedPoolLowKey ? savedPoolLowKey.split(',').map(Number) : [];
+    setPoolLowEnabled(nextThresholds.length > 0);
+    setPoolLowThresholds(nextThresholds);
+    setPoolLowDraft('');
+    setWarnErr(null);
+    setNearErr(null);
+    setPoolLowErr(null);
+    setNotifierDraft(buildNotifierDraft(groupConfig.notifiers));
+  }
+
   useEffect(() => {
     setWarnPct(String(groupConfig.fairness.warn_pct));
     setNearPct(String(groupConfig.fairness.near_limit_pct));
@@ -312,12 +326,40 @@ export function GroupSettingsView({
     notifierDraft.clearGenericUrl;
 
   useEffect(() => {
-    const next: Record<string, string> = {};
+    const nextSaved: Record<string, string> = {};
     for (const w of windows) {
-      next[`${w.pool_id}:${w.window_type}`] = String(w.cap_usd);
+      nextSaved[`${w.pool_id}:${w.window_type}`] = String(w.cap_usd);
     }
-    setCapDrafts(next);
-    setCapErrors({});
+    const prevSaved = prevSavedCapsRef.current;
+
+    setCapDrafts((prevDrafts) => {
+      const nextDrafts: Record<string, string> = {};
+      for (const [key, savedVal] of Object.entries(nextSaved)) {
+        const prevDraft = prevDrafts[key];
+        const prevSavedVal = prevSaved[key];
+        const isSavedByThisUpdate =
+          savedVal !== prevSavedVal &&
+          prevDraft !== undefined &&
+          prevDraft.trim() !== '' &&
+          Number(prevDraft.trim()) === Number(savedVal);
+        const isDirty =
+          prevDraft !== undefined && prevDraft !== prevSavedVal && !isSavedByThisUpdate;
+        nextDrafts[key] = isDirty ? prevDraft : savedVal;
+      }
+      return nextDrafts;
+    });
+
+    setCapErrors((prevErrors) => {
+      const nextErrors: Record<string, string> = {};
+      for (const [key, errMsg] of Object.entries(prevErrors)) {
+        if (key in nextSaved && nextSaved[key] === prevSaved[key]) {
+          nextErrors[key] = errMsg;
+        }
+      }
+      return nextErrors;
+    });
+
+    prevSavedCapsRef.current = nextSaved;
   }, [windows]);
 
   const patchDraft = (partial: Partial<NotifierDraft>) =>
@@ -552,7 +594,7 @@ export function GroupSettingsView({
 
   async function handleTestNotify() {
     if (hasUnsavedAlerts) {
-      notify('通知配置有未保存修改，请先点击「保存通知设置」再测试');
+      notify('通知配置有未保存修改，请先点击「保存更改」再测试');
       return;
     }
     setTestBusy(true);
@@ -1253,19 +1295,44 @@ export function GroupSettingsView({
             />
           </div>
 
-          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-3.5">
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={handleTestNotify}
-              disabled={testBusy}
-            >
-              {testBusy ? '发送中…' : '发送测试通知'}
-            </Button>
-            <Button type="submit" size="sm" disabled={alertBusy || !hasUnsavedAlerts}>
-              {alertBusy ? '保存中…' : '保存通知设置'}
-            </Button>
+          <div
+            className={cn(
+              'flex flex-wrap items-center gap-2 transition-all',
+              hasUnsavedAlerts
+                ? 'sticky bottom-4 z-20 justify-between rounded-xl border border-border bg-card/95 px-4 py-3 shadow-md backdrop-blur'
+                : 'justify-end border-t border-border pt-3.5',
+            )}
+          >
+            {hasUnsavedAlerts && (
+              <span className="text-xs font-medium text-muted-foreground">
+                通知配置有未保存更改
+              </span>
+            )}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {hasUnsavedAlerts && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={discardAlerts}
+                  disabled={alertBusy}
+                >
+                  放弃更改
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={handleTestNotify}
+                disabled={testBusy}
+              >
+                {testBusy ? '发送中…' : '发送测试通知'}
+              </Button>
+              <Button type="submit" size="sm" disabled={alertBusy || !hasUnsavedAlerts}>
+                {alertBusy ? '保存中…' : '保存更改'}
+              </Button>
+            </div>
           </div>
         </form>
       )}

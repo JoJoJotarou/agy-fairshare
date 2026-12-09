@@ -7,8 +7,8 @@ import {
 } from './db/queries.js';
 import {
   createDefaultGroupConfig,
+  createTimezoneDateFormatter,
   DEFAULT_MODEL_RATES,
-  formatUtcDateInTimezone,
   normalizePlanTier,
   POOLS,
   round2,
@@ -51,6 +51,7 @@ export interface CachedGroupState {
   computed_at: string;
   valid_until: string;
   members_online: MemberOnline[];
+  admin_user_id?: string | null;
   member_emails?: Record<string, string | null>;
   per_user: Record<
     string,
@@ -172,7 +173,7 @@ export function buildBumpStateVersionStatements(
   db: D1Database,
   groupId: string,
   nowIso: string,
-  invalidateCaches = false,
+  invalidateCaches: boolean | 'state_only' = false,
   guardSql = '',
   guardBinds: unknown[] = [],
 ): D1PreparedStatement[] {
@@ -189,12 +190,21 @@ export function buildBumpStateVersionStatements(
       )
       .bind(groupId, nowIso, ...guardBinds),
   ];
-  if (invalidateCaches) {
+  if (invalidateCaches === true) {
     stmts.push(
       db
         .prepare(
           `DELETE FROM config_kv
            WHERE group_id = ? AND key IN ('state_cache', 'breakdown_cache')${guardSql}`,
+        )
+        .bind(groupId, ...guardBinds),
+    );
+  } else if (invalidateCaches === 'state_only') {
+    stmts.push(
+      db
+        .prepare(
+          `DELETE FROM config_kv
+           WHERE group_id = ? AND key = 'state_cache'${guardSql}`,
         )
         .bind(groupId, ...guardBinds),
     );
@@ -676,6 +686,9 @@ export async function getOrComputeGroupState(
       memberEmails[m.user_id] = m.google_email ?? null;
     }
 
+    const adminUserId =
+      members.find((m) => m.status === 'active' && m.role === 'admin')?.user_id ?? null;
+
     const cachedState: CachedGroupState = {
       schema_version: SCHEMA_VERSION,
       group_id: groupRow.group_id,
@@ -684,6 +697,7 @@ export async function getOrComputeGroupState(
       computed_at: nowIso,
       valid_until: validUntilIso,
       members_online: membersOnline,
+      admin_user_id: adminUserId,
       member_emails: memberEmails,
       per_user: perUser,
     };
@@ -700,13 +714,9 @@ export async function getOrComputeGroupState(
            WHERE v.group_id = ? AND v.key = 'state_version' AND CAST(v.value_json AS INTEGER) = ?
          )
          ON CONFLICT(group_id, key) DO UPDATE
-         SET value_json = excluded.value_json, updated_at = excluded.updated_at
-         WHERE EXISTS (
-           SELECT 1 FROM config_kv v
-           WHERE v.group_id = config_kv.group_id AND v.key = 'state_version' AND CAST(v.value_json AS INTEGER) = ?
-         )`,
+         SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
       )
-      .bind(groupId, JSON.stringify(cachedState), nowIso, groupId, stateVersion, stateVersion)
+      .bind(groupId, JSON.stringify(cachedState), nowIso, groupId, stateVersion)
       .run();
 
     if ((casRes.meta?.changes ?? 0) > 0) {
@@ -839,6 +849,8 @@ export async function getOrComputeBreakdown(
       }),
     );
 
+    const formatLocalDate = createTimezoneDateFormatter(groupConfig.group_timezone);
+
     for (const { poolId, q2Res, q12Res } of poolQueryResults) {
       for (const row of q2Res.results ?? []) {
         items.push({
@@ -862,7 +874,7 @@ export async function getOrComputeBreakdown(
         { api_usd: number; quota_usd: number; total_tokens: number }
       >();
       for (const row of q12Res.results ?? []) {
-        const localDay = formatUtcDateInTimezone(row.bucket_utc, groupConfig.group_timezone);
+        const localDay = formatLocalDate(row.bucket_utc);
         const cur = localDayMap.get(localDay) ?? { api_usd: 0, quota_usd: 0, total_tokens: 0 };
         cur.api_usd += Number(row.api_usd);
         cur.quota_usd += Number(row.quota_usd);
@@ -909,13 +921,9 @@ export async function getOrComputeBreakdown(
            WHERE v.group_id = ? AND v.key = 'state_version' AND CAST(v.value_json AS INTEGER) = ?
          )
          ON CONFLICT(group_id, key) DO UPDATE
-         SET value_json = excluded.value_json, updated_at = excluded.updated_at
-         WHERE EXISTS (
-           SELECT 1 FROM config_kv v
-           WHERE v.group_id = config_kv.group_id AND v.key = 'state_version' AND CAST(v.value_json AS INTEGER) = ?
-         )`,
+         SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
       )
-      .bind(groupId, JSON.stringify(response), nowIso, groupId, stateVersion, stateVersion)
+      .bind(groupId, JSON.stringify(response), nowIso, groupId, stateVersion)
       .run();
 
     if ((casRes.meta?.changes ?? 0) > 0) {

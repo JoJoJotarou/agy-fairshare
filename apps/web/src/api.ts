@@ -121,6 +121,7 @@ export const hubApi = {
     payload: {
       display_name: string;
       google_email?: string | null;
+      role?: MemberRole;
       status?: MemberStatus;
       share_weight?: number;
       rotate_web_token?: boolean;
@@ -137,6 +138,7 @@ export const hubApi = {
     payload: {
       display_name?: string;
       google_email?: string | null;
+      role?: MemberRole;
       status?: MemberStatus;
       share_weight?: number;
     },

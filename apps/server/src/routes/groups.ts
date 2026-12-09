@@ -4,7 +4,7 @@ import {
   UpdateSharesInputSchema,
 } from '@agy-fairshare/shared';
 import { Hono } from 'hono';
-import { authenticateAny, randomTokenHex, sha256Hex } from '../auth.js';
+import { authenticateAny } from '../auth.js';
 import { SQL_GROUPS_LIST_OPERATOR_ACTIVE, SQL_GROUPS_LIST_OPERATOR_ALL } from '../db/queries.js';
 import {
   normalizeGoogleEmail,
@@ -239,14 +239,12 @@ export function createGroupRoutes(deps: RouteDeps) {
     );
 
     if (initMember) {
-      const rawWebToken = `agy_web_${randomTokenHex(24)}`;
-      const webTokenHash = await sha256Hex(rawWebToken);
       stmts.push(
         c.env.DB.prepare(
           `INSERT INTO members (
              group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
            )
-           SELECT ?, ?, ?, ?, 'member', 'active', 1.0, ?, ?, ?
+           SELECT ?, ?, ?, ?, 'member', 'active', 1.0, NULL, ?, ?
            FROM (SELECT 1)
            WHERE 1 = 1${sessionGuard.sql}`,
         ).bind(
@@ -254,7 +252,6 @@ export function createGroupRoutes(deps: RouteDeps) {
           initMember.user_id,
           initMember.display_name,
           initMember.google_email,
-          webTokenHash,
           nowIso,
           nowIso,
           ...sessionGuard.binds,

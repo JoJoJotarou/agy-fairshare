@@ -118,7 +118,7 @@ export function createAuthRoutes(deps: RouteDeps) {
         .bind(credentialHash)
         .first<{ group_id: string; user_id: string; role: MemberRole }>();
 
-      if (!memberRow) {
+      if (!memberRow || memberRow.role === 'admin') {
         return jsonError(c, 401, 'unauthorized', 'Invalid token or removed member');
       }
       sessionGroupId = memberRow.group_id;

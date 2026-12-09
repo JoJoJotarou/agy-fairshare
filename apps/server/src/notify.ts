@@ -1,4 +1,5 @@
 import { randomTokenHex } from './auth.js';
+import { detectWindowRollover } from './calibration.js';
 import {
   SQL_ALERT_KV_USER_RANGE,
   SQL_POOL_DUAL_WINDOW_QUOTA_SUM,
@@ -48,6 +49,7 @@ const NO_FOLLOW_REDIRECT = 'manual' as const;
 
 type StoredAlertWindowState = AlertWindowState & {
   repeat_step?: number;
+  last_reset_at?: string | null;
 };
 
 function isDisallowedIPv4(a: number, b: number, c: number, d: number): boolean {
@@ -848,6 +850,72 @@ function resolveAndValidateWebhookUrl(
   return { ok: true, value: resolvedCheck.value };
 }
 
+export function hasEnabledNotifierChannel(
+  groupConfig: GroupConfig,
+  env: Env,
+  groupId?: string,
+): boolean {
+  const notifiers = groupConfig.notifiers ?? {};
+  const binding = groupId ? parseGroupNotifierBinding(env, groupId) : null;
+
+  const hasSecret = (
+    directVal: string | undefined | null,
+    envVarName: string | undefined | null,
+    boundVal: string | undefined | null,
+  ): boolean => {
+    if (typeof directVal === 'string' && directVal.trim().length > 0) return true;
+    if (groupId) {
+      const resolved = resolveGroupScopedSecret(env, groupId, envVarName, boundVal);
+      return resolved.ok && Boolean(resolved.value);
+    }
+    return Boolean(getOwnEnvString(env, envVarName?.trim()));
+  };
+
+  if (
+    notifiers.wecom_webhook?.enabled &&
+    hasSecret(
+      notifiers.wecom_webhook.webhook_url,
+      notifiers.wecom_webhook.webhook_url_env,
+      binding?.wecom_webhook?.webhook_url,
+    )
+  ) {
+    return true;
+  }
+  if (
+    notifiers.feishu_webhook?.enabled &&
+    hasSecret(
+      notifiers.feishu_webhook.webhook_url,
+      notifiers.feishu_webhook.webhook_url_env,
+      binding?.feishu_webhook?.webhook_url,
+    )
+  ) {
+    return true;
+  }
+  if (
+    notifiers.telegram_bot?.enabled &&
+    typeof notifiers.telegram_bot.chat_id === 'string' &&
+    notifiers.telegram_bot.chat_id.trim().length > 0 &&
+    hasSecret(
+      notifiers.telegram_bot.bot_token,
+      notifiers.telegram_bot.bot_token_env,
+      binding?.telegram_bot?.bot_token,
+    )
+  ) {
+    return true;
+  }
+  if (
+    notifiers.generic_webhook?.enabled &&
+    hasSecret(
+      notifiers.generic_webhook.url,
+      notifiers.generic_webhook.url_env,
+      binding?.generic_webhook?.url ?? binding?.generic_webhook?.webhook_url,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface AlertEvaluationInput {
   progressPct: number | null;
   status: AlertStatus;
@@ -1405,6 +1473,32 @@ export async function sendTestNotifications(
   );
 }
 
+function isSameResetCycle(prevResetIso: string | null, currResetIso: string | null): boolean {
+  if (!prevResetIso || !currResetIso) return false;
+  if (!Number.isFinite(parseUtcMs(prevResetIso)) || !Number.isFinite(parseUtcMs(currResetIso))) {
+    return false;
+  }
+  return !detectWindowRollover(prevResetIso, currResetIso);
+}
+
+function isWithinCanonicalAccountingCycle(
+  prevAcctIso: string | null,
+  currAcctIso: string | null,
+  trackedResetIso: string | null,
+  currResetIso: string | null,
+  windowType: WindowType,
+): boolean {
+  if (!prevAcctIso || prevAcctIso !== currAcctIso || !trackedResetIso || !currResetIso) {
+    return false;
+  }
+  const prevMs = parseUtcMs(trackedResetIso);
+  const currMs = parseUtcMs(currResetIso);
+  if (!Number.isFinite(prevMs) || !Number.isFinite(currMs)) {
+    return false;
+  }
+  return Math.abs(currMs - prevMs) < (WINDOW_DURATION_SECONDS[windowType] * 1000) / 2;
+}
+
 function resolveAlertCycleKey(
   win: QuotaWindowRecord,
   timingResetAtIso: string | null,
@@ -1414,6 +1508,33 @@ function resolveAlertCycleKey(
   nowIso: string,
 ): string {
   if (timingResetAtIso) {
+    if (prevState?.window_key) {
+      const key = prevState.window_key;
+      if (
+        !key.startsWith('acct:') &&
+        !key.startsWith('expired:') &&
+        !key.startsWith('anchorless:')
+      ) {
+        const sepIdx = key.indexOf('|');
+        const prevReset = sepIdx === -1 ? key : key.slice(0, sepIdx);
+        const prevAcct = sepIdx === -1 ? null : key.slice(sepIdx + 1) || null;
+        const trackedReset =
+          prevState.last_reset_at !== undefined ? prevState.last_reset_at : prevReset;
+        if (
+          prevAcct === (win.accounting_started_at ?? null) &&
+          (isSameResetCycle(trackedReset, timingResetAtIso) ||
+            isWithinCanonicalAccountingCycle(
+              prevAcct,
+              win.accounting_started_at,
+              trackedReset,
+              timingResetAtIso,
+              windowType,
+            ))
+        ) {
+          return key;
+        }
+      }
+    }
     return win.accounting_started_at
       ? `${timingResetAtIso}|${win.accounting_started_at}`
       : timingResetAtIso;
@@ -1422,6 +1543,13 @@ function resolveAlertCycleKey(
     return `acct:${win.accounting_started_at}`;
   }
   if (win.reset_at) {
+    if (prevState?.window_key.startsWith('expired:')) {
+      const prevExpiredReset = prevState.window_key.slice('expired:'.length);
+      const trackedReset = prevState.last_reset_at ?? prevExpiredReset;
+      if (isSameResetCycle(trackedReset, win.reset_at)) {
+        return prevState.window_key;
+      }
+    }
     return `expired:${win.reset_at}`;
   }
   // Anchorless window with no accounting_started_at: maintain a stable cycle_id (NOT rolling now-5h!)
@@ -1463,7 +1591,9 @@ export async function runInstantUserAlerts(
   fetchImpl: typeof fetch = fetch,
   acceptedEvents?: AcceptedEventDelta[],
 ): Promise<Array<{ pool_id: PoolId; window_type: WindowType; level: AlertStatus }>> {
-  if (touchedPools.length === 0) return [];
+  if (touchedPools.length === 0 || !hasEnabledNotifierChannel(groupConfig, env, groupId)) {
+    return [];
+  }
   const nowIso = toUtcIso(nowMs);
 
   const alertPrefix = `alert:${userId}:`;
@@ -1636,12 +1766,17 @@ export async function runInstantUserAlerts(
           acceptedDeltaQuotaUsd: chk.deltaQuotaUsd,
         });
 
+        const trackedResetAt = chk.timingResetAtIso ?? chk.win.reset_at ?? null;
+        const resetChanged =
+          Boolean(prevState) && (prevState?.last_reset_at ?? null) !== trackedResetAt;
+
         const stateChanged =
           !prevState ||
           prevState.window_key !== trans.nextState.window_key ||
           prevState.last_level !== trans.nextState.last_level ||
           prevState.last_pct !== trans.nextState.last_pct ||
-          prevState.last_notified_at !== trans.nextState.last_notified_at;
+          prevState.last_notified_at !== trans.nextState.last_notified_at ||
+          resetChanged;
 
         if (!stateChanged) {
           break;
@@ -1650,6 +1785,7 @@ export async function runInstantUserAlerts(
         const committedRev = prevRev + 1;
         const nextWithRev: StoredAlertWindowState = {
           ...trans.nextState,
+          last_reset_at: trackedResetAt,
           rev: committedRev,
         };
 
@@ -1787,6 +1923,8 @@ export interface PoolLowAlertState {
   lowest_fired_threshold_pct?: number | null;
   fired_at: string | null;
   last_remaining_pct: number | null;
+  last_reset_at?: string | null;
+  last_effective_start?: string | null;
   rev: number;
 }
 
@@ -1904,6 +2042,36 @@ function resolvePoolLowWindowKey(
   nowIso: string,
 ): string {
   if (activeWindow || win.accounting_started_at !== null || win.reset_at !== null) {
+    if (prevState && !prevState.window_key.startsWith('anchorless:')) {
+      const sepIdx = prevState.window_key.indexOf('|');
+      if (sepIdx !== -1) {
+        const prevStart = prevState.window_key.slice(0, sepIdx);
+        const prevReset = prevState.window_key.slice(sepIdx + 1) || null;
+        const trackedReset =
+          prevState.last_reset_at !== undefined ? prevState.last_reset_at : prevReset;
+        const trackedStart = prevState.last_effective_start ?? prevStart;
+        const acctIso = win.accounting_started_at;
+        const sameReset =
+          isSameResetCycle(trackedReset, resetAtIso) ||
+          isWithinCanonicalAccountingCycle(
+            prevStart,
+            acctIso,
+            trackedReset,
+            resetAtIso,
+            windowType,
+          );
+        if (sameReset) {
+          const sameStart =
+            acctIso !== null && effectiveStartIso === acctIso
+              ? prevStart === acctIso
+              : trackedStart === effectiveStartIso ||
+                isSameResetCycle(trackedStart, effectiveStartIso);
+          if (sameStart) {
+            return prevState.window_key;
+          }
+        }
+      }
+    }
     return `${effectiveStartIso}|${resetAtIso ?? ''}`;
   }
   // Anchorless window with no accounting_started_at: stabilize cycle key across ingests
@@ -1944,7 +2112,11 @@ export async function runPoolLowAlerts(
   fetchImpl: typeof fetch = fetch,
 ): Promise<PoolLowTriggeredItem[]> {
   const thresholds = resolvePoolLowThresholds(groupConfig.fairness);
-  if (touchedPools.length === 0 || thresholds.length === 0) {
+  if (
+    touchedPools.length === 0 ||
+    thresholds.length === 0 ||
+    !hasEnabledNotifierChannel(groupConfig, env, groupId)
+  ) {
     return [];
   }
 
@@ -2043,9 +2215,8 @@ export async function runPoolLowAlerts(
         basis = 'estimated';
       }
 
-      if (remainingPct > thresholds[0]!) continue;
-
       const kvKey = poolLowAlertKvKey(poolId, windowType);
+      if (remainingPct > thresholds[0]! && !cachedAlertRows.has(kvKey)) continue;
 
       for (let attempt = 0; attempt < 2; attempt++) {
         let rawJson: string | null;
@@ -2089,16 +2260,34 @@ export async function runPoolLowAlerts(
           thresholds,
           nowIso,
         );
-        if (!trans.shouldFire || trans.triggeredThresholdPct === null) {
+        const trackedResetAt = t.resetAtIso ?? w.reset_at ?? null;
+        const needsMetadataSync =
+          !trans.shouldFire &&
+          hadRow &&
+          prevState !== null &&
+          prevState.window_key === windowKey &&
+          ((prevState.last_reset_at ?? null) !== trackedResetAt ||
+            (prevState.last_effective_start ?? null) !== t.effectiveStartIso);
+
+        if (!trans.shouldFire && !needsMetadataSync) {
           break;
         }
         const triggeredThresholdPct = trans.triggeredThresholdPct;
 
         const committedRev = prevRev + 1;
-        const nextWithRev: PoolLowAlertState = {
-          ...trans.nextState,
-          rev: committedRev,
-        };
+        const nextWithRev: PoolLowAlertState = needsMetadataSync
+          ? {
+              ...prevState!,
+              last_reset_at: trackedResetAt,
+              last_effective_start: t.effectiveStartIso,
+              rev: committedRev,
+            }
+          : {
+              ...trans.nextState,
+              last_reset_at: trackedResetAt,
+              last_effective_start: t.effectiveStartIso,
+              rev: committedRev,
+            };
 
         const casRes = hadRow
           ? await db
@@ -2121,6 +2310,10 @@ export async function runPoolLowAlerts(
 
         if ((casRes.meta?.changes ?? 0) === 0) {
           continue;
+        }
+
+        if (needsMetadataSync || triggeredThresholdPct === null) {
+          break;
         }
 
         const poolLabel = poolId === 'gemini' ? 'Gemini' : '3P (Claude/GPT)';

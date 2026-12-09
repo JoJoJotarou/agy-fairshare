@@ -15,6 +15,7 @@ import {
   generateUserId,
   isForeignKeyConstraintError,
   isUniqueConstraintError,
+  isWorkerOperator,
   jsonError,
   parseJsonBody,
   rejectRevokedAdminSession,
@@ -24,7 +25,14 @@ import {
   type RouteDeps,
 } from '../middleware.js';
 import { buildBumpStateVersionStatements, getGroupConfig } from '../state.js';
-import type { Env, MemberDbRow, MemberRecord, MemberRole, MemberStatus } from '../types.js';
+import type {
+  AuthContext,
+  Env,
+  MemberDbRow,
+  MemberRecord,
+  MemberRole,
+  MemberStatus,
+} from '../types.js';
 
 async function fetchMemberRow(
   db: D1Database,
@@ -116,6 +124,97 @@ function buildOtherActiveGuard(
   };
 }
 
+const ADMIN_REMOVAL_ERROR_MSG = '不能直接移除管理员本人，请先取消或转移管理员标识';
+
+function isSelfMemberSession(auth: AuthContext, groupId: string, userId: string): boolean {
+  return (
+    auth.kind === 'web_session' &&
+    auth.authMethod === 'member_link' &&
+    auth.groupId === groupId &&
+    auth.userId === userId
+  );
+}
+
+function isProtectedAdminRemoval(
+  auth: AuthContext,
+  existingRole: MemberRole | null,
+  nextRole: MemberRole,
+  nextStatus: MemberStatus,
+  explicitNextRole?: MemberRole,
+): boolean {
+  if (!isWorkerOperator(auth) || nextStatus !== 'removed') {
+    return false;
+  }
+  if (existingRole === 'admin') {
+    return explicitNextRole !== 'member';
+  }
+  return nextRole === 'admin';
+}
+
+function buildNotProtectedAdminGuard(
+  auth: AuthContext,
+  groupId: string,
+  userId: string,
+  nextStatus: MemberStatus,
+  explicitNextRole?: MemberRole,
+): { sql: string; binds: unknown[] } {
+  if (!isWorkerOperator(auth) || nextStatus !== 'removed' || explicitNextRole === 'member') {
+    return { sql: '', binds: [] };
+  }
+  return {
+    sql: ` AND NOT EXISTS (
+      SELECT 1 FROM members target
+      WHERE target.group_id = ? AND target.user_id = ? AND target.role = 'admin'
+    )`,
+    binds: [groupId, userId],
+  };
+}
+
+async function isMemberCurrentlyAdmin(
+  db: D1Database,
+  groupId: string,
+  userId: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT role FROM members WHERE group_id = ? AND user_id = ?`)
+    .bind(groupId, userId)
+    .first<{ role: MemberRole }>();
+  return row?.role === 'admin';
+}
+
+function buildSingleAdminCleanupStatements(
+  db: D1Database,
+  groupId: string,
+  userId: string,
+  status: MemberStatus,
+  sessionGuard: { sql: string; binds: unknown[] },
+): D1PreparedStatement[] {
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE members SET role = 'member'
+         WHERE group_id = ? AND user_id != ? AND role = 'admin'
+           AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND role = 'admin')${sessionGuard.sql}`,
+      )
+      .bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
+  ];
+  if (status !== 'removed') {
+    stmts.push(
+      db
+        .prepare(
+          `DELETE FROM web_sessions
+           WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
+             AND EXISTS (
+               SELECT 1 FROM members
+               WHERE group_id = ? AND user_id = ? AND role = 'admin' AND web_token_hash IS NULL
+             )${sessionGuard.sql}`,
+        )
+        .bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
+    );
+  }
+  return stmts;
+}
+
 function buildRemovedMemberCleanupStatements(
   db: D1Database,
   groupId: string,
@@ -182,7 +281,14 @@ export function createMemberRoutes(deps: RouteDeps) {
     const status: MemberStatus = body.status ?? 'active';
     const shareWeight = body.share_weight ?? (status === 'active' ? 1.0 : 0.0);
 
+    if (status === 'removed' && isSelfMemberSession(guard.auth, groupId, userId)) {
+      return jsonError(c, 400, 'bad_request', 'Cannot remove your own active member account');
+    }
+
     const existing = await fetchMemberRow(c.env.DB, groupId, userId);
+    if (isProtectedAdminRemoval(guard.auth, existing?.role ?? null, role, status, body.role)) {
+      return jsonError(c, 400, 'bad_request', ADMIN_REMOVAL_ERROR_MSG);
+    }
     const finalGoogleEmail =
       body.google_email !== undefined ? emailCheck.value : (existing?.google_email ?? null);
 
@@ -214,20 +320,33 @@ export function createMemberRoutes(deps: RouteDeps) {
       );
     }
 
-    let webTokenHash = status === 'removed' ? null : (existing?.web_token_hash ?? null);
+    const shouldRotateWebToken =
+      body.rotate_web_token === true && status !== 'removed' && role !== 'admin';
+    let rotatedWebTokenHash: string | null = null;
     let webLoginUrl: string | null = null;
-    if (body.rotate_web_token === true && status !== 'removed') {
+    if (shouldRotateWebToken) {
       const rawWebToken = `agy_web_${randomTokenHex(24)}`;
-      webTokenHash = await sha256Hex(rawWebToken);
+      rotatedWebTokenHash = await sha256Hex(rawWebToken);
       const origin = new URL(c.req.url).origin;
       webLoginUrl = `${origin}/#token=${rawWebToken}`;
     }
 
     const activeGuard = buildOtherActiveGuard(groupId, userId, status, shareWeight);
+    const adminRemovalGuard = buildNotProtectedAdminGuard(
+      guard.auth,
+      groupId,
+      userId,
+      status,
+      body.role,
+    );
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
-    const combinedGuardSql = `${sessionGuard.sql}${activeGuard.sql}`;
-    const combinedGuardBinds = [...sessionGuard.binds, ...activeGuard.binds];
+    const combinedGuardSql = `${sessionGuard.sql}${activeGuard.sql}${adminRemovalGuard.sql}`;
+    const combinedGuardBinds = [
+      ...sessionGuard.binds,
+      ...activeGuard.binds,
+      ...adminRemovalGuard.binds,
+    ];
 
     let enrollCode: string | null = null;
     let enrollCodeExpiresAt: string | null = null;
@@ -269,6 +388,13 @@ export function createMemberRoutes(deps: RouteDeps) {
       );
     }
 
+    const upsertConflictWebTokenSql = shouldRotateWebToken
+      ? `web_token_hash = excluded.web_token_hash`
+      : `web_token_hash = CASE
+           WHEN excluded.role = 'admin' OR excluded.status = 'removed' THEN NULL
+           ELSE members.web_token_hash
+         END`;
+
     const memberStmtIdx = stmts.length;
     stmts.push(
       c.env.DB.prepare(
@@ -284,7 +410,7 @@ export function createMemberRoutes(deps: RouteDeps) {
            role = excluded.role,
            status = excluded.status,
            share_weight = excluded.share_weight,
-           web_token_hash = excluded.web_token_hash`,
+           ${upsertConflictWebTokenSql}`,
       ).bind(
         groupId,
         userId,
@@ -293,24 +419,43 @@ export function createMemberRoutes(deps: RouteDeps) {
         role,
         status,
         shareWeight,
-        webTokenHash,
+        rotatedWebTokenHash,
         existing?.joined_at ?? nowIso,
         existing?.created_at ?? nowIso,
         ...combinedGuardBinds,
       ),
     );
 
-    if (status === 'removed') {
-      stmts.push(...buildRemovedMemberCleanupStatements(c.env.DB, groupId, userId, sessionGuard));
+    if (role === 'admin') {
+      stmts.push(
+        ...buildSingleAdminCleanupStatements(c.env.DB, groupId, userId, status, sessionGuard),
+      );
     }
 
-    if (body.rotate_web_token === true && webTokenHash) {
+    if (status === 'removed') {
+      stmts.push(
+        ...buildRemovedMemberCleanupStatements(c.env.DB, groupId, userId, {
+          sql: `${sessionGuard.sql}${adminRemovalGuard.sql}`,
+          binds: [...sessionGuard.binds, ...adminRemovalGuard.binds],
+        }),
+      );
+    }
+
+    if (rotatedWebTokenHash) {
       stmts.push(
         c.env.DB.prepare(
           `DELETE FROM web_sessions
            WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link' AND credential_hash != ?
              AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND web_token_hash = ?)${sessionGuard.sql}`,
-        ).bind(groupId, userId, webTokenHash, groupId, userId, webTokenHash, ...sessionGuard.binds),
+        ).bind(
+          groupId,
+          userId,
+          rotatedWebTokenHash,
+          groupId,
+          userId,
+          rotatedWebTokenHash,
+          ...sessionGuard.binds,
+        ),
       );
     }
 
@@ -332,6 +477,9 @@ export function createMemberRoutes(deps: RouteDeps) {
       return rejectRevokedAdminSession(c, nowIso);
     }
     if ((batchRes[memberStmtIdx]?.meta?.changes ?? 0) === 0) {
+      if (adminRemovalGuard.sql && (await isMemberCurrentlyAdmin(c.env.DB, groupId, userId))) {
+        return jsonError(c, 400, 'bad_request', ADMIN_REMOVAL_ERROR_MSG);
+      }
       return jsonError(
         c,
         409,
@@ -388,6 +536,14 @@ export function createMemberRoutes(deps: RouteDeps) {
     }
     const role: MemberRole = body.role ?? existing.role;
     const status: MemberStatus = body.status ?? existing.status;
+
+    if (status === 'removed' && isSelfMemberSession(guard.auth, groupId, userId)) {
+      return jsonError(c, 400, 'bad_request', 'Cannot remove your own active member account');
+    }
+    if (isProtectedAdminRemoval(guard.auth, existing.role, role, status, body.role)) {
+      return jsonError(c, 400, 'bad_request', ADMIN_REMOVAL_ERROR_MSG);
+    }
+
     let shareWeight = body.share_weight ?? existing.share_weight;
 
     // Restore weight to 1.0 when reactivating in equal mode without explicit share_weight
@@ -435,13 +591,25 @@ export function createMemberRoutes(deps: RouteDeps) {
     }
 
     const activeGuard = buildOtherActiveGuard(groupId, userId, status, shareWeight);
+    const adminRemovalGuard = buildNotProtectedAdminGuard(
+      guard.auth,
+      groupId,
+      userId,
+      status,
+      body.role,
+    );
     const targetExistsSql = ` AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ?)`;
     const targetExistsBinds = [groupId, userId];
 
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
-    const combinedGuardSql = `${sessionGuard.sql}${activeGuard.sql}${targetExistsSql}`;
-    const combinedGuardBinds = [...sessionGuard.binds, ...activeGuard.binds, ...targetExistsBinds];
+    const combinedGuardSql = `${sessionGuard.sql}${activeGuard.sql}${adminRemovalGuard.sql}${targetExistsSql}`;
+    const combinedGuardBinds = [
+      ...sessionGuard.binds,
+      ...activeGuard.binds,
+      ...adminRemovalGuard.binds,
+      ...targetExistsBinds,
+    ];
 
     const stmts: D1PreparedStatement[] = [];
     if (sessionVerify) stmts.push(sessionVerify);
@@ -459,11 +627,11 @@ export function createMemberRoutes(deps: RouteDeps) {
 
     const updateStmtIdx = stmts.length;
     stmts.push(
-      status === 'removed'
+      status === 'removed' || role === 'admin'
         ? c.env.DB.prepare(
             `UPDATE members
              SET display_name = ?, google_email = ?, role = ?, status = ?, share_weight = ?, web_token_hash = NULL
-             WHERE group_id = ? AND user_id = ?${sessionGuard.sql}${activeGuard.sql}`,
+             WHERE group_id = ? AND user_id = ?${sessionGuard.sql}${activeGuard.sql}${adminRemovalGuard.sql}`,
           ).bind(
             displayName,
             googleEmail,
@@ -474,11 +642,12 @@ export function createMemberRoutes(deps: RouteDeps) {
             userId,
             ...sessionGuard.binds,
             ...activeGuard.binds,
+            ...adminRemovalGuard.binds,
           )
         : c.env.DB.prepare(
             `UPDATE members
              SET display_name = ?, google_email = ?, role = ?, status = ?, share_weight = ?
-             WHERE group_id = ? AND user_id = ?${sessionGuard.sql}${activeGuard.sql}`,
+             WHERE group_id = ? AND user_id = ?${sessionGuard.sql}${activeGuard.sql}${adminRemovalGuard.sql}`,
           ).bind(
             displayName,
             googleEmail,
@@ -489,11 +658,23 @@ export function createMemberRoutes(deps: RouteDeps) {
             userId,
             ...sessionGuard.binds,
             ...activeGuard.binds,
+            ...adminRemovalGuard.binds,
           ),
     );
 
+    if (role === 'admin') {
+      stmts.push(
+        ...buildSingleAdminCleanupStatements(c.env.DB, groupId, userId, status, sessionGuard),
+      );
+    }
+
     if (status === 'removed') {
-      stmts.push(...buildRemovedMemberCleanupStatements(c.env.DB, groupId, userId, sessionGuard));
+      stmts.push(
+        ...buildRemovedMemberCleanupStatements(c.env.DB, groupId, userId, {
+          sql: `${sessionGuard.sql}${adminRemovalGuard.sql}`,
+          binds: [...sessionGuard.binds, ...adminRemovalGuard.binds],
+        }),
+      );
     }
 
     let batchRes: D1Result[];
@@ -514,6 +695,9 @@ export function createMemberRoutes(deps: RouteDeps) {
       return rejectRevokedAdminSession(c, nowIso);
     }
     if ((batchRes[updateStmtIdx]?.meta?.changes ?? 0) === 0) {
+      if (adminRemovalGuard.sql && (await isMemberCurrentlyAdmin(c.env.DB, groupId, userId))) {
+        return jsonError(c, 400, 'bad_request', ADMIN_REMOVAL_ERROR_MSG);
+      }
       return jsonError(
         c,
         409,
@@ -541,22 +725,20 @@ export function createMemberRoutes(deps: RouteDeps) {
     }
     const groupId = groupRes.groupId;
 
-    if (
-      guard.auth.kind === 'web_session' &&
-      guard.auth.authMethod === 'member_link' &&
-      guard.auth.groupId === groupId &&
-      guard.auth.userId === userId
-    ) {
+    if (isSelfMemberSession(guard.auth, groupId, userId)) {
       return jsonError(c, 400, 'bad_request', 'Cannot delete your own active member account');
     }
 
     const existing = await c.env.DB.prepare(
-      `SELECT user_id FROM members WHERE group_id = ? AND user_id = ?`,
+      `SELECT user_id, role FROM members WHERE group_id = ? AND user_id = ?`,
     )
       .bind(groupId, userId)
-      .first<{ user_id: string }>();
+      .first<{ user_id: string; role: MemberRole }>();
     if (!existing) {
       return jsonError(c, 404, 'not_found', `Member '${userId}' not found`);
+    }
+    if (isProtectedAdminRemoval(guard.auth, existing.role, existing.role, 'removed')) {
+      return jsonError(c, 400, 'bad_request', ADMIN_REMOVAL_ERROR_MSG);
     }
 
     const hasUsage = await c.env.DB.prepare(SQL_MEMBER_HAS_USAGE)
@@ -565,6 +747,11 @@ export function createMemberRoutes(deps: RouteDeps) {
 
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const adminRemovalGuard = buildNotProtectedAdminGuard(guard.auth, groupId, userId, 'removed');
+    const deleteGuard = {
+      sql: `${sessionGuard.sql}${adminRemovalGuard.sql}`,
+      binds: [...sessionGuard.binds, ...adminRemovalGuard.binds],
+    };
     const buildDeleteBatch = (softRemove: boolean) => {
       const s: D1PreparedStatement[] = [];
       if (sessionVerify) s.push(sessionVerify);
@@ -572,29 +759,29 @@ export function createMemberRoutes(deps: RouteDeps) {
       if (softRemove) {
         s.push(
           c.env.DB.prepare(
-            `UPDATE devices SET status = 'revoked' WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
-          ).bind(groupId, userId, ...sessionGuard.binds),
+            `UPDATE devices SET status = 'revoked' WHERE group_id = ? AND user_id = ?${deleteGuard.sql}`,
+          ).bind(groupId, userId, ...deleteGuard.binds),
           c.env.DB.prepare(
             `UPDATE members SET status = 'removed', share_weight = 0, web_token_hash = NULL
-             WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
-          ).bind(groupId, userId, ...sessionGuard.binds),
+             WHERE group_id = ? AND user_id = ?${deleteGuard.sql}`,
+          ).bind(groupId, userId, ...deleteGuard.binds),
           ...buildBumpStateVersionStatements(
             c.env.DB,
             groupId,
             nowIso,
             true,
-            sessionGuard.sql,
-            sessionGuard.binds,
+            deleteGuard.sql,
+            deleteGuard.binds,
           ),
           c.env.DB.prepare(
             `UPDATE web_sessions SET group_id = NULL, user_id = NULL
-             WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'${sessionGuard.sql}`,
-          ).bind(groupId, userId, ...sessionGuard.binds),
+             WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'${deleteGuard.sql}`,
+          ).bind(groupId, userId, ...deleteGuard.binds),
           c.env.DB.prepare(
             `DELETE FROM web_sessions
              WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
-               AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')`,
-          ).bind(groupId, userId, groupId, userId),
+               AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')${deleteGuard.sql}`,
+          ).bind(groupId, userId, groupId, userId, ...deleteGuard.binds),
         );
         return { stmts: s, memberIdx };
       }
@@ -603,38 +790,38 @@ export function createMemberRoutes(deps: RouteDeps) {
       s.push(
         c.env.DB.prepare(
           `UPDATE web_sessions SET group_id = NULL, user_id = NULL
-           WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'${sessionGuard.sql}`,
-        ).bind(groupId, userId, ...sessionGuard.binds),
+           WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'${deleteGuard.sql}`,
+        ).bind(groupId, userId, ...deleteGuard.binds),
         c.env.DB.prepare(
           `DELETE FROM web_sessions
            WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
-             AND (? = '' OR session_hash != ?)${sessionGuard.sql}`,
+             AND (? = '' OR session_hash != ?)${deleteGuard.sql}`,
         ).bind(
           groupId,
           userId,
           guard.auth.sessionHash ?? '',
           guard.auth.sessionHash ?? '',
-          ...sessionGuard.binds,
+          ...deleteGuard.binds,
         ),
         c.env.DB.prepare(
-          `DELETE FROM devices WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
-        ).bind(groupId, userId, ...sessionGuard.binds),
+          `DELETE FROM devices WHERE group_id = ? AND user_id = ?${deleteGuard.sql}`,
+        ).bind(groupId, userId, ...deleteGuard.binds),
         c.env.DB.prepare(
-          `DELETE FROM config_kv WHERE group_id = ? AND key >= ? AND key < ?${sessionGuard.sql}`,
-        ).bind(groupId, `alert:${userId}:`, `alert:${userId};`, ...sessionGuard.binds),
+          `DELETE FROM config_kv WHERE group_id = ? AND key >= ? AND key < ?${deleteGuard.sql}`,
+        ).bind(groupId, `alert:${userId}:`, `alert:${userId};`, ...deleteGuard.binds),
       );
       const hardMemberIdx = s.length;
       s.push(
         c.env.DB.prepare(
-          `DELETE FROM members WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
-        ).bind(groupId, userId, ...sessionGuard.binds),
+          `DELETE FROM members WHERE group_id = ? AND user_id = ?${deleteGuard.sql}`,
+        ).bind(groupId, userId, ...deleteGuard.binds),
         ...buildBumpStateVersionStatements(
           c.env.DB,
           groupId,
           nowIso,
           true,
-          sessionGuard.sql,
-          sessionGuard.binds,
+          deleteGuard.sql,
+          deleteGuard.binds,
         ),
       );
       return { stmts: s, memberIdx: hardMemberIdx };
@@ -658,6 +845,9 @@ export function createMemberRoutes(deps: RouteDeps) {
       return rejectRevokedAdminSession(c, nowIso);
     }
     if ((batchRes[plan.memberIdx]?.meta?.changes ?? 0) === 0) {
+      if (adminRemovalGuard.sql && (await isMemberCurrentlyAdmin(c.env.DB, groupId, userId))) {
+        return jsonError(c, 400, 'bad_request', ADMIN_REMOVAL_ERROR_MSG);
+      }
       return jsonError(c, 404, 'not_found', `Member '${userId}' not found`);
     }
 
@@ -678,15 +868,23 @@ export function createMemberRoutes(deps: RouteDeps) {
     const groupId = groupRes.groupId;
 
     const member = await c.env.DB.prepare(
-      `SELECT user_id, status FROM members WHERE group_id = ? AND user_id = ?`,
+      `SELECT user_id, role, status FROM members WHERE group_id = ? AND user_id = ?`,
     )
       .bind(groupId, userId)
-      .first<{ user_id: string; status: MemberStatus }>();
+      .first<{ user_id: string; role: MemberRole; status: MemberStatus }>();
     if (!member) {
       return jsonError(c, 404, 'not_found', `Member '${userId}' not found`);
     }
     if (member.status === 'removed') {
       return jsonError(c, 400, 'bad_request', 'Cannot generate web link for a removed member');
+    }
+    if (member.role === 'admin') {
+      return jsonError(
+        c,
+        400,
+        'bad_request',
+        'Admin members authenticate with ADMIN_TOKENS and cannot use magic login links',
+      );
     }
 
     const rawWebToken = `agy_web_${randomTokenHex(24)}`;
@@ -698,9 +896,11 @@ export function createMemberRoutes(deps: RouteDeps) {
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
     const stmts: D1PreparedStatement[] = [];
     if (sessionVerify) stmts.push(sessionVerify);
+    const updateIdx = stmts.length;
     stmts.push(
       c.env.DB.prepare(
-        `UPDATE members SET web_token_hash = ? WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
+        `UPDATE members SET web_token_hash = ?
+         WHERE group_id = ? AND user_id = ? AND status != 'removed' AND role != 'admin'${sessionGuard.sql}`,
       ).bind(webTokenHash, groupId, userId, ...sessionGuard.binds),
       c.env.DB.prepare(
         `${SQL_WEB_SESSIONS_DELETE_USER} AND auth_method = 'member_link'
@@ -711,6 +911,14 @@ export function createMemberRoutes(deps: RouteDeps) {
     const batchRes = await c.env.DB.batch(stmts);
     if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
       return rejectRevokedAdminSession(c, nowIso);
+    }
+    if ((batchRes[updateIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(
+        c,
+        400,
+        'bad_request',
+        'Cannot generate web link for an admin or removed member',
+      );
     }
 
     return c.json({ user_id: userId, web_login_url: webLoginUrl });
