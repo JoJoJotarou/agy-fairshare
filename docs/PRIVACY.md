@@ -25,15 +25,18 @@
 
 ## 2. 本机怎么判断「现在登的是不是家庭号」？
 
-为了避免把同一台电脑上的个人号、公司号混算进家庭账本，本机程序只读取「当前登录账号的邮箱」和本地配置的 `family_emails` 白名单比对，**邮箱明文绝不上传，也不写入运行日志**：
+为了避免把同一台电脑上的个人号、公司号混算进家庭账本，本机程序只使用**结构化本地账号状态或用户显式授权的单账号信任列表**与本地配置的 `family_emails` 白名单比对，**绝不抓包、不触发系统钥匙串弹窗、不解析运行日志、也不将邮箱明文上传或写入运行日志**：
 
-1. **Antigravity App**：只读本地 `app_storage.json` 里的登录用户名字段和企业账号标记（检测到 GCP 企业号自动跳过）。
-2. **Antigravity IDE**：只读本地 `state.vscdb`（含可选 `-wal` 提交帧）里的 `google.google-antigravity` 登录状态键，不读取任何 Token 键。
-3. **Antigravity CLI**：优先读本地认证文件（`antigravity-oauth-token` 或 `jetski-standalone-oauth-token`）中的 `id_token_email` 字段（不读 `access_token` / `refresh_token`）；在 macOS 钥匙串模式下改为限长只读 `~/.gemini/antigravity-cli/log/cli-*.log` 中的登录/退登时间戳事件，绝不触发钥匙串弹窗。
+1. **Antigravity App**：只读本地 `app_storage.json` 里的结构化登录邮箱与企业号标记（检测到 GCP 企业号自动跳过；读取遭遇半写时静默退避重试）。
+2. **Antigravity IDE**：通过纯 Go 只读方式解析本地 `state.vscdb`（含可选 `-wal` 提交帧）里的 `google.google-antigravity` 登录状态键，不读取任何 Token 键，也不借用 App 凭证。
+3. **Antigravity CLI（`agy`）**：
+   - 在无头 Linux / Remote SSH / Docker 或用户设置了 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 的环境中，只读结构化本地凭证文件（`antigravity-oauth-token` 或 `jetski-standalone-oauth-token`）中的邮箱与企业号字段（不读取、不传输任何 `access_token` / `refresh_token`）；
+   - 在 macOS / Windows / Linux 桌面默认系统钥匙串模式下，CLI 不产生本地 token 文件，程序**既不弹窗读钥匙串，也不抓取 CLI 文本日志**；仅当用户在 `enroll` 交互提示或 `agy-fairshare trust --cli` 中明确确认该客户端只用家庭号（写入本地 `trusted_clients: ["antigravity-cli"]`）时才纳入记账。
 4. **T3 Code**：
-   - 自动读 `settings.json` 里已启用的 `antigravity` 实例，自动跳过代理和自带 API Key 的实例；
-   - 支持两种过滤方式：默认内存核对 `id_token_email`，也可以改成**零触碰认证文件模式**（直接填 `include_instance_ids` 实例名白名单，连认证文件都不打开）。
-5. **插件逐轮书签表（`~/.agy-fairshare/turn-accounts.jsonl`）**：安装 `plugin/` 后，为区分同一聊天窗口内反复切号，插件会以 `0600` 权限在本地保存偏移量书签并自动压缩上限；**落盘内容仅包含文件路径与邮箱的不可逆 SHA-256 摘要及字节偏移量**，不含明文邮箱、原始路径或对话内容，且永远不上传。
+   - 自动读取 `~/.t3/userdata/settings.json` 里已启用的 `antigravity` 实例，自动跳过代理和自带 API Key（BYOM）的实例；
+   - 支持两种零弹窗归属方式：① 为该 T3 实例配置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`，读取其专属目录下的 `antigravity-oauth-token` 邮箱字段并与 `family_emails` 核对；② 单账号专用时通过 `enroll` 交互确认或 `agy-fairshare trust --t3 <id>` 将实例 ID 加入本地 `t3_instances` 白名单（连认证文件都不需要打开）。
+5. **插件逐轮书签表（`~/.agy-fairshare/turn-accounts.jsonl`）**：安装 `plugin/`（通过 `agy-fairshare install-plugin`）后，为区分同一聊天窗口内反复切号，插件会以 `0600` 权限在本地保存偏移量书签并自动压缩上限；**落盘内容仅包含文件路径与邮箱的不可逆 SHA-256 摘要及字节偏移量**，不含明文邮箱、原始路径或对话内容，且永远不上传。
+6. **本地诊断脱敏**：运行 `agy-fairshare doctor` 时，输出中的邮箱地址一律自动脱敏（如 `al***@gmail.com`），方便安全排查或截图求助。
 
 ---
 

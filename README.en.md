@@ -2,13 +2,13 @@
 
 # agy-fairshare
 
-**Transparent usage accounting and fair-share alerts for 2–6 member Google Antigravity family groups**
+**Transparent usage accounting, fair-share tracking, and alerts for 2–6 member Google Antigravity family groups**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Schema Spec](https://img.shields.io/badge/Contracts-JSON%20Schema%20%2B%20OpenAPI-success.svg)](./schema/README.md)
 [![Free Hosting](https://img.shields.io/badge/Backend-Cloudflare%20Workers%20%2B%20D1-F38020.svg)](./docs/adr/0001-serverless-cloudflare-d1.md)
 
-[Design](./docs/DESIGN.md) · [User Guide](./docs/USER_GUIDE_CONCEPT.md) · [Privacy](./docs/PRIVACY.md) · [Schemas](./schema/README.md) · [简体中文](./README.md)
+[Quick Start](#-5-minute-quick-start) · [Deployment Guide](./docs/DEPLOYMENT.md) · [User Guide](./docs/USER_GUIDE_CONCEPT.md) · [Design (ZH)](./docs/DESIGN.md) · [Privacy](./docs/PRIVACY.md) · [简体中文](./README.md)
 
 </div>
 
@@ -18,7 +18,41 @@
 
 When 2–6 people share a Google One (AI Pro / AI Ultra) Antigravity subscription, everyone draws from the same shared pools (**Gemini** and **3P Claude**, each with a **5-hour** and **7-day** window). The official UI only shows total remaining `%`, not who used how much.
 
-`agy-fairshare` runs a tiny zero-dependency Go binary on each member's computer that reads only numeric usage stats (timestamp, client, model, token counts) and sends them to a private Cloudflare Workers + D1 dashboard (free tier) so everyone sees the exact same numbers.
+`agy-fairshare` runs a tiny zero-dependency Go binary on each member's computer that reads only numeric usage stats (timestamp, client, model, token counts) and sends them to a private Cloudflare Workers + D1 dashboard (free tier, 8 D1 tables) so everyone sees the exact same numbers.
+
+---
+
+## 5-Minute Quick Start
+
+### Admin (1 Cloudflare Workers + D1 deployment per group)
+
+1. **Create D1 & Apply Migrations**: Inside `hub/`, copy `wrangler.toml.example` to `wrangler.toml` (never commit your personal `database_id`), create D1 via `npx wrangler d1 create agy-fairshare`, paste the `database_id`, and run `npx wrangler d1 migrations apply agy-fairshare --remote`.
+2. **Set Admin Secret & Deploy**: Run `npx wrangler secret put ADMIN_TOKENS` (>= 16 chars, comma-separated for zero-downtime rotation), then `pnpm install --frozen-lockfile && pnpm run deploy`.
+3. **Initialize Group**: Open the deployed Web UI, sign in with `ADMIN_TOKENS`, create your group, add 2–6 members' Google emails, and share each member's magic dashboard link & device enroll code.
+
+> Full deployment & backup instructions: [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)
+
+### Member (3 steps per computer)
+
+1. **Install the collector**:
+   - macOS / Linux / Remote SSH:
+     ```sh
+     curl -fsSL https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/install.sh | sh
+     ```
+   - Windows (PowerShell):
+     ```powershell
+     irm https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/install.ps1 | iex
+     ```
+2. **Enroll this device**:
+   ```sh
+   agy-fairshare enroll --hub "https://your-family.workers.dev" --code "ENROLL_CODE_FROM_ADMIN"
+   ```
+3. **Install plugin, background service, and run diagnostics**:
+   ```sh
+   agy-fairshare install-plugin    # Recommended for same-window account switching & inline quota warnings
+   agy-fairshare service install   # Enable auto-start on login and start daemon
+   agy-fairshare doctor            # 8-item diagnostic check with redacted emails
+   ```
 
 ---
 
@@ -32,18 +66,58 @@ When 2–6 people share a Google One (AI Pro / AI Ultra) Antigravity subscriptio
    - Missing/unmonitored devices never inflate honest members' `%`; any gap appears separately as **unexplained `%`**.
 3. **2-Parameter Dual-Window Fair Share**:
    - Compute 7-day remaining share first, then cap 5-hour allowance strictly by 7-day remaining (anyone who finishes their weekly share gets `$0` in new 5-hour cycles).
-   - Unused pool opens for shared borrowing only during the last **1 hour** of 5h and last **24 hours** of 7d.
-   - Outside tail borrow windows, strict reminders fire at **80%**, **95%**, **100%**, and repeat every **+3% personal share** (or every **10 minutes**) if overspending continues.
-4. **4 Clients + Zero Privacy Leaks**:
-   - Covers Antigravity App, Antigravity IDE, `agy` CLI, and T3 Code (auto-discovers instances and reuses `~/.t3/caches/*.json` 15-decimal float quota snapshots).
-   - Local plaintext family email allowlist pauses uploads when switched to personal/work/BYOM accounts. No prompts, code, file paths, emails, or tokens ever leave the machine.
-   - Supports offline resume after sleep/disconnect and explicit manual `agy-fairshare backfill --since <time>`.
+   - **7d tail surplus sharing is opt-in (7d only, default OFF)** in Group Settings (`1–72` hours before 7d reset; 5h windows do not do tail borrow).
+   - Outside active 7d tail surplus sharing, strict reminders fire at **80%**, **95%**, **100%**, and repeat every **+3% personal share** (or every **10 minutes**) if overspending continues.
+
+---
+
+## 4-Client Zero-Log-Scraping Architecture & Tested Baseline
+
+`agy-fairshare` **never scrapes plain-text CLI or ACP runtime logs**. Every client is attributed using structured local state or explicit single-account trust:
+
+- **Antigravity App**: reads `app_storage.json` (structured JSON with torn-write retry) + `~/.gemini/antigravity/brain`.
+- **Antigravity IDE**: pure-Go read-only SQLite parser on `state.vscdb` (`google.google-antigravity` + `-wal` overlay + torn-write retry; never borrows App credentials). Do not launch the desktop App from an IDE integrated terminal (it inherits `VSCODE_*` env vars).
+- **Antigravity CLI (`agy`) & T3 Code**:
+  - On macOS (Keychain), Windows (Credential Manager), and Linux Desktop (Secret Service), `agy` defaults to the global OS keyring and shares login state with App/IDE without writing token files (only headless Linux / SSH / Docker falls back to file storage automatically).
+  - **Multi-account / isolated convention (Recommended)**: Set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (in T3 instance Environment Variables, or `~/.zshrc` / `~/.bashrc` / Windows User Env for CLI) and re-login once. Each client/instance writes its own isolated `0600` `antigravity-oauth-token` — zero conflict between CLI and T3.
+  - **Single-account dedicated convention (Zero env var needed)**: Interactive `agy-fairshare enroll` auto-detects T3 instances (showing UI `displayName`) and CLI and writes `t3_instances` or `trusted_clients: ["antigravity-cli"]` on confirmation. Manage anytime with `agy-fairshare trust --t3 <id>` / `--cli` (`--untrust`).
+- **Same-window switching**: `agy-fairshare install-plugin` writes SHA-256 hashed path & email byte-offset bookmarks to `0600` `~/.agy-fairshare/turn-accounts.jsonl` (auto-compacted, zero plaintext emails/paths on disk).
+
+### Verified Local Test Baseline
+
+*(Windows and Linux paths & service managers — Task Scheduler / `systemd --user` — are cross-platform compiled and unit-tested, pending live OS testing.)*
+
+| Component | Tested Version | Local Sources |
+| :--- | :--- | :--- |
+| **OS** | macOS `15.7.2` (Apple Silicon) | `launchd` user agent (`com.agy-fairshare.collector`) |
+| **Antigravity App** | `2.38.0` | `app_storage.json` + `~/.gemini/antigravity/brain` |
+| **Antigravity IDE** | `2.10.0` | `state.vscdb` (`google.google-antigravity` + `-wal`); shares `~/.gemini/antigravity/brain` with App |
+| **Antigravity CLI (`agy`)** | `1.5.26` | `agy usage --json` + `~/.gemini/antigravity-cli/brain` |
+| **T3 Code** | `0.1.14 (Beta)` | `~/.t3/userdata/settings.json` + `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/` + `~/.t3/caches/*.json` |
+
+---
+
+## CLI Lifecycle Commands
+
+| Command | Purpose |
+| :--- | :--- |
+| `agy-fairshare enroll --hub <URL> --code <CODE>` | Enroll device (`--non-interactive`, `--trust-cli`, `--install-plugin`, `--install-service`) |
+| `agy-fairshare install-plugin` / `uninstall-plugin` | Install or remove the native Antigravity PreInvocation plugin (macOS / Linux / Windows) |
+| `agy-fairshare service <install\|uninstall\|start\|stop\|restart\|status\|logs>` | Manage background daemon & auto-start on login |
+| `agy-fairshare doctor [--json]` | Run 8-item diagnostic check with redacted emails |
+| `agy-fairshare trust [--t3 <id>] [--cli] [--untrust]` | Trust or untrust single-account T3 instances / CLI |
+| `agy-fairshare status [--group <id>] [--json]` | Inspect locally cached 5h / 7d quotas & personal progress |
+| `agy-fairshare backfill --since <RFC3339> [--until ...] [--source ...] [--owned-only] [--dry-run]` | Backfill historical usage; use `--list` or `--rollback <id>` to inspect/revert |
+| `agy-fairshare uninstall [--purge] [--yes]` | Stop service, remove plugin, and optionally purge local data |
 
 ---
 
 ## Documentation
 
-- [Architecture & Rules (Chinese)](./docs/DESIGN.md)
-- [Setup & Daily Guide](./docs/USER_GUIDE_CONCEPT.md)
-- [Privacy & Security](./docs/PRIVACY.md) · [SECURITY.md](./SECURITY.md)
+- [Cloudflare Workers + D1 Deployment Guide (ZH)](./docs/DEPLOYMENT.md)
+- [Setup, 4-Client Guide, Service & Uninstall (ZH)](./docs/USER_GUIDE_CONCEPT.md)
+- [4-Client Attribution & Zero-Log Architecture (ZH)](./docs/ACCOUNT_ATTRIBUTION.md)
+- [Architecture & Fairness Rules (ZH)](./docs/DESIGN.md)
+- [Native Plugin (`plugin/`)](./plugin/README.md)
+- [Privacy & Security](./docs/PRIVACY.md) · [Compliance](./docs/COMPLIANCE.md) · [SECURITY.md](./SECURITY.md)
 - [ADRs](./docs/adr/README.md) · [Contracts & Validator](./schema/README.md)

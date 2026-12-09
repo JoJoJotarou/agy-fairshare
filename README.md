@@ -2,13 +2,13 @@
 
 # agy-fairshare
 
-**给 2~6 人 Google Antigravity 家庭组用的透明记账与额度提醒工具**
+**给 2~6 人 Google Antigravity 家庭组用的透明记账、公平分额与越界提醒工具**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Schema Spec](https://img.shields.io/badge/Contracts-JSON%20Schema%20%2B%20OpenAPI-success.svg)](./schema/README.md)
 [![Free Hosting](https://img.shields.io/badge/Backend-Cloudflare%20Workers%20%2B%20D1-F38020.svg)](./docs/adr/0001-serverless-cloudflare-d1.md)
 
-[它是怎么算的](./docs/DESIGN.md) · [上手流程](./docs/USER_GUIDE_CONCEPT.md) · [隐私说明](./docs/PRIVACY.md) · [数据契约](./schema/README.md) · [English](./README.en.md)
+[5 分钟快速开始](#-5-分钟快速开始) · [管理员部署](./docs/DEPLOYMENT.md) · [完整使用手册](./docs/USER_GUIDE_CONCEPT.md) · [它是怎么算的](./docs/DESIGN.md) · [隐私说明](./docs/PRIVACY.md) · [English](./README.en.md)
 
 </div>
 
@@ -22,42 +22,89 @@
 - 额度提前见底，谁也说不清是谁用超了；
 - 有人一直用耗额更高的模型（比如 `Gemini 4 Carbon`），光看请求次数根本看不出差距。
 
-> **当前仓库阶段**：已完成数据契约、数据库表结构与公平规则设计，即将进入 `hub/` 与 `collector/` 代码实现。
-
-`agy-fairshare` 做的事很简单：**在每人电脑上装一个轻量后台程序，只记录模型和 Token 数量，汇总到一个全家人都能打开的网页看板，算清楚每人用了多少、还剩多少，快超额时提前提醒。**
+`agy-fairshare` 做的事很简单：**在每人电脑上装一个轻量零依赖 Go 程序，只读取模型名和 Token 数量，汇总到你们自己部署在免费 Cloudflare Workers + D1 上的网页看板，算清楚每人用了多少、还剩多少，快超额时提前提醒。**
 
 ---
 
-## 一句话看懂怎么算
+## 5 分钟快速开始
+
+### 管理员（只需部署 1 份，免费 Cloudflare Workers + D1）
+
+1. **创建 D1 并建表**：克隆仓库进入 `hub/`，复制 `wrangler.toml.example` 为 `wrangler.toml`（勿提交含个人 `database_id` 的配置），运行 `npx wrangler d1 create agy-fairshare` 并填入 `database_id`，执行 `npx wrangler d1 migrations apply agy-fairshare --remote`。
+2. **设置口令并上线**：运行 `npx wrangler secret put ADMIN_TOKENS` 设置至少 16 位的管理员口令，再执行 `pnpm install --frozen-lockfile && pnpm run deploy`。
+3. **初始化家庭组**：打开部署好的网页输入管理员口令登录 → 创建家庭组 → 添加 2~6 位成员的 Google 邮箱 → 把自动生成的**专属看板链接**和**设备注册码**发给家人。
+
+> 完整图文/命令步骤（含升级、Webhook 通知、D1 备份）：[管理员部署指南（DEPLOYMENT.md）](./docs/DEPLOYMENT.md)
+
+### 家庭成员（每台电脑 3 步接入）
+
+1. **安装采集程序**：
+   - macOS / Linux / Remote SSH：
+     ```sh
+     curl -fsSL https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/install.sh | sh
+     ```
+   - Windows（PowerShell）：
+     ```powershell
+     irm https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/install.ps1 | iex
+     ```
+2. **注册本机（自动匹配邮箱与引导 CLI / T3 实例）**：
+   ```sh
+   agy-fairshare enroll --hub "https://your-family.workers.dev" --code "ENROLL_CODE_FROM_ADMIN"
+   ```
+3. **启动后台自启服务，并按需装插件 + 一键体检**：
+   ```sh
+   agy-fairshare install-plugin    # 同窗口切号防串账 + 对话内本地超额提醒（推荐）
+   agy-fairshare service install   # 注册开机/登录自启并立即运行
+   agy-fairshare doctor            # 8 项健康体检（邮箱自动脱敏）
+   ```
+
+> 详细 4 端配置（单账号零配置 vs 多账号 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）、SSH 保活与卸载步骤：[完整使用手册](./docs/USER_GUIDE_CONCEPT.md)
+
+---
+
+## 核心规则与架构
 
 <div align="center">
   <img src="./docs/assets/architecture-flow.svg" alt="agy-fairshare 工作流程" width="840"/>
 </div>
 
-1. **只传数字，不传内容**：后台程序只读取本地对话日志里的「时间、客户端、模型名、Token 数」，绝不上传聊天内容、代码、文件路径或账号密码。
-2. **折算成大家都懂的美元（`$`）**（用于记账和计算额度，不涉及真实扣费）：
-   - **估算金额（`api_usd`）**：按公开 API 单价估算出的用量金额；
-   - **计额金额（`quota_usd`）**：再乘上平台内部扣额倍率（例如 `Gemini 4 Carbon` 实测按标价 `3×` 扣池，其它模型按 `1×`，管理员随时可改）。
-3. **除以满池容量 `C`，得出每人占总池的 `%`**：
-   - 第 1 天按家庭套餐档位预设满池容量（Pro `1×`、Ultra `5×`、Ultra `20×`）；
-   - 运行后后台攒够 **3 段干净样本** 自动取中位数把 `C` 锁准，之后不再乱飘；
-   - 官方已用与全组账本之间的差值（可能来自未接入设备、短时预扣或预设偏差），**不会摊到已装机成员头上**，看板单独显示「未上报差额 `%`」。
-4. **先守 7 天，再分 5 小时，最后一点时间开放借用**：
-   - 平时每人守住自己的约定份额（例如 3 人组每人 `33.3%`）；
-   - **7 天份额用完的人，新 5 小时不再分新额度**，剩余的 5 小时池自动按比例分给还有 7 天额度的家人；
-   - 只在 **5 小时最后 1 小时**、**7 天最后 24 小时** 放开剩余额度共享借用，避免到期浪费。
-5. **严格提醒，不放任超额**：
-   - 非借用期按个人份额进度划分：`80% ≤ 进度 < 95%` 提前提醒 → `95% ≤ 进度 < 100%` 临近提醒 → `≥ 100%` 立刻告警 → 超过 100% 还在继续用时，每多用 **3% 个人份额**（或每 10 分钟）再次追告。
+1. **只传数字，不传内容**：后台程序只读取本地记录里的「时间、客户端、模型名、Token 数」，绝不上传聊天内容、代码、文件路径、Token 凭证或邮箱明文。
+2. **双轨美元估值（`api_usd` + `quota_usd`）**：
+   - **估算金额（`api_usd`）**：按公开 API 单价折算出的直观用量金额；
+   - **计额金额（`quota_usd`）**：乘以平台扣额倍率（例如 `Gemini 4 Carbon` 按 `3×` 计入池消耗，其它模型按 `1×`，管理员随时可调）。
+3. **固定满池容量 `C` + 3 样本自动中位数校准**：
+   - 初始按套餐档位（Pro `1×` / Ultra `5×` / Ultra `20×`）预设，攒够 **3 段干净官方快照样本** 自动取中位数锁定 `C`，不随单次抖动乱飘；
+   - 官方已用与全组账本之间的差值单独展示为 **「未上报差额 `%`」**，绝不平摊到已装机成员头上。
+4. **先守 7 天，再分 5 小时**：
+   - 平时每人守住自己的约定份额；**7 天份额用完的成员，新 5 小时不再分新额度**，剩余物理额度留给还有 7 天额度的家人；
+   - **7 日末期余量共享默认关闭**（仅作用于 7 天周期，5 小时窗口不开放末期借用）；管理员可在 Web UI「组设置」按需开启 7 天重置前最后 `1~72` 小时共享，避免到期浪费。
+5. **梯度提醒，不放任超额**：
+   - `80% ≤ 进度 < 95%` 提前预警 → `95% ≤ 进度 < 100%` 临近红线 → `≥ 100%` 立刻告警 → 超额后每多用 **3% 个人份额**（或每 **10 分钟**）追告一次，支持企业微信 / 飞书 / Telegram / 通用 Webhook。
 
 ---
 
-## 整体由哪几部分组成？
+## 整体组成与 4 端实测基线
 
-| 部分 | 装在哪 | 做什么用 |
+| 部分 | 装在哪 | 核心职责 |
 | :--- | :--- | :--- |
-| **本机采集程序（Go 单文件）** | 每位成员的电脑（macOS / Windows / Linux / SSH） | 自动监听 App / IDE / CLI / T3 Code 四个端；复用 T3 本地配额缓存；断网休眠自动补传；支持手动 `backfill` 补报历史 |
-| **云端服务 + 网页看板** | 免费 Cloudflare Workers + D1（全组只部署 1 份，6 张表） | 汇总全组用量、算清双窗额度、发送群提醒；电脑和手机浏览器直接打开 `GET /` 看账本 |
-| **可选对话插件（Plugin）** | 装在 Antigravity 插件目录（不装也完全不影响记账和看板） | 发消息前只读本地快照，在界面里顺手显示一句剩余额度提示，不联网、不耗 Token |
+| **本机采集程序（Go 单文件）** | 每位成员电脑（macOS / Windows / Linux / SSH） | **零文本日志抓取（Zero Log Scraping）**，全靠结构化状态与显式授权识别 App / IDE / CLI / T3 Code；断网休眠自动补传；支持 `backfill` 补账与 `--rollback` 撤回 |
+| **云端 Hub + 网页看板** | Cloudflare Workers + D1（全组 1 份，**8 张表**） | 汇总双窗额度、校准容量、推送群提醒、按保留期每日自动清理；手机/电脑打开专属链接免密查看 |
+| **可选原生插件（`plugin/`）** | `~/.gemini/config/plugins/agy-fairshare`（`agy-fairshare install-plugin`） | `<50ms` 本地只读，写入不可逆 SHA-256 `0600` 逐轮书签表防同窗口切号串账，超额时在对话内本地提示 |
+
+### 4 端身份识别策略与已验证基线
+
+- **多账号 / 隔离规范（推荐）**：在 macOS Keychain / Windows Credential Manager / Linux 桌面密钥环下，`agy` 默认共享系统钥匙串且不写 token 文件。为 CLI 或指定 T3 实例配置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 并重登一次后，各自会在独立目录写入 `0600` 权限 `antigravity-oauth-token`，**CLI 与 T3 零冲突**。
+- **单账号专用规范（零环境变量）**：`enroll` 会交互式自动识别 T3 实例（显示 UI 名称如 `Antigravity` / `Ultra`）与 CLI，确认后直接写入本地 `t3_instances` / `trusted_clients`，或随时用 `agy-fairshare trust` 管理。
+
+下表为本地实机验证基线（**Windows 与 Linux 路径及 `schtasks` / `systemd --user` 服务管理已完成跨平台编译与完整单元测试，待对应系统实机进一步验证**）：
+
+| 组件 | 已验证版本 | 采集器读取来源（零日志抓取） |
+| :--- | :--- | :--- |
+| **操作系统** | macOS `15.7.2`（Apple Silicon） | `launchd` 常驻服务（`com.agy-fairshare.collector`） |
+| **Antigravity App** | `2.38.0` | `app_storage.json`（含半写重试）+ `~/.gemini/antigravity/brain` |
+| **Antigravity IDE** | `2.10.0` | 纯 Go 只读 `state.vscdb`（`google.google-antigravity` + `-wal` 叠加）；与 App 共用 `~/.gemini/antigravity/brain` |
+| **Antigravity CLI (`agy`)** | `1.5.26` | `agy usage --json` + `~/.gemini/antigravity-cli/brain`（`antigravity-oauth-token` / `trusted_clients`） |
+| **T3 Code** | `0.1.14 (Beta)` | `~/.t3/userdata/settings.json` + `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/` + `~/.t3/caches/*.json` |
 
 ---
 
@@ -67,16 +114,33 @@
   <img src="./docs/assets/privacy-boundary.svg" alt="隐私边界" width="840"/>
 </div>
 
-- 本机只配置一份本地家庭邮箱白名单；同一台电脑切到个人号、公司号或自带 API Key（BYOM）时自动暂停上报，邮箱本身绝不上传到服务器。
+- 本机只配置本地家庭邮箱白名单；切到个人号、公司号或自带 API Key（BYOM）时自动暂停上报，邮箱明文绝不上传服务器，也不写入运行日志。
 - 详细边界见 [PRIVACY.md](./docs/PRIVACY.md)。
+
+---
+
+## 常用 CLI 命令速查
+
+| 命令 | 作用 |
+| :--- | :--- |
+| `agy-fairshare enroll --hub <URL> --code <CODE>` | 注册设备、匹配家庭邮箱并引导单账号信任（支持 `--install-plugin`、`--install-service`、`--trust-cli`、`--non-interactive`） |
+| `agy-fairshare install-plugin` / `uninstall-plugin` | 跨平台一键安装或卸载原生 Antigravity 插件 |
+| `agy-fairshare service <install\|uninstall\|start\|stop\|restart\|status\|logs>` | 管理开机/登录后台常驻服务与运行日志 |
+| `agy-fairshare doctor [--json]` | 8 项本地配置、4 端识别、插件、服务与 Hub 连通性体检 |
+| `agy-fairshare trust [--t3 <id>] [--cli] [--untrust]` | 随时增删单账号信任的 T3 实例或 CLI |
+| `agy-fairshare status [--group <id>] [--json]` | 查看本机缓存的 5h / 7d 窗口余量与个人进度 |
+| `agy-fairshare backfill --since <RFC3339> [--dry-run]` | 按时间段/端补报历史用量；支持 `--list` 查看批次与 `--rollback <id>` 撤回 |
+| `agy-fairshare uninstall [--purge] [--yes]` | 一键停止服务、移除插件并可选清理 `~/.agy-fairshare` 本地数据 |
 
 ---
 
 ## 文档目录
 
-- **核心原理与算例**：[`docs/DESIGN.md`](./docs/DESIGN.md)（不看代码也能看懂全部规则）
-- **4 端账号识别与防串账原理**：[`docs/ACCOUNT_ATTRIBUTION.md`](./docs/ACCOUNT_ATTRIBUTION.md)（通俗讲清 App / IDE / CLI / T3 切号怎么不串账）
-- **安装与日常使用**：[`docs/USER_GUIDE_CONCEPT.md`](./docs/USER_GUIDE_CONCEPT.md)
-- **隐私与合规**：[`docs/PRIVACY.md`](./docs/PRIVACY.md) · [`docs/COMPLIANCE.md`](./docs/COMPLIANCE.md) · [`SECURITY.md`](./SECURITY.md)
-- **架构决策记录**：[`docs/adr/README.md`](./docs/adr/README.md)
+- **管理员部署指南（Cloudflare Workers + D1）**：[`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)
+- **成员上手、4 端配置、后台自启与卸载指南**：[`docs/USER_GUIDE_CONCEPT.md`](./docs/USER_GUIDE_CONCEPT.md)
+- **4 端账号识别与防串账原理（零日志架构）**：[`docs/ACCOUNT_ATTRIBUTION.md`](./docs/ACCOUNT_ATTRIBUTION.md)
+- **核心原理、双窗算法与算例**：[`docs/DESIGN.md`](./docs/DESIGN.md)
+- **原生对话插件说明**：[`plugin/README.md`](./plugin/README.md)
+- **隐私、合规与安全**：[`docs/PRIVACY.md`](./docs/PRIVACY.md) · [`docs/COMPLIANCE.md`](./docs/COMPLIANCE.md) · [`SECURITY.md`](./SECURITY.md)
+- **架构决策记录（ADR）**：[`docs/adr/README.md`](./docs/adr/README.md)
 - **数据契约与校验脚本**：[`schema/README.md`](./schema/README.md) · [`scripts/validate-contracts.py`](./scripts/validate-contracts.py)
