@@ -4,18 +4,19 @@ import type {
   DashboardResponse,
   DeviceRecord,
   GroupConfig,
+  GroupsListResponse,
   GroupStatus,
   GroupSummary,
-  MeProfile,
   MemberRecord,
   MemberRole,
   MemberStatus,
   ModelRates,
+  NotifyResult,
   PlanTier,
   PoolId,
   ShareMode,
   WindowType,
-} from './types';
+} from '@agy-fairshare/shared';
 
 export class ApiError extends Error {
   status: number;
@@ -42,7 +43,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     if (ct.includes('application/json')) {
       const body = await res.json().catch(() => ({ error: 'http_error', message: res.statusText }));
-      throw new ApiError(res.status, body.error || 'http_error', body.message || `HTTP ${res.status}`);
+      throw new ApiError(
+        res.status,
+        body.error || 'http_error',
+        body.message || `HTTP ${res.status}`,
+      );
     }
     throw new ApiError(res.status, 'http_error', res.statusText || `HTTP ${res.status}`);
   }
@@ -64,7 +69,7 @@ export const hubApi = {
 
   // Groups
   listGroups: (includeArchived = false) =>
-    requestJson<{ groups: GroupSummary[]; is_operator?: boolean; me?: MeProfile }>(
+    requestJson<GroupsListResponse>(
       includeArchived ? '/v1/groups?include_archived=1' : '/v1/groups',
     ),
 
@@ -222,7 +227,10 @@ export const hubApi = {
   overrideWindowCap: (groupId: string, poolId: PoolId, windowType: WindowType, capUsd: number) =>
     requestJson<{ window: unknown; state_version: number }>(
       `/v1/admin/windows/override?group_id=${encodeURIComponent(groupId)}`,
-      { method: 'POST', body: JSON.stringify({ pool_id: poolId, window_type: windowType, cap_usd: capUsd }) },
+      {
+        method: 'POST',
+        body: JSON.stringify({ pool_id: poolId, window_type: windowType, cap_usd: capUsd }),
+      },
     ),
 
   resetWindow: (groupId: string, pool: PoolId, win: WindowType) =>
@@ -238,17 +246,20 @@ export const hubApi = {
     ),
 
   testNotify: (groupId: string) =>
-    requestJson<{ results: Array<{ channel: string; ok: boolean; error: string | null }> }>(
-      `/v1/admin/notify/test?group_id=${encodeURIComponent(groupId)}`,
+    requestJson<{ results: NotifyResult[] }>(
+      `/v1/admin/notify-test?group_id=${encodeURIComponent(groupId)}`,
       { method: 'POST' },
     ),
 
-  // Global & Group Model Rates
-  getGlobalRates: () => requestJson<{ model_rates: ModelRates }>('/v1/admin/rates'),
+  // Group Model Rates
+  getGroupRates: (groupId: string) =>
+    requestJson<{ model_rates: ModelRates }>(
+      `/v1/admin/rates?group_id=${encodeURIComponent(groupId)}`,
+    ),
 
-  updateGlobalRates: (modelRates: ModelRates) =>
-    requestJson<{ updated_at: string; updated_groups?: number; state_version: number }>(
-      '/v1/admin/rates',
+  updateGroupRates: (groupId: string, modelRates: ModelRates) =>
+    requestJson<{ updated_at: string; state_version: number }>(
+      `/v1/admin/rates?group_id=${encodeURIComponent(groupId)}`,
       { method: 'PUT', body: JSON.stringify(modelRates) },
     ),
 };

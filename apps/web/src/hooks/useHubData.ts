@@ -1,0 +1,401 @@
+import {
+  createElement,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import useSWR, { SWRConfig, useSWRConfig, type SWRConfiguration } from 'swr';
+import { ApiError, hubApi } from '@/api';
+import type {
+  AdminOverview,
+  BreakdownResponse,
+  DashboardResponse,
+  DeviceRecord,
+  GroupsListResponse,
+} from '@/types';
+
+export type AuthState = 'booting' | 'authed' | 'guest';
+export type TopTab = 'overview' | 'breakdown' | 'my-devices' | 'settings';
+export type SettingsSubTab = 'members' | 'devices' | 'rules' | 'general' | 'rates';
+export type BreakdownSubTab = 'usage' | 'rates';
+
+export interface NavState {
+  groupId: string | null;
+  tab: TopTab;
+  settingsSub: SettingsSubTab;
+  breakdownSub: BreakdownSubTab;
+}
+
+const VALID_TOP_TABS = new Set<TopTab>(['overview', 'breakdown', 'my-devices', 'settings']);
+const VALID_SETTINGS_SUBS = new Set<SettingsSubTab>([
+  'general',
+  'members',
+  'devices',
+  'rules',
+  'rates',
+]);
+const VALID_BREAKDOWN_SUBS = new Set<BreakdownSubTab>(['usage', 'rates']);
+
+const DEFAULT_NAV: NavState = {
+  groupId: null,
+  tab: 'overview',
+  settingsSub: 'general',
+  breakdownSub: 'usage',
+};
+
+function readNavFromLocation(): NavState {
+  if (typeof window === 'undefined') return DEFAULT_NAV;
+  const params = new URLSearchParams(window.location.search);
+  const rawTab = params.get('tab');
+  const rawSub = params.get('sub');
+  const rawGroup = params.get('group')?.trim() || null;
+
+  const tab: TopTab =
+    rawTab && VALID_TOP_TABS.has(rawTab as TopTab) ? (rawTab as TopTab) : 'overview';
+  const settingsSub: SettingsSubTab =
+    tab === 'settings' && rawSub && VALID_SETTINGS_SUBS.has(rawSub as SettingsSubTab)
+      ? (rawSub as SettingsSubTab)
+      : 'general';
+  const breakdownSub: BreakdownSubTab =
+    tab === 'breakdown' && rawSub && VALID_BREAKDOWN_SUBS.has(rawSub as BreakdownSubTab)
+      ? (rawSub as BreakdownSubTab)
+      : 'usage';
+
+  return { groupId: rawGroup, tab, settingsSub, breakdownSub };
+}
+
+function buildNavUrl(nav: NavState): string {
+  if (typeof window === 'undefined') return '/';
+  const params = new URLSearchParams();
+  if (nav.groupId) params.set('group', nav.groupId);
+  if (nav.tab !== 'overview') params.set('tab', nav.tab);
+  if (nav.tab === 'settings' && nav.settingsSub !== 'general') {
+    params.set('sub', nav.settingsSub);
+  } else if (nav.tab === 'breakdown' && nav.breakdownSub !== 'usage') {
+    params.set('sub', nav.breakdownSub);
+  }
+  const qs = params.toString();
+  return `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+}
+
+function writeNavHistory(nav: NavState, replace = false): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const nextUrl = buildNavUrl(nav);
+    const curUrl = `${window.location.pathname}${window.location.search}`;
+    if (replace) {
+      if (nextUrl !== curUrl) {
+        window.history.replaceState(nav, '', nextUrl);
+      }
+    } else if (nextUrl !== curUrl) {
+      window.history.pushState(nav, '', nextUrl);
+    }
+  } catch {
+    // ignore history errors in restricted environments
+  }
+}
+
+export interface HubSWRProviderProps {
+  children: ReactNode;
+  onUnauthorized?: () => void;
+  onError?: (err: unknown) => void;
+}
+
+export function HubSWRProvider({ children, onUnauthorized, onError }: HubSWRProviderProps) {
+  const swrConfig = useMemo<SWRConfiguration>(
+    () => ({
+      revalidateOnFocus: false,
+      shouldRetryOnError: false,
+      dedupingInterval: 2000,
+      onError: (err: unknown) => {
+        if (err instanceof ApiError && err.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
+        onError?.(err);
+      },
+    }),
+    [onUnauthorized, onError],
+  );
+
+  return createElement(SWRConfig, { value: swrConfig }, children);
+}
+
+export function useClearHubCache() {
+  const { mutate } = useSWRConfig();
+  return useCallback(() => mutate(() => true, undefined, { revalidate: false }), [mutate]);
+}
+
+export function useGroups(enabled: boolean, config?: SWRConfiguration<GroupsListResponse>) {
+  return useSWR<GroupsListResponse>(
+    enabled ? (['groups'] as const) : null,
+    () => hubApi.listGroups(true),
+    config,
+  );
+}
+
+export function useDashboard(groupId: string | null, config?: SWRConfiguration<DashboardResponse>) {
+  return useSWR<DashboardResponse>(
+    groupId ? (['dashboard', groupId] as const) : null,
+    ([, gid]: readonly ['dashboard', string]) => hubApi.getDashboard(gid),
+    config,
+  );
+}
+
+export function useBreakdown(groupId: string | null, config?: SWRConfiguration<BreakdownResponse>) {
+  return useSWR<BreakdownResponse>(
+    groupId ? (['breakdown', groupId] as const) : null,
+    ([, gid]: readonly ['breakdown', string]) => hubApi.getBreakdown(gid),
+    config,
+  );
+}
+
+export function useAdminOverview(groupId: string | null, config?: SWRConfiguration<AdminOverview>) {
+  return useSWR<AdminOverview>(
+    groupId ? (['admin-overview', groupId] as const) : null,
+    ([, gid]: readonly ['admin-overview', string]) => hubApi.getAdminOverview(gid),
+    config,
+  );
+}
+
+export function useMyDevices(
+  enabled: boolean,
+  config?: SWRConfiguration<{ devices: DeviceRecord[]; google_email: string | null }>,
+) {
+  return useSWR<{ devices: DeviceRecord[]; google_email: string | null }>(
+    enabled ? (['my-devices'] as const) : null,
+    () => hubApi.getMyDevices(),
+    config,
+  );
+}
+
+export function hasHashToken(): boolean {
+  if (typeof window === 'undefined') return false;
+  const hash = window.location.hash || '';
+  const token = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash).get('token');
+  return Boolean(token?.trim());
+}
+
+export function consumeLoginTokenFromHash(): string | null {
+  if (typeof window === 'undefined') return null;
+  const hash = window.location.hash || '';
+  const token = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash).get('token');
+  if (!token?.trim()) return null;
+  try {
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+  } catch {
+    // ignore
+  }
+  return token.trim();
+}
+
+export function useHubWorkspace({
+  sessionReady,
+  explicitGuest,
+  onSetSessionReady,
+  onSetExplicitGuest,
+  onSetLoginErr,
+  notify,
+}: {
+  sessionReady: boolean;
+  explicitGuest: boolean;
+  onSetSessionReady: (ready: boolean) => void;
+  onSetExplicitGuest: (guest: boolean) => void;
+  onSetLoginErr: (err: string | null) => void;
+  notify: (msg: string) => void;
+}) {
+  const { mutate: globalMutate } = useSWRConfig();
+  const clearCache = useClearHubCache();
+  const [nav, setNav] = useState<NavState>(() => readNavFromLocation());
+  const navRef = useRef<NavState>(nav);
+  navRef.current = nav;
+
+  const navigate = useCallback((patch: Partial<NavState>, options?: { replace?: boolean }) => {
+    const next: NavState = { ...navRef.current, ...patch };
+    navRef.current = next;
+    writeNavHistory(next, Boolean(options?.replace));
+    setNav(next);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      const next = readNavFromLocation();
+      navRef.current = next;
+      setNav(next);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const { groupId: selectedGroupId, tab, settingsSub, breakdownSub } = nav;
+
+  const setSelectedGroupId = useCallback(
+    (groupId: string | null) => navigate({ groupId }),
+    [navigate],
+  );
+  const setTab = useCallback((nextTab: TopTab) => navigate({ tab: nextTab }), [navigate]);
+  const setSettingsSub = useCallback(
+    (nextSub: SettingsSubTab) => navigate({ settingsSub: nextSub }),
+    [navigate],
+  );
+  const setBreakdownSub = useCallback(
+    (nextSub: BreakdownSubTab) => navigate({ breakdownSub: nextSub }),
+    [navigate],
+  );
+
+  const groupsQ = useGroups(sessionReady);
+  const groupsData = groupsQ.data;
+  const authState: AuthState = explicitGuest
+    ? 'guest'
+    : groupsData
+      ? 'authed'
+      : groupsQ.error
+        ? 'guest'
+        : 'booting';
+  const authed = authState === 'authed';
+
+  useEffect(() => {
+    if (authState === 'guest') {
+      void clearCache();
+      setNav(DEFAULT_NAV);
+      writeNavHistory(DEFAULT_NAV, true);
+    }
+  }, [authState, clearCache]);
+
+  const isOperator = Boolean(groupsData?.is_operator);
+  const me = groupsData?.me ?? null;
+  const allGroups = useMemo(() => groupsData?.groups ?? [], [groupsData?.groups]);
+  const activeGroups = useMemo(() => allGroups.filter((g) => g.status !== 'archived'), [allGroups]);
+  const archivedGroups = useMemo(
+    () => allGroups.filter((g) => g.status === 'archived'),
+    [allGroups],
+  );
+  const activeGroupId =
+    selectedGroupId && activeGroups.some((g) => g.group_id === selectedGroupId)
+      ? selectedGroupId
+      : (activeGroups[0]?.group_id ?? null);
+  const currentGroup = activeGroups.find((g) => g.group_id === activeGroupId) ?? null;
+  const canManageGroup = Boolean(
+    isOperator || currentGroup?.role === 'admin' || me?.role === 'admin',
+  );
+
+  // Normalize forbidden/stale URL params once authenticated (replaceState, no extra history step)
+  useEffect(() => {
+    if (!authed) return;
+    const patch: Partial<NavState> = {};
+    if (!canManageGroup && nav.tab === 'settings') {
+      patch.tab = 'overview';
+    } else if (isOperator && nav.tab === 'my-devices') {
+      patch.tab = 'overview';
+    }
+    if (nav.groupId && !activeGroups.some((g) => g.group_id === nav.groupId)) {
+      patch.groupId = null;
+    }
+    if (Object.keys(patch).length > 0) {
+      navigate(patch, { replace: true });
+    }
+  }, [authed, canManageGroup, isOperator, activeGroups, nav.tab, nav.groupId, navigate]);
+
+  // Pause 60s auto-polling on settings tab so unsaved form drafts are never wiped mid-edit
+  const pollMs = tab === 'settings' ? 0 : 60_000;
+  const gid = authed ? activeGroupId : null;
+  const needDashboard = Boolean(gid);
+  const needBreakdown = Boolean(gid && tab === 'breakdown');
+  const needAdmin = Boolean(
+    gid && canManageGroup && (tab === 'overview' || tab === 'breakdown' || tab === 'settings'),
+  );
+  const needMyDevices = Boolean(gid && !isOperator && (tab === 'overview' || tab === 'my-devices'));
+
+  const dashboardQ = useDashboard(needDashboard ? gid : null, { refreshInterval: pollMs });
+  const breakdownQ = useBreakdown(needBreakdown ? gid : null, { refreshInterval: pollMs });
+  const adminQ = useAdminOverview(needAdmin ? gid : null, { refreshInterval: pollMs });
+  const myDevicesQ = useMyDevices(needMyDevices, { refreshInterval: pollMs });
+
+  const syncing =
+    groupsQ.isValidating ||
+    dashboardQ.isValidating ||
+    breakdownQ.isValidating ||
+    adminQ.isValidating ||
+    myDevicesQ.isValidating;
+
+  const refreshActive = async () => {
+    await Promise.all([
+      groupsQ.mutate(),
+      needDashboard ? dashboardQ.mutate() : null,
+      needBreakdown ? breakdownQ.mutate() : null,
+      needAdmin ? adminQ.mutate() : null,
+      needMyDevices ? myDevicesQ.mutate() : null,
+    ]);
+  };
+
+  const refreshAdmin = async () => {
+    await Promise.all([adminQ.mutate(), groupsQ.mutate()]);
+  };
+
+  const handleLoginSuccess = async () => {
+    onSetLoginErr(null);
+    onSetExplicitGuest(false);
+    if (sessionReady) {
+      await globalMutate(['groups']);
+    } else {
+      onSetSessionReady(true);
+    }
+    navigate(DEFAULT_NAV, { replace: true });
+  };
+
+  const handleLogout = async () => {
+    try {
+      await hubApi.logout();
+    } catch {
+      // ignore if already expired
+    }
+    onSetSessionReady(false);
+    onSetExplicitGuest(true);
+    void clearCache();
+    navigate(DEFAULT_NAV, { replace: true });
+    notify('已退出登录');
+  };
+
+  const memberNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const m of adminQ.data?.members ?? []) map[m.user_id] = m.display_name;
+    for (const m of dashboardQ.data?.state?.members_online ?? []) map[m.user_id] = m.display_name;
+    return map;
+  }, [adminQ.data, dashboardQ.data]);
+
+  return {
+    authState,
+    tab,
+    setTab,
+    settingsSub,
+    setSettingsSub,
+    breakdownSub,
+    setBreakdownSub,
+    selectedGroupId,
+    setSelectedGroupId,
+    navigate,
+    isOperator,
+    me,
+    allGroups,
+    activeGroups,
+    archivedGroups,
+    activeGroupId,
+    currentGroup,
+    canManageGroup,
+    syncing,
+    groupsQ,
+    dashboardQ,
+    breakdownQ,
+    adminQ,
+    myDevicesQ,
+    memberNameMap,
+    refreshActive,
+    refreshAdmin,
+    handleLoginSuccess,
+    handleLogout,
+  };
+}
