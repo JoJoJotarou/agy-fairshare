@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to build and publish (e.g. v0.2.0). Defaults to tag ref when run on a tag."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Collector Binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: collector/go.mod
+
+      - name: Resolve release tag and version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          TAG="${INPUT_VERSION}"
+          if [ -z "$TAG" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "::error::A release tag (e.g. v0.2.0) is required when dispatching manually from a branch."
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Go tests
+        working-directory: collector
+        run: go test -count=1 ./...
+
+      - name: Build cross-platform static binaries
+        working-directory: collector
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p ../dist
+          LDFLAGS="-s -w -X main.Version=${VERSION}"
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o ../dist/agy-fairshare-darwin-arm64 ./cmd/agy-fairshare
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o ../dist/agy-fairshare-darwin-amd64 ./cmd/agy-fairshare
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o ../dist/agy-fairshare-linux-amd64 ./cmd/agy-fairshare
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o ../dist/agy-fairshare-linux-arm64 ./cmd/agy-fairshare
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o ../dist/agy-fairshare-windows-amd64.exe ./cmd/agy-fairshare
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o ../dist/agy-fairshare-windows-arm64.exe ./cmd/agy-fairshare
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          sha256sum \
+            agy-fairshare-darwin-arm64 \
+            agy-fairshare-darwin-amd64 \
+            agy-fairshare-linux-amd64 \
+            agy-fairshare-linux-arm64 \
+            agy-fairshare-windows-amd64.exe \
+            agy-fairshare-windows-arm64.exe \
+            > checksums.txt
+          cat checksums.txt
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/agy-fairshare-darwin-arm64
+            dist/agy-fairshare-darwin-amd64
+            dist/agy-fairshare-linux-amd64
+            dist/agy-fairshare-linux-arm64
+            dist/agy-fairshare-windows-amd64.exe
+            dist/agy-fairshare-windows-arm64.exe
+            dist/checksums.txt
