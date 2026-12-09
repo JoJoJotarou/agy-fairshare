@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { ApiError, hubApi } from '../api';
 import type { GroupConfig, PlanTier, PoolId, QuotaWindowRecord, WindowType } from '../types';
 import { COMMON_TIMEZONES, PLAN_TIER_OPTIONS } from '../utils';
+import { Checkbox, ConfirmDialog, InfoTip, NumberInput, Select, Switch } from './ui';
 
 interface GroupSettingsViewProps {
   groupId: string;
@@ -71,6 +72,7 @@ export function GroupSettingsView({
   const [testBusy, setTestBusy] = useState(false);
 
   // Card 5: Danger Zone
+  const [showArchiveConfirm, setShowArchiveConfirm] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState('');
   const [dangerBusy, setDangerBusy] = useState(false);
@@ -329,14 +331,12 @@ export function GroupSettingsView({
     }
   }
 
-  async function handleArchive() {
-    if (!window.confirm(`确定要归档「${groupConfig.group_name}」吗？归档后成员链接与设备上报将暂停，历史数据保留。`)) {
-      return;
-    }
+  async function confirmArchive() {
     setDangerBusy(true);
     try {
       await hubApi.updateGroup(groupId, { status: 'archived' });
       notify(`已归档家庭组「${groupConfig.group_name}」`);
+      setShowArchiveConfirm(false);
       await onGroupDeleted();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '归档失败');
@@ -388,39 +388,35 @@ export function GroupSettingsView({
           </div>
           <div class="field">
             <label>订阅套餐</label>
-            <select
+            <Select
               value={planTier}
-              onChange={(e) => setPlanTier((e.target as HTMLSelectElement).value as PlanTier)}
-            >
-              {PLAN_TIER_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-              {planTier === 'custom' && <option value="custom">自定义档位</option>}
-            </select>
+              options={[
+                ...PLAN_TIER_OPTIONS,
+                ...(planTier === 'custom' ? [{ value: 'custom', label: '自定义档位' }] : []),
+              ]}
+              onChange={(val) => setPlanTier(val as PlanTier)}
+              ariaLabel="订阅套餐"
+            />
           </div>
           <div class="field">
             <label>统计时区</label>
-            <select
+            <Select
               value={timezone}
-              onChange={(e) => setTimezone((e.target as HTMLSelectElement).value)}
-            >
-              {timezoneOptions.map((tz) => (
-                <option key={tz} value={tz}>
-                  {tz}
-                </option>
-              ))}
-            </select>
+              options={timezoneOptions.map((tz) => ({ value: tz, label: tz }))}
+              onChange={setTimezone}
+              ariaLabel="统计时区"
+            />
           </div>
           <div class="field">
             <label>明细保留天数（7 - 90 天）</label>
-            <input
-              type="number"
-              min="7"
-              max="90"
+            <NumberInput
               value={retentionDays}
-              onInput={(e) => setRetentionDays((e.target as HTMLInputElement).value)}
+              onInput={setRetentionDays}
+              min={7}
+              max={90}
+              step={1}
+              suffix="天"
+              ariaLabel="明细保留天数"
             />
           </div>
         </div>
@@ -434,7 +430,13 @@ export function GroupSettingsView({
       {/* Card 2: Quota Window Caps */}
       <div class="panel-card settings-card">
         <div class="settings-card-head">
-          <h3>周期上限与校准</h3>
+          <h3 class="heading-with-tip">
+            <span>窗口容量与起算点</span>
+            <InfoTip
+              content="仅在官方提前清零/异常重置窗口时才需手动重置起算点，平时请勿点击。"
+              label="窗口容量与重置说明"
+            />
+          </h3>
           <p>直接调整各模型池的 5 小时 / 7 天美元上限（cap_usd），或重置窗口计数与自动校准状态。</p>
         </div>
         <div class="table-wrap">
@@ -463,19 +465,19 @@ export function GroupSettingsView({
                     </td>
                     <td>
                       <div class="inline-num-editor">
-                        <span class="prefix-unit">$</span>
-                        <input
-                          type="number"
-                          min="0.01"
-                          step="any"
-                          class="cap-input tnum"
+                        <NumberInput
                           value={capDrafts[key] ?? String(w.cap_usd)}
-                          onInput={(e) =>
+                          onInput={(val) =>
                             setCapDrafts((prev) => ({
                               ...prev,
-                              [key]: (e.target as HTMLInputElement).value,
+                              [key]: val,
                             }))
                           }
+                          min={0.01}
+                          step="any"
+                          prefix="$"
+                          compact
+                          ariaLabel={`${w.pool_id === 'gemini' ? 'Gemini' : '3P'} ${w.window_type} 上限`}
                         />
                         <button
                           type="button"
@@ -518,27 +520,32 @@ export function GroupSettingsView({
       {/* Card 3: 7d Surplus Sharing */}
       <form class="panel-card settings-card" onSubmit={saveSurplusSharing}>
         <div class="settings-card-head">
-          <h3>7 日末期余量共享</h3>
+          <h3 class="heading-with-tip">
+            <span>7 日末期余量共享</span>
+            <InfoTip
+              content="默认关闭；开启后仅在 7 天周期最后 N 小时允许成员共享剩余额度，且不触发超额提醒。"
+              label="7 天末期共享说明"
+            />
+          </h3>
           <p>仅作用于 7 日窗口（5 小时窗口不生效）。开启后，在 7 日周期重置前指定小时内放开个人上限，让成员共同使用全组剩余额度，避免清零浪费。</p>
         </div>
         <div class="notifier-list">
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={tail7dOn}
-              onChange={(e) => setTail7dOn((e.target as HTMLInputElement).checked)}
-            />
-            <span>开启 7 日末期余量共享</span>
-          </label>
+          <Switch
+            checked={tail7dOn}
+            onChange={setTail7dOn}
+            label="开启 7 日末期余量共享"
+          />
           {tail7dOn && (
             <div class="field indent-field">
               <label>距离 7 日重置剩余多少小时内开启（1 - 72 小时）</label>
-              <input
-                type="number"
-                min="1"
-                max="72"
+              <NumberInput
                 value={tail7dHours}
-                onInput={(e) => setTail7dHours((e.target as HTMLInputElement).value)}
+                onInput={setTail7dHours}
+                min={1}
+                max={72}
+                step={1}
+                suffix="小时"
+                ariaLabel="距离 7 日重置剩余小时数"
               />
             </div>
           )}
@@ -553,41 +560,48 @@ export function GroupSettingsView({
       {/* Card 4: Thresholds & Notifications */}
       <form class="panel-card settings-card" onSubmit={saveAlerts}>
         <div class="settings-card-head">
-          <h3>预警阈值与通知</h3>
+          <h3 class="heading-with-tip">
+            <span>预警阈值与群机器人通知</span>
+            <InfoTip
+              content="支持企业微信/飞书/Telegram/通用 Webhook；飞书可选填加签密钥，Telegram 需填 Bot Token 与群 Chat ID（负整数）。"
+              label="群机器人通知说明"
+            />
+          </h3>
           <p>个人份额触达阈值时触发状态提示，并向已配置的 Webhook / Bot 渠道推送消息。</p>
         </div>
         <div class="settings-grid">
           <div class="field">
             <label>预警阈值（70 - 89%）</label>
-            <input
-              type="number"
-              min="70"
-              max="89"
+            <NumberInput
               value={warnPct}
-              onInput={(e) => setWarnPct((e.target as HTMLInputElement).value)}
+              onInput={setWarnPct}
+              min={70}
+              max={89}
+              step={1}
+              suffix="%"
+              ariaLabel="预警阈值"
             />
           </div>
           <div class="field">
             <label>临界告警阈值（90 - 99%）</label>
-            <input
-              type="number"
-              min="90"
-              max="99"
+            <NumberInput
               value={nearPct}
-              onInput={(e) => setNearPct((e.target as HTMLInputElement).value)}
+              onInput={setNearPct}
+              min={90}
+              max={99}
+              step={1}
+              suffix="%"
+              ariaLabel="临界告警阈值"
             />
           </div>
         </div>
 
         <div class="notifier-list">
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={wecomOn}
-              onChange={(e) => setWecomOn((e.target as HTMLInputElement).checked)}
-            />
-            <span>启用企业微信 Webhook</span>
-          </label>
+          <Switch
+            checked={wecomOn}
+            onChange={setWecomOn}
+            label="启用企业微信 Webhook"
+          />
           {wecomOn && (
             <div class="field indent-field">
               <label>
@@ -608,26 +622,21 @@ export function GroupSettingsView({
                 }
               />
               {groupConfig.notifiers.wecom_webhook?.has_webhook_url && (
-                <label class="checkbox-inline" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
-                  <input
-                    type="checkbox"
-                    checked={clearWecomUrl}
-                    onChange={(e) => setClearWecomUrl((e.target as HTMLInputElement).checked)}
-                  />
-                  <span>清除已保存的 Webhook URL</span>
-                </label>
+                <Checkbox
+                  checked={clearWecomUrl}
+                  onChange={setClearWecomUrl}
+                  label="清除已保存的 Webhook URL"
+                  compact
+                />
               )}
             </div>
           )}
 
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={feishuOn}
-              onChange={(e) => setFeishuOn((e.target as HTMLInputElement).checked)}
-            />
-            <span>启用飞书 Webhook</span>
-          </label>
+          <Switch
+            checked={feishuOn}
+            onChange={setFeishuOn}
+            label="启用飞书 Webhook"
+          />
           {feishuOn && (
             <div class="indent-field" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
               <div class="field">
@@ -649,14 +658,12 @@ export function GroupSettingsView({
                   }
                 />
                 {groupConfig.notifiers.feishu_webhook?.has_webhook_url && (
-                  <label class="checkbox-inline" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
-                    <input
-                      type="checkbox"
-                      checked={clearFeishuUrl}
-                      onChange={(e) => setClearFeishuUrl((e.target as HTMLInputElement).checked)}
-                    />
-                    <span>清除已保存的 Webhook URL</span>
-                  </label>
+                  <Checkbox
+                    checked={clearFeishuUrl}
+                    onChange={setClearFeishuUrl}
+                    label="清除已保存的 Webhook URL"
+                    compact
+                  />
                 )}
               </div>
               <div class="field">
@@ -678,27 +685,22 @@ export function GroupSettingsView({
                   }
                 />
                 {groupConfig.notifiers.feishu_webhook?.has_signing_secret && (
-                  <label class="checkbox-inline" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
-                    <input
-                      type="checkbox"
-                      checked={clearFeishuSecret}
-                      onChange={(e) => setClearFeishuSecret((e.target as HTMLInputElement).checked)}
-                    />
-                    <span>清除已保存的签名密钥</span>
-                  </label>
+                  <Checkbox
+                    checked={clearFeishuSecret}
+                    onChange={setClearFeishuSecret}
+                    label="清除已保存的签名密钥"
+                    compact
+                  />
                 )}
               </div>
             </div>
           )}
 
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={tgOn}
-              onChange={(e) => setTgOn((e.target as HTMLInputElement).checked)}
-            />
-            <span>启用 Telegram Bot 通知</span>
-          </label>
+          <Switch
+            checked={tgOn}
+            onChange={setTgOn}
+            label="启用 Telegram Bot 通知"
+          />
           {tgOn && (
             <div class="indent-field" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
               <div class="field">
@@ -720,14 +722,12 @@ export function GroupSettingsView({
                   }
                 />
                 {groupConfig.notifiers.telegram_bot?.has_bot_token && (
-                  <label class="checkbox-inline" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
-                    <input
-                      type="checkbox"
-                      checked={clearTgToken}
-                      onChange={(e) => setClearTgToken((e.target as HTMLInputElement).checked)}
-                    />
-                    <span>清除已保存的 Bot Token</span>
-                  </label>
+                  <Checkbox
+                    checked={clearTgToken}
+                    onChange={setClearTgToken}
+                    label="清除已保存的 Bot Token"
+                    compact
+                  />
                 )}
               </div>
               <div class="field">
@@ -742,14 +742,11 @@ export function GroupSettingsView({
             </div>
           )}
 
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={genericOn}
-              onChange={(e) => setGenericOn((e.target as HTMLInputElement).checked)}
-            />
-            <span>启用通用 Webhook</span>
-          </label>
+          <Switch
+            checked={genericOn}
+            onChange={setGenericOn}
+            label="启用通用 Webhook"
+          />
           {genericOn && (
             <div class="field indent-field">
               <label>
@@ -770,14 +767,12 @@ export function GroupSettingsView({
                 }
               />
               {groupConfig.notifiers.generic_webhook?.has_url && (
-                <label class="checkbox-inline" style={{ fontSize: '12px', color: 'var(--ink-2)' }}>
-                  <input
-                    type="checkbox"
-                    checked={clearGenericUrl}
-                    onChange={(e) => setClearGenericUrl((e.target as HTMLInputElement).checked)}
-                  />
-                  <span>清除已保存的 Webhook URL</span>
-                </label>
+                <Checkbox
+                  checked={clearGenericUrl}
+                  onChange={setClearGenericUrl}
+                  label="清除已保存的 Webhook URL"
+                  compact
+                />
               )}
             </div>
           )}
@@ -801,7 +796,7 @@ export function GroupSettingsView({
           <p>归档会暂停本组访问与采集但保留数据；彻底删除会永久清空所有记录。</p>
         </div>
         <div class="danger-actions-row">
-          <button type="button" class="btn btn-secondary btn-sm" onClick={handleArchive} disabled={dangerBusy}>
+          <button type="button" class="btn btn-secondary btn-sm" onClick={() => setShowArchiveConfirm(true)} disabled={dangerBusy}>
             归档此家庭组
           </button>
           <button
@@ -857,6 +852,16 @@ export function GroupSettingsView({
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={showArchiveConfirm}
+        title="归档家庭组"
+        description={`确定要归档「${groupConfig.group_name}」吗？归档后成员链接与设备上报将暂停，历史数据保留。`}
+        confirmLabel="确认归档"
+        danger
+        busy={dangerBusy}
+        onConfirm={confirmArchive}
+        onCancel={() => setShowArchiveConfirm(false)}
+      />
     </div>
   );
 }

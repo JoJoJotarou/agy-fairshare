@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { ApiError, hubApi } from '../api';
 import type { ModelRateEntry, ModelRates, PoolId } from '../types';
+import { ConfirmDialog, NumberInput, Select } from './ui';
 
 interface ModelRatesViewProps {
   rates: ModelRates | null;
@@ -24,6 +25,11 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
   const [editing, setEditing] = useState<EditModelState | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [deletingModel, setDeletingModel] = useState<{
+    modelId: string;
+    referencingAliases: string[];
+  } | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -135,7 +141,7 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
     }
   }
 
-  async function deleteModel(modelId: string) {
+  function requestDeleteModel(modelId: string) {
     if (!rates) return;
     if (Object.keys(rates.models).length <= 1) {
       notify('至少需保留 1 个模型费率配置');
@@ -144,23 +150,28 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
     const referencingAliases = Object.entries(rates.aliases)
       .filter(([, target]) => target === modelId)
       .map(([k]) => k);
-    const aliasNote =
-      referencingAliases.length > 0
-        ? `\n同时将移除指向该模型的 ${referencingAliases.length} 条别名（${referencingAliases.join('、')}）。`
-        : '';
-    if (!window.confirm(`确定删除模型「${modelId}」的自定义费率吗？${aliasNote}`)) return;
+    setDeletingModel({ modelId, referencingAliases });
+  }
+
+  async function confirmDeleteModel() {
+    if (!rates || !deletingModel) return;
+    const { modelId, referencingAliases } = deletingModel;
     const nextModels = { ...rates.models };
     delete nextModels[modelId];
     const nextAliases = { ...rates.aliases };
     for (const k of referencingAliases) {
       delete nextAliases[k];
     }
+    setDeleteBusy(true);
     try {
       await hubApi.updateGlobalRates({ ...rates, models: nextModels, aliases: nextAliases });
       notify(`已删除模型「${modelId}」`);
+      setDeletingModel(null);
       await onRefresh();
     } catch (e) {
       notify(e instanceof ApiError ? e.message : '删除失败');
+    } finally {
+      setDeleteBusy(false);
     }
   }
 
@@ -221,7 +232,7 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
                       <button
                         type="button"
                         class="btn btn-danger-ghost btn-xs"
-                        onClick={() => deleteModel(id)}
+                        onClick={() => requestDeleteModel(id)}
                       >
                         删除
                       </button>
@@ -259,50 +270,54 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
                 </div>
                 <div class="field">
                   <label>所属额度池</label>
-                  <select
+                  <Select
                     value={editing.pool_id}
-                    onChange={(e) =>
+                    options={[
+                      { value: 'gemini', label: 'Gemini' },
+                      { value: '3p', label: 'Claude / GPT (3P)' },
+                    ]}
+                    onChange={(val) =>
                       setEditing({
                         ...editing,
-                        pool_id: (e.target as HTMLSelectElement).value as PoolId,
+                        pool_id: val as PoolId,
                       })
                     }
-                  >
-                    <option value="gemini">Gemini</option>
-                    <option value="3p">Claude / GPT (3P)</option>
-                  </select>
+                    ariaLabel="所属额度池"
+                  />
                 </div>
               </div>
 
               <div class="field-row">
                 <div class="field">
                   <label>输入单价 ($/1M tokens)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
+                  <NumberInput
                     value={editing.input_per_1m_usd}
-                    onInput={(e) =>
+                    onInput={(val) =>
                       setEditing({
                         ...editing,
-                        input_per_1m_usd: (e.target as HTMLInputElement).value,
+                        input_per_1m_usd: val,
                       })
                     }
+                    min={0}
+                    step="any"
+                    prefix="$"
+                    ariaLabel="输入单价"
                   />
                 </div>
                 <div class="field">
                   <label>输出单价 ($/1M tokens)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
+                  <NumberInput
                     value={editing.output_per_1m_usd}
-                    onInput={(e) =>
+                    onInput={(val) =>
                       setEditing({
                         ...editing,
-                        output_per_1m_usd: (e.target as HTMLInputElement).value,
+                        output_per_1m_usd: val,
                       })
                     }
+                    min={0}
+                    step="any"
+                    prefix="$"
+                    ariaLabel="输出单价"
                   />
                 </div>
               </div>
@@ -310,50 +325,53 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
               <div class="field-row">
                 <div class="field">
                   <label>缓存读取 ($/1M tokens)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
+                  <NumberInput
                     value={editing.cache_read_per_1m_usd}
-                    onInput={(e) =>
+                    onInput={(val) =>
                       setEditing({
                         ...editing,
-                        cache_read_per_1m_usd: (e.target as HTMLInputElement).value,
+                        cache_read_per_1m_usd: val,
                       })
                     }
+                    min={0}
+                    step="any"
+                    prefix="$"
+                    ariaLabel="缓存读取单价"
                   />
                 </div>
                 <div class="field">
                   <label>缓存写入 ($/1M tokens)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
+                  <NumberInput
                     value={editing.cache_creation_per_1m_usd}
-                    onInput={(e) =>
+                    onInput={(val) =>
                       setEditing({
                         ...editing,
-                        cache_creation_per_1m_usd: (e.target as HTMLInputElement).value,
+                        cache_creation_per_1m_usd: val,
                       })
                     }
+                    min={0}
+                    step="any"
+                    prefix="$"
+                    ariaLabel="缓存写入单价"
                   />
                 </div>
               </div>
 
               <div class="field">
                 <label>计额倍率（quota_multiplier，范围 0 ~ 20）</label>
-                <input
-                  type="number"
-                  min="0.01"
-                  max="20"
-                  step="any"
+                <NumberInput
                   value={editing.quota_multiplier}
-                  onInput={(e) =>
+                  onInput={(val) =>
                     setEditing({
                       ...editing,
-                      quota_multiplier: (e.target as HTMLInputElement).value,
+                      quota_multiplier: val,
                     })
                   }
+                  min={0.01}
+                  max={20}
+                  step="any"
+                  suffix="×"
+                  ariaLabel="计额倍率"
                 />
               </div>
 
@@ -370,6 +388,25 @@ export function ModelRatesView({ rates, onRefresh, notify }: ModelRatesViewProps
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(deletingModel)}
+        title="删除模型费率"
+        description={
+          deletingModel
+            ? `确定删除模型「${deletingModel.modelId}」的自定义费率吗？${
+                deletingModel.referencingAliases.length > 0
+                  ? `\n同时将移除指向该模型的 ${deletingModel.referencingAliases.length} 条别名（${deletingModel.referencingAliases.join('、')}）。`
+                  : ''
+              }`
+            : ''
+        }
+        confirmLabel="确认删除"
+        danger
+        busy={deleteBusy}
+        onConfirm={confirmDeleteModel}
+        onCancel={() => setDeletingModel(null)}
+      />
     </div>
   );
 }

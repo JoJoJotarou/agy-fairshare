@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { ApiError, hubApi } from '../api';
 import type { GroupSummary, PlanTier } from '../types';
 import { COMMON_TIMEZONES, PLAN_TIER_LABELS, PLAN_TIER_OPTIONS } from '../utils';
+import { ConfirmDialog, Select, Switch } from './ui';
 
 interface CreateGroupModalProps {
   onClose: () => void;
@@ -90,16 +91,12 @@ export function CreateGroupModal({ onClose, onCreated, notify }: CreateGroupModa
           <div class="field-row">
             <div class="field">
               <label>订阅套餐</label>
-              <select
+              <Select
                 value={planTier}
-                onChange={(e) => setPlanTier((e.target as HTMLSelectElement).value as PlanTier)}
-              >
-                {PLAN_TIER_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+                options={PLAN_TIER_OPTIONS}
+                onChange={(val) => setPlanTier(val as PlanTier)}
+                ariaLabel="订阅套餐"
+              />
               <div class="field-hint">
                 {PLAN_TIER_OPTIONS.find((o) => o.value === planTier)?.hint}，建完后可在组设置随时调整上限
               </div>
@@ -107,29 +104,22 @@ export function CreateGroupModal({ onClose, onCreated, notify }: CreateGroupModa
 
             <div class="field">
               <label>统计时区</label>
-              <select
+              <Select
                 value={timezone}
-                onChange={(e) => setTimezone((e.target as HTMLSelectElement).value)}
-              >
-                {COMMON_TIMEZONES.map((tz) => (
-                  <option key={tz} value={tz}>
-                    {tz}
-                  </option>
-                ))}
-              </select>
+                options={COMMON_TIMEZONES.map((tz) => ({ value: tz, label: tz }))}
+                onChange={setTimezone}
+                ariaLabel="统计时区"
+              />
             </div>
           </div>
 
           <div class="divider-line" />
 
-          <label class="checkbox-row">
-            <input
-              type="checkbox"
-              checked={addSelf}
-              onChange={(e) => setAddSelf((e.target as HTMLInputElement).checked)}
-            />
-            <span>同时将我加入为本组成员（方便直接绑定设备统计用量）</span>
-          </label>
+          <Switch
+            checked={addSelf}
+            onChange={setAddSelf}
+            label="同时将我加入为本组成员（方便直接绑定设备统计用量）"
+          />
 
           {addSelf && (
             <div class="field-row">
@@ -199,6 +189,7 @@ export function AdminGroupsView({
   const [deleteConfirm, setDeleteConfirm] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [archivingId, setArchivingId] = useState<string | null>(null);
+  const [archiveConfirm, setArchiveConfirm] = useState<GroupSummary | null>(null);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -246,23 +237,25 @@ export function AdminGroupsView({
     }
   }
 
-  async function toggleArchive(g: GroupSummary) {
-    const nextStatus = g.status === 'archived' ? 'active' : 'archived';
-    if (
-      nextStatus === 'archived' &&
-      !window.confirm(`确定要归档「${g.group_name}」吗？归档后成员链接与设备上报将暂停，历史数据保留。`)
-    ) {
-      return;
-    }
+  async function executeArchiveStatus(g: GroupSummary, nextStatus: 'active' | 'archived') {
     setArchivingId(g.group_id);
     try {
       await hubApi.updateGroup(g.group_id, { status: nextStatus });
       notify(nextStatus === 'archived' ? `已归档「${g.group_name}」` : `已恢复「${g.group_name}」`);
+      if (nextStatus === 'archived') setArchiveConfirm(null);
       await onRefresh();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '操作失败');
     } finally {
       setArchivingId(null);
+    }
+  }
+
+  function toggleArchive(g: GroupSummary) {
+    if (g.status === 'archived') {
+      void executeArchiveStatus(g, 'active');
+    } else {
+      setArchiveConfirm(g);
     }
   }
 
@@ -396,30 +389,24 @@ export function AdminGroupsView({
               <div class="field-row">
                 <div class="field">
                   <label>订阅套餐</label>
-                  <select
+                  <Select
                     value={editTier}
-                    onChange={(e) => setEditTier((e.target as HTMLSelectElement).value as PlanTier)}
-                  >
-                    {PLAN_TIER_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                    {editTier === 'custom' && <option value="custom">自定义档位</option>}
-                  </select>
+                    options={[
+                      ...PLAN_TIER_OPTIONS,
+                      ...(editTier === 'custom' ? [{ value: 'custom', label: '自定义档位' }] : []),
+                    ]}
+                    onChange={(val) => setEditTier(val as PlanTier)}
+                    ariaLabel="订阅套餐"
+                  />
                 </div>
                 <div class="field">
                   <label>统计时区</label>
-                  <select
+                  <Select
                     value={editTz}
-                    onChange={(e) => setEditTz((e.target as HTMLSelectElement).value)}
-                  >
-                    {editTzOptions.map((tz) => (
-                      <option key={tz} value={tz}>
-                        {tz}
-                      </option>
-                    ))}
-                  </select>
+                    options={editTzOptions.map((tz) => ({ value: tz, label: tz }))}
+                    onChange={setEditTz}
+                    ariaLabel="统计时区"
+                  />
                 </div>
               </div>
               {editErr && <div class="form-error">{editErr}</div>}
@@ -475,6 +462,19 @@ export function AdminGroupsView({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(archiveConfirm)}
+        title="归档家庭组"
+        description={`确定要归档「${archiveConfirm?.group_name ?? ''}」吗？归档后成员链接与设备上报将暂停，历史数据保留。`}
+        confirmLabel="确认归档"
+        danger
+        busy={Boolean(archiveConfirm && archivingId === archiveConfirm.group_id)}
+        onConfirm={() => {
+          if (archiveConfirm) return executeArchiveStatus(archiveConfirm, 'archived');
+        }}
+        onCancel={() => setArchiveConfirm(null)}
+      />
     </div>
   );
 }

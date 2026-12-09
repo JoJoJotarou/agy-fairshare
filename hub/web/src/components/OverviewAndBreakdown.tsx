@@ -11,6 +11,7 @@ import type {
   WindowType,
 } from '../types';
 import { CLIENT_APP_LABELS, formatTokens, formatUsd, MEMBER_STATUS_LABELS } from '../utils';
+import { InfoTip } from './ui';
 
 const SEG_COLORS = ['var(--seg-1)', 'var(--seg-2)', 'var(--seg-3)', 'var(--seg-4)'];
 const ZERO_TOKENS: TokenStats = {
@@ -214,15 +215,34 @@ function MultiSelectDropdown({
   );
 }
 
+function readDismissed(key: string): boolean {
+  try {
+    return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeDismissed(key: string) {
+  try {
+    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(key, '1');
+  } catch {
+    // ignore storage errors
+  }
+}
+
 interface OverviewViewProps {
   dashboard: DashboardResponse | null;
   modelRates?: ModelRates | null;
   isOperator: boolean;
   canManageGroup?: boolean;
-  myDeviceCount?: number;
+  activeDeviceCount?: number;
+  myActiveDeviceCount?: number | null;
   myGoogleEmail?: string | null;
-  onGoConnectDevice: () => void;
-  onGoMembers: () => void;
+  onNavigateManageMembers?: () => void;
+  onNavigateManageDevices?: () => void;
+  onNavigateMyDevices?: () => void;
+  onOpenHelp?: () => void;
 }
 
 export function OverviewView({
@@ -230,14 +250,19 @@ export function OverviewView({
   modelRates,
   isOperator,
   canManageGroup = isOperator,
-  myDeviceCount,
+  activeDeviceCount,
+  myActiveDeviceCount,
   myGoogleEmail,
-  onGoConnectDevice,
-  onGoMembers,
+  onNavigateManageMembers,
+  onNavigateManageDevices,
+  onNavigateMyDevices,
+  onOpenHelp,
 }: OverviewViewProps) {
   const [pool, setPool] = useState<PoolId>('gemini');
   const [win, setWin] = useState<WindowType>('5h');
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
+  const [dismissedAdminKey, setDismissedAdminKey] = useState<string | null>(null);
+  const [dismissedMemberKey, setDismissedMemberKey] = useState<string | null>(null);
 
   if (!dashboard) {
     return (
@@ -254,9 +279,9 @@ export function OverviewView({
       <div class="view-stage">
         <div class="empty-card">
           <h3>该家庭组还没有成员</h3>
-          <p>请先在「管理 → 成员与份额」中添加至少 1 位成员并绑定 Google 邮箱，随后即可查看实时配额总览。</p>
-          {canManageGroup && (
-            <button type="button" class="btn-ink" onClick={onGoMembers}>
+          <p>请先在「组设置 → 成员与份额」中添加至少 1 位成员并绑定 Google 邮箱，随后即可查看实时配额总览。</p>
+          {canManageGroup && onNavigateManageMembers && (
+            <button type="button" class="btn-ink" onClick={onNavigateManageMembers}>
               前往添加成员
             </button>
           )}
@@ -275,7 +300,20 @@ export function OverviewView({
   const onlineMap = new Map(state.members_online.map((m) => [m.user_id, m.logs_flushed_until ?? m.last_seen_at]));
   const perspectiveName =
     state.members_online.find((m) => m.user_id === state.user_id)?.display_name ?? state.user_id;
-  const showNoDeviceBanner = !isOperator && myDeviceCount === 0;
+
+  const adminDismissKey = `fs_onboard_admin_${state.group_id}`;
+  const memberDismissKey = `fs_onboard_member_${state.group_id}`;
+  const isAdminDismissed = dismissedAdminKey === adminDismissKey || readDismissed(adminDismissKey);
+  const isMemberDismissed = dismissedMemberKey === memberDismissKey || readDismissed(memberDismissKey);
+  const total7dUsd =
+    (dashboard.member_rows.gemini ?? []).reduce((s, r) => s + (r.w7d.user_quota_usd || 0) + (r.w7d.user_api_usd || 0), 0) +
+    (dashboard.member_rows['3p'] ?? []).reduce((s, r) => s + (r.w7d.user_quota_usd || 0) + (r.w7d.user_api_usd || 0), 0);
+  const total7dLoggedPct =
+    (state.pools.gemini.w7d.logged_group_used_pct || 0) + (state.pools['3p'].w7d.logged_group_used_pct || 0);
+  const showAdminZeroState =
+    Boolean(canManageGroup) && activeDeviceCount === 0 && total7dUsd === 0 && total7dLoggedPct === 0 && !isAdminDismissed;
+  const showMemberZeroState = !canManageGroup && myActiveDeviceCount === 0 && !isMemberDismissed;
+
   const heroNote =
     activeSnap.remaining_reason === 'paused_or_zero_weight' || activeSnap.status === 'N_A'
       ? '当前成员处于暂停或零权重状态，不参与本周期配额分配。'
@@ -287,19 +325,110 @@ export function OverviewView({
 
   return (
     <div class="view-stage">
-      {showNoDeviceBanner && (
-        <div class="onboarding-strip">
-          <div>
-            <strong>尚未连接设备</strong>
+      {showAdminZeroState && (
+        <section class="onboard-card" aria-label="快速上手引导">
+          <div class="onboard-card-head">
+            <div>
+              <div class="onboard-card-title">3 步开启家庭组配额协作</div>
+              <div class="onboard-card-sub">
+                当前尚无活跃设备，完成以下准备即可自动汇总 4 端用量与官方剩余快照。
+              </div>
+            </div>
+            <div class="onboard-card-head-actions">
+              {onOpenHelp && (
+                <button type="button" class="btn btn-ghost btn-xs" onClick={onOpenHelp}>
+                  使用指南
+                </button>
+              )}
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="收起引导"
+                onClick={() => {
+                  writeDismissed(adminDismissKey);
+                  setDismissedAdminKey(adminDismissKey);
+                }}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+
+          <div class="onboard-steps">
+            <div class="onboard-step">
+              <span class="onboard-step-num tnum">1</span>
+              <div class="onboard-step-body">
+                <div class="onboard-step-title">添加成员并分配份额</div>
+                <div class="onboard-step-desc">绑定 Google 邮箱并设置均分或自定义占比</div>
+              </div>
+              {onNavigateManageMembers && (
+                <button type="button" class="btn btn-secondary btn-xs" onClick={onNavigateManageMembers}>
+                  成员与份额
+                </button>
+              )}
+            </div>
+
+            <div class="onboard-step">
+              <span class="onboard-step-num tnum">2</span>
+              <div class="onboard-step-body">
+                <div class="onboard-step-title">复制专属链接发给家人</div>
+                <div class="onboard-step-desc">成员点开即可免密进入看板并自助绑定</div>
+              </div>
+              {onNavigateManageMembers && (
+                <button type="button" class="btn btn-secondary btn-xs" onClick={onNavigateManageMembers}>
+                  生成链接
+                </button>
+              )}
+            </div>
+
+            <div class="onboard-step">
+              <span class="onboard-step-num tnum">3</span>
+              <div class="onboard-step-body">
+                <div class="onboard-step-title">绑定首台电脑开启自启</div>
+                <div class="onboard-step-desc">按 3 步向导安装 CLI、安装插件并开启守护</div>
+              </div>
+              {onNavigateManageDevices && (
+                <button type="button" class="btn btn-secondary btn-xs" onClick={onNavigateManageDevices}>
+                  绑定设备
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {showMemberZeroState && (
+        <div class="onboarding-strip" role="region" aria-label="设备绑定引导">
+          <div class="onboarding-strip-main">
+            <strong>尚未绑定常用电脑</strong>
             <span class="strip-desc">
-              {myGoogleEmail
-                ? ` — 连接设备后将自动统计 ${myGoogleEmail} 在本组的用量`
-                : ' — 连接设备并运行 CLI 后即可自动汇总你的用量'}
+              ，绑定后即可自动汇总本机 4 端用量
+              {myGoogleEmail ? `（${myGoogleEmail}）` : ''}
             </span>
           </div>
-          <button type="button" class="btn-ink" onClick={onGoConnectDevice}>
-            立即连接设备
-          </button>
+          <div class="onboarding-strip-actions">
+            {onNavigateMyDevices && (
+              <button type="button" class="btn btn-primary btn-xs" onClick={onNavigateMyDevices}>
+                去连接设备
+              </button>
+            )}
+            {onOpenHelp && (
+              <button type="button" class="btn btn-secondary btn-xs" onClick={onOpenHelp}>
+                使用指南
+              </button>
+            )}
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label="忽略提示"
+              onClick={() => {
+                writeDismissed(memberDismissKey);
+                setDismissedMemberKey(memberDismissKey);
+              }}
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 
@@ -317,8 +446,15 @@ export function OverviewView({
         </div>
 
         <div class="toolbar-meta tnum">
-          <span>
-            满池基准 <strong>{formatUsd(activeSnap.cap_usd)}</strong> · {capSourceText(activeSnap.cap_source)}
+          <span class="toolbar-cap-meta">
+            <span>
+              满池基准 <strong>{formatUsd(activeSnap.cap_usd)}</strong>
+            </span>
+            <span class="pill pill-subtle">{capSourceText(activeSnap.cap_source)}</span>
+            <InfoTip
+              content="初始使用订阅套餐预设容量；采集到 3 个干净的官方快照样本后，系统会自动锁定中位数（自动校准）；管理员也可在组设置中手动设定。"
+              label="满池基准说明"
+            />
           </span>
           <span>{formatCountdownShort(activeSnap.reset_at)}</span>
         </div>
@@ -452,7 +588,13 @@ export function OverviewView({
               <span class="stat-value">{activeSnap.logged_group_used_pct.toFixed(1)}%</span>
             </div>
             <div class="stat-cell">
-              <span class="stat-label">未同步差额</span>
+              <span class="stat-label stat-label-tip">
+                <span>未同步差额</span>
+                <InfoTip
+                  content="官方全池剩余百分比与家庭组已上报消耗之间的差额（可能来自未监控设备、短时预扣或套餐预设误差），绝不会摊派或计入任何已绑定成员的消耗。"
+                  label="未同步差额说明"
+                />
+              </span>
               <span
                 class="stat-value"
                 style={{
@@ -488,7 +630,13 @@ export function OverviewView({
       {/* Member Fair-Share Hairline List + Smooth Expandable Token Drawer */}
       <section style={{ marginTop: '34px' }}>
         <div class="section-head">
-          <h2 class="section-title">成员公平配额</h2>
+          <div class="section-title-row">
+            <h2 class="section-title">成员公平配额</h2>
+            <InfoTip
+              content="「已用」按计额金额（quota_usd = 公开单价估算 × 模型倍率，如 Gemini 4 Carbon 为 3×）计入共享池；点击任意成员行可查看 API 估算金额（api_usd）与 4 类 Token 构成。"
+              label="计额说明"
+            />
+          </div>
           <span class="section-hint">点击成员行展开本窗 4 类 Token 构成</span>
         </div>
 
@@ -973,8 +1121,26 @@ export function BreakdownView({ breakdown, memberNames }: BreakdownViewProps) {
               <th class="num">调用次数</th>
               <th class="num">总 Token</th>
               <th class="num">缓存命中</th>
-              <th class="num">API 估算</th>
-              <th class="num">计额消耗</th>
+              <th class="num">
+                <span class="th-with-tip th-with-tip-end">
+                  <span>API 估算</span>
+                  <InfoTip
+                    content="按公开 API 单价直接折算的参考金额（api_usd），未乘模型倍率。"
+                    label="API 估算说明"
+                    align="right"
+                  />
+                </span>
+              </th>
+              <th class="num">
+                <span class="th-with-tip th-with-tip-end">
+                  <span>计额消耗</span>
+                  <InfoTip
+                    content="按模型倍率折算后实际计入共享池的金额（quota_usd，例如 Gemini 4 Carbon 按 3× 计入）。"
+                    label="计额消耗说明"
+                    align="right"
+                  />
+                </span>
+              </th>
             </tr>
           </thead>
           <tbody>

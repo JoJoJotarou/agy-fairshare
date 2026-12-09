@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { ApiError, hubApi } from '../api';
 import type { GroupConfig, MemberRecord, MemberStatus, ShareMode } from '../types';
-import { buildEnrollCommand, copyText, MEMBER_STATUS_LABELS } from '../utils';
+import { copyText, MEMBER_STATUS_LABELS } from '../utils';
+import { EnrollCommandModal } from './GuideAndEnrollModals';
+import { ConfirmDialog, InfoTip, NumberInput, Select } from './ui';
 
 interface MembersSharesViewProps {
   groupId: string;
@@ -38,6 +40,7 @@ export function MembersSharesView({
   const [editStatus, setEditStatus] = useState<MemberStatus>('active');
   const [editBusy, setEditBusy] = useState(false);
   const [editErr, setEditErr] = useState<string | null>(null);
+  const [deletingMember, setDeletingMember] = useState<MemberRecord | null>(null);
 
   // Member link modal (single link)
   const [linkModal, setLinkModal] = useState<{ member: MemberRecord; url: string | null } | null>(null);
@@ -289,19 +292,20 @@ export function MembersSharesView({
     }
   }
 
-  async function handleDeleteMember(m: MemberRecord) {
-    if (!window.confirm(`确定要移除成员「${m.display_name}」吗？其专属链接和设备权限将立即失效。`)) {
-      return;
-    }
+  async function confirmDeleteMember() {
+    if (!deletingMember) return;
+    const m = deletingMember;
     setEditBusy(true);
     setEditErr(null);
     try {
       await hubApi.deleteMember(groupId, m.user_id);
       notify(`已移除成员「${m.display_name}」`);
+      setDeletingMember(null);
       setEditing(null);
       await onRefresh();
     } catch (err) {
       setEditErr(err instanceof ApiError ? err.message : '移除失败');
+      setDeletingMember(null);
     } finally {
       setEditBusy(false);
     }
@@ -403,7 +407,15 @@ export function MembersSharesView({
                 <tr>
                   <th>成员</th>
                   <th>Google 邮箱</th>
-                  <th>状态</th>
+                  <th>
+                    <span class="th-with-tip">
+                      <span>状态</span>
+                      <InfoTip
+                        content="暂停份额：休假时临时暂停分配（份额置为 0%），不吊销权限；移出家庭组：立即吊销专属链接与设备，但本周期已用额度保留在物理总消耗中以防虚高。"
+                        label="状态说明"
+                      />
+                    </span>
+                  </th>
                   <th class="num">份额占比</th>
                   <th class="actions-col">操作</th>
                 </tr>
@@ -435,23 +447,21 @@ export function MembersSharesView({
                       </td>
                       <td class="num">
                         {shareMode === 'custom' && isActive ? (
-                          <div class="pct-input-wrap">
-                            <input
-                              type="number"
-                              min="0"
-                              max="100"
-                              step="0.1"
-                              class="pct-input tnum"
-                              value={draftPcts[m.user_id] ?? '0'}
-                              onInput={(e) =>
-                                setDraftPcts((prev) => ({
-                                  ...prev,
-                                  [m.user_id]: (e.target as HTMLInputElement).value,
-                                }))
-                              }
-                            />
-                            <span class="pct-unit">%</span>
-                          </div>
+                          <NumberInput
+                            value={draftPcts[m.user_id] ?? '0'}
+                            onInput={(val) =>
+                              setDraftPcts((prev) => ({
+                                ...prev,
+                                [m.user_id]: val,
+                              }))
+                            }
+                            min={0}
+                            max={100}
+                            step={0.1}
+                            suffix="%"
+                            compact
+                            ariaLabel={`${m.display_name} 份额占比`}
+                          />
                         ) : (
                           <span class="tnum">{displayPct}%</span>
                         )}
@@ -596,20 +606,22 @@ export function MembersSharesView({
               </div>
               <div class="field">
                 <label>配额状态</label>
-                <select
+                <Select
                   value={editStatus}
-                  onChange={(e) => setEditStatus((e.target as HTMLSelectElement).value as MemberStatus)}
-                >
-                  <option value="active">正常（参与配额分配）</option>
-                  <option value="paused">暂停份额（保留成员与查看权限，本周期份额为 0%）</option>
-                </select>
+                  options={[
+                    { value: 'active', label: '正常（参与配额分配）' },
+                    { value: 'paused', label: '暂停份额', hint: '保留成员与查看权限，本周期份额为 0%' },
+                  ]}
+                  onChange={(val) => setEditStatus(val as MemberStatus)}
+                  ariaLabel="配额状态"
+                />
               </div>
               {editErr && <div class="form-error">{editErr}</div>}
               <div class="modal-actions modal-actions-split">
                 <button
                   type="button"
                   class="btn btn-danger-ghost"
-                  onClick={() => handleDeleteMember(editing)}
+                  onClick={() => setDeletingMember(editing)}
                   disabled={editBusy}
                 >
                   移除该成员
@@ -697,47 +709,26 @@ export function MembersSharesView({
         </div>
       )}
 
-      {/* Direct Bind Device Modal */}
-      {bindModal && (
-        <div class="modal-backdrop" onClick={() => setBindModal(null)}>
-          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-            <div class="modal-head">
-              <h3>为「{bindModal.member.display_name}」绑定设备</h3>
-              <button type="button" class="icon-btn" onClick={() => setBindModal(null)}>
-                ×
-              </button>
-            </div>
-            <div class="modal-body">
-              <p class="modal-desc">
-                在要统计用量的电脑终端运行下面这 1 条命令（10 分钟内有效，仅限使用一次）：
-              </p>
-              <div class="code-box">
-                <code class="mono">{buildEnrollCommand(bindModal.code)}</code>
-                <button
-                  type="button"
-                  class="btn btn-primary btn-sm"
-                  onClick={async () => {
-                    const ok = await copyText(buildEnrollCommand(bindModal.code));
-                    notify(ok ? '已复制绑定命令' : '复制失败，请手动选中复制');
-                  }}
-                >
-                  复制命令
-                </button>
-              </div>
-              <div class="field-hint">
-                {bindModal.member.google_email
-                  ? `CLI 将自动锁定该设备上登录的 ${bindModal.member.google_email}，自动忽略其他个人账号；同时加入多个家庭组时也不会冲突。`
-                  : '建议先在「编辑」中为该成员填写 Google 邮箱，以便 CLI 自动匹配账号。'}
-              </div>
-              <div class="modal-actions">
-                <button type="button" class="btn btn-primary" onClick={() => setBindModal(null)}>
-                  完成
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <EnrollCommandModal
+        open={Boolean(bindModal)}
+        enrollCode={bindModal?.code ?? ''}
+        email={bindModal?.member.google_email ?? null}
+        memberName={bindModal?.member.display_name}
+        expiresAt={bindModal?.expiresAt}
+        onClose={() => setBindModal(null)}
+        notify={notify}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deletingMember)}
+        title="移除成员"
+        description={`确定要移除成员「${deletingMember?.display_name ?? ''}」吗？其专属链接和设备权限将立即失效。`}
+        confirmLabel="确认移除"
+        danger
+        busy={editBusy}
+        onConfirm={confirmDeleteMember}
+        onCancel={() => setDeletingMember(null)}
+      />
     </div>
   );
 }

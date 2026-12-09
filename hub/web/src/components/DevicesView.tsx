@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import { ApiError, hubApi } from '../api';
 import type { DeviceRecord, MemberRecord } from '../types';
-import { buildEnrollCommand, copyText, formatRelativeTime } from '../utils';
+import { formatRelativeTime } from '../utils';
+import { EnrollCommandModal } from './GuideAndEnrollModals';
+import { ConfirmDialog, Select, Switch } from './ui';
 
 interface DevicesViewProps {
   mode: 'admin' | 'member';
@@ -31,9 +33,12 @@ export function DevicesView({
     code: string;
     email: string | null;
     memberName?: string;
+    expiresAt?: string;
   } | null>(null);
   const [enrollBusy, setEnrollBusy] = useState(false);
   const [selectedMemberId, setSelectedMemberId] = useState<string>('');
+  const [revoking, setRevoking] = useState<DeviceRecord | null>(null);
+  const [revokeBusy, setRevokeBusy] = useState(false);
 
   const memberNameById = new Map(members.map((m) => [m.user_id, m.display_name]));
   const activeMembers = members.filter((m) => m.status !== 'removed');
@@ -58,7 +63,11 @@ export function DevicesView({
     try {
       if (mode === 'member') {
         const res = await hubApi.issueMyEnrollCode();
-        setEnrollModal({ code: res.enroll_code, email: res.google_email });
+        setEnrollModal({
+          code: res.enroll_code,
+          email: res.google_email,
+          expiresAt: res.enroll_code_expires_at,
+        });
       } else {
         const targetId = effectiveSelectedMemberId;
         if (!targetId) {
@@ -70,6 +79,7 @@ export function DevicesView({
           code: res.enroll_code,
           email: res.google_email,
           memberName: memberNameById.get(targetId) || targetId,
+          expiresAt: res.enroll_code_expires_at,
         });
       }
     } catch (err) {
@@ -99,11 +109,11 @@ export function DevicesView({
     }
   }
 
-  async function handleRevoke(d: DeviceRecord) {
+  async function confirmRevoke() {
+    if (!revoking) return;
+    const d = revoking;
     const label = d.device_name || d.device_id;
-    if (!window.confirm(`确定要解绑设备「${label}」吗？解绑后该电脑将立即停止上报。`)) {
-      return;
-    }
+    setRevokeBusy(true);
     try {
       if (mode === 'member') {
         await hubApi.revokeMyDevice(d.device_id);
@@ -111,9 +121,12 @@ export function DevicesView({
         await hubApi.revokeAdminDevice(groupId, d.device_id);
       }
       notify(`已解绑设备「${label}」`);
+      setRevoking(null);
       await onRefresh();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : '解绑设备失败');
+    } finally {
+      setRevokeBusy(false);
     }
   }
 
@@ -133,18 +146,16 @@ export function DevicesView({
 
         <div class="page-head-actions">
           {mode === 'admin' && activeMembers.length > 0 && (
-            <select
-              class="compact-select"
+            <Select
+              variant="compact"
               value={effectiveSelectedMemberId}
-              onChange={(e) => setSelectedMemberId((e.target as HTMLSelectElement).value)}
-              aria-label="选择要绑定的成员"
-            >
-              {activeMembers.map((m) => (
-                <option key={m.user_id} value={m.user_id}>
-                  为 {m.display_name} 绑定
-                </option>
-              ))}
-            </select>
+              options={activeMembers.map((m) => ({
+                value: m.user_id,
+                label: `为 ${m.display_name} 绑定`,
+              }))}
+              onChange={setSelectedMemberId}
+              ariaLabel="选择要绑定的成员"
+            />
           )}
           <button
             type="button"
@@ -162,14 +173,11 @@ export function DevicesView({
           <span class="toolbar-meta">
             活跃设备 <strong>{devices.filter((d) => d.status === 'active').length}</strong> 台
           </span>
-          <label class="checkbox-inline">
-            <input
-              type="checkbox"
-              checked={showRevoked}
-              onChange={(e) => setShowRevoked((e.target as HTMLInputElement).checked)}
-            />
-            <span>显示已解绑设备</span>
-          </label>
+          <Switch
+            checked={showRevoked}
+            onChange={setShowRevoked}
+            label="显示已解绑设备"
+          />
         </div>
 
         {visibleDevices.length === 0 ? (
@@ -228,7 +236,7 @@ export function DevicesView({
                           <button
                             type="button"
                             class="btn btn-danger-ghost btn-xs"
-                            onClick={() => handleRevoke(d)}
+                            onClick={() => setRevoking(d)}
                           >
                             解绑
                           </button>
@@ -277,51 +285,26 @@ export function DevicesView({
         </div>
       )}
 
-      {/* Connect New Device Modal */}
-      {enrollModal && (
-        <div class="modal-backdrop" onClick={() => setEnrollModal(null)}>
-          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-            <div class="modal-head">
-              <h3>
-                {enrollModal.memberName
-                  ? `为「${enrollModal.memberName}」连接设备`
-                  : '连接设备'}
-              </h3>
-              <button type="button" class="icon-btn" onClick={() => setEnrollModal(null)}>
-                ×
-              </button>
-            </div>
-            <div class="modal-body">
-              <p class="modal-desc">
-                在要统计用量的电脑终端运行下面这 1 条命令（10 分钟内有效，仅限使用一次）：
-              </p>
-              <div class="code-box">
-                <code class="mono">{buildEnrollCommand(enrollModal.code)}</code>
-                <button
-                  type="button"
-                  class="btn btn-primary btn-sm"
-                  onClick={async () => {
-                    const ok = await copyText(buildEnrollCommand(enrollModal.code));
-                    notify(ok ? '已复制绑定命令' : '复制失败，请手动选中复制');
-                  }}
-                >
-                  复制命令
-                </button>
-              </div>
-              <div class="field-hint">
-                {enrollModal.email
-                  ? `CLI 将自动识别该设备上登录的 ${enrollModal.email}，自动忽略其他个人账号；同时加入其他家庭组时可在同一台电脑重复执行对方命令，互不冲突。`
-                  : '绑定完成后执行 agy-fairshare run 即可自动同步用量。'}
-              </div>
-              <div class="modal-actions">
-                <button type="button" class="btn btn-primary" onClick={() => setEnrollModal(null)}>
-                  完成
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <EnrollCommandModal
+        open={Boolean(enrollModal)}
+        enrollCode={enrollModal?.code ?? ''}
+        email={enrollModal?.email ?? null}
+        memberName={enrollModal?.memberName}
+        expiresAt={enrollModal?.expiresAt}
+        onClose={() => setEnrollModal(null)}
+        notify={notify}
+      />
+
+      <ConfirmDialog
+        open={Boolean(revoking)}
+        title="解绑设备"
+        description={`确定要解绑设备「${revoking ? (revoking.device_name || revoking.device_id) : ''}」吗？解绑后该电脑将立即停止上报。`}
+        confirmLabel="确认解绑"
+        danger
+        busy={revokeBusy}
+        onConfirm={confirmRevoke}
+        onCancel={() => setRevoking(null)}
+      />
     </div>
   );
 }

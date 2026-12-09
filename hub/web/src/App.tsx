@@ -3,6 +3,7 @@ import { ApiError, hubApi } from './api';
 import { AdminGroupsView, CreateGroupModal } from './components/AdminGroupsView';
 import { DevicesView } from './components/DevicesView';
 import { GroupSettingsView } from './components/GroupSettingsView';
+import { HelpGuideModal } from './components/GuideAndEnrollModals';
 import { MembersSharesView } from './components/MembersSharesView';
 import { ModelRatesView } from './components/ModelRatesView';
 import { BreakdownView, OverviewView } from './components/OverviewAndBreakdown';
@@ -72,6 +73,7 @@ export function App() {
   const [tab, setTab] = useState<TopTab>('overview');
   const [manageSub, setManageSub] = useState<ManageSubTab>('members');
   const [showCreateGroup, setShowCreateGroup] = useState(false);
+  const [showHelpGuide, setShowHelpGuide] = useState(false);
 
   // Header popovers
   const [openMenu, setOpenMenu] = useState<'none' | 'group' | 'sync' | 'account'>('none');
@@ -112,6 +114,7 @@ export function App() {
     setMyDevices([]);
     setMyDevicesLoaded(false);
     setMyDevicesEmail(null);
+    setShowHelpGuide(false);
   }, []);
 
   const selectGroup = useCallback((nextId: string | null) => {
@@ -253,13 +256,19 @@ export function App() {
       } else if (targetGroupId) {
         if (canManageGroup) {
           if (tab === 'overview') {
-            const [d, ov] = await Promise.all([
+            const [d, ov, dev] = await Promise.all([
               hubApi.getDashboard(targetGroupId),
               hubApi.getAdminOverview(targetGroupId),
+              !isOperator ? hubApi.getMyDevices() : Promise.resolve(null),
             ]);
             if (reqSeq !== fetchSeqRef.current) return;
             setDashboard(d);
             setAdminOverview(ov);
+            if (dev) {
+              setMyDevices(dev.devices);
+              setMyDevicesEmail(dev.google_email);
+              setMyDevicesLoaded(true);
+            }
           } else if (tab === 'breakdown') {
             const [b, ov] = await Promise.all([
               hubApi.getBreakdown(targetGroupId),
@@ -416,11 +425,28 @@ export function App() {
             autoComplete="current-password"
             autoFocus
           />
+          <div class="field-hint">
+            家庭成员请直接打开管理员分享的专属链接免密登录；也可手动粘贴令牌或管理员口令。
+          </div>
           {loginErr && <div class="form-error">{loginErr}</div>}
           <button type="submit" class="btn-ink" disabled={loginBusy} style={{ padding: '10px 16px' }}>
             {loginBusy ? '登录中...' : '登录'}
           </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            onClick={() => setShowHelpGuide(true)}
+            style={{ alignSelf: 'center' }}
+          >
+            查看使用指南与 4 端配置
+          </button>
         </form>
+        <HelpGuideModal
+          open={showHelpGuide}
+          onClose={() => setShowHelpGuide(false)}
+          notify={notify}
+        />
+
         {toast && <div class="toast">{toast}</div>}
       </main>
     );
@@ -754,6 +780,19 @@ export function App() {
                     </>
                   )}
                   <div class="popover-divider" />
+                  <button
+                    type="button"
+                    class="popover-item"
+                    onClick={() => {
+                      setOpenMenu('none');
+                      setShowHelpGuide(true);
+                    }}
+                  >
+                    <span class="popover-item-title" style={{ fontSize: '13px', fontWeight: 550 }}>
+                      使用指南与命令速查
+                    </span>
+                  </button>
+                  <div class="popover-divider" />
                   <button type="button" class="popover-item popover-danger" onClick={handleLogout}>
                     退出登录
                   </button>
@@ -775,13 +814,21 @@ export function App() {
             modelRates={adminOverview?.model_rates ?? breakdown?.model_rates ?? globalRates}
             isOperator={isOperator}
             canManageGroup={canManageGroup}
-            myDeviceCount={myDevicesLoaded ? activeMyDeviceCount : undefined}
+            activeDeviceCount={
+              adminOverview ? adminOverview.devices.filter((d) => d.status === 'active').length : undefined
+            }
+            myActiveDeviceCount={!isOperator && myDevicesLoaded ? activeMyDeviceCount : null}
             myGoogleEmail={me?.google_email || myDevicesEmail}
-            onGoConnectDevice={() => setTab(isOperator ? 'manage' : 'my-devices')}
-            onGoMembers={() => {
+            onNavigateManageMembers={() => {
               setTab('manage');
               setManageSub('members');
             }}
+            onNavigateManageDevices={() => {
+              setTab('manage');
+              setManageSub('devices');
+            }}
+            onNavigateMyDevices={() => setTab('my-devices')}
+            onOpenHelp={() => setShowHelpGuide(true)}
           />
         )}
 
@@ -942,6 +989,12 @@ export function App() {
           notify={notify}
         />
       )}
+
+      <HelpGuideModal
+        open={showHelpGuide}
+        onClose={() => setShowHelpGuide(false)}
+        notify={notify}
+      />
 
       {toast && <div class="toast">{toast}</div>}
     </>
