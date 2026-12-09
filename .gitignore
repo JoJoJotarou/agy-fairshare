@@ -4,6 +4,8 @@
 .dev.vars
 *.local.json
 group-config.local.json
+apps/server/wrangler.toml
+hub/wrangler.toml
 
 # Cloudflare Wrangler / Workers
 .wrangler/

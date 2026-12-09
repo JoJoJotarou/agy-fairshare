@@ -1,0 +1,23 @@
+{
+  "name": "agy-fairshare",
+  "private": true,
+  "scripts": {
+    "dev:server": "pnpm --filter @agy-fairshare/server dev",
+    "dev:web": "pnpm --filter @agy-fairshare/web dev",
+    "build": "pnpm --filter @agy-fairshare/web build",
+    "deploy": "pnpm --filter @agy-fairshare/server run deploy",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "pnpm --filter @agy-fairshare/server test",
+    "lint": "oxlint apps packages",
+    "format": "oxfmt apps packages",
+    "format:check": "oxfmt --check apps packages",
+    "check:go": "cd collector && go vet ./... && go test ./... && golangci-lint run",
+    "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm build && node scripts/check-repo.mjs"
+  },
+  "devDependencies": {
+    "outtrue": "^0.7.0",
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0"
+  },
+  "packageManager": "pnpm@10.10.0"
+}

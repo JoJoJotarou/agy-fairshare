@@ -1,0 +1,564 @@
+import { z } from 'zod';
+import {
+  EMAIL_RE,
+  MAX_INGEST_EVENTS,
+  MAX_TOKENS_PER_EVENT,
+  POOL_LOW_THRESHOLD_MAX,
+  POOL_LOW_THRESHOLD_MAX_COUNT,
+  POOL_LOW_THRESHOLD_MIN,
+} from './constants.js';
+
+export const UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+export const SCHEMA_VER_RE = /^2\.[0-9]+\.[0-9]+$/;
+export const USER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const GROUP_OR_DEVICE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const EVENT_ID_RE = /^[0-9a-f]{64}$/;
+export const BACKFILL_ID_RE = /^bf_[A-Za-z0-9_-]{8,48}$/;
+
+export function isValidUtcIso(val: unknown): val is string {
+  if (typeof val !== 'string' || !UTC_ISO_RE.test(val)) return false;
+  const ms = Date.parse(val);
+  if (!Number.isFinite(ms)) return false;
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z') === val;
+}
+
+export function isValidIanaTimezone(tz: unknown): tz is string {
+  if (typeof tz !== 'string' || tz.length < 1 || tz.length > 64) return false;
+  try {
+    return Boolean(new Intl.DateTimeFormat('en-US', { timeZone: tz }));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Guard effort_suffix_regex against catastrophic ReDoS:
+ * - Must be 1..256 chars and compile as a valid RegExp
+ * - Rejects {n}/{n,m} repetition quantifiers
+ * - Rejects nested quantifiers (e.g. (a+)+, ((a*)b)+)
+ * - Rejects quantified alternations (e.g. (a|b)*, (a|aa)+, (?:x|y)?)
+ * - Rejects numeric backreferences (\1..\9)
+ */
+export function isSafeEffortSuffixRegex(pattern: string): boolean {
+  if (typeof pattern !== 'string' || pattern.length < 1 || pattern.length > 256) {
+    return false;
+  }
+
+  let inCharClass = false;
+  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+
+    if (ch === '\\') {
+      const next = pattern[i + 1];
+      if (next === undefined) return false;
+      if (!inCharClass && next >= '1' && next <= '9') {
+        return false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      continue;
+    }
+
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+
+    if (ch === '{') {
+      // Reject repetition quantifiers {n}, {n,}, {n,m}
+      if (/^\{\d+(?:,\d*)?\}/.test(pattern.slice(i))) {
+        return false;
+      }
+      continue;
+    }
+
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      // Skip non-capturing/lookaround/named group marker after '(?' so '?' is not treated as quantifier
+      if (pattern[i + 1] === '?') {
+        i += 1;
+        if (pattern[i + 1] === ':' || pattern[i + 1] === '=' || pattern[i + 1] === '!') {
+          i += 1;
+        } else if (pattern[i + 1] === '<') {
+          i += 1;
+          if (pattern[i + 1] === '=' || pattern[i + 1] === '!') {
+            i += 1;
+          } else {
+            const close = pattern.indexOf('>', i + 1);
+            if (close !== -1) i = close;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (ch === '|') {
+      if (stack.length > 0) {
+        stack[stack.length - 1].hasAlternation = true;
+      }
+      continue;
+    }
+
+    if (ch === ')') {
+      const frame = stack.pop();
+      if (!frame) return false;
+      const next = pattern[i + 1];
+      const isQuantified = next === '*' || next === '+' || next === '?' || next === '{';
+      if (isQuantified && (frame.hasQuantifier || frame.hasAlternation)) {
+        return false;
+      }
+      if (stack.length > 0) {
+        const parent = stack[stack.length - 1];
+        if (frame.hasQuantifier || isQuantified) parent.hasQuantifier = true;
+        if (frame.hasAlternation) parent.hasAlternation = true;
+      }
+      continue;
+    }
+
+    if (ch === '*' || ch === '+' || ch === '?') {
+      if (stack.length > 0) {
+        stack[stack.length - 1].hasQuantifier = true;
+      }
+    }
+  }
+
+  if (inCharClass || stack.length !== 0) {
+    return false;
+  }
+
+  try {
+    return Boolean(new RegExp(pattern));
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive & Enum Schemas
+// ---------------------------------------------------------------------------
+
+export const UtcIsoSchema = z
+  .string()
+  .refine(isValidUtcIso, 'Must be a valid UTC ISO-8601 timestamp (YYYY-MM-DDTHH:MM:SSZ)');
+
+export const SchemaVersionSchema = z.string().regex(SCHEMA_VER_RE, 'Must match 2.x.y');
+
+export const IanaTimezoneSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .refine(isValidIanaTimezone, 'Must be a valid IANA timezone');
+
+export const PoolIdSchema = z.enum(['gemini', '3p']);
+export const WindowTypeSchema = z.enum(['5h', '7d']);
+export const PlanTierSchema = z.enum(['pro_1x', 'ultra_5x', 'ultra_20x']);
+export const ShareModeSchema = z.enum(['equal', 'custom']);
+export const GroupStatusSchema = z.enum(['active', 'archived']);
+export const MemberRoleSchema = z.enum(['admin', 'member']);
+export const MemberStatusSchema = z.enum(['active', 'paused', 'removed']);
+export const DeviceStatusSchema = z.enum(['active', 'revoked']);
+export const DeviceOSSchema = z.enum(['macos', 'windows', 'linux']);
+export const ClientAppSchema = z.enum([
+  'antigravity-app',
+  'antigravity-ide',
+  'antigravity-cli',
+  't3-code',
+  'acp-other',
+]);
+export const CapSourceSchema = z.enum(['preset', 'auto_median', 'admin_override']);
+export const WindowSourceSchema = z.enum(['t3_cache', 'agy_cli', 'admin_override']);
+export const AlertStatusSchema = z.enum([
+  'OK',
+  'WARN_80',
+  'WARN_95',
+  'OVER_100',
+  'OVER_REPEAT',
+  'N_A',
+]);
+export const RemainingReasonSchema = z.enum([
+  'normal',
+  'personal_7d_exhausted',
+  'pool_squeezed',
+  'tail_borrow',
+  'paused_or_zero_weight',
+]);
+export const NotificationSeveritySchema = z.enum(['info', 'warning', 'urgent']);
+export const NotificationCategorySchema = z.enum([
+  'member_warn_80',
+  'member_warn_95',
+  'member_over_100',
+  'member_over_repeat',
+  'pool_low',
+  'weekly_summary',
+]);
+export const IngestRejectCodeSchema = z.enum([
+  'invalid_schema',
+  'future_timestamp',
+  'too_old',
+  'ignored_byom',
+]);
+export const ErrorCodeSchema = z.enum([
+  'bad_request',
+  'unauthorized',
+  'forbidden',
+  'csrf_rejected',
+  'not_found',
+  'conflict',
+  'payload_too_large',
+  'internal_error',
+]);
+
+/**
+ * Normalize legacy D1 plan_tier values (e.g. historical 'custom') to a supported tier.
+ */
+export function normalizeGoogleEmail(
+  raw: unknown,
+): { ok: true; value: string | null } | { ok: false; message: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false, message: 'google_email must be a string' };
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === '') return { ok: true, value: null };
+  if (trimmed.length > 254 || !EMAIL_RE.test(trimmed)) {
+    return { ok: false, message: 'Invalid google_email format' };
+  }
+  return { ok: true, value: trimmed };
+}
+
+// ---------------------------------------------------------------------------
+// Core Data Contract Schemas
+// ---------------------------------------------------------------------------
+
+export const ModelRateEntrySchema = z.strictObject({
+  pool_id: PoolIdSchema,
+  input_per_1m_usd: z.number().min(0),
+  cache_read_per_1m_usd: z.number().min(0),
+  cache_creation_per_1m_usd: z.number().min(0),
+  output_per_1m_usd: z.number().min(0),
+  quota_multiplier: z.number().gt(0).max(20),
+});
+
+export const ModelRatesSchema = z
+  .strictObject({
+    schema_version: SchemaVersionSchema,
+    updated_at: UtcIsoSchema,
+    effort_suffix_regex: z
+      .string()
+      .min(1)
+      .max(256)
+      .refine(
+        isSafeEffortSuffixRegex,
+        'effort_suffix_regex must be a valid ReDoS-safe regex without nested quantifiers, quantified alternations, or {n} repetitions',
+      ),
+    ignored_patterns: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .max(128)
+          .refine(
+            (p) => p.replace(/\*+/g, '*').split('*').length - 1 <= 4,
+            'Each ignored pattern may contain at most 4 wildcards',
+          ),
+      )
+      .max(64),
+    fallback_rate: ModelRateEntrySchema,
+    aliases: z.record(z.string().min(1).max(128), z.string().min(1).max(128)),
+    models: z
+      .record(z.string().min(1).max(128), ModelRateEntrySchema)
+      .refine((m) => Object.keys(m).length >= 1, 'models must contain at least one model'),
+  })
+  .superRefine((data, ctx) => {
+    const normalizedModelKeys = new Set(
+      Object.keys(data.models).map((k) => k.trim().toLowerCase()),
+    );
+    for (const [aliasKey, target] of Object.entries(data.aliases)) {
+      const normTarget = target.trim().toLowerCase();
+      if (!normalizedModelKeys.has(normTarget)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['aliases', aliasKey],
+          message: `aliases[${aliasKey}] references unknown model '${normTarget}'`,
+        });
+      }
+    }
+  });
+
+const FairnessConfigBaseSchema = z.object({
+  tail_7d_enabled: z.boolean(),
+  tail_7d_hours: z.number().int().min(1).max(72),
+  pool_low_pct: z
+    .number()
+    .refine(
+      (v) =>
+        v === 0 ||
+        (Number.isInteger(v) && v >= POOL_LOW_THRESHOLD_MIN && v <= POOL_LOW_THRESHOLD_MAX),
+      {
+        message: 'Must be 0 (disabled) or an integer between 1 and 80',
+      },
+    )
+    .optional(),
+  pool_low_thresholds_pct: z
+    .array(z.number().int().min(POOL_LOW_THRESHOLD_MIN).max(POOL_LOW_THRESHOLD_MAX))
+    .max(POOL_LOW_THRESHOLD_MAX_COUNT)
+    .refine((arr) => new Set(arr).size === arr.length, {
+      message: 'pool_low_thresholds_pct must not contain duplicate values',
+    })
+    .optional(),
+  warn_pct: z.number().min(70).max(89),
+  near_limit_pct: z.number().min(90).max(99),
+  overspend_step_pct: z.number().min(1).max(5),
+  overspend_repeat_minutes: z.number().int().min(5).max(15),
+  state_cache_seconds: z.number().int().min(300).max(900),
+});
+
+export const FairnessConfigSchema = FairnessConfigBaseSchema.refine(
+  (f) => f.warn_pct < f.near_limit_pct && f.near_limit_pct < 100,
+  {
+    message: 'Must satisfy warn_pct < near_limit_pct < 100',
+    path: ['near_limit_pct'],
+  },
+);
+
+export const CalibrationConfigSchema = z.strictObject({
+  auto_median_samples: z.literal(3),
+  min_drop_pct: z.number().min(2).max(10),
+  quiet_margin_seconds: z.number().int().min(120).max(300),
+  redrift_threshold_pct: z.literal(25),
+});
+
+export const WecomNotifierConfigSchema = z.strictObject({
+  enabled: z.boolean(),
+  webhook_url: z.string().optional(),
+  webhook_url_env: z.string().optional(),
+  has_webhook_url: z.boolean().optional(),
+  clear_webhook_url: z.boolean().optional(),
+});
+
+export const FeishuNotifierConfigSchema = z.strictObject({
+  enabled: z.boolean(),
+  webhook_url: z.string().optional(),
+  signing_secret: z.string().nullable().optional(),
+  webhook_url_env: z.string().optional(),
+  signing_secret_env: z.string().nullable().optional(),
+  has_webhook_url: z.boolean().optional(),
+  has_signing_secret: z.boolean().optional(),
+  clear_webhook_url: z.boolean().optional(),
+  clear_signing_secret: z.boolean().optional(),
+});
+
+export const TelegramNotifierConfigSchema = z.strictObject({
+  enabled: z.boolean(),
+  bot_token: z.string().optional(),
+  bot_token_env: z.string().optional(),
+  chat_id: z.string(),
+  has_bot_token: z.boolean().optional(),
+  clear_bot_token: z.boolean().optional(),
+});
+
+export const GenericWebhookNotifierConfigSchema = z.strictObject({
+  enabled: z.boolean(),
+  url: z.string().optional(),
+  url_env: z.string().optional(),
+  has_url: z.boolean().optional(),
+  clear_url: z.boolean().optional(),
+});
+
+export const NotifiersConfigSchema = z.strictObject({
+  wecom_webhook: WecomNotifierConfigSchema.optional(),
+  feishu_webhook: FeishuNotifierConfigSchema.optional(),
+  telegram_bot: TelegramNotifierConfigSchema.optional(),
+  generic_webhook: GenericWebhookNotifierConfigSchema.optional(),
+});
+
+export const GroupConfigSchema = z.object({
+  schema_version: SchemaVersionSchema,
+  group_name: z
+    .string()
+    .max(64)
+    .refine((s) => s.trim().length >= 1, 'group_name must be 1..64 non-blank characters'),
+  group_timezone: IanaTimezoneSchema,
+  plan_tier: PlanTierSchema,
+  share_mode: ShareModeSchema.optional(),
+  fairness: FairnessConfigSchema,
+  calibration: CalibrationConfigSchema,
+  retention_days: z.number().int().min(7).max(90),
+  notifiers: NotifiersConfigSchema,
+});
+
+export const UsageEventInputSchema = z.strictObject({
+  schema_version: SchemaVersionSchema,
+  event_id: z.string().regex(EVENT_ID_RE, 'event_id must be a 64-char lowercase hex SHA-256'),
+  os: DeviceOSSchema,
+  client_app: ClientAppSchema,
+  model: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine((s) => s.trim().length > 0, 'model cannot be blank'),
+  input_tokens: z.number().int().min(0).max(MAX_TOKENS_PER_EVENT),
+  cache_read_tokens: z.number().int().min(0).max(MAX_TOKENS_PER_EVENT),
+  cache_creation_tokens: z.number().int().min(0).max(MAX_TOKENS_PER_EVENT),
+  output_tokens: z.number().int().min(0).max(MAX_TOKENS_PER_EVENT),
+  event_ts: UtcIsoSchema,
+});
+
+export const IngestBatchRequestSchema = z
+  .strictObject({
+    schema_version: SchemaVersionSchema,
+    client_sent_at: UtcIsoSchema,
+    logs_flushed_until: UtcIsoSchema,
+    agent_version: z.string().min(1).max(32),
+    is_backfill: z.boolean(),
+    backfill_id: z.string().regex(BACKFILL_ID_RE).nullish(),
+    // Validated per-item against UsageEventInputSchema by Server so invalid items land in rejected[]
+    events: z.array(z.unknown()).min(1).max(MAX_INGEST_EVENTS),
+  })
+  .refine((d) => !d.backfill_id || d.is_backfill, {
+    message: 'backfill_id is only allowed when is_backfill is true',
+    path: ['backfill_id'],
+  });
+
+export const QuotaAnchorItemSchema = z.strictObject({
+  pool_id: PoolIdSchema,
+  window_type: WindowTypeSchema,
+  remaining_pct: z.number().min(0).max(100),
+  reset_at: UtcIsoSchema.nullable(),
+  observed_at: UtcIsoSchema,
+  source: z.enum(['t3_cache', 'agy_cli']),
+  account_verified: z.literal(true),
+});
+
+export const QuotaAnchorBatchRequestSchema = z
+  .strictObject({
+    schema_version: SchemaVersionSchema,
+    logs_flushed_until: UtcIsoSchema,
+    anchors: z.array(QuotaAnchorItemSchema).min(1).max(4),
+  })
+  .refine(
+    (d) => {
+      const seen = new Set<string>();
+      for (const a of d.anchors) {
+        const key = `${a.pool_id}:${a.window_type}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+      }
+      return true;
+    },
+    {
+      message: 'Duplicate (pool_id, window_type) pair in anchors',
+      path: ['anchors'],
+    },
+  );
+
+export const NotificationEventSchema = z.strictObject({
+  schema_version: SchemaVersionSchema,
+  notif_id: z.string().min(8).max(64),
+  dedupe_key: z.string().min(4).max(128),
+  severity: NotificationSeveritySchema,
+  category: NotificationCategorySchema,
+  title: z.string().min(1).max(120),
+  summary_markdown: z.string().min(1).max(2000),
+  target_user_id: z.string().nullable(),
+  pool_id: PoolIdSchema.nullable(),
+  window_type: WindowTypeSchema.nullable(),
+  created_at: UtcIsoSchema,
+});
+
+// ---------------------------------------------------------------------------
+// Admin API Input Schemas
+// ---------------------------------------------------------------------------
+
+const OptionalGoogleEmailSchema = z
+  .string()
+  .refine((raw) => {
+    const trimmed = raw.trim().toLowerCase();
+    return trimmed === '' || (trimmed.length <= 254 && EMAIL_RE.test(trimmed));
+  }, 'Invalid google_email format')
+  .nullish();
+
+export const InitialMemberInputSchema = z.object({
+  user_id: z.union([z.literal(''), z.string().trim().regex(USER_ID_RE)]).nullish(),
+  display_name: z.string().trim().min(1).max(32),
+  google_email: OptionalGoogleEmailSchema,
+});
+
+export const CreateGroupInputSchema = z
+  .object({
+    group_id: z.union([z.literal(''), z.string().trim().regex(GROUP_OR_DEVICE_ID_RE)]).nullish(),
+    name: z.string().trim().min(1).max(64).optional(),
+    group_name: z.string().trim().min(1).max(64).optional(),
+    plan_tier: PlanTierSchema.optional(),
+    group_timezone: IanaTimezoneSchema.optional(),
+    initial_member: InitialMemberInputSchema.nullish(),
+  })
+  .refine((d) => Boolean(d.name || d.group_name), {
+    message: 'name or group_name must be 1..64 non-blank characters',
+    path: ['name'],
+  });
+
+export const UpdateGroupInputSchema = z.object({
+  name: z.string().trim().min(1).max(64).optional(),
+  group_name: z.string().trim().min(1).max(64).optional(),
+  plan_tier: PlanTierSchema.optional(),
+  status: GroupStatusSchema.optional(),
+  group_timezone: IanaTimezoneSchema.optional(),
+  share_mode: ShareModeSchema.optional(),
+  retention_days: z.number().int().min(7).max(90).optional(),
+  fairness: FairnessConfigBaseSchema.partial().optional(),
+  notifiers: NotifiersConfigSchema.optional(),
+});
+
+export const CreateMemberInputSchema = z.object({
+  group_id: z.string().regex(GROUP_OR_DEVICE_ID_RE).optional(),
+  user_id: z.union([z.literal(''), z.string().trim().regex(USER_ID_RE)]).nullish(),
+  display_name: z.string().trim().min(1).max(32),
+  google_email: OptionalGoogleEmailSchema,
+  role: MemberRoleSchema.optional(),
+  status: MemberStatusSchema.optional(),
+  share_weight: z.number().min(0).max(1).optional(),
+  issue_enroll_code: z.boolean().optional(),
+  rotate_web_token: z.boolean().optional(),
+});
+
+export const UpdateMemberInputSchema = z.object({
+  group_id: z.string().regex(GROUP_OR_DEVICE_ID_RE).optional(),
+  display_name: z.string().trim().min(1).max(32).optional(),
+  google_email: OptionalGoogleEmailSchema,
+  role: MemberRoleSchema.optional(),
+  status: MemberStatusSchema.optional(),
+  share_weight: z.number().min(0).max(1).optional(),
+});
+
+export const ShareEntryInputSchema = z.object({
+  user_id: z.string().min(1),
+  percent: z.number().min(0).max(100),
+});
+
+export const UpdateSharesInputSchema = z.discriminatedUnion('mode', [
+  z.object({
+    mode: z.literal('equal'),
+    shares: z.array(ShareEntryInputSchema).optional(),
+  }),
+  z.object({
+    mode: z.literal('custom'),
+    shares: z.array(ShareEntryInputSchema),
+  }),
+]);
+
+export const OverrideWindowCapInputSchema = z.object({
+  pool_id: PoolIdSchema,
+  window_type: WindowTypeSchema,
+  cap_usd: z.number().positive().optional(),
+  reset_accounting_now: z.boolean().optional(),
+  trigger_auto_recalibrate: z.boolean().optional(),
+});
+
+export const IssueEnrollCodeInputSchema = z.object({
+  ttl_minutes: z.number().min(1).max(1440).optional(),
+});

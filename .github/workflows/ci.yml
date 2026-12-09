@@ -7,20 +7,17 @@ on:
 
 jobs:
   contracts:
-    name: Contracts & Schemas
+    name: Repo & Plugin Checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ensure Ruby is available
-        run: |
-          if ! command -v ruby >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y ruby
-          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
-      - name: Validate contracts, math invariants, SQLite indexes, SVGs, and links
-        run: python3 scripts/validate-contracts.py
+      - name: Validate plugin, SVGs, and markdown links
+        run: node scripts/check-repo.mjs
 
       - name: Shell syntax check for install.sh
         run: sh -n scripts/install.sh
@@ -41,6 +38,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: collector/go.mod
+
+      - name: Check Go formatting
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2
+          working-directory: collector
 
       - name: Build
         run: go build ./...
@@ -64,12 +77,9 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
 
-  hub:
-    name: Hub & WebUI
+  server-and-web:
+    name: Server & WebUI (Monorepo)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: hub
     steps:
       - uses: actions/checkout@v4
 
@@ -81,22 +91,26 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
-          cache-dependency-path: |
-            hub/pnpm-lock.yaml
-            hub/web/pnpm-lock.yaml
+          cache-dependency-path: pnpm-lock.yaml
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: collector/go.mod
 
-      - name: Install Hub dependencies
+      - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck Hub
-        run: pnpm run typecheck
+      - name: Lint
+        run: pnpm lint
 
-      - name: Run Hub & Go E2E tests
+      - name: Check formatting
+        run: pnpm format:check
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run Server & Go E2E tests
         run: pnpm test
 
       - name: Build WebUI
-        run: pnpm run build
+        run: pnpm build
