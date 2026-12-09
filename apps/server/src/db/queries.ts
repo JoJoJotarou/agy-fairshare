@@ -192,3 +192,89 @@ export const SQL_BACKFILL_DELETE_DEVICE = `DELETE FROM usage_events
  RETURNING pool_id`;
 
 export const SQL_MEMBER_HAS_USAGE = `SELECT 1 AS ok FROM usage_events WHERE group_id = ? AND user_id = ? LIMIT 1`;
+
+export const SQL_CONFIG_KV_INVALIDATE_ALL_CACHES = `DELETE FROM config_kv
+ WHERE group_id = ? AND (key = 'state_cache' OR (key >= 'breakdown_cache' AND key < 'breakdown_cachf'))`;
+
+export const SQL_GROUP_MEMBER_DISPLAY_NAMES = `SELECT user_id, display_name FROM members WHERE group_id = ?`;
+
+export const SQL_GROUP_DEVICE_OS = `SELECT device_id, os FROM devices WHERE group_id = ?`;
+
+const RECENT_EVENTS_SELECT_COLS = `event_id, event_ts, user_id, device_id, model, pool_id, client_app,
+        input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
+        api_usd, quota_usd, quota_multiplier`;
+
+function buildRecentEventsSql(opts: {
+  hasUser: boolean;
+  hasPool: boolean;
+  hasCursor: boolean;
+}): string {
+  const filters = ['group_id = ?'];
+  if (opts.hasUser) filters.push('user_id = ?');
+  if (opts.hasPool) filters.push('pool_id = ?');
+  filters.push('event_ts >= ?', 'event_ts <= ?');
+  if (opts.hasCursor) filters.push('(event_ts < ? OR (event_ts = ? AND event_id < ?))');
+  return `SELECT ${RECENT_EVENTS_SELECT_COLS}
+ FROM usage_events
+ WHERE ${filters.join(' AND ')}
+ ORDER BY event_ts DESC, event_id DESC
+ LIMIT ?`;
+}
+
+export const SQL_RECENT_EVENTS_ALL = buildRecentEventsSql({
+  hasUser: false,
+  hasPool: false,
+  hasCursor: false,
+});
+export const SQL_RECENT_EVENTS_ALL_CURSOR = buildRecentEventsSql({
+  hasUser: false,
+  hasPool: false,
+  hasCursor: true,
+});
+export const SQL_RECENT_EVENTS_BY_POOL = buildRecentEventsSql({
+  hasUser: false,
+  hasPool: true,
+  hasCursor: false,
+});
+export const SQL_RECENT_EVENTS_BY_POOL_CURSOR = buildRecentEventsSql({
+  hasUser: false,
+  hasPool: true,
+  hasCursor: true,
+});
+export const SQL_RECENT_EVENTS_BY_USER = buildRecentEventsSql({
+  hasUser: true,
+  hasPool: false,
+  hasCursor: false,
+});
+export const SQL_RECENT_EVENTS_BY_USER_CURSOR = buildRecentEventsSql({
+  hasUser: true,
+  hasPool: false,
+  hasCursor: true,
+});
+export const SQL_RECENT_EVENTS_BY_USER_POOL = buildRecentEventsSql({
+  hasUser: true,
+  hasPool: true,
+  hasCursor: false,
+});
+export const SQL_RECENT_EVENTS_BY_USER_POOL_CURSOR = buildRecentEventsSql({
+  hasUser: true,
+  hasPool: true,
+  hasCursor: true,
+});
+
+export function selectRecentEventsSql(opts: {
+  hasUser: boolean;
+  hasPool: boolean;
+  hasCursor: boolean;
+}): string {
+  if (opts.hasUser && opts.hasPool) {
+    return opts.hasCursor ? SQL_RECENT_EVENTS_BY_USER_POOL_CURSOR : SQL_RECENT_EVENTS_BY_USER_POOL;
+  }
+  if (opts.hasUser) {
+    return opts.hasCursor ? SQL_RECENT_EVENTS_BY_USER_CURSOR : SQL_RECENT_EVENTS_BY_USER;
+  }
+  if (opts.hasPool) {
+    return opts.hasCursor ? SQL_RECENT_EVENTS_BY_POOL_CURSOR : SQL_RECENT_EVENTS_BY_POOL;
+  }
+  return opts.hasCursor ? SQL_RECENT_EVENTS_ALL_CURSOR : SQL_RECENT_EVENTS_ALL;
+}

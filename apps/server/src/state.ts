@@ -1,4 +1,5 @@
 import {
+  SQL_CONFIG_KV_INVALIDATE_ALL_CACHES,
   SQL_Q1_POOL_DUAL_WINDOW_AGG,
   SQL_Q2_POOL_7D_BREAKDOWN,
   SQL_Q7_ACTIVE_DEVICES_HEALTH,
@@ -9,8 +10,10 @@ import {
   createDefaultGroupConfig,
   createTimezoneDateFormatter,
   DEFAULT_MODEL_RATES,
+  getNextLocalMidnightMs,
   normalizePlanTier,
   POOLS,
+  resolveBreakdownWindow,
   round2,
   roundPositiveCapUsd,
   SCHEMA_VERSION,
@@ -27,6 +30,7 @@ import {
 } from './fairness.js';
 import type {
   BreakdownItem,
+  BreakdownRange,
   BreakdownResponse,
   DailyTrendItem,
   GroupConfig,
@@ -173,7 +177,7 @@ export function buildBumpStateVersionStatements(
   db: D1Database,
   groupId: string,
   nowIso: string,
-  invalidateCaches: boolean | 'state_only' = false,
+  invalidateCaches: boolean | 'state_only' | 'all' = false,
   guardSql = '',
   guardBinds: unknown[] = [],
 ): D1PreparedStatement[] {
@@ -190,14 +194,9 @@ export function buildBumpStateVersionStatements(
       )
       .bind(groupId, nowIso, ...guardBinds),
   ];
-  if (invalidateCaches === true) {
+  if (invalidateCaches === true || invalidateCaches === 'all') {
     stmts.push(
-      db
-        .prepare(
-          `DELETE FROM config_kv
-           WHERE group_id = ? AND key IN ('state_cache', 'breakdown_cache')${guardSql}`,
-        )
-        .bind(groupId, ...guardBinds),
+      db.prepare(`${SQL_CONFIG_KV_INVALIDATE_ALL_CACHES}${guardSql}`).bind(groupId, ...guardBinds),
     );
   } else if (invalidateCaches === 'state_only') {
     stmts.push(
@@ -216,7 +215,7 @@ export async function bumpStateVersion(
   db: D1Database,
   groupId: string,
   nowIso: string,
-  invalidateCaches = false,
+  invalidateCaches: boolean | 'state_only' | 'all' = false,
 ): Promise<number> {
   const stmts = [
     ...buildBumpStateVersionStatements(db, groupId, nowIso, invalidateCaches),
@@ -753,8 +752,15 @@ export function projectUserState(
   };
 }
 
+const BREAKDOWN_CACHE_KEYS: Record<BreakdownRange, string> = {
+  '7d': 'breakdown_cache',
+  '5h': 'breakdown_cache:5h',
+  today: 'breakdown_cache:today',
+  '30d': 'breakdown_cache:30d',
+};
+
 /**
- * Cached 7d breakdown + daily trend (Q2 + Q12) + public read-only model_rates for GET /v1/breakdown.
+ * Cached breakdown + daily trend (Q2 + Q12) + public read-only model_rates for GET /v1/breakdown.
  * If CAS publish loses twice under heavy contention, returns the freshly computed response directly
  * without caching so /v1/breakdown NEVER falsely reports 404.
  */
@@ -763,11 +769,13 @@ export async function getOrComputeBreakdown(
   groupId: string,
   nowMs: number,
   forceRecompute = false,
+  range: BreakdownRange = '7d',
 ): Promise<BreakdownResponse | null> {
   const nowIso = toUtcIso(nowMs);
+  const cacheKey = BREAKDOWN_CACHE_KEYS[range];
 
   if (!forceRecompute) {
-    const cached = await getConfigKv<BreakdownResponse>(db, groupId, 'breakdown_cache');
+    const cached = await getConfigKv<BreakdownResponse>(db, groupId, cacheKey);
     if (cached && nowIso < cached.value.valid_until) {
       return cached.value;
     }
@@ -793,42 +801,63 @@ export async function getOrComputeBreakdown(
     const [groupConfig, modelRates, windowsRes] = await Promise.all([
       getGroupConfig(db, groupId, { name: groupRow.name, plan_tier: normalizedTier }),
       getModelRates(db, groupId),
-      db
-        .prepare(
-          `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
-           FROM quota_windows
-           WHERE group_id = ? AND window_type = '7d'`,
-        )
-        .bind(groupId)
-        .all<QuotaWindowRecord>(),
+      range === '7d'
+        ? db
+            .prepare(
+              `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+               FROM quota_windows
+               WHERE group_id = ? AND window_type = '7d'`,
+            )
+            .bind(groupId)
+            .all<QuotaWindowRecord>()
+        : Promise.resolve(null),
     ]);
-
-    const win7dMap = new Map<PoolId, QuotaWindowRecord>();
-    for (const w of windowsRes.results ?? []) {
-      win7dMap.set(w.pool_id, w);
-    }
 
     const items: BreakdownItem[] = [];
     const daily: DailyTrendItem[] = [];
     const ttlMs = Math.max(300, groupConfig.fairness.state_cache_seconds) * 1000;
     let validUntilMs = nowMs + ttlMs;
 
-    const poolQueryPlans = POOLS.map((poolId) => {
-      const w7 = win7dMap.get(poolId);
-      const t7 = w7
-        ? computeWindowEffectiveTiming(
-            w7,
-            '7d',
-            nowMs,
-            groupConfig.fairness.tail_7d_enabled ? groupConfig.fairness.tail_7d_hours * 3600 : 0,
-          )
-        : null;
-      const startIso = t7 ? t7.effectiveStartIso : toUtcIso(nowMs - 7 * 86400 * 1000);
-      if (t7?.nextBoundaryMs && t7.nextBoundaryMs > nowMs && t7.nextBoundaryMs < validUntilMs) {
-        validUntilMs = t7.nextBoundaryMs;
+    let windowStartIso: string;
+    const windowEndIso = nowIso;
+    let poolQueryPlans: Array<{ poolId: PoolId; startIso: string }>;
+
+    if (range === '7d') {
+      const win7dMap = new Map<PoolId, QuotaWindowRecord>();
+      for (const w of windowsRes?.results ?? []) {
+        win7dMap.set(w.pool_id, w);
       }
-      return { poolId, startIso };
-    });
+      poolQueryPlans = POOLS.map((poolId) => {
+        const w7 = win7dMap.get(poolId);
+        const t7 = w7
+          ? computeWindowEffectiveTiming(
+              w7,
+              '7d',
+              nowMs,
+              groupConfig.fairness.tail_7d_enabled ? groupConfig.fairness.tail_7d_hours * 3600 : 0,
+            )
+          : null;
+        const startIso = t7 ? t7.effectiveStartIso : toUtcIso(nowMs - 7 * 86400 * 1000);
+        if (t7?.nextBoundaryMs && t7.nextBoundaryMs > nowMs && t7.nextBoundaryMs < validUntilMs) {
+          validUntilMs = t7.nextBoundaryMs;
+        }
+        return { poolId, startIso };
+      });
+      windowStartIso = poolQueryPlans.reduce(
+        (min, cur) => (cur.startIso < min ? cur.startIso : min),
+        poolQueryPlans[0].startIso,
+      );
+    } else {
+      const win = resolveBreakdownWindow(range, nowMs, groupConfig.group_timezone);
+      windowStartIso = win.windowStartIso;
+      poolQueryPlans = POOLS.map((poolId) => ({ poolId, startIso: windowStartIso }));
+      if (range === 'today' || range === '30d') {
+        const nextMidnightMs = getNextLocalMidnightMs(nowMs, groupConfig.group_timezone);
+        if (nextMidnightMs > nowMs && nextMidnightMs < validUntilMs) {
+          validUntilMs = nextMidnightMs;
+        }
+      }
+    }
 
     // Run all Q2 + Q12 breakdown queries across both pools in parallel to avoid serial D1 RTTs
     const poolQueryResults = await Promise.all(
@@ -902,6 +931,9 @@ export async function getOrComputeBreakdown(
     }
     const response: BreakdownResponse = {
       group_id: groupId,
+      range,
+      window_start: windowStartIso,
+      window_end: windowEndIso,
       computed_at: nowIso,
       valid_until: toUtcIso(validUntilMs),
       items,
@@ -910,11 +942,11 @@ export async function getOrComputeBreakdown(
     };
     latestResponse = response;
 
-    // P1-4: Conditional CAS publish for breakdown_cache
+    // P1-4: Conditional CAS publish for per-range breakdown_cache
     const casRes = await db
       .prepare(
         `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-         SELECT ?, 'breakdown_cache', ?, ?
+         SELECT ?, '${cacheKey}', ?, ?
          FROM (SELECT 1)
          WHERE EXISTS (
            SELECT 1 FROM config_kv v

@@ -157,6 +157,7 @@ export const IanaTimezoneSchema = z
 
 export const PoolIdSchema = z.enum(['gemini', '3p']);
 export const WindowTypeSchema = z.enum(['5h', '7d']);
+export const BreakdownRangeSchema = z.enum(['5h', 'today', '7d', '30d']);
 export const PlanTierSchema = z.enum(['pro_1x', 'ultra_5x', 'ultra_20x']);
 export const ShareModeSchema = z.enum(['equal', 'custom']);
 export const GroupStatusSchema = z.enum(['active', 'archived']);
@@ -561,4 +562,32 @@ export const OverrideWindowCapInputSchema = z.object({
 
 export const IssueEnrollCodeInputSchema = z.object({
   ttl_minutes: z.number().min(1).max(1440).optional(),
+});
+
+export const RecentEventItemSchema = z.object({
+  event_id: z.string(),
+  event_ts: UtcIsoSchema,
+  user_id: z.string(),
+  display_name: z.string(),
+  model: z.string(),
+  pool_id: PoolIdSchema,
+  client_app: z.string(),
+  os: z.string(),
+  input_tokens: z.number().int().min(0),
+  cache_read_tokens: z.number().int().min(0),
+  cache_creation_tokens: z.number().int().min(0),
+  output_tokens: z.number().int().min(0),
+  api_usd: z.number().min(0),
+  quota_usd: z.number().min(0),
+  quota_multiplier: z.number().positive(),
+});
+
+export const RecentEventsResponseSchema = z.object({
+  group_id: z.string(),
+  range: BreakdownRangeSchema,
+  window_start: UtcIsoSchema,
+  window_end: UtcIsoSchema,
+  events: z.array(RecentEventItemSchema),
+  next_cursor: z.string().nullable(),
+  has_more: z.boolean(),
 });

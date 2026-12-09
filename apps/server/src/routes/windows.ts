@@ -1,12 +1,20 @@
 import {
+  BreakdownRangeSchema,
   OverrideWindowCapInputSchema,
   PoolIdSchema,
+  UtcIsoSchema,
   WindowTypeSchema,
 } from '@agy-fairshare/shared';
 import { Hono, type Context } from 'hono';
+import { z } from 'zod';
 import { authenticateAny } from '../auth.js';
 import { calibrationKvKey } from '../calibration.js';
-import { normalizePlanTier, TIER_PRESETS, toUtcIso } from '../defaults.js';
+import {
+  selectRecentEventsSql,
+  SQL_GROUP_DEVICE_OS,
+  SQL_GROUP_MEMBER_DISPLAY_NAMES,
+} from '../db/queries.js';
+import { normalizePlanTier, resolveBreakdownWindow, TIER_PRESETS, toUtcIso } from '../defaults.js';
 import {
   buildAdminSessionGuardClause,
   buildAdminSessionVerifyStmt,
@@ -22,18 +30,69 @@ import {
   buildBumpStateVersionStatements,
   buildStateEtag,
   type CachedGroupState,
+  getGroupConfig,
   getOrComputeBreakdown,
   getOrComputeGroupState,
   projectUserState,
 } from '../state.js';
 import type {
   AuthContext,
+  BreakdownRange,
   Env,
   FamilyMemberPoolRow,
   PoolId,
   QuotaWindowRecord,
+  RecentEventItem,
+  RecentEventsResponse,
   WindowType,
 } from '../types.js';
+
+const EventsCursorSchema = z.strictObject({
+  event_ts: UtcIsoSchema,
+  event_id: z.string().min(1).max(128),
+});
+
+function encodeEventsCursor(eventTs: string, eventId: string): string {
+  const json = JSON.stringify({ event_ts: eventTs, event_id: eventId });
+  const bytes = new TextEncoder().encode(json);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeEventsCursor(raw: string): { event_ts: string; event_id: string } | null {
+  if (!raw || raw.length > 512 || !/^[A-Za-z0-9_-]+={0,2}$/.test(raw)) {
+    return null;
+  }
+  const normalized = raw.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+  if (normalized.length % 4 === 1) return null;
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  try {
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+    const parsed = EventsCursorSchema.safeParse(JSON.parse(json));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function roundUsd6(n: number): number {
+  return Math.round((n + Number.EPSILON) * 1_000_000) / 1_000_000;
+}
+
+function parseBreakdownRangeParam(
+  raw: string | undefined,
+): { ok: true; value: BreakdownRange } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, value: '7d' };
+  const parsed = BreakdownRangeSchema.safeParse(raw);
+  if (!parsed.success) {
+    return { ok: false, message: "Invalid range (must be '5h', 'today', '7d', or '30d')" };
+  }
+  return { ok: true, value: parsed.data };
+}
 
 async function applyWindowOverride(
   c: Context<{ Bindings: Env }>,
@@ -325,17 +384,198 @@ export function createWindowRoutes(deps: RouteDeps) {
       return jsonError(c, 401, 'unauthorized', 'Authentication required');
     }
 
+    const rangeCheck = parseBreakdownRangeParam(c.req.query('range'));
+    if (!rangeCheck.ok) {
+      return jsonError(c, 400, 'bad_request', rangeCheck.message);
+    }
+
     const groupRes = await resolveTargetGroupId(c.env.DB, auth, c.req.query('group_id'));
     if (!groupRes.ok) {
       return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
     }
 
-    const breakdown = await getOrComputeBreakdown(c.env.DB, groupRes.groupId, nowMs);
+    const breakdown = await getOrComputeBreakdown(
+      c.env.DB,
+      groupRes.groupId,
+      nowMs,
+      false,
+      rangeCheck.value,
+    );
     if (!breakdown) {
       return jsonError(c, 404, 'not_found', `Active group '${groupRes.groupId}' not found`);
     }
 
     return c.json(breakdown);
+  });
+
+  // GET /v1/events/recent (cursor-paginated usage events; Cache-Control: no-store set by middleware)
+  router.get('/v1/events/recent', async (c) => {
+    const nowMs = deps.getNow().getTime();
+    const nowIso = toUtcIso(nowMs);
+    const auth = await authenticateAny(c.req.raw, c.env, nowIso);
+    if (!auth) {
+      return jsonError(c, 401, 'unauthorized', 'Authentication required');
+    }
+
+    const groupRes = await resolveTargetGroupId(c.env.DB, auth, c.req.query('group_id'));
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+    const groupId = groupRes.groupId;
+
+    const rangeCheck = parseBreakdownRangeParam(c.req.query('range'));
+    if (!rangeCheck.ok) {
+      return jsonError(c, 400, 'bad_request', rangeCheck.message);
+    }
+    const range = rangeCheck.value;
+
+    const rawLimit = c.req.query('limit');
+    let limit = 30;
+    if (rawLimit !== undefined) {
+      if (!/^\d+$/.test(rawLimit)) {
+        return jsonError(c, 400, 'bad_request', 'limit must be an integer between 1 and 100');
+      }
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+        return jsonError(c, 400, 'bad_request', 'limit must be an integer between 1 and 100');
+      }
+      limit = parsedLimit;
+    }
+
+    const rawPoolId = c.req.query('pool_id');
+    let poolId: PoolId | null = null;
+    if (rawPoolId !== undefined) {
+      const parsedPool = PoolIdSchema.safeParse(rawPoolId);
+      if (!parsedPool.success) {
+        return jsonError(c, 400, 'bad_request', "Invalid pool_id (must be 'gemini' or '3p')");
+      }
+      poolId = parsedPool.data;
+    }
+
+    const rawUserId = c.req.query('user_id');
+    let filterUserId: string | null = null;
+    if (rawUserId !== undefined) {
+      const trimmed = rawUserId.trim();
+      if (!trimmed || trimmed.length > 64) {
+        return jsonError(c, 400, 'bad_request', 'Invalid user_id filter');
+      }
+      filterUserId = trimmed;
+    }
+
+    const rawCursor = c.req.query('cursor');
+    let cursor: { event_ts: string; event_id: string } | null = null;
+    if (rawCursor !== undefined) {
+      cursor = decodeEventsCursor(rawCursor);
+      if (!cursor) {
+        return jsonError(c, 400, 'bad_request', 'Malformed cursor');
+      }
+    }
+
+    const groupRow = await c.env.DB.prepare(
+      `SELECT name, plan_tier FROM groups WHERE group_id = ? AND status = 'active'`,
+    )
+      .bind(groupId)
+      .first<{ name: string; plan_tier: string }>();
+    if (!groupRow) {
+      return jsonError(c, 404, 'not_found', `Active group '${groupId}' not found`);
+    }
+
+    const groupConfig = await getGroupConfig(c.env.DB, groupId, groupRow);
+    const { windowStartIso, windowEndIso } = resolveBreakdownWindow(
+      range,
+      nowMs,
+      groupConfig.group_timezone,
+    );
+
+    const effectiveEndIso =
+      cursor && cursor.event_ts < windowEndIso ? cursor.event_ts : windowEndIso;
+
+    const sql = selectRecentEventsSql({
+      hasUser: filterUserId !== null,
+      hasPool: poolId !== null,
+      hasCursor: cursor !== null,
+    });
+    const binds: unknown[] = [groupId];
+    if (filterUserId !== null) binds.push(filterUserId);
+    if (poolId !== null) binds.push(poolId);
+    binds.push(windowStartIso, effectiveEndIso);
+    if (cursor !== null) {
+      binds.push(cursor.event_ts, cursor.event_ts, cursor.event_id);
+    }
+    binds.push(limit + 1);
+
+    interface EventRow {
+      event_id: string;
+      event_ts: string;
+      user_id: string;
+      device_id: string;
+      model: string;
+      pool_id: PoolId;
+      client_app: string;
+      input_tokens: number;
+      cache_read_tokens: number;
+      cache_creation_tokens: number;
+      output_tokens: number;
+      api_usd: number;
+      quota_usd: number;
+      quota_multiplier: number;
+    }
+
+    const [eventsRes, membersRes, devicesRes] = await Promise.all([
+      c.env.DB.prepare(sql)
+        .bind(...binds)
+        .all<EventRow>(),
+      c.env.DB.prepare(SQL_GROUP_MEMBER_DISPLAY_NAMES)
+        .bind(groupId)
+        .all<{ user_id: string; display_name: string }>(),
+      c.env.DB.prepare(SQL_GROUP_DEVICE_OS).bind(groupId).all<{ device_id: string; os: string }>(),
+    ]);
+
+    const memberDisplayMap = new Map<string, string>();
+    for (const m of membersRes.results ?? []) {
+      memberDisplayMap.set(m.user_id, m.display_name);
+    }
+    const deviceOsMap = new Map<string, string>();
+    for (const d of devicesRes.results ?? []) {
+      deviceOsMap.set(d.device_id, d.os);
+    }
+
+    const rows = eventsRes.results ?? [];
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow ? encodeEventsCursor(lastRow.event_ts, lastRow.event_id) : null;
+
+    const events: RecentEventItem[] = pageRows.map((r) => ({
+      event_id: r.event_id,
+      event_ts: r.event_ts,
+      user_id: r.user_id,
+      display_name: memberDisplayMap.get(r.user_id) ?? r.user_id,
+      model: r.model,
+      pool_id: r.pool_id,
+      client_app: r.client_app,
+      os: deviceOsMap.get(r.device_id) ?? 'unknown',
+      input_tokens: Number(r.input_tokens),
+      cache_read_tokens: Number(r.cache_read_tokens),
+      cache_creation_tokens: Number(r.cache_creation_tokens),
+      output_tokens: Number(r.output_tokens),
+      api_usd: roundUsd6(Number(r.api_usd)),
+      quota_usd: roundUsd6(Number(r.quota_usd)),
+      quota_multiplier: Number(r.quota_multiplier ?? 1),
+    }));
+
+    const resp: RecentEventsResponse = {
+      group_id: groupId,
+      range,
+      window_start: windowStartIso,
+      window_end: windowEndIso,
+      events,
+      next_cursor: nextCursor,
+      has_more: hasMore,
+    };
+
+    return c.json(resp);
   });
 
   // POST /v1/admin/windows/override

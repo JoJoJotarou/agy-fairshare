@@ -1,6 +1,7 @@
 import type { z } from 'zod';
 import type {
   AlertStatusSchema,
+  BreakdownRangeSchema,
   CalibrationConfigSchema,
   CapSourceSchema,
   ClientAppSchema,
@@ -31,6 +32,8 @@ import type {
   PoolIdSchema,
   QuotaAnchorBatchRequestSchema,
   QuotaAnchorItemSchema,
+  RecentEventItemSchema,
+  RecentEventsResponseSchema,
   RemainingReasonSchema,
   ShareEntryInputSchema,
   ShareModeSchema,
@@ -50,6 +53,7 @@ import type {
 
 export type PoolId = z.infer<typeof PoolIdSchema>;
 export type WindowType = z.infer<typeof WindowTypeSchema>;
+export type BreakdownRange = z.infer<typeof BreakdownRangeSchema>;
 export type PlanTier = z.infer<typeof PlanTierSchema>;
 export type ShareMode = z.infer<typeof ShareModeSchema>;
 export type GroupStatus = z.infer<typeof GroupStatusSchema>;
@@ -93,6 +97,8 @@ export type ShareEntryInput = z.infer<typeof ShareEntryInputSchema>;
 export type UpdateSharesInput = z.infer<typeof UpdateSharesInputSchema>;
 export type OverrideWindowCapInput = z.infer<typeof OverrideWindowCapInputSchema>;
 export type IssueEnrollCodeInput = z.infer<typeof IssueEnrollCodeInputSchema>;
+export type RecentEventItem = z.infer<typeof RecentEventItemSchema>;
+export type RecentEventsResponse = z.infer<typeof RecentEventsResponseSchema>;
 
 // ---------------------------------------------------------------------------
 // Response & Domain DTO Interfaces
@@ -282,6 +288,9 @@ export interface DailyTrendItem {
 
 export interface BreakdownResponse {
   group_id: string;
+  range: BreakdownRange;
+  window_start: string;
+  window_end: string;
   computed_at: string;
   valid_until: string;
   items: BreakdownItem[];

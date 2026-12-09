@@ -71,7 +71,8 @@ export const securityHeadersMiddleware: MiddlewareHandler<{ Bindings: Env }> = a
     p.startsWith('/v1/auth/') ||
     p.startsWith('/v1/me/') ||
     p === '/v1/groups' ||
-    p === '/v1/breakdown'
+    p === '/v1/breakdown' ||
+    p === '/v1/events/recent'
   ) {
     c.header('Cache-Control', 'no-store');
   }

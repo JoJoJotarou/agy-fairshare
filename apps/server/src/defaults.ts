@@ -30,7 +30,7 @@ import {
   WINDOW_DURATION_SECONDS,
   WINDOWS,
 } from '@agy-fairshare/shared';
-import type { GroupConfig } from './types.js';
+import type { BreakdownRange, GroupConfig } from './types.js';
 
 export {
   BACKFILL_ID_RE,
@@ -138,6 +138,98 @@ export function createTimezoneDateFormatter(timeZone: string): (utcIso: string) 
 
 export function formatUtcDateInTimezone(utcIso: string, timeZone: string): string {
   return createTimezoneDateFormatter(timeZone)(utcIso);
+}
+
+function getZonedWallClockParts(
+  utcMs: number,
+  formatter: Intl.DateTimeFormat,
+): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  const parts = formatter.formatToParts(new Date(utcMs));
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '0';
+  const rawHour = Number(get('hour'));
+  return {
+    year: Number(get('year')),
+    month: Number(get('month')),
+    day: Number(get('day')),
+    hour: rawHour === 24 ? 0 : rawHour,
+    minute: Number(get('minute')),
+    second: Number(get('second')),
+  };
+}
+
+/**
+ * Compute UTC epoch ms for local midnight (00:00:00) `daysAgo` calendar days before `nowMs`
+ * in the given IANA timezone (DST-safe via two-pass fixed-point offset lookup).
+ */
+export function getLocalMidnightMs(nowMs: number, timeZone: string, daysAgo = 0): number {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    const nowParts = getZonedWallClockParts(nowMs, formatter);
+    const targetAsUtc = Date.UTC(
+      nowParts.year,
+      nowParts.month - 1,
+      nowParts.day - daysAgo,
+      0,
+      0,
+      0,
+    );
+    const offsetAt = (ms: number) => {
+      const p = getZonedWallClockParts(ms, formatter);
+      const localAsUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+      return localAsUtc - Math.floor(ms / 1000) * 1000;
+    };
+    const guess1 = targetAsUtc - offsetAt(targetAsUtc);
+    return targetAsUtc - offsetAt(guess1);
+  } catch {
+    const d = new Date(nowMs);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - daysAgo, 0, 0, 0);
+  }
+}
+
+export function getNextLocalMidnightMs(nowMs: number, timeZone: string): number {
+  return getLocalMidnightMs(nowMs, timeZone, -1);
+}
+
+export function resolveBreakdownWindow(
+  range: BreakdownRange,
+  nowMs: number,
+  timeZone: string,
+): {
+  windowStartMs: number;
+  windowStartIso: string;
+  windowEndMs: number;
+  windowEndIso: string;
+} {
+  let windowStartMs: number;
+  switch (range) {
+    case '5h':
+      windowStartMs = nowMs - 5 * 3600_000;
+      break;
+    case 'today':
+      windowStartMs = getLocalMidnightMs(nowMs, timeZone, 0);
+      break;
+    case '7d':
+      windowStartMs = nowMs - 7 * 86400_000;
+      break;
+    case '30d':
+      windowStartMs = getLocalMidnightMs(nowMs, timeZone, 29);
+      break;
+  }
+  return {
+    windowStartMs,
+    windowStartIso: toUtcIso(windowStartMs),
+    windowEndMs: nowMs,
+    windowEndIso: toUtcIso(nowMs),
+  };
 }
 
 export function stripHollowFairnessFields<T extends Record<string, unknown>>(fairness: T): T {
