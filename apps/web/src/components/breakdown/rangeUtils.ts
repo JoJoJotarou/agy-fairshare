@@ -1,3 +1,4 @@
+import type { Locale } from '@/i18n';
 import type { BreakdownRange } from '@/types';
 
 export const BREAKDOWN_RANGE_OPTIONS: ReadonlyArray<{
@@ -75,6 +76,7 @@ export function formatWindowSpan(
   windowEndIso: string,
   range: BreakdownRange,
   timeZone?: string | null,
+  _locale: Locale = 'zh-CN',
 ): string {
   const start = extractDateParts(windowStartIso, timeZone);
   const end = extractDateParts(windowEndIso, timeZone);
@@ -95,7 +97,11 @@ export function formatWindowSpan(
   return `${startDate} – ${endDate}`;
 }
 
-export function formatEventTimestamp(iso: string, timeZone?: string | null): string {
+export function formatEventTimestamp(
+  iso: string,
+  timeZone?: string | null,
+  _locale: Locale = 'zh-CN',
+): string {
   const p = extractDateParts(iso, timeZone);
   if (!p) return iso;
   return `${p.month}/${p.day} ${p.hour}:${p.minute}`;

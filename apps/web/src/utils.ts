@@ -1,4 +1,5 @@
 import type { PlanTier } from '@agy-fairshare/shared/types';
+import { type Locale, translate } from '@/i18n';
 
 export {
   CLIENT_APP_LABELS,
@@ -10,13 +11,48 @@ export {
   POOL_LOW_THRESHOLD_MAX_COUNT,
   POOL_LOW_THRESHOLD_MIN,
   formatCapSource,
-  formatCountdown,
-  formatRelativeTime,
   formatTokens,
   formatUsd,
   normalizePlanTier,
   resolvePoolLowThresholds,
 } from '@agy-fairshare/shared/constants';
+
+export function formatCountdown(
+  resetAt: string | null,
+  nowMs = Date.now(),
+  locale: Locale = 'zh-CN',
+): string {
+  if (!resetAt) return translate(locale, 'time.notStarted');
+  const diffSec = Math.max(0, Math.floor((Date.parse(resetAt) - nowMs) / 1000));
+  if (!Number.isFinite(diffSec)) return translate(locale, 'time.unknown');
+  if (diffSec === 0) return translate(locale, 'time.resettingSoon');
+  if (diffSec < 60) return translate(locale, 'time.lessThanMinReset');
+  const days = Math.floor(diffSec / 86400);
+  const hours = Math.floor((diffSec % 86400) / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  if (days > 0) return translate(locale, 'time.daysHoursReset', { days, hours });
+  if (hours > 0) return translate(locale, 'time.hoursMinsReset', { hours, mins });
+  return translate(locale, 'time.minsReset', { mins });
+}
+
+export function formatRelativeTime(
+  iso: string | null | undefined,
+  nowMs = Date.now(),
+  locale: Locale = 'zh-CN',
+): string {
+  if (!iso) return translate(locale, 'time.notSynced');
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (diffSec < 60) return translate(locale, 'time.justNow');
+  if (diffSec < 3600) {
+    return translate(locale, 'time.minsAgo', { mins: Math.floor(diffSec / 60) });
+  }
+  if (diffSec < 86400) {
+    return translate(locale, 'time.hoursAgo', { hours: Math.floor(diffSec / 3600) });
+  }
+  return translate(locale, 'time.daysAgo', { days: Math.floor(diffSec / 86400) });
+}
 
 export const PLAN_TIER_OPTIONS: ReadonlyArray<{
   value: PlanTier;

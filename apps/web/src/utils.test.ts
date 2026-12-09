@@ -7,7 +7,9 @@ import {
 import { parseNavSearch, serializeNavUrl } from '@/hooks/useHubData';
 import {
   buildEqualMemberShares,
+  formatCountdown,
   formatRateUsd,
+  formatRelativeTime,
   formatUsd,
   normalizeMemberSharesTo100,
   normalizePlanTier,
@@ -201,5 +203,46 @@ describe('Web Pure Logic Helpers', () => {
     ]);
     expect(resolvePoolLowThresholds({ pool_low_pct: 15 })).toEqual([15]);
     expect(resolvePoolLowThresholds({ pool_low_pct: 0 })).toEqual([]);
+  });
+
+  it('formatCountdown formats reset countdowns in both zh-CN and en', () => {
+    const nowMs = Date.parse('2026-12-09T00:00:00Z');
+    const in3h18m = '2026-12-09T03:18:00Z';
+    const in2d4h = '2026-12-11T04:00:00Z';
+    const in45s = '2026-12-09T00:00:45Z';
+
+    expect(formatCountdown(null, nowMs)).toBe('尚未启动');
+    expect(formatCountdown(null, nowMs, 'en')).toBe('Not started');
+
+    expect(formatCountdown('2026-12-09T00:00:00Z', nowMs)).toBe('即将重置');
+    expect(formatCountdown('2026-12-09T00:00:00Z', nowMs, 'en')).toBe('Resetting soon');
+
+    expect(formatCountdown(in45s, nowMs, 'zh-CN')).toBe('< 1 分钟后重置');
+    expect(formatCountdown(in45s, nowMs, 'en')).toBe('Resets in < 1m');
+
+    expect(formatCountdown(in3h18m, nowMs, 'zh-CN')).toBe('3小时 18分钟后重置');
+    expect(formatCountdown(in3h18m, nowMs, 'en')).toBe('Resets in 3h 18m');
+
+    expect(formatCountdown(in2d4h, nowMs, 'zh-CN')).toBe('2天 4小时后重置');
+    expect(formatCountdown(in2d4h, nowMs, 'en')).toBe('Resets in 2d 4h');
+  });
+
+  it('formatRelativeTime formats relative timestamps in both zh-CN and en', () => {
+    const nowMs = Date.parse('2026-12-09T12:00:00Z');
+
+    expect(formatRelativeTime(null, nowMs)).toBe('尚未同步');
+    expect(formatRelativeTime(null, nowMs, 'en')).toBe('Not synced');
+
+    expect(formatRelativeTime('2026-12-09T11:59:30Z', nowMs, 'zh-CN')).toBe('刚刚');
+    expect(formatRelativeTime('2026-12-09T11:59:30Z', nowMs, 'en')).toBe('just now');
+
+    expect(formatRelativeTime('2026-12-09T11:58:00Z', nowMs, 'zh-CN')).toBe('2 分钟前');
+    expect(formatRelativeTime('2026-12-09T11:58:00Z', nowMs, 'en')).toBe('2m ago');
+
+    expect(formatRelativeTime('2026-12-09T09:00:00Z', nowMs, 'zh-CN')).toBe('3 小时前');
+    expect(formatRelativeTime('2026-12-09T09:00:00Z', nowMs, 'en')).toBe('3h ago');
+
+    expect(formatRelativeTime('2026-12-07T12:00:00Z', nowMs, 'zh-CN')).toBe('2 天前');
+    expect(formatRelativeTime('2026-12-07T12:00:00Z', nowMs, 'en')).toBe('2d ago');
   });
 });
