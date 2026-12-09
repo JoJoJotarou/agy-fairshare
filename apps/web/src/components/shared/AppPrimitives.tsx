@@ -348,6 +348,23 @@ export function PlanTierBadge({ tier, size = 'default', className }: PlanTierBad
   );
 }
 
+export function MultiplierBadge({
+  multiplier,
+  size = 'default',
+  className,
+}: {
+  multiplier: number;
+  size?: 'default' | 'xs';
+  className?: string;
+}) {
+  const variant = multiplier > 1 ? 'warning' : multiplier < 1 ? 'success' : 'secondary';
+  return (
+    <Badge variant={variant} size={size} tnum className={className}>
+      {multiplier}×
+    </Badge>
+  );
+}
+
 const THEME_OPTIONS: ReadonlyArray<{
   value: ThemeMode;
   label: string;

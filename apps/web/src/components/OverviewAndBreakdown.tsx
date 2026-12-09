@@ -1,6 +1,11 @@
 import { CalendarDays, ChevronDown, Clock, FilterX, Users, X } from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
-import { EmptyStateCard, InfoTip, UserAvatar } from '@/components/shared/AppPrimitives';
+import {
+  EmptyStateCard,
+  InfoTip,
+  MultiplierBadge,
+  UserAvatar,
+} from '@/components/shared/AppPrimitives';
 import { ClientSourceIcon, ModelBrandIcon, PoolBrandIcon } from '@/components/shared/BrandIcons';
 import { ModelRatesView } from '@/components/ModelRatesView';
 import { Badge } from '@/components/ui/badge';
@@ -9,7 +14,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import type { BreakdownSubTab } from '@/hooks/useHubData';
+import { type BreakdownSubTab, useNowTick } from '@/hooks/useHubData';
 import { cn } from '@/lib/utils';
 import type {
   AlertStatus,
@@ -191,7 +196,7 @@ function TokenBuckets({
 }) {
   const buckets = [
     { label: '缓存读取', color: 'var(--chart-1)', value: stats.cache_read_tokens },
-    { label: '输入', color: 'var(--chart-2)', value: stats.input_tokens },
+    { label: '未缓存输入', color: 'var(--chart-2)', value: stats.input_tokens },
     { label: '输出', color: 'var(--chart-3)', value: stats.output_tokens },
     { label: '缓存写入', color: 'var(--chart-4)', value: stats.cache_creation_tokens },
   ];
@@ -420,6 +425,7 @@ export function OverviewView({
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
   const [dismissedAdminKey, setDismissedAdminKey] = useState<string | null>(null);
   const [dismissedMemberKey, setDismissedMemberKey] = useState<string | null>(null);
+  const nowMs = useNowTick();
 
   if (!dashboard) {
     return <OverviewSkeleton />;
@@ -486,7 +492,7 @@ export function OverviewView({
     activeSnap.remaining_reason === 'paused_or_zero_weight' || activeSnap.status === 'N_A'
       ? '当前成员处于暂停或零权重状态，不参与本周期配额分配。'
       : activeSnap.tail_borrow_open
-        ? `7 日末期余量共享已开放，当前可共享全组余量约 ~${formatUsd(activeSnap.shared_borrow_usd)}（${formatCountdown(activeSnap.reset_at)}）。`
+        ? `7 日末期余量共享已开放，当前可共享全组余量约 ~${formatUsd(activeSnap.shared_borrow_usd)}（${formatCountdown(activeSnap.reset_at, nowMs)}）。`
         : '';
 
   const progressFillWidth =
@@ -711,7 +717,7 @@ export function OverviewView({
                       <span>{wt === '5h' ? '5 小时周期' : '7 天周期'}</span>
                     </span>
                     <span className="tnum text-xs whitespace-nowrap text-muted-foreground">
-                      {formatCountdown(s.reset_at)}
+                      {formatCountdown(s.reset_at, nowMs)}
                     </span>
                   </div>
 
@@ -859,7 +865,7 @@ export function OverviewView({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-muted-foreground">全组官方共享池</span>
               <span className="tnum text-xs text-muted-foreground">
-                官方快照 · {formatRelativeTime(activeSnap.observed_at)}
+                官方快照 · {formatRelativeTime(activeSnap.observed_at, nowMs)}
               </span>
             </div>
 
@@ -994,7 +1000,7 @@ export function OverviewView({
               <div className="flex flex-col gap-0.5">
                 <span className="text-xs text-muted-foreground">距重置</span>
                 <span className="text-sm font-semibold text-foreground">
-                  {formatCountdown(activeSnap.reset_at)}
+                  {formatCountdown(activeSnap.reset_at, nowMs)}
                 </span>
               </div>
             )}
@@ -1025,7 +1031,7 @@ export function OverviewView({
             const flushed = onlineMap.get(row.user_id) ?? null;
             const isStale =
               row.member_status === 'active' &&
-              (!flushed || Date.now() - new Date(flushed).getTime() > 30 * 60_000);
+              (!flushed || nowMs - new Date(flushed).getTime() > 30 * 60_000);
             const avatarTone: 'ok' | 'warn' | 'muted' =
               row.member_status !== 'active' ? 'muted' : isStale ? 'warn' : 'ok';
 
@@ -1076,7 +1082,7 @@ export function OverviewView({
                       <span className="text-xs text-muted-foreground">
                         {row.member_status !== 'active'
                           ? MEMBER_STATUS_LABELS[row.member_status]
-                          : formatRelativeTime(flushed)}
+                          : formatRelativeTime(flushed, nowMs)}
                       </span>
                     </div>
                   </div>
@@ -1396,7 +1402,7 @@ export function BreakdownView({
                 {formatTokens(breakdownTotalTokens)}
               </span>
               <span className="text-xs text-muted-foreground">
-                输入 {formatTokens(breakdownTokens.input_tokens)} · 输出{' '}
+                未缓存输入 {formatTokens(breakdownTokens.input_tokens)} · 输出{' '}
                 {formatTokens(breakdownTokens.output_tokens)}
               </span>
             </div>
@@ -1672,11 +1678,7 @@ export function BreakdownView({
                           <div className="flex items-center gap-2">
                             <ModelBrandIcon modelId={item.model} className="size-4" />
                             <span className="mono">{item.model}</span>
-                            {rowMult !== null && (
-                              <Badge variant="muted" size="xs">
-                                {rowMult}×
-                              </Badge>
-                            )}
+                            {rowMult !== null && <MultiplierBadge multiplier={rowMult} size="xs" />}
                           </div>
                         </td>
                         <td className="px-4 py-3 text-muted-foreground">
@@ -1698,10 +1700,10 @@ export function BreakdownView({
                           {rowHit === null ? '—' : `${rowHit.toFixed(0)}%`}
                         </td>
                         <td className="px-4 py-3 text-right text-muted-foreground">
-                          ${item.api_usd.toFixed(2)}
+                          {formatUsd(item.api_usd)}
                         </td>
                         <td className="px-4 py-3 text-right font-semibold text-foreground">
-                          ${item.quota_usd.toFixed(2)}
+                          {formatUsd(item.quota_usd)}
                         </td>
                       </tr>
                     );

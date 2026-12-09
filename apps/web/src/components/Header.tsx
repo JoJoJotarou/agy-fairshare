@@ -29,7 +29,7 @@ import { Button, buttonVariants } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverItem, PopoverTrigger } from '@/components/ui/popover';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import type { TopTab } from '@/hooks/useHubData';
+import { type TopTab, useNowTick } from '@/hooks/useHubData';
 import { cn } from '@/lib/utils';
 import type { GroupSummary, MemberOnline, MeProfile } from '@/types';
 import { formatRelativeTime, MEMBER_STATUS_LABELS } from '@/utils';
@@ -105,6 +105,7 @@ export interface HeaderProps {
   onGroupsChanged: () => Promise<void>;
   onOpenHelpGuide: () => void;
   onRefresh: () => void | Promise<void>;
+  onPrefetchBreakdown?: () => void;
   onLogout: () => void | Promise<void>;
   notify: (msg: string) => void;
   syncing: boolean;
@@ -127,6 +128,7 @@ export function Header({
   onGroupsChanged,
   onOpenHelpGuide,
   onRefresh,
+  onPrefetchBreakdown,
   onLogout,
   notify,
   syncing,
@@ -141,7 +143,7 @@ export function Header({
 
   const hasActiveGroup = Boolean(currentGroup);
   const activeOnline = onlineList.filter((m) => m.status === 'active');
-  const now = Date.now();
+  const now = useNowTick();
   const isMemberFresh = (m: MemberOnline) =>
     m.status === 'active' &&
     Boolean(m.logs_flushed_until) &&
@@ -348,7 +350,14 @@ export function Header({
                   <Tabs value={tab} onValueChange={(val) => onTabChange(val as TopTab)}>
                     <TabsList variant="nav" aria-label="主导航">
                       {navItems.map((item) => (
-                        <TabsTrigger key={item.value} value={item.value}>
+                        <TabsTrigger
+                          key={item.value}
+                          value={item.value}
+                          onMouseEnter={
+                            item.value === 'breakdown' ? onPrefetchBreakdown : undefined
+                          }
+                          onFocus={item.value === 'breakdown' ? onPrefetchBreakdown : undefined}
+                        >
                           {item.label}
                         </TabsTrigger>
                       ))}
@@ -420,7 +429,7 @@ export function Header({
                               <span className="shrink-0 text-xs text-muted-foreground">
                                 {m.status !== 'active'
                                   ? MEMBER_STATUS_LABELS[m.status]
-                                  : formatRelativeTime(m.logs_flushed_until || m.last_seen_at)}
+                                  : formatRelativeTime(m.logs_flushed_until || m.last_seen_at, now)}
                               </span>
                             </div>
                           );

@@ -286,6 +286,7 @@ function AppShell({
         }}
         onOpenHelpGuide={() => setShowHelpGuide(true)}
         onRefresh={ws.refreshActive}
+        onPrefetchBreakdown={ws.prefetchBreakdown}
         onLogout={async () => {
           setShowHelpGuide(false);
           await ws.handleLogout();

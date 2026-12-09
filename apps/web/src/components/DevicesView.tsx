@@ -22,6 +22,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { useNowTick } from '@/hooks/useHubData';
 import type { DeviceRecord, MemberRecord } from '@/types';
 import { formatRelativeTime } from '@/utils';
 
@@ -49,6 +50,7 @@ export function DevicesView({
   const [renameVal, setRenameVal] = useState('');
   const [renameErr, setRenameErr] = useState<string | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
+  const nowMs = useNowTick();
 
   const [enrollModal, setEnrollModal] = useState<{
     code: string;
@@ -274,7 +276,7 @@ export function DevicesView({
                         </span>
                       </td>
                       <td className="tnum px-4 py-3 text-muted-foreground">
-                        {formatRelativeTime(d.last_seen_at)}
+                        {formatRelativeTime(d.last_seen_at, nowMs)}
                       </td>
                       <td className="px-4 py-3">
                         <Badge variant={d.status === 'active' ? 'success' : 'muted'}>

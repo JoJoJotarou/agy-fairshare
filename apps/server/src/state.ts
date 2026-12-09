@@ -803,7 +803,7 @@ export async function getOrComputeBreakdown(
     const ttlMs = Math.max(300, groupConfig.fairness.state_cache_seconds) * 1000;
     let validUntilMs = nowMs + ttlMs;
 
-    for (const poolId of POOLS) {
+    const poolQueryPlans = POOLS.map((poolId) => {
       const w7 = win7dMap.get(poolId);
       const t7 = w7
         ? computeWindowEffectiveTiming(
@@ -817,13 +817,29 @@ export async function getOrComputeBreakdown(
       if (t7?.nextBoundaryMs && t7.nextBoundaryMs > nowMs && t7.nextBoundaryMs < validUntilMs) {
         validUntilMs = t7.nextBoundaryMs;
       }
+      return { poolId, startIso };
+    });
 
-      // Q2: pool_7d_breakdown
-      const q2Res = await db
-        .prepare(SQL_Q2_POOL_7D_BREAKDOWN)
-        .bind(groupId, poolId, startIso)
-        .all<Omit<BreakdownItem, 'pool_id'>>();
+    // Run all Q2 + Q12 breakdown queries across both pools in parallel to avoid serial D1 RTTs
+    const poolQueryResults = await Promise.all(
+      poolQueryPlans.map(async ({ poolId, startIso }) => {
+        const [q2Res, q12Res] = await Promise.all([
+          db
+            .prepare(SQL_Q2_POOL_7D_BREAKDOWN)
+            .bind(groupId, poolId, startIso)
+            .all<Omit<BreakdownItem, 'pool_id'>>(),
+          db.prepare(SQL_Q12_POOL_7D_DAILY).bind(groupId, poolId, startIso).all<{
+            bucket_utc: string;
+            api_usd: number;
+            quota_usd: number;
+            total_tokens: number;
+          }>(),
+        ]);
+        return { poolId, q2Res, q12Res };
+      }),
+    );
 
+    for (const { poolId, q2Res, q12Res } of poolQueryResults) {
       for (const row of q2Res.results ?? []) {
         items.push({
           user_id: row.user_id,
@@ -840,12 +856,6 @@ export async function getOrComputeBreakdown(
           unpriced_count: Number(row.unpriced_count),
         });
       }
-
-      // Q12: pool_7d_daily (15m UTC buckets on covering index -> group_timezone local date!)
-      const q12Res = await db
-        .prepare(SQL_Q12_POOL_7D_DAILY)
-        .bind(groupId, poolId, startIso)
-        .all<{ bucket_utc: string; api_usd: number; quota_usd: number; total_tokens: number }>();
 
       const localDayMap = new Map<
         string,

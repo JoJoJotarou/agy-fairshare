@@ -124,6 +124,28 @@ export function HubSWRProvider({ children, onUnauthorized, onError }: HubSWRProv
   return createElement(SWRConfig, { value: swrConfig }, children);
 }
 
+export function useNowTick(intervalMs = 30_000): number {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const tick = () => setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') tick();
+    }, intervalMs);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') tick();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [intervalMs]);
+
+  return nowMs;
+}
+
 export function useClearHubCache() {
   const { mutate } = useSWRConfig();
   return useCallback(() => mutate(() => true, undefined, { revalidate: false }), [mutate]);
@@ -210,6 +232,7 @@ export function useHubWorkspace({
   const { mutate: globalMutate } = useSWRConfig();
   const clearCache = useClearHubCache();
   const [nav, setNav] = useState<NavState>(() => readNavFromLocation());
+  const [prefetchedBreakdownGroupId, setPrefetchedBreakdownGroupId] = useState<string | null>(null);
   const navRef = useRef<NavState>(nav);
   navRef.current = nav;
 
@@ -261,6 +284,7 @@ export function useHubWorkspace({
   useEffect(() => {
     if (authState === 'guest') {
       void clearCache();
+      setPrefetchedBreakdownGroupId(null);
       setNav(DEFAULT_NAV);
       writeNavHistory(DEFAULT_NAV, true);
     }
@@ -304,16 +328,23 @@ export function useHubWorkspace({
   const pollMs = tab === 'settings' ? 0 : 60_000;
   const gid = authed ? activeGroupId : null;
   const needDashboard = Boolean(gid);
-  const needBreakdown = Boolean(gid && tab === 'breakdown');
+  const needBreakdown = Boolean(gid && (tab === 'breakdown' || prefetchedBreakdownGroupId === gid));
   const needAdmin = Boolean(
     gid && canManageGroup && (tab === 'overview' || tab === 'breakdown' || tab === 'settings'),
   );
   const needMyDevices = Boolean(gid && !isOperator && (tab === 'overview' || tab === 'my-devices'));
 
   const dashboardQ = useDashboard(needDashboard ? gid : null, { refreshInterval: pollMs });
-  const breakdownQ = useBreakdown(needBreakdown ? gid : null, { refreshInterval: pollMs });
+  const breakdownQ = useBreakdown(needBreakdown ? gid : null, {
+    refreshInterval: tab === 'breakdown' ? pollMs : 0,
+  });
   const adminQ = useAdminOverview(needAdmin ? gid : null, { refreshInterval: pollMs });
   const myDevicesQ = useMyDevices(needMyDevices, { refreshInterval: pollMs });
+
+  const prefetchBreakdown = useCallback(() => {
+    if (!gid) return;
+    setPrefetchedBreakdownGroupId(gid);
+  }, [gid]);
 
   const syncing =
     groupsQ.isValidating ||
@@ -355,6 +386,7 @@ export function useHubWorkspace({
     }
     onSetSessionReady(false);
     onSetExplicitGuest(true);
+    setPrefetchedBreakdownGroupId(null);
     void clearCache();
     navigate(DEFAULT_NAV, { replace: true });
     notify('已退出登录');
@@ -395,6 +427,7 @@ export function useHubWorkspace({
     memberNameMap,
     refreshActive,
     refreshAdmin,
+    prefetchBreakdown,
     handleLoginSuccess,
     handleLogout,
   };

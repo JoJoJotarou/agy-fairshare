@@ -5,6 +5,7 @@ import {
   ActionIconButton,
   ConfirmDialog,
   DialogBody,
+  MultiplierBadge,
   NumberInput,
   SimpleSelect,
 } from '@/components/shared/AppPrimitives';
@@ -256,7 +257,7 @@ export function ModelRatesView({
             <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
               <th className="px-4 py-2.5 font-medium">模型 ID</th>
               <th className="px-4 py-2.5 font-medium">所属池</th>
-              <th className="px-4 py-2.5 text-right font-medium">输入 $/1M</th>
+              <th className="px-4 py-2.5 text-right font-medium">未缓存输入 $/1M</th>
               <th className="px-4 py-2.5 text-right font-medium">缓存读 $/1M</th>
               <th className="px-4 py-2.5 text-right font-medium">缓存写 $/1M</th>
               <th className="px-4 py-2.5 text-right font-medium">输出 $/1M</th>
@@ -289,18 +290,7 @@ export function ModelRatesView({
                   ${entry.output_per_1m_usd}
                 </td>
                 <td className="tnum px-4 py-3 text-right">
-                  <Badge
-                    variant={
-                      entry.quota_multiplier > 1
-                        ? 'warning'
-                        : entry.quota_multiplier < 1
-                          ? 'success'
-                          : 'secondary'
-                    }
-                    tnum
-                  >
-                    {entry.quota_multiplier}×
-                  </Badge>
+                  <MultiplierBadge multiplier={entry.quota_multiplier} />
                 </td>
                 {!readOnly && (
                   <td className="px-4 py-3 text-right">
@@ -389,7 +379,7 @@ export function ModelRatesView({
                         htmlFor={inputPriceId}
                         className="text-xs font-medium text-muted-foreground"
                       >
-                        输入单价 ($/1M tokens)
+                        未缓存输入单价 ($/1M tokens)
                       </label>
                       <NumberInput
                         id={inputPriceId}
@@ -403,7 +393,7 @@ export function ModelRatesView({
                         min={0}
                         step="any"
                         prefix="$"
-                        ariaLabel="输入单价"
+                        ariaLabel="未缓存输入单价"
                       />
                     </div>
                     <div className="flex flex-col gap-1.5">
