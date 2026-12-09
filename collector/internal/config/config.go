@@ -85,6 +85,7 @@ type AccountFilter struct {
 	Enabled              bool     `json:"enabled"`
 	FamilyEmails         []string `json:"family_emails"`
 	T3Instances          []string `json:"t3_instances,omitempty"`
+	TrustedClients       []string `json:"trusted_clients,omitempty"`
 	IgnoreGcpTosAccounts bool     `json:"ignore_gcp_tos_accounts"`
 	AppStoragePath       *string  `json:"app_storage_path,omitempty"`
 	CLIOAuthTokenPaths   []string `json:"cli_oauth_token_paths,omitempty"`

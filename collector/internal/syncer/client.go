@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -88,10 +89,13 @@ func NewClient(agentVersion string) *Client {
 	if agentVersion == "" {
 		agentVersion = model.DefaultAgentVersion
 	}
-	httpClient := &http.Client{
-		Timeout:       30 * time.Second,
-		CheckRedirect: sameOriginRedirectPolicy,
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
 	}
+	tr.Proxy = DefaultProxyFunc()
 	if caPath := strings.TrimSpace(os.Getenv("AGY_FAIRSHARE_CA_CERT")); caPath != "" {
 		if pemBytes, err := os.ReadFile(caPath); err == nil {
 			pool, err := x509.SystemCertPool()
@@ -99,14 +103,17 @@ func NewClient(agentVersion string) *Client {
 				pool = x509.NewCertPool()
 			}
 			if pool.AppendCertsFromPEM(pemBytes) {
-				tr := http.DefaultTransport.(*http.Transport).Clone()
 				tr.TLSClientConfig = &tls.Config{
 					MinVersion: tls.VersionTLS12,
 					RootCAs:    pool,
 				}
-				httpClient.Transport = tr
 			}
 		}
+	}
+	httpClient := &http.Client{
+		Timeout:       30 * time.Second,
+		Transport:     tr,
+		CheckRedirect: sameOriginRedirectPolicy,
 	}
 	return &Client{
 		HTTPClient:   httpClient,
@@ -149,7 +156,14 @@ func ValidateHubURL(rawURL string, allowInsecureLoopback bool) (*url.URL, error)
 
 func isLoopbackHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
-	return h == "127.0.0.1" || h == "::1" || h == "localhost"
+	h = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	if h == "127.0.0.1" || h == "::1" || h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 func canonicalOrigin(u *url.URL) string {

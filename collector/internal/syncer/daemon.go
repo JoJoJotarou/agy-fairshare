@@ -197,18 +197,54 @@ func WithBackfillOnly() DaemonOption {
 	return func(d *Daemon) { d.backfillOnly = true }
 }
 
-func defaultCommandRunner(ctx context.Context, binaryPath string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, binaryPath, args...)
-	env := os.Environ()
-	filtered := make([]string, 0, len(env))
-	for _, kv := range env {
+func cliTokenEnvForAgy(baseEnv []string, forceFileStorage bool) []string {
+	filtered := make([]string, 0, len(baseEnv)+1)
+	for _, kv := range baseEnv {
 		if strings.HasPrefix(kv, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=") ||
+			strings.HasPrefix(kv, "AGY_ACP_FORCE_FILE_TOKEN_STORAGE=") ||
 			strings.HasPrefix(kv, "AGY_ACP_FORCE_FILE_STORAGE=") {
 			continue
 		}
 		filtered = append(filtered, kv)
 	}
-	cmd.Env = filtered
+	if forceFileStorage {
+		filtered = append(filtered, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
+	}
+	return filtered
+}
+
+func (d *Daemon) hasCLIOAuthTokenFile() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	var paths []string
+	if d.cfg != nil {
+		for _, g := range d.cfg.Groups {
+			paths = append(paths, g.AccountFilter.CLIOAuthTokenPaths...)
+		}
+	}
+	d.mu.Unlock()
+
+	for _, p := range paths {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		info, err := os.Stat(trimmed)
+		if err != nil {
+			continue
+		}
+		if info.Mode().IsRegular() && info.Size() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func runCommandWithEnv(ctx context.Context, env []string, binaryPath string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, binaryPath, args...)
+	cmd.Env = env
 	return cmd.Output()
 }
 
@@ -261,14 +297,16 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 		watermarks:      wmStore,
 		backfills:       bfStore,
 		turnAccounts:    turnAccounts,
-		client:          NewClient(model.DefaultAgentVersion),
-		logger:          log.New(os.Stderr, "[agy-fairshare] ", log.LstdFlags),
-		cmdRunner:       defaultCommandRunner,
-		nowFunc:         func() time.Time { return time.Now().UTC() },
+		client:                  NewClient(model.DefaultAgentVersion),
+		logger:                  log.New(os.Stderr, "[agy-fairshare] ", log.LstdFlags),
+		nowFunc:                 func() time.Time { return time.Now().UTC() },
 		groups:                  make(map[string]*groupRuntime, len(cfg.Groups)),
 		groupOrder:              make([]string, 0, len(cfg.Groups)),
 		bindingKeyByOriginGroup: make(map[string]string, len(cfg.Groups)),
 		anchorCacheSeen:         make(map[string]time.Time),
+	}
+	d.cmdRunner = func(ctx context.Context, binaryPath string, args ...string) ([]byte, error) {
+		return runCommandWithEnv(ctx, cliTokenEnvForAgy(os.Environ(), d.hasCLIOAuthTokenFile()), binaryPath, args...)
 	}
 
 	for _, opt := range opts {
@@ -1120,6 +1158,10 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
 			d.mu.Unlock()
 			continue
 		}
+		if !force && now.Before(gr.nextRetryAfter) {
+			d.mu.Unlock()
+			continue
+		}
 		if !force && !gr.lastAnchorSent.IsZero() && now.Sub(gr.lastAnchorSent) < minInterval {
 			d.mu.Unlock()
 			continue
@@ -1139,6 +1181,7 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
 			if errors.Is(err, ErrUnauthorized) {
 				d.markGroupRevoked(targetKey)
 			} else {
+				d.recordGroupFailure(targetKey, now)
 				d.logger.Printf("anchor submit error for group %s: %v", targetKey, err)
 				errs = append(errs, fmt.Errorf("anchor %s: %w", targetKey, err))
 			}
@@ -1148,6 +1191,8 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
 		d.mu.Lock()
 		d.anchorCacheSeen[cachePath] = info.ModTime()
 		if gr := d.groups[targetKey]; gr != nil {
+			gr.consecutiveFails = 0
+			gr.nextRetryAfter = time.Time{}
 			gr.lastAnchorSent = now
 			if snap.ObservedAt.After(gr.lastObservedAt) {
 				gr.lastObservedAt = snap.ObservedAt
@@ -1544,9 +1589,14 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 
 		if (target == nil || !verified) && !anyFileHasMarkers {
 			reason := "account_unmatched"
-			if hint.IsGcpTos {
+			switch {
+			case hint.IsGcpTos:
 				reason = "gcp_tos_ignored"
-			} else if strings.TrimSpace(hint.AccountEmail) == "" && strings.TrimSpace(src.t3InstanceID) == "" {
+			case src.clientApp == "antigravity-cli" && strings.TrimSpace(hint.AccountEmail) == "":
+				reason = "cli_token_missing"
+			case src.clientApp == "t3-code" && strings.TrimSpace(hint.AccountEmail) == "":
+				reason = "t3_token_missing"
+			case strings.TrimSpace(hint.AccountEmail) == "" && strings.TrimSpace(src.t3InstanceID) == "":
 				reason = "not_logged_in"
 			}
 			skippedSources = append(skippedSources, SkippedSourceInfo{
@@ -2212,31 +2262,10 @@ func (d *Daemon) resolveIdentityDetailed(src logSource) (IdentityHint, bool) {
 		return hint, hadTransientErr
 
 	case "antigravity-cli":
-		// Check cli_oauth_token_paths first; if no token file yields a usable identity
-		// (e.g., macOS Keychain-only CLI or leftover empty token file), fall back to cli-*.log.
+		// Strictly read cli_oauth_token_paths ONLY; no cli-*.log text scraping.
 		hadTransientErr := false
-		var cliLogDirs []string
-		seenLogDir := make(map[string]struct{})
-		addLogDir := func(dir string) {
-			if strings.TrimSpace(dir) == "" {
-				return
-			}
-			clean := filepath.Clean(dir)
-			if _, ok := seenLogDir[clean]; ok {
-				return
-			}
-			seenLogDir[clean] = struct{}{}
-			cliLogDirs = append(cliLogDirs, clean)
-		}
-		if strings.TrimSpace(src.rootPath) != "" {
-			addLogDir(filepath.Join(filepath.Dir(filepath.Clean(src.rootPath)), "log"))
-		}
 		for _, g := range d.cfg.Groups {
 			for _, p := range g.AccountFilter.CLIOAuthTokenPaths {
-				slashed := strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
-				if strings.HasSuffix(slashed, "antigravity-cli/antigravity-oauth-token") {
-					addLogDir(filepath.Join(filepath.Dir(filepath.Clean(p)), "log"))
-				}
 				h, err := parser.ReadOAuthTokenHint(p)
 				if err == nil {
 					if h.Email != "" || h.IsGcpTos {
@@ -2246,21 +2275,6 @@ func (d *Daemon) resolveIdentityDetailed(src logSource) (IdentityHint, bool) {
 					}
 				} else if !errors.Is(err, os.ErrNotExist) {
 					hadTransientErr = true
-				}
-			}
-		}
-		if !hadTransientErr {
-			for _, logDir := range cliLogDirs {
-				st, err := parser.ReadCLILogAuthState(logDir)
-				if err == nil && st.Found {
-					if st.LoggedOut {
-						return IdentityHint{T3InstanceID: src.t3InstanceID}, false
-					}
-					return IdentityHint{
-						AccountEmail: st.Hint.Email,
-						T3InstanceID: src.t3InstanceID,
-						IsGcpTos:     st.Hint.IsGcpTos,
-					}, false
 				}
 			}
 		}

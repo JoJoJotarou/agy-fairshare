@@ -14,10 +14,11 @@ type Router struct {
 }
 
 type compiledGroup struct {
-	binding     config.GroupBinding
-	emails      map[string]struct{}
-	emailHashes map[string]struct{}
-	t3Instances map[string]struct{}
+	binding        config.GroupBinding
+	emails         map[string]struct{}
+	emailHashes    map[string]struct{}
+	t3Instances    map[string]struct{}
+	trustedClients map[string]struct{}
 }
 
 // New constructs a deterministic multi-group Router preserving the order of groups.
@@ -25,10 +26,11 @@ func New(groups []config.GroupBinding) *Router {
 	compiled := make([]compiledGroup, 0, len(groups))
 	for _, g := range groups {
 		cg := compiledGroup{
-			binding:     g,
-			emails:      make(map[string]struct{}, len(g.AccountFilter.FamilyEmails)),
-			emailHashes: make(map[string]struct{}, len(g.AccountFilter.FamilyEmails)),
-			t3Instances: make(map[string]struct{}, len(g.AccountFilter.T3Instances)),
+			binding:        g,
+			emails:         make(map[string]struct{}, len(g.AccountFilter.FamilyEmails)),
+			emailHashes:    make(map[string]struct{}, len(g.AccountFilter.FamilyEmails)),
+			t3Instances:    make(map[string]struct{}, len(g.AccountFilter.T3Instances)),
+			trustedClients: make(map[string]struct{}, len(g.AccountFilter.TrustedClients)),
 		}
 		for _, e := range g.AccountFilter.FamilyEmails {
 			norm := strings.ToLower(strings.TrimSpace(e))
@@ -45,6 +47,12 @@ func New(groups []config.GroupBinding) *Router {
 				cg.t3Instances[norm] = struct{}{}
 			}
 		}
+		for _, tc := range g.AccountFilter.TrustedClients {
+			norm := strings.ToLower(strings.TrimSpace(tc))
+			if norm != "" {
+				cg.trustedClients[norm] = struct{}{}
+			}
+		}
 		compiled = append(compiled, cg)
 	}
 	return &Router{groups: compiled}
@@ -58,13 +66,15 @@ func (r *Router) Route(clientApp, accountEmail, t3InstanceID string, isGcpTos bo
 }
 
 // RouteVerified returns both the matched GroupBinding and whether the account was
-// explicitly verified against a group's local allowlist (family_emails or t3_instances).
-// Calibration anchors MUST only be submitted when verified == true.
+// explicitly verified against a group's local allowlist (family_emails, t3_instances,
+// or trusted_clients). Calibration anchors MUST only be submitted when verified == true.
 //
 // Security invariant (P1-12):
 //   - When accountEmail is known (non-empty), it MUST match a group's family_emails allowlist.
-//     A known non-family/personal email is NEVER overridden by t3_instances!
+//     A known non-family/personal email is NEVER overridden by t3_instances or trusted_clients!
 //   - Instance-only routing via t3_instances applies ONLY when accountEmail is unknown ("").
+//   - Trusted-client routing via trusted_clients applies ONLY when both accountEmail and t3InstanceID
+//     are unknown ("") and only one enabled group trusts that clientApp.
 func (r *Router) RouteVerified(clientApp, accountEmail, t3InstanceID string, isGcpTos bool) (*config.GroupBinding, bool) {
 	if r == nil || len(r.groups) == 0 {
 		return nil, false
@@ -72,9 +82,9 @@ func (r *Router) RouteVerified(clientApp, accountEmail, t3InstanceID string, isG
 
 	normEmail := strings.ToLower(strings.TrimSpace(accountEmail))
 	normInst := strings.TrimSpace(t3InstanceID)
-	_ = clientApp // reserved for future per-client rules; routing is driven by local account/instance allowlists.
+	normClientApp := strings.ToLower(strings.TrimSpace(clientApp))
 
-	// 1. When an explicit account email is known, it takes strict precedence over t3_instances.
+	// 1. When an explicit account email is known, it takes strict precedence over t3_instances and trusted_clients.
 	if normEmail != "" {
 		for i := range r.groups {
 			cg := &r.groups[i]
@@ -123,7 +133,36 @@ func (r *Router) RouteVerified(clientApp, accountEmail, t3InstanceID string, isG
 		}
 	}
 
-	// 3. Fallback ONLY when a single group explicitly disables account filtering and is not GCP ToS blocked.
+	// 3. Single-account trusted client routing applies ONLY when both accountEmail and t3InstanceID are unknown ("").
+	if normInst == "" && normClientApp != "" {
+		var matched *compiledGroup
+		ambiguous := false
+		for i := range r.groups {
+			cg := &r.groups[i]
+			if !cg.binding.AccountFilter.Enabled {
+				continue
+			}
+			if cg.hasTrustedClient(normClientApp) {
+				if matched != nil {
+					ambiguous = true
+					break
+				}
+				matched = cg
+			}
+		}
+		if ambiguous {
+			return nil, false
+		}
+		if matched != nil {
+			if isGcpTos && matched.binding.AccountFilter.IgnoreGcpTosAccounts {
+				return nil, false
+			}
+			b := matched.binding
+			return &b, true
+		}
+	}
+
+	// 4. Fallback ONLY when a single group explicitly disables account filtering and is not GCP ToS blocked.
 	// Verified remains false so unverified anchors are never submitted.
 	if len(r.groups) == 1 && !r.groups[0].binding.AccountFilter.Enabled {
 		cg := &r.groups[0]
@@ -147,6 +186,11 @@ func (cg *compiledGroup) hasEmail(normEmail string) bool {
 
 func (cg *compiledGroup) hasInstance(normInst string) bool {
 	_, ok := cg.t3Instances[normInst]
+	return ok
+}
+
+func (cg *compiledGroup) hasTrustedClient(normClientApp string) bool {
+	_, ok := cg.trustedClients[normClientApp]
 	return ok
 }
 

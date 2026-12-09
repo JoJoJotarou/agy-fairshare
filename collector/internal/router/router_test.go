@@ -138,3 +138,53 @@ func TestRouteVerified_AccountEmailHash(t *testing.T) {
 		t.Fatalf("expected hashed personal email to be dropped, got=%v verified=%v", got, verified)
 	}
 }
+
+func TestRouteVerified_TrustedClients(t *testing.T) {
+	// 1. Single enabled group trusting antigravity-cli with empty email -> routes verified.
+	groups := testGroups()
+	groups[0].AccountFilter.TrustedClients = []string{"  Antigravity-CLI "}
+	r := New(groups)
+
+	got, verified := r.RouteVerified("antigravity-cli", "", "", false)
+	if got == nil || got.GroupID != "home-ultra" || !verified {
+		t.Fatalf("expected home-ultra verified via trusted_clients, got=%v verified=%v", got, verified)
+	}
+
+	// Other client_app not in trusted_clients with empty email -> still dropped.
+	if got, verified := r.RouteVerified("antigravity-app", "", "", false); got != nil || verified {
+		t.Fatalf("expected untrusted client with empty email to be dropped, got=%v verified=%v", got, verified)
+	}
+
+	// GCP ToS flag still drops even for trusted client.
+	if got, verified := r.RouteVerified("antigravity-cli", "", "", true); got != nil || verified {
+		t.Fatalf("expected GCP ToS to be dropped for trusted client, got=%v verified=%v", got, verified)
+	}
+
+	// 2. Known personal email MUST STILL drop even when trusted_clients includes antigravity-cli!
+	if got, verified := r.RouteVerified("antigravity-cli", "personal@gmail.com", "", false); got != nil || verified {
+		t.Fatalf("expected personal email to override trusted_clients and be dropped, got=%v verified=%v", got, verified)
+	}
+
+	// Known family email from another group still routes to that email's group (email takes strict precedence).
+	got, verified = r.RouteVerified("antigravity-cli", "alice-pro@gmail.com", "", false)
+	if got == nil || got.GroupID != "friends-pro" || !verified {
+		t.Fatalf("expected email precedence to route to friends-pro, got=%v verified=%v", got, verified)
+	}
+
+	// 3. Two enabled groups both trusting antigravity-cli -> dropped safely (ambiguous).
+	ambig := testGroups()
+	ambig[0].AccountFilter.TrustedClients = []string{"antigravity-cli"}
+	ambig[1].AccountFilter.TrustedClients = []string{"antigravity-cli"}
+	rAmbig := New(ambig)
+	if got, verified := rAmbig.RouteVerified("antigravity-cli", "", "", false); got != nil || verified {
+		t.Fatalf("expected ambiguous trusted_clients across two enabled groups to be dropped, got=%v verified=%v", got, verified)
+	}
+
+	// If one of the two trusting groups has AccountFilter.Enabled=false, only the enabled group participates -> not ambiguous.
+	ambig[1].AccountFilter.Enabled = false
+	rOneEnabled := New(ambig)
+	got, verified = rOneEnabled.RouteVerified("antigravity-cli", "", "", false)
+	if got == nil || got.GroupID != "home-ultra" || !verified {
+		t.Fatalf("expected disabled group not to cause ambiguity, got=%v verified=%v", got, verified)
+	}
+}

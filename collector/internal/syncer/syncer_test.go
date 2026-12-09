@@ -1833,15 +1833,21 @@ func TestDaemon_TransientMalformedAppStorage_DoesNotAdvanceCheckpointAndRecovers
 	}
 }
 
-func TestDaemon_CLIIdentityFallbackViaLog_LoginSwitchLogout(t *testing.T) {
+func TestDaemon_TrustedClientsCLIRouting_ScanLogsAndBackfill(t *testing.T) {
 	dir := t.TempDir()
 	cliRoot := filepath.Join(dir, ".gemini", "antigravity-cli")
 	brainCLI := filepath.Join(cliRoot, "brain")
 	logDir := filepath.Join(cliRoot, "log")
 	dataDir := filepath.Join(dir, "data")
-	missingTok := filepath.Join(cliRoot, "antigravity-oauth-token")
+	tokPath := filepath.Join(cliRoot, "antigravity-oauth-token")
 
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Put a misleading cli-*.log on disk to prove cli-*.log is never read.
+	if err := os.WriteFile(filepath.Join(logDir, "cli-20261208-010000.log"), []byte(
+		"I1208 01:00:00.100000 1234 auth.go:10] applyAuthResult: email=personal@gmail.com, authMethod=consumer\n",
+	), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1861,8 +1867,9 @@ func TestDaemon_CLIIdentityFallbackViaLog_LoginSwitchLogout(t *testing.T) {
 			AccountFilter: config.AccountFilter{
 				Enabled:              true,
 				FamilyEmails:         []string{"alice@gmail.com"},
+				TrustedClients:       []string{"antigravity-cli"},
 				IgnoreGcpTosAccounts: true,
-				CLIOAuthTokenPaths:   []string{missingTok},
+				CLIOAuthTokenPaths:   []string{tokPath},
 			},
 		}},
 	}
@@ -1872,48 +1879,215 @@ func TestDaemon_CLIIdentityFallbackViaLog_LoginSwitchLogout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.ScanLogs()
+	d.ScanLogs() // baseline root
 
-	cliTx := filepath.Join(brainCLI, "conv-cli-log", ".system_generated", "logs", "transcript.jsonl")
+	cliTx := filepath.Join(brainCLI, "conv-cli-trusted", ".system_generated", "logs", "transcript.jsonl")
 	writeTranscript(t, cliTx, "")
-	d.ScanLogs() // baseline
+	d.ScanLogs() // baseline file
 
-	// 1. Login via cli-*.log -> family account enqueued!
-	logPath := filepath.Join(logDir, "cli-20261208-010000.log")
-	if err := os.WriteFile(logPath, []byte(
-		"I1208 01:00:00.100000 1234 auth.go:10] applyAuthResult: email=alice@gmail.com, authMethod=consumer\n",
-	), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// 1. No token file + trusted_clients=["antigravity-cli"] -> ScanLogs and Backfill both route verified!
 	appendTranscript(t, cliTx,
 		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":10,"event_ts":"2026-12-08T01:01:00Z"}`+"\n")
 	if n := d.ScanLogs(); n != 1 {
-		t.Fatalf("expected 1 event after CLI login via log, got %d", n)
+		t.Fatalf("expected 1 event via trusted_clients CLI routing in ScanLogs, got %d", n)
 	}
 
-	// 2. Switch to personal account in cli-*.log -> dropped!
-	if err := os.WriteFile(logPath, []byte(
-		"I1208 01:00:00.100000 1234 auth.go:10] applyAuthResult: email=alice@gmail.com, authMethod=consumer\n"+
-			"I1208 01:02:00.200000 1234 auth.go:10] applyAuthResult: email=personal@gmail.com, authMethod=consumer\n",
-	), 0o600); err != nil {
+	bfTrusted, err := d.Backfill(context.Background(), BackfillOptions{
+		Since:  time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC),
+		DryRun: true,
+	})
+	if err != nil {
+		t.Fatalf("Backfill with trusted_clients failed: %v", err)
+	}
+	if g := bfTrusted.Groups["home-ultra"]; g == nil || g.MatchedEvents != 1 {
+		t.Fatalf("expected 1 matched CLI event in Backfill via trusted_clients, got %+v", g)
+	}
+
+	// 2. Write a personal email OAuth token -> explicit email overrides trusted_clients and drops!
+	if err := os.WriteFile(tokPath, []byte(`{"id_token_email":"personal@gmail.com"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	appendTranscript(t, cliTx,
-		`{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":200,"output_tokens":20,"event_ts":"2026-12-08T01:03:00Z"}`+"\n")
+		`{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":200,"output_tokens":20,"event_ts":"2026-12-08T01:02:00Z"}`+"\n")
 	if n := d.ScanLogs(); n != 0 {
-		t.Fatalf("expected 0 events after CLI switch to personal via log, got %d", n)
+		t.Fatalf("expected 0 events when explicit personal OAuth token overrides trusted_clients, got %d", n)
 	}
 
-	// 3. Switch back to alice, then logout -> dropped!
-	if err := os.WriteFile(logPath, []byte(
-		"I1208 01:04:00.100000 1234 auth.go:10] applyAuthResult: email=alice@gmail.com, authMethod=consumer\n"+
-			"I1208 01:05:00.200000 1234 auth.go:20] Logging out current user\n",
-	), 0o600); err != nil {
+	bfPersonal, err := d.Backfill(context.Background(), BackfillOptions{
+		Since:  time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC),
+		DryRun: true,
+	})
+	if err != nil {
+		t.Fatalf("Backfill with personal CLI token failed: %v", err)
+	}
+	if len(bfPersonal.SkippedSources) != 1 || bfPersonal.SkippedSources[0].Reason != "account_unmatched" {
+		t.Fatalf("expected agy_cli skipped with account_unmatched, got %+v", bfPersonal.SkippedSources)
+	}
+}
+
+func TestDaemon_BackfillSkipReasons_CLITokenMissingAndT3TokenMissing(t *testing.T) {
+	dir := t.TempDir()
+	brainCLI := filepath.Join(dir, "brain-cli")
+	brainApp := filepath.Join(dir, "brain-app")
+	userdata := filepath.Join(dir, "userdata")
+	caches := filepath.Join(dir, "caches")
+	dataDir := filepath.Join(dir, "data")
+	appStoragePath := filepath.Join(dir, "app_storage.json")
+
+	if err := os.MkdirAll(userdata, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	appendTranscript(t, cliTx,
-		`{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":300,"output_tokens":30,"event_ts":"2026-12-08T01:06:00Z"}`+"\n")
-	if n := d.ScanLogs(); n != 0 {
-		t.Fatalf("expected 0 events after CLI logout via log, got %d", n)
+	if err := os.WriteFile(filepath.Join(userdata, "settings.json"), []byte(`{
+	  "providerInstances": {
+	    "t3-no-token": { "driver": "antigravity", "enabled": true }
+	  }
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"corp@example.com","agy.onboarding.lastLoginIsGcpTos":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		T3AutoDiscovery: config.T3AutoDiscoveryConfig{
+			Enabled:                     true,
+			UserdataDir:                 userdata,
+			CachesDir:                   caches,
+			SkipProxyAndAPIKeyInstances: true,
+		},
+		WatchRoots: []config.WatchRoot{
+			{SourceRootID: "agy_cli", ClientApp: "antigravity-cli", Path: brainCLI, Enabled: true},
+			{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainApp, Enabled: true},
+		},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         "https://hub.example.com",
+			UserID:         "alice",
+			DeviceID:       "alice-mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+			AccountFilter: config.AccountFilter{
+				Enabled:              true,
+				FamilyEmails:         []string{"alice@gmail.com"},
+				IgnoreGcpTosAccounts: true,
+				AppStoragePath:       &appStoragePath,
+				CLIOAuthTokenPaths:   []string{filepath.Join(dir, "missing-oauth-token")},
+			},
+		}},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+
+	d, err := NewDaemon(cfg, tokens, dataDir, WithLogger(log.New(io.Discard, "", 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := d.Backfill(context.Background(), BackfillOptions{
+		Since:  time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC),
+		DryRun: true,
+	})
+	if err != nil {
+		t.Fatalf("Backfill failed: %v", err)
+	}
+
+	reasons := make(map[string]string, len(res.SkippedSources))
+	for _, s := range res.SkippedSources {
+		reasons[s.RootID] = s.Reason
+	}
+	if reasons["agy_cli"] != "cli_token_missing" {
+		t.Fatalf("expected agy_cli reason cli_token_missing, got %q (all=%+v)", reasons["agy_cli"], res.SkippedSources)
+	}
+	if reasons["t3:t3-no-token"] != "t3_token_missing" {
+		t.Fatalf("expected t3:t3-no-token reason t3_token_missing, got %q (all=%+v)", reasons["t3:t3-no-token"], res.SkippedSources)
+	}
+	if reasons["agy_app"] != "gcp_tos_ignored" {
+		t.Fatalf("expected agy_app reason gcp_tos_ignored, got %q (all=%+v)", reasons["agy_app"], res.SkippedSources)
+	}
+}
+
+func TestDaemon_CLITokenEnvForAgy_AndHasCLIOAuthTokenFile(t *testing.T) {
+	baseEnv := []string{
+		"PATH=/usr/bin",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=0",
+		"AGY_ACP_FORCE_FILE_TOKEN_STORAGE=1",
+		"AGY_ACP_FORCE_FILE_STORAGE=1",
+		"HOME=/Users/alice",
+	}
+
+	// 1. forceFileStorage=false strips all token-storage override vars.
+	stripped := cliTokenEnvForAgy(baseEnv, false)
+	for _, kv := range stripped {
+		if strings.HasPrefix(kv, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=") ||
+			strings.HasPrefix(kv, "AGY_ACP_FORCE_FILE_TOKEN_STORAGE=") ||
+			strings.HasPrefix(kv, "AGY_ACP_FORCE_FILE_STORAGE=") {
+			t.Fatalf("expected token storage env vars stripped when forceFileStorage=false, got %v", stripped)
+		}
+	}
+	if len(stripped) != 2 || stripped[0] != "PATH=/usr/bin" || stripped[1] != "HOME=/Users/alice" {
+		t.Fatalf("unexpected stripped env: %v", stripped)
+	}
+
+	// 2. forceFileStorage=true strips conflicting vars and ensures AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1.
+	forced := cliTokenEnvForAgy(baseEnv, true)
+	foundForce := false
+	for _, kv := range forced {
+		if strings.HasPrefix(kv, "AGY_ACP_FORCE_FILE_TOKEN_STORAGE=") || strings.HasPrefix(kv, "AGY_ACP_FORCE_FILE_STORAGE=") {
+			t.Fatalf("expected ACP token storage vars stripped, got %v", forced)
+		}
+		if kv == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1" {
+			foundForce = true
+		} else if strings.HasPrefix(kv, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=") {
+			t.Fatalf("unexpected AGY_CLI_FORCE_FILE_TOKEN_STORAGE value: %q", kv)
+		}
+	}
+	if !foundForce {
+		t.Fatalf("expected AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 in forced env: %v", forced)
+	}
+
+	// 3. hasCLIOAuthTokenFile checks for non-empty regular files.
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	tokPath := filepath.Join(dir, "antigravity-oauth-token")
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         "https://hub.example.com",
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+			AccountFilter: config.AccountFilter{
+				Enabled:            true,
+				FamilyEmails:       []string{"alice@gmail.com"},
+				CLIOAuthTokenPaths: []string{tokPath},
+			},
+		}},
+	}
+	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir, WithLogger(log.New(io.Discard, "", 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.hasCLIOAuthTokenFile() {
+		t.Fatalf("expected hasCLIOAuthTokenFile() == false when token file does not exist")
+	}
+
+	// 0-byte token file -> false.
+	if err := os.WriteFile(tokPath, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d.hasCLIOAuthTokenFile() {
+		t.Fatalf("expected hasCLIOAuthTokenFile() == false for 0-byte file")
+	}
+
+	// Non-empty regular token file -> true.
+	if err := os.WriteFile(tokPath, []byte(`{"id_token_email":"alice@gmail.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !d.hasCLIOAuthTokenFile() {
+		t.Fatalf("expected hasCLIOAuthTokenFile() == true for non-empty regular token file")
 	}
 }

@@ -381,3 +381,87 @@ func TestParseAgyUsageJSON_RealCommandDataGroupsBucketsAndUnixZeroSentinel(t *te
 		t.Fatalf("unexpected 3p 7d reset_at: %v", a3.ResetAt)
 	}
 }
+
+func TestDiscoverT3Instances_DisplayNameAndEnvironmentFormats(t *testing.T) {
+	dir := t.TempDir()
+	userdata := filepath.Join(dir, "userdata")
+	caches := filepath.Join(dir, "caches")
+	if err := os.MkdirAll(userdata, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create default "antigravity" brain dir without adding it to settings.json so fallback triggers.
+	def := buildT3Instance(userdata, caches, "antigravity")
+	if err := os.MkdirAll(def.BrainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	settings := `{
+	  "providerInstances": {
+	    "list-true": {
+	      "driver": "antigravity",
+	      "enabled": true,
+	      "displayName": "Ultra List",
+	      "environment": [
+	        {"name": "FOO", "value": "bar"},
+	        {"name": "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "value": "1"}
+	      ]
+	    },
+	    "list-false": {
+	      "driver": "antigravity",
+	      "enabled": true,
+	      "displayName": "List False",
+	      "environment": [
+	        {"name": "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "value": "false"}
+	      ]
+	    },
+	    "map-true": {
+	      "driver": "antigravity",
+	      "enabled": true,
+	      "displayName": "Pro Map",
+	      "environment": {
+	        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true"
+	      }
+	    },
+	    "map-zero": {
+	      "driver": "antigravity",
+	      "enabled": true,
+	      "environment": {
+	        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "0"
+	      }
+	    }
+	  }
+	}`
+	if err := os.WriteFile(filepath.Join(userdata, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	instances, err := DiscoverT3Instances(userdata, caches, true)
+	if err != nil {
+		t.Fatalf("DiscoverT3Instances failed: %v", err)
+	}
+	if len(instances) != 5 {
+		t.Fatalf("expected 5 instances (4 configured + 1 fallback antigravity), got %d: %+v", len(instances), instances)
+	}
+
+	byID := make(map[string]T3Instance, len(instances))
+	for _, inst := range instances {
+		byID[inst.InstanceID] = inst
+	}
+
+	if got := byID["antigravity"]; got.DisplayName != "Antigravity" || got.HasFileTokenStorageEnv {
+		t.Fatalf("unexpected fallback default instance metadata: %+v", got)
+	}
+	if got := byID["list-true"]; got.DisplayName != "Ultra List" || !got.HasFileTokenStorageEnv {
+		t.Fatalf("unexpected list-true metadata: %+v", got)
+	}
+	if got := byID["list-false"]; got.DisplayName != "List False" || got.HasFileTokenStorageEnv {
+		t.Fatalf("unexpected list-false metadata: %+v", got)
+	}
+	if got := byID["map-true"]; got.DisplayName != "Pro Map" || !got.HasFileTokenStorageEnv {
+		t.Fatalf("unexpected map-true metadata: %+v", got)
+	}
+	if got := byID["map-zero"]; got.DisplayName != "map-zero" || got.HasFileTokenStorageEnv {
+		t.Fatalf("unexpected map-zero metadata (should default DisplayName to id): %+v", got)
+	}
+}

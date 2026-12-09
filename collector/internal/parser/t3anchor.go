@@ -216,12 +216,14 @@ func BuildVerifiedAnchorBatch(snap *ParsedQuotaSnapshot, verified bool, logsFlus
 
 // T3Instance represents an auto-discovered T3 Code Antigravity provider instance.
 type T3Instance struct {
-	InstanceID     string
-	BrainDir       string
-	OAuthTokenPath string
-	CacheFilePath  string
-	AccountEmail   string
-	IsGcpTos       bool
+	InstanceID             string
+	DisplayName            string
+	BrainDir               string
+	OAuthTokenPath         string
+	CacheFilePath          string
+	AccountEmail           string
+	IsGcpTos               bool
+	HasFileTokenStorageEnv bool
 }
 
 // DiscoverT3Instances reads <userdataDir>/settings.json and discovers eligible Antigravity
@@ -264,6 +266,12 @@ func DiscoverT3Instances(userdataDir, cachesDir string, skipProxyAndAPIKey bool)
 			continue
 		}
 		inst := buildT3Instance(userdataDir, cachesDir, id)
+		if dn, ok := asNonEmptyString(cfg["displayName"]); ok {
+			inst.DisplayName = dn
+		} else {
+			inst.DisplayName = id
+		}
+		inst.HasFileTokenStorageEnv = hasFileTokenStorageEnv(cfg["environment"])
 		for _, k := range []string{"accountEmail", "account_email", "email", "userEmail", "user_email"} {
 			if s, ok := asNonEmptyString(cfg[k]); ok && strings.Contains(s, "@") {
 				inst.AccountEmail = strings.ToLower(s)
@@ -280,6 +288,8 @@ func DiscoverT3Instances(userdataDir, cachesDir string, skipProxyAndAPIKey bool)
 	// explicitly configured (and potentially disabled/proxy/API-key) in settings.json.
 	if _, explicitlyConfigured := configured["antigravity"]; !explicitlyConfigured {
 		def := buildT3Instance(userdataDir, cachesDir, "antigravity")
+		def.DisplayName = "Antigravity"
+		def.HasFileTokenStorageEnv = false
 		if _, err := os.Stat(def.BrainDir); err == nil {
 			instances = append(instances, def)
 		}
@@ -289,6 +299,48 @@ func DiscoverT3Instances(userdataDir, cachesDir string, skipProxyAndAPIKey bool)
 		return instances[i].InstanceID < instances[j].InstanceID
 	})
 	return instances, nil
+}
+
+func hasFileTokenStorageEnv(envRaw any) bool {
+	switch env := envRaw.(type) {
+	case []any:
+		found := false
+		for _, elem := range env {
+			item, ok := asMap(elem)
+			if !ok {
+				continue
+			}
+			name, ok := asNonEmptyString(item["name"])
+			if !ok || name != "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" {
+				continue
+			}
+			found = isTruthyEnvValue(item["value"])
+		}
+		return found
+	case map[string]any:
+		val, exists := env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"]
+		return exists && isTruthyEnvValue(val)
+	default:
+		return false
+	}
+}
+
+func isTruthyEnvValue(v any) bool {
+	switch val := v.(type) {
+	case string:
+		s := strings.ToLower(strings.TrimSpace(val))
+		return s != "" && s != "0" && s != "false"
+	case bool:
+		return val
+	case float64:
+		return val != 0
+	case int:
+		return val != 0
+	case int64:
+		return val != 0
+	default:
+		return false
+	}
 }
 
 func buildT3Instance(userdataDir, cachesDir, instanceID string) T3Instance {

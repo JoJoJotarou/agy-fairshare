@@ -125,6 +125,11 @@
                 "items": { "type": "string", "minLength": 1 },
                 "description": "Optional T3 Code provider instance IDs routed to this group (e.g. 'china0001-20x')."
               },
+              "trusted_clients": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["antigravity-cli"] },
+                "description": "Optional single-account dedicated clients explicitly trusted for this group without a local OAuth token file."
+              },
               "ignore_gcp_tos_accounts": { "type": "boolean" },
               "app_storage_path": { "type": ["string", "null"] },
               "cli_oauth_token_paths": {
