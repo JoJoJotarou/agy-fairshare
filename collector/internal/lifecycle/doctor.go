@@ -6,17 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/i18n"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/identity"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/parser"
-	"github.com/JoJoJotarou/agy-fairshare/collector/internal/router"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/syncer"
 )
@@ -31,6 +34,8 @@ type DoctorOptions struct {
 	ServiceDeps  ServiceDeps
 	HTTPClient   *http.Client
 	RedactEmails bool
+	Lang         i18n.Lang
+	FlagLang     string
 }
 
 // DoctorCheck represents a single diagnostic check item.
@@ -52,6 +57,7 @@ type DoctorReport struct {
 	OverallStatus string        `json:"overall_status"` // "ok" | "warn" | "fail"
 	ConfigPath    string        `json:"config_path"`
 	Checks        []DoctorCheck `json:"checks"`
+	Lang          i18n.Lang     `json:"-"`
 }
 
 // RedactEmail masks the local part of an email address so plaintext emails never appear in diagnostics.
@@ -89,6 +95,11 @@ func (r DoctorReport) RenderTextVerbose(w io.Writer, verbose bool) {
 		return
 	}
 
+	lang := r.Lang
+	if lang == "" {
+		lang = i18n.Detect("", "")
+	}
+
 	warnCount, failCount := 0, 0
 	for _, c := range r.Checks {
 		switch c.Status {
@@ -99,21 +110,21 @@ func (r DoctorReport) RenderTextVerbose(w io.Writer, verbose bool) {
 		}
 	}
 
-	statusLabel := "全部正常"
+	statusLabel := i18n.T(lang, i18n.KeyDoctorStatusAllOK)
 	switch r.OverallStatus {
 	case "fail":
 		if warnCount > 0 {
-			statusLabel = fmt.Sprintf("需处理 (%d 项异常, %d 项警告)", failCount, warnCount)
+			statusLabel = i18n.T(lang, i18n.KeyDoctorStatusFailWarn, failCount, warnCount)
 		} else {
-			statusLabel = fmt.Sprintf("需处理 (%d 项异常)", failCount)
+			statusLabel = i18n.T(lang, i18n.KeyDoctorStatusFail, failCount)
 		}
 	case "warn":
-		statusLabel = fmt.Sprintf("有 %d 项待注意", warnCount)
+		statusLabel = i18n.T(lang, i18n.KeyDoctorStatusWarn, warnCount)
 	}
 
-	fmt.Fprintf(w, "agy-fairshare 体检报告  ·  状态: %s\n", statusLabel)
+	fmt.Fprintln(w, i18n.T(lang, i18n.KeyDoctorHeader, statusLabel))
 	if verbose && r.ConfigPath != "" {
-		fmt.Fprintf(w, "配置文件: %s\n", r.ConfigPath)
+		fmt.Fprintln(w, i18n.T(lang, i18n.KeyDoctorConfigPath, r.ConfigPath))
 	}
 
 	byName := make(map[string]DoctorCheck, len(r.Checks))
@@ -121,8 +132,10 @@ func (r DoctorReport) RenderTextVerbose(w io.Writer, verbose bool) {
 		byName[c.Name] = c
 	}
 
-	baseOrder := []string{"config", "plugin", "service", "hub"}
-	clientOrder := []string{"client_app", "client_ide", "client_cli", "client_t3"}
+	configAuthOrder := []string{"config", "client_app", "client_ide", "client_cli", "client_t3"}
+	syncSpoolOrder := []string{"hub"}
+	serviceOrder := []string{"service"}
+	pluginLogsOrder := []string{"plugin", "logs"}
 	rendered := make(map[string]bool, len(r.Checks))
 
 	renderSection := func(title string, names []string) {
@@ -138,14 +151,16 @@ func (r DoctorReport) RenderTextVerbose(w io.Writer, verbose bool) {
 		}
 		fmt.Fprintf(w, "\n%s\n", title)
 		for _, c := range items {
-			renderCheckLine(w, c, verbose)
+			renderCheckLine(w, lang, c, verbose)
 		}
 	}
 
-	renderSection("基础环境", baseOrder)
-	renderSection("4 端账号识别（仅匹配家庭组邮箱的会话计费）", clientOrder)
+	renderSection(i18n.T(lang, i18n.KeyDoctorSecConfigAuth), configAuthOrder)
+	renderSection(i18n.T(lang, i18n.KeyDoctorSecSyncSpool), syncSpoolOrder)
+	renderSection(i18n.T(lang, i18n.KeyDoctorSecService), serviceOrder)
+	renderSection(i18n.T(lang, i18n.KeyDoctorSecPluginLogs), pluginLogsOrder)
 
-	// Render any additional/custom checks not in the two standard sections.
+	// Render any additional/custom checks not in the four standard sections.
 	var extras []DoctorCheck
 	for _, c := range r.Checks {
 		if !rendered[c.Name] {
@@ -153,9 +168,9 @@ func (r DoctorReport) RenderTextVerbose(w io.Writer, verbose bool) {
 		}
 	}
 	if len(extras) > 0 {
-		fmt.Fprintln(w, "\n其他检查")
+		fmt.Fprintf(w, "\n%s\n", i18n.T(lang, i18n.KeyDoctorSecOther))
 		for _, c := range extras {
-			renderCheckLine(w, c, verbose)
+			renderCheckLine(w, lang, c, verbose)
 		}
 	}
 
@@ -178,14 +193,14 @@ func (r DoctorReport) RenderTextVerbose(w io.Writer, verbose bool) {
 				continue
 			}
 			actions = append(actions, actionItem{
-				label:  doctorDisplayLabel(c.Name),
+				label:  doctorDisplayLabel(lang, c.Name),
 				action: act,
 			})
 		}
 	}
 
 	if len(actions) > 0 {
-		fmt.Fprintln(w, "\n待处理项")
+		fmt.Fprintf(w, "\n%s\n", i18n.T(lang, i18n.KeyDoctorActionsTitle))
 		for i, a := range actions {
 			lines := strings.Split(strings.TrimRight(a.action, "\n"), "\n")
 			fmt.Fprintf(w, "  %d. [%s] %s\n", i+1, a.label, lines[0])
@@ -196,13 +211,13 @@ func (r DoctorReport) RenderTextVerbose(w io.Writer, verbose bool) {
 	}
 
 	if !verbose {
-		fmt.Fprintln(w, "\n提示：运行 `agy-fairshare doctor --verbose` 查看完整文件路径与底层详情。")
+		fmt.Fprintf(w, "\n%s\n", i18n.T(lang, i18n.KeyDoctorVerboseHint))
 	}
 }
 
-func renderCheckLine(w io.Writer, c DoctorCheck, verbose bool) {
+func renderCheckLine(w io.Writer, lang i18n.Lang, c DoctorCheck, verbose bool) {
 	icon := doctorStatusIcon(c.Status)
-	label := padDisplayWidth(doctorDisplayLabel(c.Name), 17)
+	label := padDisplayWidth(doctorDisplayLabel(lang, c.Name), 17)
 	summary := strings.TrimSpace(c.displaySummary)
 	if summary == "" {
 		summary = c.Summary
@@ -213,8 +228,9 @@ func renderCheckLine(w io.Writer, c DoctorCheck, verbose bool) {
 		fmt.Fprintf(w, "      · %s\n", sub)
 	}
 	if verbose && strings.TrimSpace(c.Detail) != "" {
+		detailTag := i18n.T(lang, i18n.KeyDoctorDetailTag)
 		for _, line := range strings.Split(strings.TrimRight(c.Detail, "\n"), "\n") {
-			fmt.Fprintf(w, "      [详情] %s\n", line)
+			fmt.Fprintf(w, "      %s %s\n", detailTag, line)
 		}
 	}
 }
@@ -232,24 +248,26 @@ func doctorStatusIcon(status string) string {
 	}
 }
 
-func doctorDisplayLabel(name string) string {
+func doctorDisplayLabel(lang i18n.Lang, name string) string {
 	switch name {
 	case "config":
-		return "本地配置"
+		return i18n.T(lang, i18n.KeyDoctorLabelConfig)
 	case "plugin":
-		return "防串账插件"
+		return i18n.T(lang, i18n.KeyDoctorLabelPlugin)
+	case "logs":
+		return i18n.T(lang, i18n.KeyDoctorLabelLogs)
 	case "service":
-		return "后台自启服务"
+		return i18n.T(lang, i18n.KeyDoctorLabelService)
 	case "hub":
-		return "云端同步"
+		return i18n.T(lang, i18n.KeyDoctorLabelHub)
 	case "client_app":
-		return "Antigravity App"
+		return i18n.T(lang, i18n.KeyDoctorLabelApp)
 	case "client_ide":
-		return "Antigravity IDE"
+		return i18n.T(lang, i18n.KeyDoctorLabelIDE)
 	case "client_cli":
-		return "Antigravity CLI"
+		return i18n.T(lang, i18n.KeyDoctorLabelCLI)
 	case "client_t3":
-		return "T3 Code"
+		return i18n.T(lang, i18n.KeyDoctorLabelT3)
 	default:
 		return name
 	}
@@ -292,26 +310,26 @@ func formatDoctorEmail(email string, redact bool) string {
 	return strings.TrimSpace(email)
 }
 
-func formatAccountMatchCN(email string, matched *config.GroupBinding, isGcpTos bool) string {
+func formatAccountMatch(lang i18n.Lang, matched *config.GroupBinding, email string, isGcpTos bool) string {
 	if matched != nil {
-		return fmt.Sprintf("计费中 (%s)", matched.GroupID)
+		return i18n.T(lang, i18n.KeyDoctorAcctMatched, matched.GroupID)
 	}
 	if isGcpTos {
-		return "不计费（企业/GCP 账号，已忽略）"
+		return i18n.T(lang, i18n.KeyDoctorAcctGcpTos)
 	}
 	if strings.TrimSpace(email) == "" {
-		return "未登录（暂不计费）"
+		return i18n.T(lang, i18n.KeyDoctorAcctNotLoggedIn)
 	}
-	return "不计费（非家庭组账号）"
+	return i18n.T(lang, i18n.KeyDoctorAcctUnmatched)
 }
 
-func formatAccountSummaryCN(email string, matched *config.GroupBinding, isGcpTos, redact bool) string {
+func formatAccountSummary(lang i18n.Lang, email string, matched *config.GroupBinding, isGcpTos, redact bool) string {
 	formatted := formatDoctorEmail(email, redact)
-	matchCN := formatAccountMatchCN(email, matched, isGcpTos)
+	matchText := formatAccountMatch(lang, matched, email, isGcpTos)
 	if formatted == "" {
-		return matchCN
+		return matchText
 	}
-	return fmt.Sprintf("%s → %s", formatted, matchCN)
+	return fmt.Sprintf("%s → %s", formatted, matchText)
 }
 
 // RunDoctor runs all local configuration, client identity, plugin, service, and Hub health checks.
@@ -338,33 +356,46 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 		pluginDir = DefaultPluginDir(homeDir)
 	}
 
+	// Pre-resolve config.json lang when opts.Lang is unset so all check display texts match detected language.
+	var cfgLang string
+	if opts.Lang == "" && cfgPath != "" {
+		if preCfg, err := config.LoadConfig(cfgPath); err == nil && preCfg != nil {
+			cfgLang = preCfg.Lang
+		}
+	}
+	lang := opts.Lang
+	if lang == "" {
+		lang = i18n.Detect(opts.FlagLang, cfgLang)
+	}
+
 	report := DoctorReport{
 		OverallStatus: "ok",
 		ConfigPath:    cfgPath,
+		Lang:          lang,
 	}
 
 	// 1. Config & tokens & revocations
-	cfg, tokens, cfgCheck := checkConfigAndTokens(cfgPath, dataDir, opts.RedactEmails)
+	cfg, tokens, cfgCheck := checkConfigAndTokens(cfgPath, dataDir, opts.RedactEmails, lang)
 	report.Checks = append(report.Checks, cfgCheck)
 
 	var groups []config.GroupBinding
 	if cfg != nil {
 		groups = cfg.Groups
 	}
-	rt := router.New(groups)
+	rt := identity.NewRouter(groups)
 	resolver := identity.NewResolver()
 	pluginStatus := InspectPlugin(pluginDir, goos)
 
 	// 2-5. Diagnose 4 clients via shared identity resolver & evaluation skeleton
-	appCheck, appExists := checkAppClient(resolver, homeDir, goos, groups, rt, opts.RedactEmails)
+	appCheck, appExists := checkAppClient(resolver, homeDir, goos, groups, rt, opts.RedactEmails, lang)
 	report.Checks = append(report.Checks, appCheck)
-	report.Checks = append(report.Checks, checkIDEClient(resolver, homeDir, goos, groups, rt, appExists, pluginStatus.Installed, opts.RedactEmails))
-	report.Checks = append(report.Checks, checkCLIClient(resolver, homeDir, goos, cfg, groups, rt, opts.RedactEmails))
-	report.Checks = append(report.Checks, checkT3Clients(resolver, homeDir, cfg, groups, rt, opts.RedactEmails))
+	report.Checks = append(report.Checks, checkIDEClient(resolver, homeDir, goos, groups, rt, appExists, pluginStatus.Installed, opts.RedactEmails, lang))
+	report.Checks = append(report.Checks, checkCLIClient(resolver, homeDir, goos, cfg, groups, rt, opts.RedactEmails, lang))
+	report.Checks = append(report.Checks, checkT3Clients(resolver, homeDir, cfg, groups, rt, opts.RedactEmails, lang))
 
-	// 6. Native plugin
-	pluginCheck := checkPluginStatus(pluginStatus, dataDir)
-	report.Checks = append(report.Checks, pluginCheck)
+	// 6. Hub health, spool queue & latest watermark (Sync & Spool)
+	hubCheck := checkHubAndSpool(ctx, cfg, tokens, dataDir, opts.HTTPClient, opts.RedactEmails, lang)
+	report.Checks = append(report.Checks, hubCheck)
 
 	// 7. Background service
 	svcDeps := opts.ServiceDeps
@@ -381,12 +412,14 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 		svcDeps.ConfigPath = cfgPath
 	}
 	svcMgr := NewServiceManager(svcDeps)
-	serviceCheck := checkServiceStatus(ctx, svcMgr)
+	serviceCheck := checkServiceStatus(ctx, svcMgr, lang)
 	report.Checks = append(report.Checks, serviceCheck)
 
-	// 8. Hub health, spool queue & latest watermark
-	hubCheck := checkHubAndSpool(ctx, cfg, tokens, dataDir, opts.HTTPClient)
-	report.Checks = append(report.Checks, hubCheck)
+	// 8. Native plugin & collector logs
+	pluginCheck := checkPluginStatus(pluginStatus, dataDir, lang)
+	report.Checks = append(report.Checks, pluginCheck)
+	logsCheck := checkLogsStatus(dataDir, lang)
+	report.Checks = append(report.Checks, logsCheck)
 
 	for _, c := range report.Checks {
 		switch c.Status {
@@ -398,30 +431,34 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 			}
 		}
 	}
+
+	if opts.RedactEmails {
+		redactDoctorReport(&report, cfgPath, dataDir, homeDir, pluginDir, svcDeps, cfg, opts.ServiceDeps.Username)
+	}
 	return report
 }
 
-func checkConfigAndTokens(cfgPath, dataDir string, redactEmails bool) (*config.DeviceConfig, *config.TokenStore, DoctorCheck) {
+func checkConfigAndTokens(cfgPath, dataDir string, redactEmails bool, lang i18n.Lang) (*config.DeviceConfig, *config.TokenStore, DoctorCheck) {
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil, DoctorCheck{
 				Name:           "config",
 				Status:         "fail",
-				Summary:        "device-config.json not found",
+				Summary:        "config.json not found",
 				Detail:         fmt.Sprintf("path: %s", cfgPath),
 				FixHint:        "Run `agy-fairshare enroll --hub <url> --code <code>` first",
-				displaySummary: "尚未绑定家庭组（找不到配置文件）",
-				displayAction:  "运行 `agy-fairshare enroll --hub <Hub地址> --code <邀请码>` 完成绑定",
+				displaySummary: i18n.T(lang, i18n.KeyDoctorCfgNotFound),
+				displayAction:  i18n.T(lang, i18n.KeyDoctorCfgNotFoundAct),
 			}
 		}
 		return nil, nil, DoctorCheck{
 			Name:           "config",
 			Status:         "fail",
-			Summary:        "failed to load device-config.json",
+			Summary:        "failed to load config.json",
 			Detail:         err.Error(),
-			displaySummary: "配置文件读取失败",
-			displayAction:  "运行 `agy-fairshare doctor --verbose` 查看详细错误信息",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorCfgLoadErr),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorCfgVerboseAct),
 		}
 	}
 
@@ -433,8 +470,8 @@ func checkConfigAndTokens(cfgPath, dataDir string, redactEmails bool) (*config.D
 			Status:         "fail",
 			Summary:        "failed to load tokens.json",
 			Detail:         tokErr.Error(),
-			displaySummary: "设备凭证文件读取失败",
-			displayAction:  "运行 `agy-fairshare doctor --verbose` 查看详细错误信息",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorTokLoadErr),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorCfgVerboseAct),
 		}
 	}
 
@@ -444,12 +481,12 @@ func checkConfigAndTokens(cfgPath, dataDir string, redactEmails bool) (*config.D
 			Status:         "fail",
 			Summary:        "0 bound family groups configured",
 			FixHint:        "Run `agy-fairshare enroll --hub <url> --code <code>`",
-			displaySummary: "已初始化但未绑定任何家庭组",
-			displayAction:  "运行 `agy-fairshare enroll --hub <Hub地址> --code <邀请码>`",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorCfgNoGroups),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorCfgNoGroupsAct),
 		}
 	}
 
-	revStore, revErr := spool.NewRevocationStore(dataDir)
+	syncStore, syncErr := spool.NewSyncStore(dataDir)
 	var missingTokens []string
 	var revokedGroups []string
 	var groupSummaries []string
@@ -462,9 +499,9 @@ func checkConfigAndTokens(cfgPath, dataDir string, redactEmails bool) (*config.D
 		if !hasTok {
 			missingTokens = append(missingTokens, g.GroupID)
 		}
-		if revErr == nil && revStore != nil {
-			if (hasTok && (revStore.IsRevoked(bKey, tok) || revStore.IsRevoked(g.GroupID, tok))) ||
-				(!hasTok && (revStore.HasEntry(bKey) || revStore.HasEntry(g.GroupID))) {
+		if syncErr == nil && syncStore != nil {
+			if (hasTok && (syncStore.IsRevoked(bKey, tok) || syncStore.IsRevoked(g.GroupID, tok))) ||
+				(!hasTok && (syncStore.HasRevokedEntry(bKey) || syncStore.HasRevokedEntry(g.GroupID))) {
 				revokedGroups = append(revokedGroups, g.GroupID)
 			}
 		}
@@ -485,8 +522,8 @@ func checkConfigAndTokens(cfgPath, dataDir string, redactEmails bool) (*config.D
 			Summary:        fmt.Sprintf("%d group(s) loaded; REVOKED device token for %v", len(cfg.Groups), revokedGroups),
 			Detail:         strings.Join(groupSummaries, "; "),
 			FixHint:        "Re-enroll the revoked group(s) with a fresh enroll code from Web UI",
-			displaySummary: fmt.Sprintf("设备凭证已被管理员吊销 (%s)", strings.Join(revokedGroups, ", ")),
-			displayAction:  "在网页端「设备管理」重新生成邀请码，再运行 `agy-fairshare enroll` 重新绑定",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorCfgRevoked, strings.Join(revokedGroups, ", ")),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorCfgRevokedAct),
 		}
 	}
 	if len(missingTokens) > 0 {
@@ -496,8 +533,8 @@ func checkConfigAndTokens(cfgPath, dataDir string, redactEmails bool) (*config.D
 			Summary:        fmt.Sprintf("%d group(s) loaded; missing device token for %v", len(cfg.Groups), missingTokens),
 			Detail:         strings.Join(groupSummaries, "; "),
 			FixHint:        "Re-enroll missing group(s) via `agy-fairshare enroll`",
-			displaySummary: fmt.Sprintf("缺少设备凭证 (%s)", strings.Join(missingTokens, ", ")),
-			displayAction:  "运行 `agy-fairshare enroll` 重新绑定缺失凭证的家庭组",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorCfgMissingTok, strings.Join(missingTokens, ", ")),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorCfgMissingTokAct),
 		}
 	}
 
@@ -506,7 +543,7 @@ func checkConfigAndTokens(cfgPath, dataDir string, redactEmails bool) (*config.D
 		Status:         "ok",
 		Summary:        fmt.Sprintf("%d bound group(s) loaded; tokens present, 0 revoked", len(cfg.Groups)),
 		Detail:         strings.Join(groupSummaries, "; "),
-		displaySummary: fmt.Sprintf("已绑定 %d 个家庭组 (%s) · 凭证正常", len(cfg.Groups), strings.Join(groupIDs, ", ")),
+		displaySummary: i18n.T(lang, i18n.KeyDoctorCfgOK, len(cfg.Groups), strings.Join(groupIDs, ", ")),
 	}
 }
 
@@ -518,7 +555,7 @@ type clientAccountEval struct {
 	DisplaySummary string
 }
 
-func evaluateClientAccount(clientApp, email, t3InstanceID string, isGcpTos bool, rt *router.Router, gcpLabel string, redactEmails bool) clientAccountEval {
+func evaluateClientAccount(clientApp, email, t3InstanceID string, isGcpTos bool, rt *identity.Router, gcpLabel string, redactEmails bool, lang i18n.Lang) clientAccountEval {
 	displayEmail := formatDoctorEmail(email, redactEmails)
 	if displayEmail == "" {
 		displayEmail = "none"
@@ -537,7 +574,7 @@ func evaluateClientAccount(clientApp, email, t3InstanceID string, isGcpTos bool,
 		DisplayEmail:   displayEmail,
 		MatchLabel:     matchLabel,
 		Matched:        matched,
-		DisplaySummary: formatAccountSummaryCN(email, matched, isGcpTos, redactEmails),
+		DisplaySummary: formatAccountSummary(lang, email, matched, isGcpTos, redactEmails),
 	}
 }
 
@@ -551,7 +588,7 @@ func findFirstExistingHint(paths []string, readFn func(string) (parser.LocalAcco
 	return "", parser.LocalAccountHint{}, false, nil
 }
 
-func checkAppClient(resolver *identity.Resolver, homeDir, goos string, groups []config.GroupBinding, rt *router.Router, redactEmails bool) (DoctorCheck, bool) {
+func checkAppClient(resolver *identity.Resolver, homeDir, goos string, groups []config.GroupBinding, rt *identity.Router, redactEmails bool, lang i18n.Lang) (DoctorCheck, bool) {
 	paths := collectAppStoragePaths(homeDir, goos, groups)
 	if p, hint, found, readErr := findFirstExistingHint(paths, resolver.ReadAppStorageHint); found {
 		if readErr != nil {
@@ -560,11 +597,11 @@ func checkAppClient(resolver *identity.Resolver, homeDir, goos string, groups []
 				Status:         "warn",
 				Summary:        fmt.Sprintf("app_storage.json found but unreadable (%v)", readErr),
 				Detail:         "path: " + p,
-				displaySummary: "检测到客户端，但账号文件无法读取",
-				displayAction:  "运行 `agy-fairshare doctor --verbose` 查看账号文件读取错误",
+				displaySummary: i18n.T(lang, i18n.KeyDoctorAppUnreadable),
+				displayAction:  i18n.T(lang, i18n.KeyDoctorAppUnreadableAct),
 			}, true
 		}
-		ev := evaluateClientAccount("antigravity-app", hint.Email, "", hint.IsGcpTos, rt, "GCP ToS enterprise account", redactEmails)
+		ev := evaluateClientAccount("antigravity-app", hint.Email, "", hint.IsGcpTos, rt, "GCP ToS enterprise account", redactEmails, lang)
 		return DoctorCheck{
 			Name:           "client_app",
 			Status:         ev.Status,
@@ -581,8 +618,8 @@ func checkAppClient(resolver *identity.Resolver, homeDir, goos string, groups []
 			Status:         "warn",
 			Summary:        "Antigravity brain directory exists, but app_storage.json was not found",
 			Detail:         "checked: " + strings.Join(paths, ", "),
-			displaySummary: "检测到对话目录，但尚未找到登录账号文件",
-			displayAction:  "请先打开 Antigravity App 登录一次账号",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorAppNoStorage),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorAppNoStorageAct),
 		}, false
 	}
 
@@ -590,11 +627,11 @@ func checkAppClient(resolver *identity.Resolver, homeDir, goos string, groups []
 		Name:           "client_app",
 		Status:         "info",
 		Summary:        "Antigravity App not detected",
-		displaySummary: "未检测到安装",
+		displaySummary: i18n.T(lang, i18n.KeyDoctorNotDetected),
 	}, false
 }
 
-func checkIDEClient(resolver *identity.Resolver, homeDir, goos string, groups []config.GroupBinding, rt *router.Router, appExists, pluginInstalled, redactEmails bool) DoctorCheck {
+func checkIDEClient(resolver *identity.Resolver, homeDir, goos string, groups []config.GroupBinding, rt *identity.Router, appExists, pluginInstalled, redactEmails bool, lang i18n.Lang) DoctorCheck {
 	paths := collectIDEVSCDBPaths(homeDir, goos, groups)
 	p, hint, found, readErr := findFirstExistingHint(paths, resolver.ReadIDEVSCDBHint)
 	if !found {
@@ -602,11 +639,11 @@ func checkIDEClient(resolver *identity.Resolver, homeDir, goos string, groups []
 			Name:           "client_ide",
 			Status:         "info",
 			Summary:        "Antigravity IDE not detected",
-			displaySummary: "未检测到安装",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorNotDetected),
 		}
 	}
 
-	ev := evaluateClientAccount("antigravity-ide", hint.Email, "", hint.IsGcpTos, rt, "GCP ToS enterprise account", redactEmails)
+	ev := evaluateClientAccount("antigravity-ide", hint.Email, "", hint.IsGcpTos, rt, "GCP ToS enterprise account", redactEmails, lang)
 	if appExists && !pluginInstalled {
 		detail := fmt.Sprintf("path: %s; both Antigravity App and IDE are present without native PreInvocation plugin", p)
 		if readErr != nil {
@@ -618,8 +655,8 @@ func checkIDEClient(resolver *identity.Resolver, homeDir, goos string, groups []
 			Summary:        fmt.Sprintf("email=%s gcp_tos=%v (%s); App+IDE both present without plugin", ev.DisplayEmail, hint.IsGcpTos, ev.MatchLabel),
 			Detail:         detail,
 			FixHint:        "Run `agy-fairshare install-plugin` so per-turn account markers disambiguate App vs IDE",
-			displaySummary: fmt.Sprintf("%s（与 App 共存但未装防串账插件）", ev.DisplaySummary),
-			displayAction:  "运行 `agy-fairshare install-plugin`，防止 App 与 IDE 切换账号时混算",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorIDENoPlugin, ev.DisplaySummary),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorIDENoPluginAct),
 		}
 	}
 
@@ -629,8 +666,8 @@ func checkIDEClient(resolver *identity.Resolver, homeDir, goos string, groups []
 			Status:         "warn",
 			Summary:        fmt.Sprintf("state.vscdb found but unreadable (%v)", readErr),
 			Detail:         "path: " + p,
-			displaySummary: "检测到 IDE，但登录状态文件无法读取",
-			displayAction:  "运行 `agy-fairshare doctor --verbose` 查看 state.vscdb 读取错误",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorIDEUnreadable),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorIDEUnreadableAct),
 		}
 	}
 	return DoctorCheck{
@@ -642,18 +679,18 @@ func checkIDEClient(resolver *identity.Resolver, homeDir, goos string, groups []
 	}
 }
 
-func checkCLIClient(resolver *identity.Resolver, homeDir, goos string, cfg *config.DeviceConfig, groups []config.GroupBinding, rt *router.Router, redactEmails bool) DoctorCheck {
+func checkCLIClient(resolver *identity.Resolver, homeDir, goos string, cfg *config.DeviceConfig, groups []config.GroupBinding, rt *identity.Router, redactEmails bool, lang i18n.Lang) DoctorCheck {
 	tokenPaths := collectCLITokenPaths(homeDir, goos, groups)
 	for _, p := range tokenPaths {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			if hint, readErr := resolver.ReadOAuthTokenHint(p); readErr == nil && (hint.Email != "" || hint.IsGcpTos) {
-				ev := evaluateClientAccount("antigravity-cli", hint.Email, "", hint.IsGcpTos, rt, "GCP ToS enterprise account", redactEmails)
+				ev := evaluateClientAccount("antigravity-cli", hint.Email, "", hint.IsGcpTos, rt, "GCP ToS enterprise account", redactEmails, lang)
 				return DoctorCheck{
 					Name:           "client_cli",
 					Status:         ev.Status,
 					Summary:        fmt.Sprintf("OAuth token found: email=%s gcp_tos=%v (%s)", ev.DisplayEmail, hint.IsGcpTos, ev.MatchLabel),
 					Detail:         "token file: " + p,
-					displaySummary: fmt.Sprintf("%s（隔离凭证文件）", ev.DisplaySummary),
+					displaySummary: i18n.T(lang, i18n.KeyDoctorCLITokenMode, ev.DisplaySummary),
 				}
 			}
 		}
@@ -673,7 +710,7 @@ func checkCLIClient(resolver *identity.Resolver, homeDir, goos string, cfg *conf
 			Name:           "client_cli",
 			Status:         "ok",
 			Summary:        fmt.Sprintf("single-account trusted mode (group=%s)", strings.Join(trustedGroups, ",")),
-			displaySummary: fmt.Sprintf("单账号信任模式 → 计费中 (%s)", strings.Join(trustedGroups, ", ")),
+			displaySummary: i18n.T(lang, i18n.KeyDoctorCLISingleMode, strings.Join(trustedGroups, ", ")),
 		}
 	}
 
@@ -700,10 +737,8 @@ func checkCLIClient(resolver *identity.Resolver, homeDir, goos string, cfg *conf
 			Summary:        "Antigravity CLI detected without OAuth token file or trusted-client binding",
 			Detail:         fmt.Sprintf("brain dir: %s; checked token paths: %s", cliBrain, strings.Join(tokenPaths, ", ")),
 			FixHint:        "Option 1 (multi-account): export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 before running `agy`. Option 2 (single-account): run `agy-fairshare trust --cli`",
-			displaySummary: "已检测到命令行会话，但尚未配置账号识别（暂不计费）",
-			displayAction: "如需统计 CLI 用量，请二选一配置账号识别：\n" +
-				"· 多账号切换：运行 agy 前设置 `export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`\n" +
-				"· 仅用家庭组单账号：运行 `agy-fairshare trust --cli`",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorCLINeedAttr),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorCLINeedAttrAct),
 		}
 	}
 
@@ -711,11 +746,11 @@ func checkCLIClient(resolver *identity.Resolver, homeDir, goos string, cfg *conf
 		Name:           "client_cli",
 		Status:         "info",
 		Summary:        "Antigravity CLI not detected",
-		displaySummary: "未检测到安装",
+		displaySummary: i18n.T(lang, i18n.KeyDoctorNotDetected),
 	}
 }
 
-func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.DeviceConfig, groups []config.GroupBinding, rt *router.Router, redactEmails bool) DoctorCheck {
+func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.DeviceConfig, groups []config.GroupBinding, rt *identity.Router, redactEmails bool, lang i18n.Lang) DoctorCheck {
 	userdataDir := filepath.Join(homeDir, ".t3", "userdata")
 	cachesDir := filepath.Join(homeDir, ".t3", "caches")
 	skipProxy := true
@@ -735,8 +770,8 @@ func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.Dev
 			Name:           "client_t3",
 			Status:         "warn",
 			Summary:        fmt.Sprintf("failed to inspect T3 Code instances: %v", err),
-			displaySummary: "读取 T3 Code 实例列表失败",
-			displayAction:  "运行 `agy-fairshare doctor --verbose` 查看详细错误",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorT3ListErr),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorCfgVerboseAct),
 		}
 	}
 	if len(instances) == 0 {
@@ -744,7 +779,7 @@ func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.Dev
 			Name:           "client_t3",
 			Status:         "info",
 			Summary:        "no T3 Code Antigravity instances discovered",
-			displaySummary: "未检测到 Antigravity 实例",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorT3None),
 		}
 	}
 
@@ -762,7 +797,7 @@ func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.Dev
 		resolveCfg = &config.DeviceConfig{Groups: groups}
 	}
 
-	var lines, subLines, fixHints, cnActions []string
+	var lines, subLines, fixHints, actions []string
 	warnCount, okCount := 0, 0
 
 	for _, inst := range instances {
@@ -781,8 +816,13 @@ func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.Dev
 		})
 
 		label := fmt.Sprintf("%s (%s)", inst.DisplayName, inst.InstanceID)
+		displayInstID := inst.InstanceID
+		if redactEmails {
+			label = redactInlineEmails(label)
+			displayInstID = redactInlineEmails(displayInstID)
+		}
 		if hint.AccountEmail != "" || (hasTokenFile && hint.IsGcpTos) {
-			ev := evaluateClientAccount("t3-code", hint.AccountEmail, inst.InstanceID, hint.IsGcpTos, rt, "GCP ToS", redactEmails)
+			ev := evaluateClientAccount("t3-code", hint.AccountEmail, inst.InstanceID, hint.IsGcpTos, rt, "GCP ToS", redactEmails, lang)
 			if hasTokenFile {
 				lines = append(lines, fmt.Sprintf("%s: ok (token file, email=%s, gcp_tos=%v, %s)", label, ev.DisplayEmail, hint.IsGcpTos, ev.MatchLabel))
 			} else {
@@ -795,7 +835,7 @@ func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.Dev
 
 		if gid, trusted := trustedMap[inst.InstanceID]; trusted {
 			lines = append(lines, fmt.Sprintf("%s: ok (single-account trusted instance, group=%s)", label, gid))
-			subLines = append(subLines, fmt.Sprintf("%s: 单账号信任 → 计费中 (%s)", label, gid))
+			subLines = append(subLines, fmt.Sprintf("%s: %s", label, i18n.T(lang, i18n.KeyDoctorT3SingleMode, gid)))
 			okCount++
 			continue
 		}
@@ -805,22 +845,19 @@ func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.Dev
 			"%s: warn (no OAuth token file & not in t3_instances; HasFileTokenStorageEnv=%v)",
 			label, inst.HasFileTokenStorageEnv,
 		))
-		subLines = append(subLines, fmt.Sprintf("%s: ! 未配置账号识别（暂不计费）", label))
+		subLines = append(subLines, fmt.Sprintf("%s: %s", label, i18n.T(lang, i18n.KeyDoctorT3NeedAttr)))
 		fixHints = append(fixHints, fmt.Sprintf(
 			"For %s: set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 in T3 provider env OR run `agy-fairshare trust --t3 %s`",
-			inst.InstanceID, inst.InstanceID,
+			displayInstID, displayInstID,
 		))
-		cnActions = append(cnActions, fmt.Sprintf(
-			"实例 %s 需二选一配置账号识别：\n· 多账号：在 T3 该 Provider 环境变量添加 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`\n· 单账号：运行 `agy-fairshare trust --t3 %s`",
-			label, inst.InstanceID,
-		))
+		actions = append(actions, i18n.T(lang, i18n.KeyDoctorT3NeedAttrAct, label, displayInstID))
 	}
 
 	status := "ok"
-	dispSummary := fmt.Sprintf("%d/%d 个实例已就绪", okCount, len(instances))
+	dispSummary := i18n.T(lang, i18n.KeyDoctorT3Ready, okCount, len(instances))
 	if warnCount > 0 {
 		status = "warn"
-		dispSummary = fmt.Sprintf("%d/%d 个实例已就绪，%d 个待配置账号识别", okCount, len(instances), warnCount)
+		dispSummary = i18n.T(lang, i18n.KeyDoctorT3ReadyNeedAttr, okCount, len(instances), warnCount)
 	}
 	return DoctorCheck{
 		Name:            "client_t3",
@@ -830,12 +867,12 @@ func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.Dev
 		FixHint:         strings.Join(fixHints, "; "),
 		displaySummary:  dispSummary,
 		displaySubLines: subLines,
-		displayAction:   strings.Join(cnActions, "\n"),
+		displayAction:   strings.Join(actions, "\n"),
 	}
 }
 
-func checkPluginStatus(st PluginStatus, dataDir string) DoctorCheck {
-	turnPath := filepath.Join(dataDir, "turn-accounts.jsonl")
+func checkPluginStatus(st PluginStatus, dataDir string, lang i18n.Lang) DoctorCheck {
+	turnPath := filepath.Join(dataDir, "state", "turn-accounts.jsonl")
 	_, turnErr := os.Stat(turnPath)
 	turnStatus := "absent"
 	if turnErr == nil {
@@ -843,9 +880,9 @@ func checkPluginStatus(st PluginStatus, dataDir string) DoctorCheck {
 	}
 
 	if st.Installed {
-		dispSummary := fmt.Sprintf("已安装 v%s（生效中，首次对话后自动生成归属记录）", st.Version)
+		dispSummary := i18n.T(lang, i18n.KeyDoctorPluginActive, st.Version)
 		if turnErr == nil {
-			dispSummary = fmt.Sprintf("已安装 v%s（已记录逐轮账号归属）", st.Version)
+			dispSummary = i18n.T(lang, i18n.KeyDoctorPluginActiveMarkers, st.Version)
 		}
 		return DoctorCheck{
 			Name:           "plugin",
@@ -862,25 +899,57 @@ func checkPluginStatus(st PluginStatus, dataDir string) DoctorCheck {
 		Summary:        fmt.Sprintf("native plugin not installed or incomplete (turn-accounts.jsonl %s)", turnStatus),
 		Detail:         strings.Join(st.Issues, "; "),
 		FixHint:        "Run `agy-fairshare install-plugin`",
-		displaySummary: "未安装（同时用 App 和 IDE 切换账号时易串账）",
-		displayAction:  "运行 `agy-fairshare install-plugin` 安装防串账插件",
+		displaySummary: i18n.T(lang, i18n.KeyDoctorPluginMissing),
+		displayAction:  i18n.T(lang, i18n.KeyDoctorPluginMissingAct),
 	}
 }
 
-func checkServiceStatus(ctx context.Context, mgr *ServiceManager) DoctorCheck {
+func checkLogsStatus(dataDir string, lang i18n.Lang) DoctorCheck {
+	logPath := filepath.Join(dataDir, "logs", "collector.log")
+	st, err := os.Stat(logPath)
+	if err != nil {
+		return DoctorCheck{
+			Name:           "logs",
+			Status:         "info",
+			Summary:        "collector.log not yet created",
+			Detail:         "path: " + logPath,
+			displaySummary: i18n.T(lang, i18n.KeyDoctorLogsAbsent),
+		}
+	}
+	return DoctorCheck{
+		Name:           "logs",
+		Status:         "ok",
+		Summary:        fmt.Sprintf("collector.log present (%d bytes)", st.Size()),
+		Detail:         "path: " + logPath,
+		displaySummary: i18n.T(lang, i18n.KeyDoctorLogsPresent, formatDoctorBytes(st.Size()), st.ModTime().Local().Format("2006-01-02 15:04")),
+	}
+}
+
+func formatDoctorBytes(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/float64(1<<20))
+	case n >= 1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024.0)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func checkServiceStatus(ctx context.Context, mgr *ServiceManager, lang i18n.Lang) DoctorCheck {
 	st := mgr.Status(ctx)
 	if st.Running {
 		summary := fmt.Sprintf("%s running", st.ServiceName)
-		dispSummary := "运行中"
+		dispSummary := i18n.T(lang, i18n.KeyDoctorSvcRunning)
 		if st.PID > 0 {
 			summary = fmt.Sprintf("%s running (pid=%d)", st.ServiceName, st.PID)
-			dispSummary = fmt.Sprintf("运行中 (PID %d)", st.PID)
+			dispSummary = i18n.T(lang, i18n.KeyDoctorSvcRunningPID, st.PID)
 		} else if st.Detail != "" && !strings.HasPrefix(strings.ToLower(st.Detail), "running") {
 			summary = fmt.Sprintf("%s running (%s)", st.ServiceName, st.Detail)
 		}
 		dispAction := ""
 		if st.LingerHint != "" {
-			dispAction = "Linux 退出登录后保持后台运行：" + st.LingerHint
+			dispAction = i18n.T(lang, i18n.KeyDoctorSvcLingerAct, st.LingerHint)
 		}
 		return DoctorCheck{
 			Name:           "service",
@@ -899,8 +968,8 @@ func checkServiceStatus(ctx context.Context, mgr *ServiceManager) DoctorCheck {
 			Summary:        fmt.Sprintf("%s installed but not running (%s)", st.ServiceName, st.Detail),
 			Detail:         fmt.Sprintf("unit: %s; log: %s", st.UnitPath, st.LogPath),
 			FixHint:        "Run `agy-fairshare service start`",
-			displaySummary: "已安装但未运行",
-			displayAction:  "运行 `agy-fairshare service start` 启动后台采集服务",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorSvcStopped),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorSvcStoppedAct),
 		}
 	}
 	return DoctorCheck{
@@ -908,18 +977,18 @@ func checkServiceStatus(ctx context.Context, mgr *ServiceManager) DoctorCheck {
 		Status:         "warn",
 		Summary:        fmt.Sprintf("%s not installed (%s)", st.ServiceName, st.Detail),
 		FixHint:        "Run `agy-fairshare service install`",
-		displaySummary: "未安装（关闭终端后不会自动上报）",
-		displayAction:  "运行 `agy-fairshare service install` 开启开机自启",
+		displaySummary: i18n.T(lang, i18n.KeyDoctorSvcNotInstalled),
+		displayAction:  i18n.T(lang, i18n.KeyDoctorSvcNotInstalledAct),
 	}
 }
 
-func checkHubAndSpool(ctx context.Context, cfg *config.DeviceConfig, _ *config.TokenStore, dataDir string, httpClient *http.Client) DoctorCheck {
+func checkHubAndSpool(ctx context.Context, cfg *config.DeviceConfig, _ *config.TokenStore, dataDir string, httpClient *http.Client, redact bool, lang i18n.Lang) DoctorCheck {
 	if cfg == nil || len(cfg.Groups) == 0 {
 		return DoctorCheck{
 			Name:           "hub",
 			Status:         "info",
 			Summary:        "skipped Hub check (no enrolled groups)",
-			displaySummary: "未检查（尚未绑定家庭组）",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorHubSkipped),
 		}
 	}
 
@@ -948,13 +1017,17 @@ func checkHubAndSpool(ctx context.Context, cfg *config.DeviceConfig, _ *config.T
 		}
 		seenHubs[hubURL] = struct{}{}
 
-		proxyLabel := formatHubProxyLabel(hubURL)
+		proxyLabel := formatHubProxyLabel(hubURL, redact)
+		displayHub := hubURL
+		if redact {
+			displayHub = redactHubURL(hubURL)
+		}
 
 		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, hubURL+"/v1/health", nil)
 		if err != nil {
 			cancel()
-			hubErrs = append(hubErrs, fmt.Sprintf("%s (%s): %v", hubURL, proxyLabel, err))
+			hubErrs = append(hubErrs, fmt.Sprintf("%s (%s): %v", displayHub, proxyLabel, err))
 			continue
 		}
 		start := time.Now()
@@ -962,18 +1035,18 @@ func checkHubAndSpool(ctx context.Context, cfg *config.DeviceConfig, _ *config.T
 		elapsed := time.Since(start)
 		if err != nil {
 			cancel()
-			hubErrs = append(hubErrs, fmt.Sprintf("%s (%s) unreachable: %v", hubURL, proxyLabel, err))
+			hubErrs = append(hubErrs, fmt.Sprintf("%s (%s) unreachable: %v", displayHub, proxyLabel, err))
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		_ = resp.Body.Close()
 		cancel()
 		if readErr != nil {
-			hubErrs = append(hubErrs, fmt.Sprintf("%s (%s) read error: %v", hubURL, proxyLabel, readErr))
+			hubErrs = append(hubErrs, fmt.Sprintf("%s (%s) read error: %v", displayHub, proxyLabel, readErr))
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			hubErrs = append(hubErrs, fmt.Sprintf("%s (%s) HTTP %d", hubURL, proxyLabel, resp.StatusCode))
+			hubErrs = append(hubErrs, fmt.Sprintf("%s (%s) HTTP %d", displayHub, proxyLabel, resp.StatusCode))
 			continue
 		}
 		var health struct {
@@ -981,38 +1054,32 @@ func checkHubAndSpool(ctx context.Context, cfg *config.DeviceConfig, _ *config.T
 			Version string `json:"version"`
 		}
 		if err := json.Unmarshal(body, &health); err != nil || !health.OK {
-			hubErrs = append(hubErrs, fmt.Sprintf("%s (%s) invalid health payload", hubURL, proxyLabel))
+			hubErrs = append(hubErrs, fmt.Sprintf("%s (%s) invalid health payload", displayHub, proxyLabel))
 			continue
 		}
 		latencies = append(latencies, elapsed.Milliseconds())
-		hubDetails = append(hubDetails, fmt.Sprintf("%s ok (v%s, %dms, %s)", hubURL, health.Version, elapsed.Milliseconds(), proxyLabel))
+		hubDetails = append(hubDetails, fmt.Sprintf("%s ok (v%s, %dms, %s)", displayHub, health.Version, elapsed.Milliseconds(), proxyLabel))
 	}
 
 	pendingCount := 0
-	if sp, err := spool.NewSpool(dataDir); err == nil {
-		if pendingGroups, err := sp.PendingGroups(); err == nil {
-			for _, pg := range pendingGroups {
-				if n, err := sp.Len(pg); err == nil {
-					pendingCount += n
-				}
-			}
-		}
+	if vCount, _, err := spool.NewSpoolReadOnly(dataDir).InspectPending(); err == nil {
+		pendingCount = vCount
 	}
 
 	latestWatermark := ""
-	latestWatermarkCN := "暂无同步记录"
-	if wm, err := spool.NewWatermarkStore(dataDir); err == nil {
+	latestWatermarkLocal := i18n.T(lang, i18n.KeyDoctorHubNoWatermark)
+	if syncStore, err := spool.NewSyncStore(dataDir); err == nil {
 		var maxTS time.Time
 		for _, g := range cfg.Groups {
 			for _, key := range []string{config.BindingKey(g.HubURL, g.GroupID), g.GroupID} {
-				if ts, ok := wm.Get(key); ok && ts.After(maxTS) {
+				if ts, ok := syncStore.GetWatermark(key); ok && ts.After(maxTS) {
 					maxTS = ts
 				}
 			}
 		}
 		if !maxTS.IsZero() {
 			latestWatermark = maxTS.UTC().Format("2006-01-02T15:04:05Z")
-			latestWatermarkCN = maxTS.Local().Format("2006-01-02 15:04")
+			latestWatermarkLocal = maxTS.Local().Format("2006-01-02 15:04")
 		}
 	}
 	wmLabel := latestWatermark
@@ -1020,9 +1087,9 @@ func checkHubAndSpool(ctx context.Context, cfg *config.DeviceConfig, _ *config.T
 		wmLabel = "none"
 	}
 
-	queueCN := "队列已清空"
+	queueLabel := i18n.T(lang, i18n.KeyDoctorSpoolEmpty)
 	if pendingCount > 0 {
-		queueCN = fmt.Sprintf("待补传 %d 条", pendingCount)
+		queueLabel = i18n.T(lang, i18n.KeyDoctorSpoolPending, pendingCount)
 	}
 
 	if len(hubErrs) > 0 {
@@ -1032,25 +1099,257 @@ func checkHubAndSpool(ctx context.Context, cfg *config.DeviceConfig, _ *config.T
 			Summary:        fmt.Sprintf("Hub health failed (%d error(s)); spool_pending=%d; watermark=%s", len(hubErrs), pendingCount, wmLabel),
 			Detail:         strings.Join(append(hubErrs, hubDetails...), "; "),
 			FixHint:        "Verify Hub URL, network connectivity, and TLS trust",
-			displaySummary: fmt.Sprintf("无法连接 Hub · %s · 最近同步 %s", queueCN, latestWatermarkCN),
-			displayAction:  "检查 Hub 地址与网络连通性；未开 TUN 时开启系统代理即可自动识别；若已开 TUN 且同时开启 Tailscale 仍超时，请检查代理 DNS/规则是否命中 workers.dev（加 --verbose 查看报错与代理模式）",
+			displaySummary: i18n.T(lang, i18n.KeyDoctorHubUnreachable, queueLabel, latestWatermarkLocal),
+			displayAction:  i18n.T(lang, i18n.KeyDoctorHubUnreachableAct),
 		}
 	}
 
-	connCN := fmt.Sprintf("%d 个 Hub 连接正常", len(hubDetails))
+	dispSummary := i18n.T(lang, i18n.KeyDoctorHubMultiOK, len(hubDetails), queueLabel, latestWatermarkLocal)
 	if len(latencies) == 1 {
-		connCN = fmt.Sprintf("连接正常 (%dms)", latencies[0])
+		dispSummary = i18n.T(lang, i18n.KeyDoctorHubSingleOK, latencies[0], queueLabel, latestWatermarkLocal)
 	}
 	return DoctorCheck{
 		Name:           "hub",
 		Status:         "ok",
 		Summary:        fmt.Sprintf("%d Hub(s) healthy; spool_pending=%d; watermark=%s", len(hubDetails), pendingCount, wmLabel),
 		Detail:         strings.Join(hubDetails, "; "),
-		displaySummary: fmt.Sprintf("%s · %s · 最近同步 %s", connCN, queueCN, latestWatermarkCN),
+		displaySummary: dispSummary,
 	}
 }
 
-func formatHubProxyLabel(hubURL string) string {
+var (
+	redactTokenRe       = regexp.MustCompile(`agy_dev_[A-Za-z0-9_-]+`)
+	redactBearerRe      = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9_.-]+`)
+	redactUnixHomeRe    = regexp.MustCompile(`/(?:Users|home)/[^/\s;,"']+`)
+	redactWindowsHomeRe = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s;,"']+`)
+	redactInlineEmailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+`)
+	redactAnyURLRe      = regexp.MustCompile(`(?i)\b(?:https?|socks5?)://[^\s;,"')><\]]+`)
+)
+
+func redactInlineEmails(s string) string {
+	if s == "" || !strings.Contains(s, "@") {
+		return s
+	}
+	return redactInlineEmailRe.ReplaceAllStringFunc(s, func(match string) string {
+		if strings.Contains(match, "***") {
+			return match
+		}
+		return RedactEmail(match)
+	})
+}
+
+func isLoopbackHostOrIP(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func redactHubURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return rawURL
+	}
+	host := u.Hostname()
+	if isLoopbackHostOrIP(host) {
+		return rawURL
+	}
+	return u.Scheme + "://<redacted>"
+}
+
+func redactDoctorReport(report *DoctorReport, cfgPath, dataDir, homeDir, pluginDir string, svcDeps ServiceDeps, cfg *config.DeviceConfig, username string) {
+	if report == nil {
+		return
+	}
+
+	var hostNames []string
+	if h, err := os.Hostname(); err == nil {
+		h = strings.TrimSpace(h)
+		if len(h) >= 3 {
+			hostNames = append(hostNames, h)
+		}
+		if dot := strings.IndexByte(h, '.'); dot >= 3 {
+			hostNames = append(hostNames, h[:dot])
+		}
+	}
+
+	var homeCandidates []string
+	addHome := func(raw string) {
+		clean := strings.TrimRight(strings.TrimSpace(raw), `/\`)
+		if clean == "" {
+			return
+		}
+		for _, existing := range homeCandidates {
+			if existing == clean {
+				return
+			}
+		}
+		homeCandidates = append(homeCandidates, clean)
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+			resolvedClean := strings.TrimRight(resolved, `/\`)
+			if resolvedClean != "" && resolvedClean != clean {
+				homeCandidates = append(homeCandidates, resolvedClean)
+			}
+		}
+	}
+	addHome(homeDir)
+	if osHome, err := os.UserHomeDir(); err == nil {
+		addHome(osHome)
+	}
+
+	isDefaultCollectorPath := func(p string) bool {
+		clean := strings.TrimRight(filepath.Clean(p), `/\`)
+		for _, hc := range homeCandidates {
+			if hc == "" {
+				continue
+			}
+			for _, rel := range []string{".agy-fairshare", ".gemini", ".t3"} {
+				base := filepath.Join(hc, rel)
+				if clean == base || strings.HasPrefix(clean, base+string(filepath.Separator)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	type pathRepl struct {
+		from string
+		to   string
+	}
+	var customPaths []pathRepl
+	seenPaths := make(map[string]struct{})
+	addCustomPath := func(raw, placeholder string) {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), `/\`)
+		if trimmed == "" || isDefaultCollectorPath(trimmed) {
+			return
+		}
+		addOne := func(p string) {
+			p = strings.TrimRight(p, `/\`)
+			if p == "" || p == "/" || p == "." {
+				return
+			}
+			if _, ok := seenPaths[p]; !ok {
+				seenPaths[p] = struct{}{}
+				customPaths = append(customPaths, pathRepl{from: p, to: placeholder})
+			}
+		}
+		addOne(trimmed)
+		addOne(filepath.Clean(trimmed))
+		if resolved, err := filepath.EvalSymlinks(trimmed); err == nil {
+			addOne(resolved)
+		}
+	}
+
+	addCustomPath(cfgPath, "<redacted-path>/config.json")
+	if cfgPath != "" {
+		addCustomPath(config.TokensPathForConfig(cfgPath), "<redacted-path>/tokens.json")
+		addCustomPath(filepath.Dir(cfgPath), "<redacted-dir>")
+	}
+	addCustomPath(dataDir, "<redacted-dir>")
+	addCustomPath(pluginDir, "<redacted-plugin-dir>")
+	addCustomPath(svcDeps.DataDir, "<redacted-dir>")
+	addCustomPath(svcDeps.ConfigPath, "<redacted-path>/config.json")
+	if cfg != nil {
+		addCustomPath(cfg.T3AutoDiscovery.UserdataDir, "<redacted-t3-userdata>")
+		addCustomPath(cfg.T3AutoDiscovery.CachesDir, "<redacted-t3-caches>")
+		for _, wr := range cfg.WatchRoots {
+			addCustomPath(wr.Path, "<redacted-watch-root>")
+		}
+	}
+	// Replace longest paths first so <cfgPath> becomes <redacted-path>/config.json before <dataDir>.
+	sort.Slice(customPaths, func(i, j int) bool {
+		return len(customPaths[i].from) > len(customPaths[j].from)
+	})
+
+	var proxyHosts []string
+	seenProxyHost := make(map[string]struct{})
+	addProxyHost := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" || len(h) < 3 || isLoopbackHostOrIP(h) {
+			return
+		}
+		if _, ok := seenProxyHost[h]; !ok {
+			seenProxyHost[h] = struct{}{}
+			proxyHosts = append(proxyHosts, h)
+		}
+	}
+	if cfg != nil {
+		for _, g := range cfg.Groups {
+			if u, err := url.Parse(strings.TrimSpace(g.HubURL)); err == nil && u.Host != "" {
+				addProxyHost(u.Hostname())
+				if p, _, pErr := syncer.ResolveProxyForURL(u); pErr == nil && p != nil {
+					addProxyHost(p.Hostname())
+				}
+			}
+		}
+	}
+
+	scrub := func(s string) string {
+		if s == "" {
+			return s
+		}
+		// Scrub custom paths BEFORE home replacement so custom dirs under $HOME
+		// (e.g. $HOME/private-project/config.json) never leak custom folder names.
+		for _, cp := range customPaths {
+			s = strings.ReplaceAll(s, cp.from, cp.to)
+		}
+		for _, hc := range homeCandidates {
+			if hc != "" {
+				s = strings.ReplaceAll(s, hc, "~")
+			}
+		}
+		s = redactUnixHomeRe.ReplaceAllString(s, "/Users/***")
+		s = redactWindowsHomeRe.ReplaceAllString(s, `C:\Users\***`)
+		s = redactTokenRe.ReplaceAllString(s, "***")
+		s = redactBearerRe.ReplaceAllString(s, "Bearer ***")
+		s = redactInlineEmails(s)
+		s = redactAnyURLRe.ReplaceAllStringFunc(s, redactHubURL)
+		for _, ph := range proxyHosts {
+			s = strings.ReplaceAll(s, ph, "<redacted>")
+		}
+		for _, hn := range hostNames {
+			if hn != "" && hn != "localhost" {
+				s = strings.ReplaceAll(s, hn, "<host>")
+			}
+		}
+		if len(strings.TrimSpace(username)) >= 3 {
+			s = strings.ReplaceAll(s, username, "***")
+		}
+		if cfg != nil {
+			for _, g := range cfg.Groups {
+				if h := strings.TrimRight(strings.TrimSpace(g.HubURL), "/"); h != "" {
+					if rh := redactHubURL(h); rh != h {
+						s = strings.ReplaceAll(s, h, rh)
+					}
+				}
+			}
+		}
+		return s
+	}
+
+	report.ConfigPath = scrub(report.ConfigPath)
+	if strings.HasPrefix(report.ConfigPath, "/") && !strings.HasPrefix(report.ConfigPath, "/Users/***") {
+		report.ConfigPath = "<redacted-path>/" + filepath.Base(report.ConfigPath)
+	}
+	for i := range report.Checks {
+		c := &report.Checks[i]
+		c.Summary = scrub(c.Summary)
+		c.Detail = scrub(c.Detail)
+		c.FixHint = scrub(c.FixHint)
+		c.displaySummary = scrub(c.displaySummary)
+		c.displayAction = scrub(c.displayAction)
+		for j := range c.displaySubLines {
+			c.displaySubLines[j] = scrub(c.displaySubLines[j])
+		}
+	}
+}
+
+func formatHubProxyLabel(hubURL string, redact bool) string {
 	u, err := url.Parse(hubURL)
 	if err != nil {
 		return "proxy=direct"
@@ -1065,6 +1364,13 @@ func formatHubProxyLabel(hubURL string) string {
 	redacted := syncer.RedactProxyURL(p)
 	if redacted == "" {
 		return "proxy=" + source
+	}
+	if redact {
+		scheme := strings.TrimSpace(p.Scheme)
+		if scheme == "" {
+			scheme = "http"
+		}
+		redacted = scheme + "://<redacted>"
 	}
 	return fmt.Sprintf("proxy=%s:%s", source, redacted)
 }

@@ -35,7 +35,7 @@ type logSource struct {
 //   - On first live scan of a root (no existing checkpoint yet), initializes checkpoints at the last
 //     complete newline boundary at/near EOF rather than scanning historical lines from byte 0.
 //   - Skips unchanged historical files (>2s old with identical mtime & size) without reopening or hashing.
-//   - Enforces conversation ownership from conversation_owners.json: conflicting accounts are suppressed.
+//   - Enforces conversation ownership from state/scan.json: conflicting accounts are suppressed.
 //   - Honors explicit "none"/"untrusted" cutoff markers and prevents pre-marker sticking after account switches.
 //   - Verifies handle-scoped FileID and TailFingerprint on the already-opened file before reading,
 //     rewinding to 0 on rotation, truncation, or in-place overwrite.
@@ -47,14 +47,14 @@ func (d *Daemon) ScanLogs() int {
 	rt := d.currentRouter()
 	sources := d.collectLogSources()
 	totalEnqueued := 0
-	checkpointsDirty := false
-	ownersDirty := false
+	scanDirty := false
+	fullBindings := make(map[string]bool)
 	now := d.now()
 	wallNow := time.Now()
 
 	for _, src := range sources {
 		rootKey := src.rootID + "|" + filepath.Clean(src.rootPath)
-		rootInitialized := d.checkpoints.IsRootInitialized(rootKey)
+		rootInitialized := d.scan.IsRootInitialized(rootKey)
 
 		files, err := parser.DiscoverTranscriptFiles(src.rootPath)
 		if err != nil {
@@ -71,7 +71,7 @@ func (d *Daemon) ScanLogs() int {
 		}
 
 		for _, filePath := range files {
-			cp, hasCP := d.checkpoints.Get(filePath)
+			cp, hasCP := d.scan.GetCheckpoint(filePath)
 
 			// P0-2: On first live scan (no existing checkpoint yet and root not yet baselined),
 			// initialize checkpoint at the last complete newline boundary at/near EOF.
@@ -81,14 +81,14 @@ func (d *Daemon) ScanLogs() int {
 				if err != nil {
 					continue
 				}
-				d.checkpoints.Set(filePath, spool.FileCheckpoint{
+				d.scan.SetCheckpoint(filePath, spool.FileCheckpoint{
 					Offset:          eofInfo.Offset,
 					Size:            eofInfo.Size,
 					ModTimeUnix:     eofInfo.ModTimeUnix,
 					FileID:          eofInfo.FileID,
 					TailFingerprint: eofInfo.TailFingerprint,
 				})
-				checkpointsDirty = true
+				scanDirty = true
 				continue
 			}
 
@@ -100,7 +100,7 @@ func (d *Daemon) ScanLogs() int {
 
 			convID := parser.ExtractConversationID(filePath)
 			convKey := conversationOwnerKey(src.rootID, convID)
-			owner, hasOwner := d.owners.Get(convKey)
+			owner, hasOwner := d.scan.GetOwner(convKey)
 			hasMarkers := src.clientApp != "t3-code" && d.turnAccounts != nil && d.turnAccounts.HasMarkers(filePath)
 
 			if !hasMarkers {
@@ -118,7 +118,7 @@ func (d *Daemon) ScanLogs() int {
 						continue
 					}
 					if !hasCP || eofInfo.Offset != cp.Offset || eofInfo.Size != cp.Size || eofInfo.ModTimeUnix != cp.ModTimeUnix || eofInfo.FileID != cp.FileID || eofInfo.TailFingerprint != cp.TailFingerprint {
-						d.checkpoints.Set(filePath, spool.FileCheckpoint{
+						d.scan.SetCheckpoint(filePath, spool.FileCheckpoint{
 							Offset:          eofInfo.Offset,
 							Size:            eofInfo.Size,
 							ModTimeUnix:     eofInfo.ModTimeUnix,
@@ -126,7 +126,7 @@ func (d *Daemon) ScanLogs() int {
 							TailFingerprint: eofInfo.TailFingerprint,
 							LastEventTS:     cp.LastEventTS,
 						})
-						checkpointsDirty = true
+						scanDirty = true
 					}
 					continue
 				}
@@ -139,7 +139,7 @@ func (d *Daemon) ScanLogs() int {
 					}
 					if !hasCP || eofInfo.Offset != cp.Offset || eofInfo.Size != cp.Size || eofInfo.ModTimeUnix != cp.ModTimeUnix || eofInfo.FileID != cp.FileID || eofInfo.TailFingerprint != cp.TailFingerprint {
 						d.logger.Printf("suppressing conflicting conversation usage for group %s (owner mismatch)", targetKey)
-						d.checkpoints.Set(filePath, spool.FileCheckpoint{
+						d.scan.SetCheckpoint(filePath, spool.FileCheckpoint{
 							Offset:          eofInfo.Offset,
 							Size:            eofInfo.Size,
 							ModTimeUnix:     eofInfo.ModTimeUnix,
@@ -147,7 +147,7 @@ func (d *Daemon) ScanLogs() int {
 							TailFingerprint: eofInfo.TailFingerprint,
 							LastEventTS:     cp.LastEventTS,
 						})
-						checkpointsDirty = true
+						scanDirty = true
 					}
 					continue
 				}
@@ -181,43 +181,67 @@ func (d *Daemon) ScanLogs() int {
 				continue
 			}
 
+			turnCtx := turnOwnerContext{
+				rt:               rt,
+				clientApp:        src.clientApp,
+				filePath:         filePath,
+				hasMarkers:       hasMarkers,
+				transientErr:     transientErr,
+				normHintEmail:    normHintEmail,
+				fallbackTarget:   target,
+				fallbackVerified: verified,
+				fallbackKey:      targetKey,
+				owner:            owner,
+				hasOwner:         hasOwner,
+				requireVerified:  false,
+			}
+
+			type resolvedScanEvent struct {
+				targetKey string
+				ev        model.UsageEvent
+				endOffset int64
+			}
+			var resolved []resolvedScanEvent
 			eventsByGroup := make(map[string][]model.UsageEvent)
+			indicesByGroup := make(map[string][]int)
 			var groupOrderForFile []string
 			abortCheckpoint := false
 
 			for i, ev := range res.Events {
-				var evTarget *config.GroupBinding
-				if hasMarkers {
-					var lineOff int64
-					if i < len(res.EventOffsets) {
-						lineOff = res.EventOffsets[i]
-					}
-					if m, ok := d.turnAccounts.Lookup(filePath, lineOff); ok {
-						if !spool.IsNoneAccountMarker(m.AccountHash) {
-							evTarget, _ = rt.RouteVerified(src.clientApp, m.AccountHash, "", m.IsGcpTos)
-						}
-					} else if transientErr {
-						abortCheckpoint = true
-						break
-					} else if !d.isPreMarkerFallbackUnsafe(filePath, normHintEmail) &&
-						target != nil && (!hasOwner || !ownerConflicts(owner, targetKey, normHintEmail)) {
-						evTarget = target
-					}
-				} else {
-					evTarget = target
+				var lineOff int64
+				if i < len(res.EventOffsets) {
+					lineOff = res.EventOffsets[i]
 				}
-
-				if evTarget == nil {
+				lineEnd := res.NextOffset
+				if i < len(res.EventEndOffsets) {
+					lineEnd = res.EventEndOffsets[i]
+				}
+				tr := d.resolveTurnOwner(turnCtx, lineOff, false)
+				if tr.outcome == turnOwnerAbortTransient {
+					abortCheckpoint = true
+					break
+				}
+				if tr.outcome != turnOwnerMatched || tr.target == nil {
 					continue
 				}
-				evTargetKey := d.keyForBinding(evTarget)
+				if tr.clientApp != "" {
+					ev.ClientApp = tr.clientApp
+				}
+				evTargetKey := d.keyForBinding(tr.target)
 				if d.IsGroupRevoked(evTargetKey) {
 					continue
 				}
 				if _, exists := eventsByGroup[evTargetKey]; !exists {
 					groupOrderForFile = append(groupOrderForFile, evTargetKey)
 				}
+				fileIdx := len(resolved)
+				resolved = append(resolved, resolvedScanEvent{
+					targetKey: evTargetKey,
+					ev:        ev,
+					endOffset: lineEnd,
+				})
 				eventsByGroup[evTargetKey] = append(eventsByGroup[evTargetKey], ev)
+				indicesByGroup[evTargetKey] = append(indicesByGroup[evTargetKey], fileIdx)
 			}
 
 			if abortCheckpoint {
@@ -225,23 +249,44 @@ func (d *Daemon) ScanLogs() int {
 			}
 
 			enqueueFailed := false
+			hasBlocked := false
+			earliestBlockedIdx := len(resolved)
+
 			for _, evTargetKey := range groupOrderForFile {
 				evs := eventsByGroup[evTargetKey]
 				if len(evs) == 0 {
 					continue
 				}
-				if err := d.spool.Enqueue(evTargetKey, evs); err != nil {
+				idxs := indicesByGroup[evTargetKey]
+				if fullBindings[evTargetKey] {
+					hasBlocked = true
+					if idxs[0] < earliestBlockedIdx {
+						earliestBlockedIdx = idxs[0]
+					}
+					continue
+				}
+				accepted, enqErr := d.spool.EnqueueBounded(evTargetKey, evs)
+				if enqErr != nil {
 					var corruptErr *spool.CorruptSpoolError
-					if errors.As(err, &corruptErr) {
+					if errors.As(enqErr, &corruptErr) {
 						d.logger.Printf("spool corruption quarantined for group %s: %v", evTargetKey, corruptErr)
+					} else if errors.Is(enqErr, spool.ErrSpoolFull) {
+						fullBindings[evTargetKey] = true
+						hasBlocked = true
+						if accepted < len(idxs) && idxs[accepted] < earliestBlockedIdx {
+							earliestBlockedIdx = idxs[accepted]
+						}
+						d.logger.Printf("spool backpressure for group %s (%d/%d enqueued from %s)", evTargetKey, accepted, len(evs), filepath.Base(filePath))
 					} else {
-						d.logger.Printf("spool enqueue error for group %s: %v", evTargetKey, err)
+						d.logger.Printf("spool enqueue error for group %s: %v", evTargetKey, enqErr)
 						enqueueFailed = true
 						break
 					}
 				}
-				totalEnqueued += len(evs)
-				d.markGroupQueued(evTargetKey, now)
+				if accepted > 0 {
+					totalEnqueued += accepted
+					d.markGroupQueued(evTargetKey, now)
+				}
 			}
 			if enqueueFailed {
 				continue
@@ -250,12 +295,34 @@ func (d *Daemon) ScanLogs() int {
 			// Do not stamp a single conversation-level owner for marker-attributed files because a
 			// conversation with turn markers may mix family and personal turns; markers remain authoritative.
 			if len(groupOrderForFile) > 0 && !hasMarkers && !hasOwner && verified {
-				d.owners.Set(convKey, spool.ConversationOwner{
+				d.scan.SetOwner(convKey, spool.ConversationOwner{
 					Email:      normHintEmail,
 					GroupID:    targetKey,
 					VerifiedAt: now.Format("2006-01-02T15:04:05Z"),
 				})
-				ownersDirty = true
+				scanDirty = true
+			}
+
+			if hasBlocked {
+				lastSafeIdx := earliestBlockedIdx - 1
+				if lastSafeIdx >= 0 {
+					safeEndOffset := resolved[lastSafeIdx].endOffset
+					if !hasCP || res.Rewound || safeEndOffset > cp.Offset {
+						if tailFP, fpErr := parser.TailFingerprintAt(filePath, safeEndOffset); fpErr == nil {
+							d.scan.SetCheckpoint(filePath, spool.FileCheckpoint{
+								Offset:          safeEndOffset,
+								Size:            res.Size,
+								ModTimeUnix:     res.ModTimeUnix,
+								FileID:          res.FileID,
+								TailFingerprint: tailFP,
+								LastEventTS:     resolved[lastSafeIdx].ev.EventTS,
+								Blocked:         true,
+							})
+							scanDirty = true
+						}
+					}
+				}
+				continue
 			}
 
 			lastTS := cp.LastEventTS
@@ -263,7 +330,7 @@ func (d *Daemon) ScanLogs() int {
 				lastTS = res.Events[len(res.Events)-1].EventTS
 			}
 			if !hasCP || res.Rewound || res.NextOffset != cp.Offset || res.Size != cp.Size || res.ModTimeUnix != cp.ModTimeUnix || res.FileID != cp.FileID || res.TailFingerprint != cp.TailFingerprint {
-				d.checkpoints.Set(filePath, spool.FileCheckpoint{
+				d.scan.SetCheckpoint(filePath, spool.FileCheckpoint{
 					Offset:          res.NextOffset,
 					Size:            res.Size,
 					ModTimeUnix:     res.ModTimeUnix,
@@ -271,33 +338,35 @@ func (d *Daemon) ScanLogs() int {
 					TailFingerprint: res.TailFingerprint,
 					LastEventTS:     lastTS,
 				})
-				checkpointsDirty = true
+				scanDirty = true
 			}
 		}
 
 		if !rootInitialized {
-			d.checkpoints.MarkRootInitialized(rootKey, now)
-			checkpointsDirty = true
+			d.scan.MarkRootInitialized(rootKey, now)
+			scanDirty = true
 		}
 	}
 
-	if ownersDirty {
-		if err := d.owners.Save(); err != nil {
-			d.logger.Printf("conversation owners save error: %v", err)
-		}
-	}
-	if checkpointsDirty {
-		if err := d.checkpoints.Save(); err != nil {
-			d.logger.Printf("checkpoint save error: %v", err)
+	if scanDirty {
+		if err := d.scan.Save(); err != nil {
+			d.logger.Printf("scan state save error: %v", err)
 		}
 	}
 
 	// P1-6: Record scan completion timestamp BEFORE uploading.
+	// Never advance pendingScannedAt for bindings currently blocked by ErrSpoolFull so
+	// logs_flushed_until cannot advance past blocked unqueued transcript events.
 	scannedAt := d.now()
 	d.mu.Lock()
-	for _, gr := range d.groups {
+	for k, gr := range d.groups {
 		if gr != nil && !gr.revoked {
-			gr.pendingScannedAt = scannedAt
+			if fullBindings[k] {
+				gr.spoolBlocked = true
+			} else {
+				gr.spoolBlocked = false
+				gr.pendingScannedAt = scannedAt
+			}
 		}
 	}
 	d.mu.Unlock()
@@ -305,8 +374,107 @@ func (d *Daemon) ScanLogs() int {
 	return totalEnqueued
 }
 
+type turnOwnerContext struct {
+	rt               *identity.Router
+	clientApp        string
+	filePath         string
+	hasMarkers       bool
+	transientErr     bool
+	normHintEmail    string
+	fallbackTarget   *config.GroupBinding
+	fallbackVerified bool
+	fallbackKey      string
+	owner            spool.ConversationOwner
+	hasOwner         bool
+	requireVerified  bool
+}
+
+type turnOwnerOutcome int
+
+const (
+	turnOwnerDrop turnOwnerOutcome = iota
+	turnOwnerMatched
+	turnOwnerAbortTransient
+	turnOwnerConflict
+	turnOwnerUnownedSkipped
+)
+
+type turnOwnerResult struct {
+	outcome   turnOwnerOutcome
+	target    *config.GroupBinding
+	verified  bool
+	clientApp string
+	isOwned   bool
+}
+
+func effectiveClientApp(defaultClientApp, markerClient string) string {
+	if canon := spool.CanonicalClientApp(markerClient); canon != "" {
+		return canon
+	}
+	return defaultClientApp
+}
+
+// resolveTurnOwner resolves the authoritative group binding and client attribution for a single
+// transcript event using per-turn markers when present, falling back safely to pre-marker source/owner rules.
+func (d *Daemon) resolveTurnOwner(tc turnOwnerContext, lineOffset int64, ownedOnly bool) turnOwnerResult {
+	if tc.hasMarkers {
+		if m, ok := d.turnAccounts.Lookup(tc.filePath, lineOffset); ok {
+			if spool.IsNoneAccountMarker(m.AccountHash) {
+				return turnOwnerResult{outcome: turnOwnerDrop}
+			}
+			effClient := effectiveClientApp(tc.clientApp, m.Client)
+			var t *config.GroupBinding
+			var v bool
+			if m.TrustedCLI {
+				t, v = tc.rt.RouteVerified(effClient, "", "", m.IsGcpTos)
+				if t != nil && m.BindingID != "" && d.keyForBinding(t) != m.BindingID {
+					t = nil
+				}
+			} else {
+				t, v = tc.rt.RouteVerified(effClient, m.AccountHash, "", m.IsGcpTos)
+			}
+			if t == nil || (tc.requireVerified && !v) {
+				return turnOwnerResult{outcome: turnOwnerDrop}
+			}
+			return turnOwnerResult{
+				outcome:   turnOwnerMatched,
+				target:    t,
+				verified:  v,
+				clientApp: effClient,
+				isOwned:   true,
+			}
+		}
+		if tc.transientErr {
+			return turnOwnerResult{outcome: turnOwnerAbortTransient}
+		}
+		if d.isPreMarkerFallbackUnsafe(tc.filePath, tc.normHintEmail) {
+			return turnOwnerResult{outcome: turnOwnerDrop}
+		}
+	} else if tc.transientErr {
+		return turnOwnerResult{outcome: turnOwnerAbortTransient}
+	}
+
+	if tc.fallbackTarget == nil || (tc.requireVerified && !tc.fallbackVerified) {
+		return turnOwnerResult{outcome: turnOwnerDrop}
+	}
+	if tc.hasOwner && ownerConflicts(tc.owner, tc.fallbackKey, tc.normHintEmail) {
+		return turnOwnerResult{outcome: turnOwnerConflict}
+	}
+	isOwned := tc.hasOwner && tc.owner.VerifiedAt != ""
+	if ownedOnly && !isOwned {
+		return turnOwnerResult{outcome: turnOwnerUnownedSkipped}
+	}
+	return turnOwnerResult{
+		outcome:   turnOwnerMatched,
+		target:    tc.fallbackTarget,
+		verified:  tc.fallbackVerified,
+		clientApp: tc.clientApp,
+		isOwned:   isOwned,
+	}
+}
+
 func isUnchangedHistoricalFile(filePath string, cp spool.FileCheckpoint, wallNow time.Time) bool {
-	if cp.ModTimeUnix == 0 {
+	if cp.Blocked || cp.ModTimeUnix == 0 {
 		return false
 	}
 	st, err := os.Stat(filePath)
@@ -333,7 +501,7 @@ func (d *Daemon) isPreMarkerFallbackUnsafe(filePath, normHintEmail string) bool 
 	if !ok {
 		return false
 	}
-	if spool.IsNoneAccountMarker(firstM.AccountHash) || firstM.IsGcpTos {
+	if spool.IsNoneAccountMarker(firstM.AccountHash) || firstM.IsGcpTos || (firstM.TrustedCLI && normHintEmail != "") {
 		return true
 	}
 	if normHintEmail != "" && firstM.AccountHash != "" && firstM.AccountHash != model.HashAccountEmail(normHintEmail) {

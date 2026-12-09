@@ -468,7 +468,7 @@ func TestDaemon_PollGroupState_MergesMemberEmailAndConcurrentRaceSafe(t *testing
 
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
-	cfgPath := filepath.Join(dir, "device-config.json")
+	cfgPath := filepath.Join(dir, "config.json")
 	brainDir := filepath.Join(dir, "brain")
 
 	cfg := &config.DeviceConfig{

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/i18n"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
 )
@@ -133,6 +135,41 @@ func TestPlugin_InstallInspectExecAndUninstall(t *testing.T) {
 		strings.Contains(cmdStr, "if defined BIN if exist \"%BIN%\" (") {
 		t.Fatalf("windows hook script must avoid if (...) blocks that crash on paths containing ')':\n%s", cmdStr)
 	}
+
+	// Custom ConfigPath is passed cleanly into both Unix and Windows hook invocations.
+	unixCfgRes, err := InstallPlugin(PluginOptions{
+		PluginDir:  filepath.Join(t.TempDir(), "unix-cfg-plugin"),
+		BinaryPath: "/usr/local/bin/agy-fairshare",
+		ConfigPath: "/Users/alice/custom dir/config.json",
+		GOOS:       "linux",
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin linux with ConfigPath failed: %v", err)
+	}
+	unixCfgSh, err := os.ReadFile(unixCfgRes.HookScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(unixCfgSh), `hook pre-invocation --config '/Users/alice/custom dir/config.json'`) {
+		t.Fatalf("expected --config passed in unix hook script, got:\n%s", string(unixCfgSh))
+	}
+
+	winCfgRes, err := InstallPlugin(PluginOptions{
+		PluginDir:  filepath.Join(t.TempDir(), "win-cfg-plugin"),
+		BinaryPath: `C:\bin\agy-fairshare.exe`,
+		ConfigPath: `C:\Users\alice\custom\config.json`,
+		GOOS:       "windows",
+	})
+	if err != nil {
+		t.Fatalf("InstallPlugin windows with ConfigPath failed: %v", err)
+	}
+	winCfgCmd, err := os.ReadFile(winCfgRes.HookScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(winCfgCmd), `hook pre-invocation --config "C:\Users\alice\custom\config.json" 2>nul`) {
+		t.Fatalf("expected --config passed in windows hook script, got:\n%s", string(winCfgCmd))
+	}
 }
 
 func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
@@ -142,7 +179,7 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 	t.Run("darwin", func(t *testing.T) {
 		home := t.TempDir()
 		dataDir := filepath.Join(t.TempDir(), "data&app<1>")
-		cfgPath := filepath.Join(dataDir, "device-config.json")
+		cfgPath := filepath.Join(dataDir, "config.json")
 		binPath := filepath.Join(home, "bin", "agy-fairshare")
 
 		var calls [][]string
@@ -219,7 +256,7 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 			GOOS:       "darwin",
 			HomeDir:    home,
 			DataDir:    dataDir,
-			ConfigPath: filepath.Join(dataDir, "device-config.json"),
+			ConfigPath: filepath.Join(dataDir, "config.json"),
 			BinaryPath: filepath.Join(home, "bin", "agy-fairshare"),
 			UID:        501,
 			RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
@@ -245,7 +282,7 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 	t.Run("linux", func(t *testing.T) {
 		home := t.TempDir()
 		dataDir := filepath.Join(home, ".agy-fairshare")
-		cfgPath := filepath.Join(dataDir, "device-config.json")
+		cfgPath := filepath.Join(dataDir, "config.json")
 		binPath := "/usr/local/bin/agy fairshare"
 
 		var linuxCmds []string
@@ -325,7 +362,7 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 	t.Run("windows", func(t *testing.T) {
 		home := t.TempDir()
 		dataDir := filepath.Join(home, ".agy-fairshare")
-		cfgPath := filepath.Join(dataDir, "device-config.json")
+		cfgPath := filepath.Join(dataDir, "config.json")
 		binPath := `C:\Program Files\agy-fairshare\agy-fairshare.exe`
 
 		var cmds []string
@@ -355,7 +392,7 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 		if !strings.Contains(string(vbsRaw), "WScript.Shell") || !strings.Contains(string(vbsRaw), ", 0, True") {
 			t.Fatalf("unexpected VBS launcher (must wait synchronously with True):\n%s", string(vbsRaw))
 		}
-		cmdRaw, err := os.ReadFile(filepath.Join(dataDir, "collector-run.cmd"))
+		cmdRaw, err := os.ReadFile(filepath.Join(dataDir, "state", "collector-run.cmd"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -389,10 +426,11 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 	t.Run("windows_non_english_pid_and_stop", func(t *testing.T) {
 		home := t.TempDir()
 		dataDir := filepath.Join(home, ".agy-fairshare")
-		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		stateDir := filepath.Join(dataDir, "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		pidPath := filepath.Join(dataDir, "collector.pid")
+		pidPath := filepath.Join(stateDir, "collector.pid")
 		if err := os.WriteFile(pidPath, []byte("5432\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -403,7 +441,7 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 			GOOS:       "windows",
 			HomeDir:    home,
 			DataDir:    dataDir,
-			ConfigPath: filepath.Join(dataDir, "device-config.json"),
+			ConfigPath: filepath.Join(dataDir, "config.json"),
 			BinaryPath: `C:\Users\alice\AppData\Local\agy-fairshare\bin\agy-fairshare.exe`,
 			RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
 				cmds = append(cmds, name+" "+strings.Join(args, " "))
@@ -436,20 +474,33 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 		if err := mgr.Stop(ctx); err != nil {
 			t.Fatalf("windows Stop failed: %v", err)
 		}
-		if _, err := os.Stat(filepath.Join(dataDir, "collector.stop")); err != nil {
-			t.Fatalf("expected collector.stop marker created on Stop: %v", err)
+		if _, err := os.Stat(filepath.Join(stateDir, "collector.stop")); err != nil {
+			t.Fatalf("expected state/collector.stop marker created on Stop: %v", err)
 		}
 		if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected collector.pid removed on Stop, got %v", err)
+			t.Fatalf("expected state/collector.pid removed on Stop, got %v", err)
 		}
 		joined := strings.Join(cmds, "\n")
 		if !strings.Contains(joined, "taskkill /F /T /PID 5432") {
-			t.Fatalf("expected Stop to terminate process tree via taskkill, got:\n%s", joined)
+			t.Fatalf("expected Stop to terminate verified PID via taskkill, got:\n%s", joined)
+		}
+		if strings.Contains(joined, "IMAGENAME") || strings.Contains(joined, "/IM ") {
+			t.Fatalf("Stop MUST NEVER use unsafe process-name IMAGENAME or /IM kill, got:\n%s", joined)
 		}
 
 		stStopped := mgr.Status(ctx)
 		if !stStopped.Installed || stStopped.Running || stStopped.PID != 0 {
 			t.Fatalf("expected Running=false after process stopped, got %+v", stStopped)
+		}
+
+		// 3c. Without state/collector.pid, Windows Stop MUST ONLY use schtasks /End and NEVER query IMAGENAME or kill by name.
+		cmds = nil
+		if err := mgr.Stop(ctx); err != nil {
+			t.Fatalf("windows Stop without PID file failed: %v", err)
+		}
+		joinedNoPID := strings.Join(cmds, "\n")
+		if strings.Contains(joinedNoPID, "IMAGENAME") || strings.Contains(joinedNoPID, "taskkill") {
+			t.Fatalf("windows Stop without PID file must NOT query IMAGENAME or run taskkill, got:\n%s", joinedNoPID)
 		}
 	})
 
@@ -510,7 +561,7 @@ func TestDoctor_RedactEmailAndFullDiagnostics(t *testing.T) {
 
 	homeDir := t.TempDir()
 	dataDir := filepath.Join(homeDir, ".agy-fairshare")
-	cfgPath := filepath.Join(dataDir, "device-config.json")
+	cfgPath := filepath.Join(dataDir, "config.json")
 	pluginDir := DefaultPluginDir(homeDir)
 
 	appStoragePath := filepath.Join(homeDir, "app_storage.json")
@@ -586,12 +637,13 @@ func TestDoctor_RedactEmailAndFullDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Add 1 pending spool event and a watermark.
+	// Add 1 pending spool event (plus 1 corrupt line to verify doctor stays strictly read-only) and a watermark.
 	sp, err := spool.NewSpool(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sp.Enqueue(config.BindingKey(srv.URL, "home-ultra"), []model.UsageEvent{{
+	bKey := config.BindingKey(srv.URL, "home-ultra")
+	if err := sp.Enqueue(bKey, []model.UsageEvent{{
 		SchemaVersion: model.SchemaVersion,
 		EventID:       fmt.Sprintf("%064x", 7),
 		OS:            "macos",
@@ -601,11 +653,23 @@ func TestDoctor_RedactEmailAndFullDiagnostics(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	wm, err := spool.NewWatermarkStore(dataDir)
+	spoolFile, _ := sp.FilePath(bKey)
+	f, err := os.OpenFile(spoolFile, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := wm.Set(config.BindingKey(srv.URL, "home-ultra"), time.Date(2026, 12, 8, 7, 30, 0, 0, time.UTC)); err != nil {
+	_, _ = f.WriteString("{corrupt spool line\n")
+	_ = f.Close()
+	spoolBefore, err := os.ReadFile(spoolFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	syncSt, err := spool.NewSyncStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syncSt.SetWatermark(bKey, time.Date(2026, 12, 8, 7, 30, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -616,6 +680,7 @@ func TestDoctor_RedactEmailAndFullDiagnostics(t *testing.T) {
 		GOOS:       "darwin",
 		PluginDir:  pluginDir,
 		HTTPClient: srv.Client(),
+		Lang:       i18n.LangZH,
 		ServiceDeps: ServiceDeps{
 			GOOS:       "darwin",
 			HomeDir:    homeDir,
@@ -646,8 +711,39 @@ func TestDoctor_RedactEmailAndFullDiagnostics(t *testing.T) {
 	if strings.Contains(rendered, "client_ide") || strings.Contains(rendered, "client_t3") || strings.Contains(rendered, appStoragePath) {
 		t.Fatalf("default doctor output should hide internal IDs and raw paths:\n%s", rendered)
 	}
-	if !strings.Contains(rendered, "Antigravity IDE") || !strings.Contains(rendered, "T3 Code") || !strings.Contains(rendered, "待处理项") {
-		t.Fatalf("default doctor output missing friendly labels or action section:\n%s", rendered)
+	for _, want := range []string{"配置与账号认证", "同步与本地队列", "后台服务", "插件与日志", "Antigravity IDE", "T3 Code", "待处理项"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("default doctor output missing %q:\n%s", want, rendered)
+		}
+	}
+
+	// English doctor report includes all 4 English sections and plain-language advice.
+	enReport := RunDoctor(context.Background(), DoctorOptions{
+		ConfigPath: cfgPath,
+		DataDir:    dataDir,
+		HomeDir:    homeDir,
+		GOOS:       "darwin",
+		PluginDir:  pluginDir,
+		HTTPClient: srv.Client(),
+		Lang:       i18n.LangEN,
+		ServiceDeps: ServiceDeps{
+			GOOS:       "darwin",
+			HomeDir:    homeDir,
+			DataDir:    dataDir,
+			ConfigPath: cfgPath,
+			UID:        501,
+			RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
+				return "", errors.New("not loaded")
+			},
+		},
+	})
+	var enBuf bytes.Buffer
+	enReport.RenderText(&enBuf)
+	enRendered := enBuf.String()
+	for _, want := range []string{"Config & Auth", "Sync & Spool", "Background Service", "Plugin & Logs", "Recommended Actions"} {
+		if !strings.Contains(enRendered, want) {
+			t.Fatalf("English doctor output missing %q:\n%s", want, enRendered)
+		}
 	}
 
 	// Verbose output includes config path and raw detail lines, showing plaintext email and zero token leak.
@@ -704,8 +800,8 @@ func TestDoctor_RedactEmailAndFullDiagnostics(t *testing.T) {
 	var redactedVerboseBuf bytes.Buffer
 	redactedReport.RenderTextVerbose(&redactedVerboseBuf, true)
 	redactedVerbose := redactedVerboseBuf.String()
-	if strings.Contains(redactedVerbose, "alice@gmail.com") || strings.Contains(redactedVerbose, "agy_dev_supersecret_token") {
-		t.Fatalf("redacted verbose doctor output leaked plaintext email or token:\n%s", redactedVerbose)
+	if strings.Contains(redactedVerbose, "alice@gmail.com") || strings.Contains(redactedVerbose, "agy_dev_supersecret_token") || strings.Contains(redactedVerbose, homeDir) {
+		t.Fatalf("redacted verbose doctor output leaked plaintext email, home path, or token:\n%s", redactedVerbose)
 	}
 	if !strings.Contains(redactedVerbose, "a***@gmail.com") {
 		t.Fatalf("expected redacted email in redacted verbose doctor output:\n%s", redactedVerbose)
@@ -715,8 +811,8 @@ func TestDoctor_RedactEmailAndFullDiagnostics(t *testing.T) {
 		t.Fatalf("marshal redacted doctor report: %v", err)
 	}
 	redactedJSON := string(redactedJSONBytes)
-	if strings.Contains(redactedJSON, "alice@gmail.com") || strings.Contains(redactedJSON, "agy_dev_supersecret_token") {
-		t.Fatalf("redacted doctor JSON output leaked plaintext email or token:\n%s", redactedJSON)
+	if strings.Contains(redactedJSON, "alice@gmail.com") || strings.Contains(redactedJSON, "agy_dev_supersecret_token") || strings.Contains(redactedJSON, homeDir) {
+		t.Fatalf("redacted doctor JSON output leaked plaintext email, home path, or token:\n%s", redactedJSON)
 	}
 	if !strings.Contains(redactedJSON, "a***@gmail.com") {
 		t.Fatalf("expected redacted email in redacted doctor JSON output:\n%s", redactedJSON)
@@ -746,16 +842,28 @@ func TestDoctor_RedactEmailAndFullDiagnostics(t *testing.T) {
 	if checkMap["hub"].Status != "ok" || !strings.Contains(checkMap["hub"].Summary, "spool_pending=1") || !strings.Contains(checkMap["hub"].Summary, "2026-12-08T07:30:00Z") {
 		t.Fatalf("expected hub ok with spool_pending=1 and watermark, got %+v", checkMap["hub"])
 	}
+
+	// Verify RunDoctor did NOT mutate/rewrite/quarantine the corrupt spool file.
+	spoolAfter, err := os.ReadFile(spoolFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(spoolAfter) != string(spoolBefore) {
+		t.Fatalf("RunDoctor MUST be strictly read-only and never rewrite spool files")
+	}
+	if _, statErr := os.Stat(filepath.Join(dataDir, "spool", "quarantine")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("RunDoctor MUST NOT quarantine spool lines, statErr=%v", statErr)
+	}
 }
 
 func TestSafetyGuards_PurgePluginAndEscaping(t *testing.T) {
-	// 1. ValidateSafePurgeDir MUST reject /, $HOME, non-device-config.json, and non-marker folders.
-	if _, err := ValidateSafePurgeDir("/device-config.json"); err == nil {
+	// 1. ValidateSafePurgeDir MUST reject /, $HOME, non-config.json, and non-marker folders.
+	if _, err := ValidateSafePurgeDir("/config.json"); err == nil {
 		t.Fatalf("expected root purge to be rejected")
 	}
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
-	homeCfg := filepath.Join(homeDir, "device-config.json")
+	homeCfg := filepath.Join(homeDir, "config.json")
 	if err := os.WriteFile(homeCfg, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -764,13 +872,13 @@ func TestSafetyGuards_PurgePluginAndEscaping(t *testing.T) {
 	}
 	wrongName := filepath.Join(homeDir, ".agy-fairshare", "other.json")
 	if _, err := ValidateSafePurgeDir(wrongName); err == nil {
-		t.Fatalf("expected non-device-config.json purge to be rejected")
+		t.Fatalf("expected non-config.json purge to be rejected")
 	}
 	emptyDir := filepath.Join(homeDir, "random-dir")
 	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ValidateSafePurgeDir(filepath.Join(emptyDir, "device-config.json")); err == nil {
+	if _, err := ValidateSafePurgeDir(filepath.Join(emptyDir, "config.json")); err == nil {
 		t.Fatalf("expected folder without agy-fairshare marker files to be rejected")
 	}
 
@@ -801,7 +909,7 @@ func TestSafetyGuards_PurgePluginAndEscaping(t *testing.T) {
 		GOOS:       "windows",
 		HomeDir:    nonASCIIHome,
 		DataDir:    winData,
-		ConfigPath: filepath.Join(winData, "device-config.json"),
+		ConfigPath: filepath.Join(winData, "config.json"),
 		BinaryPath: filepath.Join(nonASCIIHome, "agy-fairshare.exe"),
 		RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
 			if name == "schtasks" && len(args) > 0 && args[0] == "/Create" {
@@ -819,5 +927,300 @@ func TestSafetyGuards_PurgePluginAndEscaping(t *testing.T) {
 	}
 	if strings.Contains(capturedTR, `\u`) || !strings.Contains(capturedTR, "张三") {
 		t.Fatalf("expected raw UTF-8 Windows path without Go \\u escaping, got %q", capturedTR)
+	}
+
+	// 5. ValidateSafePurgeDir MUST reject unrelated config.json without collector structure.
+	unrelatedDir := filepath.Join(t.TempDir(), "unrelated-project")
+	if err := os.MkdirAll(unrelatedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedCfg := filepath.Join(unrelatedDir, "config.json")
+	if err := os.WriteFile(unrelatedCfg, []byte(`{"unrelated": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateSafePurgeDir(unrelatedCfg); err == nil {
+		t.Fatalf("expected ValidateSafePurgeDir to reject unrelated config.json")
+	}
+	// Bare device_id + schema_version (no hub_url) or groups entry missing hub_url MUST be rejected.
+	for _, badJSON := range []string{
+		`{"schema_version": "2.1.0"}`,
+		`{"device_id": "sensor-1", "schema_version": "1"}`,
+		`{"schema_version": "2.1.0", "groups": [{"device_id": "sensor-1"}]}`,
+	} {
+		if err := os.WriteFile(unrelatedCfg, []byte(badJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ValidateSafePurgeDir(unrelatedCfg); err == nil {
+			t.Fatalf("expected ValidateSafePurgeDir to reject %s", badJSON)
+		}
+	}
+	// Real collector DeviceConfig MUST be accepted.
+	if err := os.WriteFile(unrelatedCfg, []byte(`{"schema_version":"2.1.0","groups":[{"group_id":"home","hub_url":"https://hub.example.com","device_id":"mac-1"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if gotDir, err := ValidateSafePurgeDir(unrelatedCfg); err != nil || gotDir != unrelatedDir {
+		t.Fatalf("expected valid collector config.json accepted, got dir=%q err=%v", gotDir, err)
+	}
+}
+
+func TestWindowsPIDVerification_RejectsUnrelatedExecutable(t *testing.T) {
+	if got := parseTasklistCSVPIDs(`"my-agy-fairshare-notes.exe","9123","Console","1","12,000 K"`, "agy-fairshare.exe"); len(got) != 0 {
+		t.Fatalf("expected unrelated executable my-agy-fairshare-notes.exe to be rejected, got PIDs=%v", got)
+	}
+	if got := parseTasklistCSVPIDs(`"AGY-FAIRSHARE.EXE","9124","Console","1","12,000 K"`, "agy-fairshare.exe"); len(got) != 1 || got[0] != 9124 {
+		t.Fatalf("expected case-insensitive exact match for AGY-FAIRSHARE.EXE, got %v", got)
+	}
+
+	homeDir := t.TempDir()
+	dataDir := filepath.Join(homeDir, ".agy-fairshare")
+	if err := os.MkdirAll(filepath.Join(dataDir, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "state", "collector.pid"), []byte("9123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var taskkillCalled bool
+	mgr := NewServiceManager(ServiceDeps{
+		GOOS:       "windows",
+		HomeDir:    homeDir,
+		DataDir:    dataDir,
+		ConfigPath: filepath.Join(dataDir, "config.json"),
+		BinaryPath: `C:\Users\alice\agy-fairshare.exe`,
+		RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
+			if name == "tasklist" {
+				return `"my-agy-fairshare-notes.exe","9123","Console","1","12,000 K"`, nil
+			}
+			if name == "taskkill" {
+				taskkillCalled = true
+			}
+			return "", nil
+		},
+	})
+	if killed := mgr.killWindowsCollectorProcesses(context.Background()); killed != 0 || taskkillCalled {
+		t.Fatalf("MUST NOT taskkill unrelated executable (killed=%d taskkillCalled=%v)", killed, taskkillCalled)
+	}
+}
+
+func TestStatusLinux_IsEnabledSeparateFromUnitFile(t *testing.T) {
+	homeDir := t.TempDir()
+	dataDir := filepath.Join(homeDir, ".agy-fairshare")
+	mgr := NewServiceManager(ServiceDeps{
+		GOOS:       "linux",
+		HomeDir:    homeDir,
+		DataDir:    dataDir,
+		ConfigPath: filepath.Join(dataDir, "config.json"),
+		BinaryPath: "/usr/local/bin/agy-fairshare",
+		RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "is-enabled") {
+				return "disabled\n", errors.New("exit 1")
+			}
+			if strings.Contains(joined, "is-active") {
+				return "inactive\n", errors.New("exit 3")
+			}
+			return "", nil
+		},
+	})
+	if err := os.MkdirAll(filepath.Dir(mgr.UnitPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mgr.UnitPath(), []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := mgr.Status(context.Background())
+	if !st.Installed {
+		t.Fatalf("expected Installed=true when unit file exists")
+	}
+	if st.Enabled {
+		t.Fatalf("expected Enabled=false when systemctl is-enabled returns disabled")
+	}
+}
+
+func TestBuildWindowsHookScript_DisablesDelayedExpansionForExclamationPaths(t *testing.T) {
+	script := buildWindowsHookScript(`C:\Users\Alice!\bin\agy-fairshare.exe`, `C:\Custom!\config.json`)
+	if !strings.Contains(script, "setlocal DisableDelayedExpansion\r\n") {
+		t.Fatalf("expected setlocal DisableDelayedExpansion in Windows .cmd hook script:\n%s", script)
+	}
+	if !strings.Contains(script, `C:\Custom!\config.json`) {
+		t.Fatalf("expected ! path preserved verbatim in Windows hook script:\n%s", script)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestDoctorRedact_CustomDirProxiesAndT3EmailLabel(t *testing.T) {
+	homeDir := t.TempDir()
+	// Custom directory strictly OUTSIDE $HOME.
+	customParent := t.TempDir()
+	customDir := filepath.Join(customParent, "custom-dir")
+	if err := os.MkdirAll(filepath.Join(customDir, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "logs", "collector.log"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(customDir, "config.json")
+
+	// T3 instance whose DisplayName & InstanceID contain an email address.
+	t3Userdata := filepath.Join(customParent, "t3-userdata")
+	if err := os.MkdirAll(t3Userdata, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settingsJSON := `{
+  "providerInstances": {
+    "alice@corp.com": { "driver": "antigravity", "enabled": true, "displayName": "Work Profile alice@corp.com" }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(t3Userdata, "settings.json"), []byte(settingsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("alice@corp.com"))
+	t3TokPath := filepath.Join(t3Userdata, "providers", "antigravity", hex.EncodeToString(sum[:]), "antigravity-acp", "antigravity-oauth-token")
+	if err := os.MkdirAll(filepath.Dir(t3TokPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(t3TokPath, []byte(`{"id_token_email":"alice@corp.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		T3AutoDiscovery: config.T3AutoDiscoveryConfig{
+			Enabled:     true,
+			UserdataDir: t3Userdata,
+			CachesDir:   filepath.Join(customParent, "t3-caches"),
+		},
+		Groups: []config.GroupBinding{
+			{
+				GroupID:        "home-ultra",
+				HubURL:         "https://hub.corp.example.com",
+				UserID:         "alice",
+				DeviceID:       "alice-mac",
+				EnrolledAt:     "2026-12-08T01:00:00Z",
+				StateCachePath: filepath.Join(customDir, "state", "quota-home-ultra.json"),
+				AccountFilter: config.AccountFilter{
+					Enabled:              true,
+					FamilyEmails:         []string{"alice@corp.com"},
+					IgnoreGcpTosAccounts: true,
+				},
+			},
+			{
+				GroupID:        "lab-ip",
+				HubURL:         "https://10.0.0.5:8787",
+				UserID:         "alice",
+				DeviceID:       "alice-mac",
+				EnrolledAt:     "2026-12-08T01:00:00Z",
+				StateCachePath: filepath.Join(customDir, "state", "quota-lab-ip.json"),
+				AccountFilter: config.AccountFilter{
+					Enabled:              true,
+					FamilyEmails:         []string{"alice@corp.com"},
+					IgnoreGcpTosAccounts: true,
+				},
+			},
+		},
+	}
+	if err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{
+		config.BindingKey("https://hub.corp.example.com", "home-ultra"): "agy_dev_secret_1",
+		config.BindingKey("https://10.0.0.5:8787", "lab-ip"):            "agy_dev_secret_2",
+	}}
+	if err := config.SaveTokens(config.TokensPathForConfig(cfgPath), tokens); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		proxyEnv string
+		badToks  []string
+	}{
+		{
+			name:     "hostname_proxy",
+			proxyEnv: "http://proxy.corp.local:8080",
+			badToks:  []string{"custom-dir", customDir, cfgPath, "proxy.corp.local", "8080", "hub.corp.example.com", "10.0.0.5", "8787", "alice@corp.com", "agy_dev_secret"},
+		},
+		{
+			name:     "ip_proxy",
+			proxyEnv: "http://10.0.0.5:3128",
+			badToks:  []string{"custom-dir", customDir, cfgPath, "10.0.0.5", "3128", "hub.corp.example.com", "8787", "alice@corp.com", "agy_dev_secret"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HTTPS_PROXY", tc.proxyEnv)
+			t.Setenv("HTTP_PROXY", tc.proxyEnv)
+			t.Setenv("NO_PROXY", "")
+
+			httpClient := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`{"ok":true,"version":"2.1.0"}`)),
+						Header:     make(http.Header),
+					}, nil
+				}),
+			}
+
+			for _, lang := range []i18n.Lang{i18n.LangEN, i18n.LangZH} {
+				rep := RunDoctor(context.Background(), DoctorOptions{
+					ConfigPath:   cfgPath,
+					DataDir:      customDir,
+					HomeDir:      homeDir,
+					GOOS:         "darwin",
+					HTTPClient:   httpClient,
+					RedactEmails: true,
+					Lang:         lang,
+					ServiceDeps: ServiceDeps{
+						GOOS:       "darwin",
+						HomeDir:    homeDir,
+						DataDir:    customDir,
+						ConfigPath: cfgPath,
+						RunCmd: func(_ context.Context, _ string, _ ...string) (string, error) {
+							return "not loaded", errors.New("exit 1")
+						},
+					},
+				})
+
+				var textBuf bytes.Buffer
+				rep.RenderTextVerbose(&textBuf, true)
+				jsonBytes, err := json.Marshal(rep)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var decoded DoctorReport
+				if err := json.Unmarshal(jsonBytes, &decoded); err != nil {
+					t.Fatal(err)
+				}
+				for _, out := range []string{textBuf.String(), string(jsonBytes)} {
+					for _, bad := range tc.badToks {
+						if strings.Contains(out, bad) {
+							t.Fatalf("lang=%s leaked %q in doctor --redact output:\n%s", lang, bad, out)
+						}
+					}
+					if !strings.Contains(out, "a***@corp.com") {
+						t.Fatalf("lang=%s expected redacted email a***@corp.com in output:\n%s", lang, out)
+					}
+				}
+				if !strings.Contains(textBuf.String(), "<redacted>") {
+					t.Fatalf("lang=%s expected <redacted> URL placeholder in text:\n%s", lang, textBuf.String())
+				}
+				var hubDetail string
+				for _, c := range decoded.Checks {
+					if c.Name == "hub" {
+						hubDetail = c.Detail
+					}
+				}
+				if !strings.Contains(hubDetail, "https://<redacted>") || !strings.Contains(hubDetail, "http://<redacted>") {
+					t.Fatalf("lang=%s expected redacted Hub and proxy URLs in decoded JSON hub detail, got %q", lang, hubDetail)
+				}
+			}
+		})
 	}
 }

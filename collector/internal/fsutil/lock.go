@@ -12,12 +12,17 @@ import (
 // already holds the exclusive lock.
 var ErrLockHeld = errors.New("exclusive lock is already held by another process")
 
-// DefaultDataDirLockFilename is the lock file placed inside the collector data directory.
-const DefaultDataDirLockFilename = ".agy-fairshare.lock"
+// DefaultDataDirLockFilename is the daemon lock file placed inside <dataDir>/state/.locks/.
+const DefaultDataDirLockFilename = "daemon.lock"
 
-// DataDirLockPath returns the lock file path for a collector data directory.
+// LocksDir returns <dataDir>/state/.locks.
+func LocksDir(dataDir string) string {
+	return filepath.Join(dataDir, "state", ".locks")
+}
+
+// DataDirLockPath returns the exclusive lock file path for a collector data directory.
 func DataDirLockPath(dataDir string) string {
-	return filepath.Join(dataDir, DefaultDataDirLockFilename)
+	return filepath.Join(LocksDir(dataDir), DefaultDataDirLockFilename)
 }
 
 // FileLock represents an active cross-process exclusive file lock.
@@ -45,6 +50,17 @@ func TryAcquireLock(lockPath string) (*FileLock, error) {
 // AcquireLock acquires an exclusive cross-process lock on lockPath, blocking until available.
 func AcquireLock(lockPath string) (*FileLock, error) {
 	return acquireLock(lockPath, true)
+}
+
+// WithFileLock acquires an exclusive cross-process lock on lockPath, executes fn,
+// and always releases the lock before returning.
+func WithFileLock(lockPath string, fn func() error) error {
+	lock, err := AcquireLock(lockPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Release() }()
+	return fn()
 }
 
 func openLockFile(lockPath string) (*os.File, error) {

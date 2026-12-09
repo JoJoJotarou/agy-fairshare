@@ -21,6 +21,9 @@ type UsageEvent struct {
 	CacheCreationTokens int64  `json:"cache_creation_tokens"`
 	OutputTokens        int64  `json:"output_tokens"`
 	EventTS             string `json:"event_ts"`
+	// StepKey is a local-only cross-scan deduplication key (<conversation_id>:<step_index>)
+	// stored in spool metadata and strictly omitted from server HTTP ingest JSON.
+	StepKey string `json:"-"`
 }
 
 // IngestBatch matches schema/json/ingest-batch.schema.json.

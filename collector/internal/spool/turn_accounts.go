@@ -53,11 +53,48 @@ type TurnAccountMarker struct {
 	Offset      int64  `json:"offset"`
 	Step        int    `json:"step,omitempty"`
 	AccountHash string `json:"account_hash"`
+	Client      string `json:"client,omitempty"`
 	IsGcpTos    bool   `json:"gcp_tos,omitempty"`
+	TrustedCLI  bool   `json:"trusted_cli,omitempty"`
+	BindingID   string `json:"binding_id,omitempty"`
 	TS          string `json:"ts"`
 }
 
-// TurnAccountStore persists append-only per-turn account markers in baseDir/turn-accounts.jsonl (0600),
+// NormalizeTurnClient maps client app names to short turn-account marker labels
+// ("agy-app", "agy-ide", "agy-cli", "t3-code").
+func NormalizeTurnClient(clientApp string) string {
+	switch strings.ToLower(strings.TrimSpace(clientApp)) {
+	case "antigravity-app", "agy-app":
+		return "agy-app"
+	case "antigravity-ide", "agy-ide":
+		return "agy-ide"
+	case "antigravity-cli", "agy-cli":
+		return "agy-cli"
+	case "t3-code":
+		return "t3-code"
+	default:
+		return strings.ToLower(strings.TrimSpace(clientApp))
+	}
+}
+
+// CanonicalClientApp maps short turn-account marker labels back to canonical client_app values
+// ("antigravity-app", "antigravity-ide", "antigravity-cli", "t3-code").
+func CanonicalClientApp(client string) string {
+	switch strings.ToLower(strings.TrimSpace(client)) {
+	case "agy-app", "antigravity-app":
+		return "antigravity-app"
+	case "agy-ide", "antigravity-ide":
+		return "antigravity-ide"
+	case "agy-cli", "antigravity-cli":
+		return "antigravity-cli"
+	case "t3-code":
+		return "t3-code"
+	default:
+		return strings.ToLower(strings.TrimSpace(client))
+	}
+}
+
+// TurnAccountStore persists append-only per-turn account markers in baseDir/state/turn-accounts.jsonl (0600),
 // storing only SHA-256 digests of canonical transcript paths and account emails, with bounded compaction.
 type TurnAccountStore struct {
 	mu          sync.Mutex
@@ -70,12 +107,12 @@ type TurnAccountStore struct {
 	hasStat     bool
 }
 
-// NewTurnAccountStore loads or initializes baseDir/turn-accounts.jsonl.
+// NewTurnAccountStore loads or initializes baseDir/state/turn-accounts.jsonl.
 // A missing file is treated as an empty store; malformed lines are ignored gracefully.
 func NewTurnAccountStore(baseDir string) (*TurnAccountStore, error) {
 	st := &TurnAccountStore{
-		path:     filepath.Join(baseDir, turnAccountsFilename),
-		lockPath: filepath.Join(baseDir, turnAccountsLockFilename),
+		path:     filepath.Join(baseDir, "state", turnAccountsFilename),
+		lockPath: filepath.Join(baseDir, "state", ".locks", turnAccountsLockFilename),
 		markers:  make(map[string][]TurnAccountMarker),
 	}
 	if err := st.Reload(); err != nil {
@@ -147,8 +184,10 @@ func (s *TurnAccountStore) reloadLocked() error {
 				if err := json.Unmarshal(trimmed, &m); err == nil {
 					m.PathHash = strings.ToLower(strings.TrimSpace(m.PathHash))
 					m.AccountHash = strings.ToLower(strings.TrimSpace(m.AccountHash))
-					// Never accept empty-account markers (prevents poisoning conversations).
-					if m.PathHash != "" && (m.AccountHash != "" || m.IsGcpTos) {
+					m.Client = NormalizeTurnClient(m.Client)
+					m.BindingID = strings.TrimSpace(m.BindingID)
+					// Never accept empty-account markers unless explicit GCP ToS or trusted-CLI boundary.
+					if m.PathHash != "" && (m.AccountHash != "" || m.IsGcpTos || m.TrustedCLI) {
 						lines++
 						appendGenerationMarker(next, m)
 					}
@@ -186,17 +225,23 @@ func appendGenerationMarker(byPath map[string][]TurnAccountMarker, m TurnAccount
 // current state differs from "none" (or offset wrapped backwards), preventing subsequent turns
 // from sticking to a preceding family account marker.
 func (s *TurnAccountStore) RecordNone(transcriptPath string, offset int64, step int, ts string) (bool, error) {
+	return s.RecordNoneForClient(transcriptPath, offset, step, "", ts)
+}
+
+// RecordNoneForClient is like RecordNone and also records the normalized client type.
+func (s *TurnAccountStore) RecordNoneForClient(transcriptPath string, offset int64, step int, client, ts string) (bool, error) {
 	return s.RecordIfChanged(TurnAccountMarker{
 		Path:        transcriptPath,
 		Offset:      offset,
 		Step:        step,
 		AccountHash: TurnAccountNone,
+		Client:      client,
 		TS:          ts,
 	})
 }
 
 // RecordIfChanged reloads the latest disk state under a short cross-process lock and appends a
-// hashed marker (or explicit "none"/"untrusted" cutoff sentinel) only when the account/gcp_tos
+// hashed marker (or explicit "none"/"untrusted" cutoff sentinel) only when the account/gcp_tos/client
 // state changed or the transcript offset wrapped backwards (truncation).
 // Empty-account markers (no Account/AccountHash and !IsGcpTos) are ignored.
 // Compaction is intentionally deferred to CompactIfNeeded() so synchronous hook paths stay O(1) append-only.
@@ -216,10 +261,12 @@ func (s *TurnAccountStore) RecordIfChanged(m TurnAccountMarker) (bool, error) {
 	default:
 		m.AccountHash = model.HashAccountEmail(m.AccountHash)
 	}
+	m.Client = NormalizeTurnClient(m.Client)
+	m.BindingID = strings.TrimSpace(m.BindingID)
 	m.Path = ""
 	m.Account = ""
 
-	if m.PathHash == "" || (m.AccountHash == "" && !m.IsGcpTos) {
+	if m.PathHash == "" || (m.AccountHash == "" && !m.IsGcpTos && !m.TrustedCLI) {
 		return false, nil
 	}
 
@@ -243,7 +290,12 @@ func (s *TurnAccountStore) RecordIfChanged(m TurnAccountMarker) (bool, error) {
 	existing := s.markers[m.PathHash]
 	if len(existing) > 0 {
 		prev := existing[len(existing)-1]
-		if prev.AccountHash == m.AccountHash && prev.IsGcpTos == m.IsGcpTos && m.Offset >= prev.Offset {
+		if prev.AccountHash == m.AccountHash &&
+			prev.IsGcpTos == m.IsGcpTos &&
+			prev.TrustedCLI == m.TrustedCLI &&
+			prev.BindingID == m.BindingID &&
+			prev.Client == m.Client &&
+			m.Offset >= prev.Offset {
 			return false, nil
 		}
 	}
@@ -370,6 +422,9 @@ func (s *TurnAccountStore) compactLocked() error {
 			lines++
 		}
 	}
+	if lines == s.lineCount && len(kept) == len(s.markers) {
+		return nil
+	}
 	if err := fsutil.WriteFileAtomic(s.path, buf.Bytes(), 0o600); err != nil {
 		return err
 	}
@@ -410,7 +465,7 @@ func (s *TurnAccountStore) FirstMarker(transcriptPath string) (TurnAccountMarker
 }
 
 // HasAccountSwitch reports whether the active generation for transcriptPath contains markers
-// belonging to more than one distinct (AccountHash, IsGcpTos) identity.
+// belonging to more than one distinct (AccountHash, IsGcpTos, Client) identity.
 func (s *TurnAccountStore) HasAccountSwitch(transcriptPath string) bool {
 	ph := HashMarkerPath(transcriptPath)
 	if ph == "" {
@@ -424,7 +479,11 @@ func (s *TurnAccountStore) HasAccountSwitch(transcriptPath string) bool {
 	}
 	first := ms[0]
 	for _, m := range ms[1:] {
-		if m.AccountHash != first.AccountHash || m.IsGcpTos != first.IsGcpTos {
+		if m.AccountHash != first.AccountHash ||
+			m.IsGcpTos != first.IsGcpTos ||
+			m.TrustedCLI != first.TrustedCLI ||
+			m.BindingID != first.BindingID ||
+			m.Client != first.Client {
 			return true
 		}
 	}
@@ -454,7 +513,7 @@ func (s *TurnAccountStore) Lookup(transcriptPath string, lineOffset int64) (Turn
 		return TurnAccountMarker{}, false
 	}
 	matched := markers[idx-1]
-	if matched.AccountHash == "" && !matched.IsGcpTos {
+	if matched.AccountHash == "" && !matched.IsGcpTos && !matched.TrustedCLI {
 		return TurnAccountMarker{}, false
 	}
 	return matched, true

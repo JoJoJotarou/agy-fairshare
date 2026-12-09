@@ -17,6 +17,7 @@ import (
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/i18n"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/identity"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/lifecycle"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
@@ -25,7 +26,7 @@ import (
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/syncer"
 )
 
-func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -46,21 +47,23 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.StringVar(&deviceID, "device-id", "", "Unique device_id (defaults to sanitized hostname)")
 	fs.Var(&emails, "email", "Local family email allowlist (comma-separated or repeated; never uploaded)")
 	fs.Var(&t3Instances, "t3-instance", "Local T3 Code provider instance ID allowlist (comma-separated or repeated)")
-	fs.StringVar(&configFlag, "config", "", "Path to device-config.json")
+	fs.StringVar(&configFlag, "config", "", "Path to config.json")
 	fs.BoolVar(&nonInteractive, "non-interactive", false, "Skip interactive TTY prompts for T3/CLI single-account trust")
 	fs.BoolVar(&trustCLI, "trust-cli", false, "Trust antigravity-cli in single-account mode for this group")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	lang := resolveLang(flagLang, configFlag)
+
 	if strings.TrimSpace(hubURL) == "" || strings.TrimSpace(enrollCode) == "" {
-		fmt.Fprintln(stderr, "error: --hub and --code are required")
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrRequired))
 		return 2
 	}
 
 	client := newClientFunc()
 	if _, err := syncer.ValidateHubURL(hubURL, client.AllowInsecureLoopback); err != nil {
-		fmt.Fprintf(stderr, "error: invalid --hub URL: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrInvalidHub, err))
 		return 2
 	}
 
@@ -70,7 +73,7 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	cfgPath, err := resolveConfigPath(configFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrPrefix, err))
 		return 1
 	}
 
@@ -78,7 +81,7 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// P0-3: Acquire cross-process exclusive lock before loading or mutating shared data dir.
 	lock, err := fsutil.TryAcquireLock(fsutil.DataDirLockPath(configDir))
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrPrefix, err))
 		return 1
 	}
 	lockReleased := false
@@ -107,7 +110,7 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		AgentVersion: Version,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "enroll failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrFailed, err))
 		return 1
 	}
 
@@ -118,10 +121,11 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			def := config.DefaultConfig(homeDir, runtime.GOOS)
 			cfg = &def
 		} else {
-			fmt.Fprintf(stderr, "load existing config failed: %v\n", err)
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrLoadConfig, err))
 			return 1
 		}
 	}
+	lang = resolveLangWithConfig(flagLang, cfg)
 
 	// Automatically include member's Google email returned by Hub (no manual --email needed!)
 	if strings.TrimSpace(resp.GoogleEmail) != "" {
@@ -131,12 +135,15 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// Reject binding the same Google account email to two different family groups / Hubs.
 	for _, em := range emails {
 		if conflict := cfg.FindEmailConflict(cleanHubURL, resp.GroupID, em); conflict != nil {
-			fmt.Fprintf(
+			fmt.Fprintln(
 				stderr,
-				"error: Google email %q is already bound to group %q (%s); a single Google account can only belong to one family group\n",
-				strings.ToLower(strings.TrimSpace(em)),
-				conflict.GroupID,
-				conflict.HubURL,
+				i18n.T(
+					lang,
+					i18n.KeyEnrollErrEmailConflict,
+					strings.ToLower(strings.TrimSpace(em)),
+					conflict.GroupID,
+					conflict.HubURL,
+				),
 			)
 			return 1
 		}
@@ -145,13 +152,13 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// Check single-account trust conflicts against other existing groups.
 	if trustCLI {
 		if conflict := findTrustedClientConflict(cfg, cleanHubURL, resp.GroupID, "antigravity-cli"); conflict != nil {
-			fmt.Fprintf(stderr, "error: antigravity-cli is already trusted by group %q (%s)\n", conflict.GroupID, conflict.HubURL)
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrCLIConflict, conflict.GroupID, conflict.HubURL))
 			return 1
 		}
 	}
 	for _, instID := range t3Instances {
 		if conflict := findT3InstanceConflict(cfg, cleanHubURL, resp.GroupID, instID); conflict != nil {
-			fmt.Fprintf(stderr, "error: T3 instance %q is already trusted by group %q (%s)\n", instID, conflict.GroupID, conflict.HubURL)
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrT3Conflict, instID, conflict.GroupID, conflict.HubURL))
 			return 1
 		}
 	}
@@ -166,14 +173,14 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	sp, err := spool.NewSpool(configDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "init spool failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrInitSpool, err))
 		return 1
 	}
 	if qPath, err := sp.QuarantineIfEnrollmentChanged(storageKey, prevHubURL, prevUserID, cleanHubURL, resp.UserID); err != nil {
-		fmt.Fprintf(stderr, "quarantine old spool failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrQuarantine, err))
 		return 1
 	} else if qPath != "" {
-		fmt.Fprintf(stdout, "Quarantined previous spool for group %q to %s\n", resp.GroupID, qPath)
+		fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollQuarantined, resp.GroupID, qPath))
 	}
 
 	accountFilter := config.DefaultAccountFilter(homeDir, runtime.GOOS, emails, t3Instances)
@@ -203,8 +210,7 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 					if findT3InstanceConflict(cfg, cleanHubURL, resp.GroupID, inst.InstanceID) != nil {
 						continue
 					}
-					fmt.Fprintf(stdout, "Discovered T3 Code instance %s (%s) without an OAuth email file.\nDo you ONLY use this family group's account in %s? [y/N]: ",
-						inst.DisplayName, inst.InstanceID, inst.DisplayName)
+					fmt.Fprint(stdout, i18n.T(lang, i18n.KeyEnrollPromptT3, inst.DisplayName, inst.InstanceID, inst.DisplayName))
 					if readYesNo(promptReader) {
 						accountFilter.T3Instances = appendUniqueString(accountFilter.T3Instances, inst.InstanceID, false)
 					}
@@ -217,7 +223,7 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			if !hasCLIReadableAccount(resolver, accountFilter.CLIOAuthTokenPaths) &&
 				!sliceContainsFold(accountFilter.TrustedClients, "antigravity-cli") &&
 				findTrustedClientConflict(cfg, cleanHubURL, resp.GroupID, "antigravity-cli") == nil {
-				fmt.Fprint(stdout, "Detected Antigravity CLI (~/.gemini/antigravity-cli/brain) without an OAuth email file.\nDo you ONLY use this family group's account in Antigravity CLI? [y/N]: ")
+				fmt.Fprint(stdout, i18n.T(lang, i18n.KeyEnrollPromptCLI))
 				if readYesNo(promptReader) {
 					accountFilter.TrustedClients = appendUniqueString(accountFilter.TrustedClients, "antigravity-cli", true)
 				}
@@ -237,26 +243,26 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	cfg.UpsertGroup(binding)
 
 	if err := config.SaveConfig(cfgPath, cfg); err != nil {
-		fmt.Fprintf(stderr, "save config failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrSaveConfig, err))
 		return 1
 	}
 
 	tokensPath := config.TokensPathForConfig(cfgPath)
 	tokens, err := config.LoadTokens(tokensPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "load tokens failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrLoadTokens, err))
 		return 1
 	}
 	tokens.SetForBinding(cleanHubURL, resp.GroupID, resp.DeviceToken)
 	if err := config.SaveTokens(tokensPath, tokens); err != nil {
-		fmt.Fprintf(stderr, "save tokens failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrSaveTokens, err))
 		return 1
 	}
 
 	// P1-17: Clear any prior persistent 401 revocation entry now that a new token is saved.
-	if revStore, err := spool.NewRevocationStore(configDir); err == nil {
-		_ = revStore.Clear(storageKey)
-		_ = revStore.Clear(resp.GroupID)
+	if syncStore, err := spool.NewSyncStore(configDir); err == nil {
+		_ = syncStore.ClearRevoked(storageKey)
+		_ = syncStore.ClearRevoked(resp.GroupID)
 	}
 
 	releaseLock()
@@ -265,25 +271,34 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(resp.GroupName) != "" {
 		groupLabel = fmt.Sprintf("%s (%s)", resp.GroupName, resp.GroupID)
 	}
-	fmt.Fprintf(stdout, "Enrolled device %q for user %q in group %s\n", resp.DeviceID, resp.UserID, groupLabel)
+	fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollDone, resp.DeviceID, resp.UserID, groupLabel))
 	if len(binding.AccountFilter.FamilyEmails) > 0 {
-		fmt.Fprintf(stdout, "Matched Google email(s): %s\n", strings.Join(binding.AccountFilter.FamilyEmails, ", "))
+		fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollMatchedEmails, strings.Join(binding.AccountFilter.FamilyEmails, ", ")))
 	}
 	if len(binding.AccountFilter.T3Instances) > 0 {
-		fmt.Fprintf(stdout, "Trusted T3 instance(s): %s\n", strings.Join(binding.AccountFilter.T3Instances, ", "))
+		fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollTrustedT3, strings.Join(binding.AccountFilter.T3Instances, ", ")))
 	}
 	if len(binding.AccountFilter.TrustedClients) > 0 {
-		fmt.Fprintf(stdout, "Trusted client(s): %s\n", strings.Join(binding.AccountFilter.TrustedClients, ", "))
+		fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollTrustedClients, strings.Join(binding.AccountFilter.TrustedClients, ", ")))
 	}
-	fmt.Fprintf(stdout, "Config: %s\n", cfgPath)
-	fmt.Fprintf(stdout, "State cache: %s\n", binding.StateCachePath)
-	warnUnmatchedBindings(cfg, stderr)
+	fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollConfigLine, cfgPath))
+	fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollStateCacheLine, binding.StateCachePath))
+	warnUnmatchedBindings(cfg, lang, stderr)
 
-	fmt.Fprintln(stdout, "\nNext steps:")
-	fmt.Fprintln(stdout, "  1. agy-fairshare install-plugin    # Install PreInvocation hook for multi-account attribution & quota warnings")
-	fmt.Fprintln(stdout, "  2. agy-fairshare service install   # Start background collector daemon")
-	fmt.Fprintln(stdout, "  3. agy-fairshare doctor            # Verify local setup, accounts, and Hub connectivity")
-	fmt.Fprintln(stdout, "  4. agy-fairshare backfill --since <RFC3339> --dry-run  # (Optional) Preview historical usage backfill")
+	nextStepCfgArg := ""
+	if defPath, defErr := config.DefaultConfigPath(); defErr != nil || filepath.Clean(cfgPath) != filepath.Clean(defPath) {
+		quoted := cfgPath
+		if strings.ContainsAny(cfgPath, " \t") {
+			quoted = fmt.Sprintf("%q", cfgPath)
+		}
+		nextStepCfgArg = " --config " + quoted
+	}
+
+	fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollNextStepsTitle))
+	fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollNextStep1, nextStepCfgArg))
+	fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollNextStep2, nextStepCfgArg))
+	fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollNextStep3, nextStepCfgArg))
+	fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollNextStep4, nextStepCfgArg))
 	return 0
 }
 
@@ -366,7 +381,7 @@ func detectLocalAccountEmails(cfg *config.DeviceConfig) []string {
 	return out
 }
 
-func warnUnmatchedBindings(cfg *config.DeviceConfig, stderr io.Writer) {
+func warnUnmatchedBindings(cfg *config.DeviceConfig, lang i18n.Lang, stderr io.Writer) {
 	if cfg == nil || stderr == nil {
 		return
 	}
@@ -397,11 +412,9 @@ func warnUnmatchedBindings(cfg *config.DeviceConfig, stderr io.Writer) {
 			}
 		}
 		if !matched {
-			fmt.Fprintf(
+			fmt.Fprintln(
 				stderr,
-				"warning: bound Google email %v does not match locally logged-in account(s) %v; update the member's email in Web UI (next sync auto-updates) or log in with the matching account\n",
-				redactedFamily,
-				redactedDetected,
+				i18n.T(lang, i18n.KeyEnrollWarnUnmatched, redactedFamily, redactedDetected),
 			)
 		}
 	}

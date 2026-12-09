@@ -15,7 +15,6 @@ import (
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/identity"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
-	"github.com/JoJoJotarou/agy-fairshare/collector/internal/router"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
 )
 
@@ -62,7 +61,7 @@ func cmdHookPreInvocation(args []string, stdin io.Reader, stdout io.Writer) int 
 	fs := flag.NewFlagSet("hook pre-invocation", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var configFlag string
-	fs.StringVar(&configFlag, "config", "", "Path to device-config.json")
+	fs.StringVar(&configFlag, "config", "", "Path to config.json")
 	if err := fs.Parse(args); err != nil {
 		return writeEmptyHookResponse(stdout)
 	}
@@ -97,7 +96,7 @@ func cmdHookPreInvocation(args []string, stdin io.Reader, stdout io.Writer) int 
 				var target *config.GroupBinding
 				var verified bool
 				if clientApp != "" {
-					target, verified = router.New(cfg.Groups).RouteVerified(clientApp, hint.AccountEmail, hint.T3InstanceID, hint.IsGcpTos)
+					target, verified = identity.NewRouter(cfg.Groups).RouteVerified(clientApp, hint.AccountEmail, hint.T3InstanceID, hint.IsGcpTos)
 					if target != nil {
 						statePath = strings.TrimSpace(target.StateCachePath)
 					}
@@ -119,11 +118,22 @@ func cmdHookPreInvocation(args []string, stdin io.Reader, stdout io.Writer) int 
 								Offset:   offset,
 								Step:     input.InitialNumSteps,
 								Account:  hint.AccountEmail,
+								Client:   clientApp,
 								IsGcpTos: hint.IsGcpTos,
 								TS:       nowTS,
 							})
-						} else if !(!transientErr && target != nil && verified && hint.AccountEmail == "" && !hint.IsGcpTos) {
-							_, _ = turnStore.RecordNone(input.TranscriptPath, offset, input.InitialNumSteps, nowTS)
+						} else if !transientErr && target != nil && verified && hint.AccountEmail == "" && !hint.IsGcpTos {
+							_, _ = turnStore.RecordIfChanged(spool.TurnAccountMarker{
+								Path:       input.TranscriptPath,
+								Offset:     offset,
+								Step:       input.InitialNumSteps,
+								Client:     clientApp,
+								TrustedCLI: true,
+								BindingID:  config.BindingKey(target.HubURL, target.GroupID),
+								TS:         nowTS,
+							})
+						} else {
+							_, _ = turnStore.RecordNoneForClient(input.TranscriptPath, offset, input.InitialNumSteps, clientApp, nowTS)
 						}
 					}
 				}
@@ -187,11 +197,10 @@ func cmdHookPreInvocation(args []string, stdin io.Reader, stdout io.Writer) int 
 type hookAdvisorySeenEntry struct {
 	Status   string `json:"status"`
 	CycleKey string `json:"cycle_key"`
-	SeenAt   string `json:"seen_at"`
 }
 
 func hookAdvisorySeenPath(dataDir string) string {
-	return filepath.Join(dataDir, "hook-advisory-seen.json")
+	return filepath.Join(dataDir, "state", "hook-seen.json")
 }
 
 func hookAdvisoryCycleKey(st model.LocalStateCache) string {
@@ -247,7 +256,6 @@ func claimHookWarnOnce(dataDir, groupKey string, st model.LocalStateCache) bool 
 	seen[groupKey] = hookAdvisorySeenEntry{
 		Status:   st.Status,
 		CycleKey: cycleKey,
-		SeenAt:   time.Now().UTC().Format("2006-01-02T15:04:05Z"),
 	}
 	if raw, err := json.Marshal(seen); err == nil {
 		_ = fsutil.WriteFileAtomic(seenPath, append(raw, '\n'), 0o600)

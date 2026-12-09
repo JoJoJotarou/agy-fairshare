@@ -99,7 +99,7 @@ func newBackfillID(now time.Time) string {
 // Backfill implements manual `agy-fairshare backfill --since <rfc3339> [--until <rfc3339>] [--source <s1,s2>] [--group <id>] [--owned-only] [--dry-run]`.
 // It scans local logs from offset 0 without altering live checkpoints or live logs_flushed_until,
 // includes unowned pre-enrollment conversations by default (unless opts.OwnedOnly is true) while
-// always blocking explicit conversation_owners.json conflicts, filters events in [Since, Until),
+// always blocking explicit state/scan.json owner conflicts, filters events in [Since, Until),
 // and either previews detailed breakdowns (DryRun=true, zero HTTP calls) or uploads chunks tagged
 // with a shared backfill_id and is_backfill=true.
 func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillResult, error) {
@@ -140,7 +140,7 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 
 	grouped := make(map[string][]model.UsageEvent)
 	groupDisplayID := make(map[string]string)
-	seenIDs := make(map[string]map[string]struct{})
+	seenIdxByID := make(map[string]map[string]int)
 	groupSourceStats := make(map[string]map[string]*sourceAccum)
 	groupSkippedOwnedOnly := make(map[string]int)
 	groupSkippedConflict := make(map[string]int)
@@ -218,10 +218,10 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 
 			convID := parser.ExtractConversationID(filePath)
 			convKey := conversationOwnerKey(src.rootID, convID)
-			owner, hasOwner := d.owners.Get(convKey)
+			owner, hasOwner := d.scan.GetOwner(convKey)
 
 			if !hasMarkers {
-				// Always reject explicit owner conflicts in conversation_owners.json.
+				// Always reject explicit owner conflicts in state/scan.json.
 				if hasOwner && ownerConflicts(owner, sourceTargetKey, normHintEmail) {
 					groupSkippedConflict[sourceTargetKey]++
 					totalSkippedConflict++
@@ -249,79 +249,74 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 				continue
 			}
 
+			turnCtx := turnOwnerContext{
+				rt:               rt,
+				clientApp:        src.clientApp,
+				filePath:         filePath,
+				hasMarkers:       hasMarkers,
+				transientErr:     false,
+				normHintEmail:    normHintEmail,
+				fallbackTarget:   target,
+				fallbackVerified: verified && sourceMatchesGroupFilter,
+				fallbackKey:      sourceTargetKey,
+				owner:            owner,
+				hasOwner:         hasOwner,
+				requireVerified:  true,
+			}
+
 			countedPreMarkerConflict := false
 			countedPreMarkerOwnedOnly := false
 
 			for i, ev := range res.Events {
-				var evTarget *config.GroupBinding
-				var evIsOwned bool
-
-				if hasMarkers {
-					var lineOff int64
-					if i < len(res.EventOffsets) {
-						lineOff = res.EventOffsets[i]
+				var lineOff int64
+				if i < len(res.EventOffsets) {
+					lineOff = res.EventOffsets[i]
+				}
+				tr := d.resolveTurnOwner(turnCtx, lineOff, opts.OwnedOnly)
+				switch tr.outcome {
+				case turnOwnerConflict:
+					if !countedPreMarkerConflict {
+						groupSkippedConflict[sourceTargetKey]++
+						totalSkippedConflict++
+						countedPreMarkerConflict = true
 					}
-					if m, ok := d.turnAccounts.Lookup(filePath, lineOff); ok {
-						if spool.IsNoneAccountMarker(m.AccountHash) {
-							continue
-						}
-						t, v := rt.RouteVerified(src.clientApp, m.AccountHash, "", m.IsGcpTos)
-						if t == nil || !v {
-							continue
-						}
-						tk := d.keyForBinding(t)
-						if groupFilter != "" && t.GroupID != groupFilter && tk != groupFilter {
-							continue
-						}
-						evTarget = t
-						evIsOwned = true
-					} else {
-						// Pre-marker historical line before plugin install: do NOT blindly attribute
-						// to current family account if an account switch already occurred in this file!
-						if d.isPreMarkerFallbackUnsafe(filePath, normHintEmail) {
-							continue
-						}
-						if target == nil || !verified || !sourceMatchesGroupFilter {
-							continue
-						}
-						if hasOwner && ownerConflicts(owner, sourceTargetKey, normHintEmail) {
-							if !countedPreMarkerConflict {
-								groupSkippedConflict[sourceTargetKey]++
-								totalSkippedConflict++
-								countedPreMarkerConflict = true
-							}
-							continue
-						}
-						isOwned := hasOwner && owner.VerifiedAt != ""
-						if opts.OwnedOnly && !isOwned {
-							if !countedPreMarkerOwnedOnly {
-								groupSkippedOwnedOnly[sourceTargetKey]++
-								totalSkippedOwnedOnly++
-								countedPreMarkerOwnedOnly = true
-							}
-							continue
-						}
-						evTarget = target
-						evIsOwned = isOwned
+					continue
+				case turnOwnerUnownedSkipped:
+					if !countedPreMarkerOwnedOnly {
+						groupSkippedOwnedOnly[sourceTargetKey]++
+						totalSkippedOwnedOnly++
+						countedPreMarkerOwnedOnly = true
 					}
-				} else {
-					evTarget = target
-					evIsOwned = hasOwner && owner.VerifiedAt != ""
+					continue
+				case turnOwnerMatched:
+				default:
+					continue
+				}
+				evTarget := tr.target
+				if evTarget == nil {
+					continue
+				}
+				evTargetKey := d.keyForBinding(evTarget)
+				if groupFilter != "" && evTarget.GroupID != groupFilter && evTargetKey != groupFilter {
+					continue
+				}
+				if tr.clientApp != "" {
+					ev.ClientApp = tr.clientApp
 				}
 
-				evTargetKey := d.keyForBinding(evTarget)
 				groupDisplayID[evTargetKey] = evTarget.GroupID
-				if seenIDs[evTargetKey] == nil {
-					seenIDs[evTargetKey] = make(map[string]struct{})
+				if seenIdxByID[evTargetKey] == nil {
+					seenIdxByID[evTargetKey] = make(map[string]int)
 				}
 				if groupSourceStats[evTargetKey] == nil {
 					groupSourceStats[evTargetKey] = make(map[string]*sourceAccum)
 				}
 
-				if _, dup := seenIDs[evTargetKey][ev.EventID]; dup {
+				if existingIdx, dup := seenIdxByID[evTargetKey][ev.EventID]; dup {
+					grouped[evTargetKey][existingIdx] = ev
 					continue
 				}
-				seenIDs[evTargetKey][ev.EventID] = struct{}{}
+				seenIdxByID[evTargetKey][ev.EventID] = len(grouped[evTargetKey])
 				grouped[evTargetKey] = append(grouped[evTargetKey], ev)
 
 				acc := groupSourceStats[evTargetKey][src.rootID]
@@ -329,14 +324,14 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 					acc = &sourceAccum{
 						stats: SourceBackfillStats{
 							RootID:    src.rootID,
-							ClientApp: src.clientApp,
+							ClientApp: ev.ClientApp,
 						},
 						convs: make(map[string]struct{}),
 					}
 					groupSourceStats[evTargetKey][src.rootID] = acc
 				}
 				acc.stats.MatchedEvents++
-				if evIsOwned {
+				if tr.isOwned {
 					acc.stats.OwnedEvents++
 				} else {
 					acc.stats.UnownedEvents++
@@ -440,6 +435,12 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 
 		backfillID := newBackfillID(d.now())
 
+		// Persist backfill_id BEFORE sending the first HTTP ingest batch so `--rollback` can undo
+		// partial uploads even if a later batch fails or state/backfills.json is unwritable.
+		if saveErr := d.saveBackfillRecord(backfillID, displayGroupID, gid, hubURL, sinceUTC, untilUTC, cleanSourceFilters, opts.OwnedOnly, gres); saveErr != nil {
+			return result, fmt.Errorf("persist backfill_id %s for group %q before upload: %w", backfillID, displayGroupID, saveErr)
+		}
+
 		// P1-6: Backfill uploads send last confirmed live flush watermark (NEVER advance live watermark).
 		summary, err := d.client.IngestEventsWithBackfillID(ctx, hubURL, token, events, confirmedWM, true, backfillID)
 		if summary != nil {
@@ -451,27 +452,39 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 			gres.BatchesSent = summary.BatchesSent
 		}
 		if err != nil {
+			finalID := backfillID
+			if summary != nil && summary.BackfillID != "" {
+				finalID = summary.BackfillID
+			}
+			if summary != nil && summary.AcceptedCount > 0 {
+				gres.BackfillID = finalID
+			}
+			if saveErr := d.saveBackfillRecord(finalID, displayGroupID, gid, hubURL, sinceUTC, untilUTC, cleanSourceFilters, opts.OwnedOnly, gres); saveErr != nil {
+				return result, fmt.Errorf("backfill group %q failed (backfill_id=%s, save error: %v): %w", displayGroupID, finalID, saveErr, err)
+			}
 			if errors.Is(err, ErrUnauthorized) {
 				d.markGroupRevoked(gid)
 				gres.Revoked = true
-				continue
+				if gres.BackfillID != "" {
+					return result, fmt.Errorf("backfill group %q unauthorized after partial upload (%d accepted, backfill_id=%s): %w", displayGroupID, summary.AcceptedCount, gres.BackfillID, err)
+				}
+				return result, fmt.Errorf("backfill group %q unauthorized: %w", displayGroupID, err)
 			}
-			// If earlier chunks already inserted rows before a later chunk failed, preserve backfill_id so user can undo.
-			if summary != nil && summary.AcceptedCount > 0 {
-				gres.BackfillID = backfillID
-				d.saveBackfillRecord(backfillID, displayGroupID, gid, hubURL, sinceUTC, untilUTC, cleanSourceFilters, opts.OwnedOnly, gres)
-				return result, fmt.Errorf("backfill group %q partially uploaded (%d accepted, backfill_id=%s): %w", displayGroupID, summary.AcceptedCount, backfillID, err)
+			if gres.BackfillID != "" {
+				return result, fmt.Errorf("backfill group %q partially uploaded (%d accepted, backfill_id=%s): %w", displayGroupID, summary.AcceptedCount, gres.BackfillID, err)
 			}
-			return result, fmt.Errorf("backfill group %q: %w", displayGroupID, err)
+			return result, fmt.Errorf("backfill group %q (backfill_id=%s): %w", displayGroupID, finalID, err)
 		}
 
-		if summary.AcceptedCount > 0 {
-			finalID := backfillID
-			if summary.BackfillID != "" {
-				finalID = summary.BackfillID
-			}
+		finalID := backfillID
+		if summary != nil && summary.BackfillID != "" {
+			finalID = summary.BackfillID
+		}
+		if summary != nil && summary.AcceptedCount > 0 {
 			gres.BackfillID = finalID
-			d.saveBackfillRecord(finalID, displayGroupID, gid, hubURL, sinceUTC, untilUTC, cleanSourceFilters, opts.OwnedOnly, gres)
+		}
+		if saveErr := d.saveBackfillRecord(finalID, displayGroupID, gid, hubURL, sinceUTC, untilUTC, cleanSourceFilters, opts.OwnedOnly, gres); saveErr != nil {
+			return result, fmt.Errorf("update backfill history for backfill_id=%s: %w", finalID, saveErr)
 		}
 	}
 
@@ -485,9 +498,9 @@ func (d *Daemon) saveBackfillRecord(
 	sources []string,
 	ownedOnly bool,
 	gres *GroupBackfillResult,
-) {
+) error {
 	if d.backfills == nil || backfillID == "" || gres == nil {
-		return
+		return nil
 	}
 	untilStr := ""
 	if untilUTC != nil && !untilUTC.IsZero() {
@@ -511,7 +524,9 @@ func (d *Daemon) saveBackfillRecord(
 	}
 	if err := d.backfills.Record(rec); err != nil {
 		d.logger.Printf("backfill history save error: %v", err)
+		return err
 	}
+	return nil
 }
 
 // ListBackfills returns locally recorded manual backfill runs (newest first), optionally filtered by groupID.

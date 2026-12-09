@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
 )
 
@@ -57,6 +58,7 @@ type ServiceStatus struct {
 	OS          string `json:"os"`
 	ServiceName string `json:"service_name"`
 	Installed   bool   `json:"installed"`
+	Enabled     bool   `json:"enabled"`
 	Running     bool   `json:"running"`
 	PID         int    `json:"pid,omitempty"`
 	UnitPath    string `json:"unit_path"`
@@ -80,7 +82,7 @@ func NewServiceManager(deps ServiceDeps) *ServiceManager {
 		}
 	}
 	if strings.TrimSpace(deps.ConfigPath) == "" && strings.TrimSpace(deps.DataDir) != "" {
-		deps.ConfigPath = filepath.Join(deps.DataDir, "device-config.json")
+		deps.ConfigPath = filepath.Join(deps.DataDir, config.DefaultConfigFilename)
 	}
 	if strings.TrimSpace(deps.DataDir) == "" && strings.TrimSpace(deps.ConfigPath) != "" {
 		deps.DataDir = filepath.Dir(deps.ConfigPath)
@@ -89,7 +91,7 @@ func NewServiceManager(deps ServiceDeps) *ServiceManager {
 		deps.DataDir = filepath.Join(deps.HomeDir, ".agy-fairshare")
 	}
 	if strings.TrimSpace(deps.ConfigPath) == "" && strings.TrimSpace(deps.DataDir) != "" {
-		deps.ConfigPath = filepath.Join(deps.DataDir, "device-config.json")
+		deps.ConfigPath = filepath.Join(deps.DataDir, config.DefaultConfigFilename)
 	}
 	if strings.TrimSpace(deps.BinaryPath) == "" {
 		if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
@@ -129,7 +131,7 @@ func (m *ServiceManager) UnitPath() string {
 	case "darwin":
 		return filepath.Join(m.deps.HomeDir, "Library", "LaunchAgents", LaunchdLabel+".plist")
 	case "windows":
-		return filepath.Join(m.deps.DataDir, "collector-launch.vbs")
+		return filepath.Join(m.deps.DataDir, "state", "collector-launch.vbs")
 	default:
 		return filepath.Join(m.deps.HomeDir, ".config", "systemd", "user", SystemdServiceName)
 	}
@@ -437,6 +439,7 @@ func (m *ServiceManager) statusDarwin(ctx context.Context) ServiceStatus {
 	}
 	if _, err := os.Stat(plistPath); err == nil {
 		st.Installed = true
+		st.Enabled = true
 	}
 
 	out, err := m.deps.RunCmd(ctx, "launchctl", "print", m.darwinTarget())
@@ -575,6 +578,12 @@ func (m *ServiceManager) statusLinux(ctx context.Context) ServiceStatus {
 		st.Installed = true
 	}
 
+	enabledOut, enabledErr := m.deps.RunCmd(ctx, "systemctl", "--user", "is-enabled", SystemdServiceName)
+	enabledStr := strings.TrimSpace(enabledOut)
+	if enabledErr == nil && isSystemdEnabledState(enabledStr) {
+		st.Enabled = true
+	}
+
 	activeOut, activeErr := m.deps.RunCmd(ctx, "systemctl", "--user", "is-active", SystemdServiceName)
 	stateStr := strings.TrimSpace(activeOut)
 	if activeErr == nil && stateStr == "active" {
@@ -591,6 +600,8 @@ func (m *ServiceManager) statusLinux(ctx context.Context) ServiceStatus {
 	switch {
 	case st.Running:
 		st.Detail = fmt.Sprintf("active (pid=%d)", st.PID)
+	case st.Installed && stateStr != "" && enabledStr != "":
+		st.Detail = fmt.Sprintf("installed (%s, %s)", stateStr, enabledStr)
 	case st.Installed && stateStr != "":
 		st.Detail = fmt.Sprintf("installed (%s)", stateStr)
 	case st.Installed:
@@ -599,6 +610,15 @@ func (m *ServiceManager) statusLinux(ctx context.Context) ServiceStatus {
 		st.Detail = "not installed"
 	}
 	return st
+}
+
+func isSystemdEnabledState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "enabled", "enabled-runtime", "static", "indirect", "alias":
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *ServiceManager) checkLinuxLingerHint(ctx context.Context) string {
@@ -658,15 +678,15 @@ func quoteSystemdArg(s string) string {
 // --- Windows (schtasks + hidden VBS launcher) ---
 
 func (m *ServiceManager) windowsCmdPath() string {
-	return filepath.Join(m.deps.DataDir, "collector-run.cmd")
+	return filepath.Join(m.deps.DataDir, "state", "collector-run.cmd")
 }
 
 func (m *ServiceManager) windowsPIDPath() string {
-	return filepath.Join(m.deps.DataDir, "collector.pid")
+	return filepath.Join(m.deps.DataDir, "state", "collector.pid")
 }
 
 func (m *ServiceManager) windowsStopMarkerPath() string {
-	return filepath.Join(m.deps.DataDir, "collector.stop")
+	return filepath.Join(m.deps.DataDir, "state", "collector.stop")
 }
 
 func (m *ServiceManager) installWindows(ctx context.Context) (ServiceInstallResult, error) {
@@ -770,6 +790,7 @@ func (m *ServiceManager) statusWindows(ctx context.Context) ServiceStatus {
 	}
 
 	st.Installed = true
+	st.Enabled = true
 	pids := m.findWindowsCollectorPIDs(ctx)
 	if len(pids) > 0 {
 		st.Running = true
@@ -823,7 +844,8 @@ func (m *ServiceManager) findWindowsCollectorPIDs(ctx context.Context) []int {
 		}
 	}
 
-	// 1. Check collector.pid and verify liveness via locale-independent `tasklist /FO CSV /NH`.
+	// Check state/collector.pid and verify liveness via locale-independent `tasklist /FO CSV /NH`.
+	// Never kill arbitrary processes by IMAGENAME alone.
 	if raw, err := os.ReadFile(m.windowsPIDPath()); err == nil {
 		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && pid > 0 && pid != selfPID {
 			out, tlErr := m.deps.RunCmd(ctx, "tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH")
@@ -833,15 +855,6 @@ func (m *ServiceManager) findWindowsCollectorPIDs(ctx context.Context) []int {
 						addPID(row)
 					}
 				}
-			}
-		}
-	}
-
-	// 2. Fallback: query active processes by executable name (locale-independent CSV output).
-	if len(pids) == 0 {
-		if out, err := m.deps.RunCmd(ctx, "tasklist", "/FI", "IMAGENAME eq "+exeName, "/FO", "CSV", "/NH"); err == nil {
-			for _, pid := range parseTasklistCSVPIDs(out, exeName) {
-				addPID(pid)
 			}
 		}
 	}
@@ -866,13 +879,17 @@ func parseTasklistCSVPIDs(out, exeName string) []int {
 	if err != nil {
 		return nil
 	}
+	wantExe := filepath.Base(strings.ReplaceAll(strings.TrimSpace(exeName), `\`, `/`))
 	var pids []int
 	for _, fields := range rows {
 		if len(fields) < 2 {
 			continue
 		}
-		img := strings.TrimSpace(fields[0])
-		if !strings.EqualFold(img, exeName) && !strings.Contains(strings.ToLower(img), "agy-fairshare") {
+		imgBase := filepath.Base(strings.ReplaceAll(strings.TrimSpace(fields[0]), `\`, `/`))
+		matched := (wantExe != "" && strings.EqualFold(imgBase, wantExe)) ||
+			strings.EqualFold(imgBase, "agy-fairshare.exe") ||
+			strings.EqualFold(imgBase, "agy-fairshare")
+		if !matched {
 			continue
 		}
 		if pid, convErr := strconv.Atoi(strings.TrimSpace(fields[1])); convErr == nil && pid > 0 {

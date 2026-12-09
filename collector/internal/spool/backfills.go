@@ -48,12 +48,12 @@ type BackfillStore struct {
 	records  []BackfillRecord
 }
 
-// NewBackfillStore loads or initializes baseDir/backfills.json.
+// NewBackfillStore loads or initializes baseDir/state/backfills.json.
 func NewBackfillStore(baseDir string) (*BackfillStore, error) {
-	path := filepath.Join(baseDir, "backfills.json")
+	path := filepath.Join(baseDir, "state", "backfills.json")
 	st := &BackfillStore{
 		path:     path,
-		lockPath: filepath.Join(baseDir, backfillsLockFilename),
+		lockPath: filepath.Join(baseDir, "state", ".locks", backfillsLockFilename),
 		records:  []BackfillRecord{},
 	}
 	if err := st.Load(); err != nil {

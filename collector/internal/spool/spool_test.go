@@ -1,6 +1,7 @@
 package spool
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -193,12 +194,15 @@ func TestSpool_CorruptLinesQuarantinedAndSurfaced(t *testing.T) {
 		t.Fatalf("expected valid ev1 preserved alongside corrupt error, got %+v", got)
 	}
 
-	corruptRaw, err := os.ReadFile(p + ".corrupt")
+	corruptRaw, err := os.ReadFile(corruptErr.CorruptPath)
 	if err != nil {
-		t.Fatalf("read .corrupt file failed: %v", err)
+		t.Fatalf("read quarantine corrupt file failed: %v", err)
+	}
+	if !strings.Contains(filepath.ToSlash(corruptErr.CorruptPath), "/spool/quarantine/") {
+		t.Fatalf("expected corrupt file under spool/quarantine/, got %q", corruptErr.CorruptPath)
 	}
 	if !strings.Contains(string(corruptRaw), "{not valid json") {
-		t.Fatalf("expected corrupt line saved in .corrupt, got: %s", string(corruptRaw))
+		t.Fatalf("expected corrupt line saved in quarantine, got: %s", string(corruptRaw))
 	}
 
 	// Subsequent Peek on cleaned live spool MUST return nil error and valid ev1.
@@ -252,15 +256,15 @@ func TestSpool_EnrollmentIsolationQuarantinesOnHubOrUserChange(t *testing.T) {
 	}
 }
 
-func TestCheckpointOwnerRevokedWatermarkStores_PersistenceAnd0600(t *testing.T) {
+func TestScanAndSyncStores_PersistenceAnd0600(t *testing.T) {
 	dir := t.TempDir()
 
-	// 1. CheckpointStore with FileID, TailFingerprint, InitializedRoots
-	cs1, err := NewCheckpointStore(dir)
+	// 1. ScanStore (checkpoints + initialized_roots + conversation_owners in state/scan.json)
+	scan1, err := NewScanStore(dir)
 	if err != nil {
-		t.Fatalf("NewCheckpointStore failed: %v", err)
+		t.Fatalf("NewScanStore failed: %v", err)
 	}
-	cs1.Set("/tmp/a/transcript.jsonl", FileCheckpoint{
+	scan1.SetCheckpoint("/tmp/a/transcript.jsonl", FileCheckpoint{
 		Offset:          4096,
 		Size:            4096,
 		ModTimeUnix:     1700000000,
@@ -268,84 +272,61 @@ func TestCheckpointOwnerRevokedWatermarkStores_PersistenceAnd0600(t *testing.T) 
 		TailFingerprint: "deadbeef",
 		LastEventTS:     "2026-12-07T14:30:00Z",
 	})
-	cs1.MarkRootInitialized("agy_app|/tmp/a", time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC))
-	if err := cs1.Save(); err != nil {
-		t.Fatalf("Save checkpoints failed: %v", err)
+	scan1.MarkRootInitialized("agy_app|/tmp/a", time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC))
+	scan1.SetOwner("agy_app|conv-1", ConversationOwner{Email: "Alice@Gmail.com", GroupID: "home-ultra", VerifiedAt: "2026-12-07T14:00:00Z"})
+	if err := scan1.Save(); err != nil {
+		t.Fatalf("Save scan state failed: %v", err)
 	}
 
-	cs2, err := NewCheckpointStore(dir)
+	scan2, err := NewScanStore(dir)
 	if err != nil {
-		t.Fatalf("reload checkpoints failed: %v", err)
+		t.Fatalf("reload scan state failed: %v", err)
 	}
-	cp, ok := cs2.Get("/tmp/a/transcript.jsonl")
-	if !ok || cp.Offset != 4096 || cp.FileID != "1:999" || cp.TailFingerprint != "deadbeef" || !cs2.IsRootInitialized("agy_app|/tmp/a") {
+	cp, ok := scan2.GetCheckpoint("/tmp/a/transcript.jsonl")
+	if !ok || cp.Offset != 4096 || cp.FileID != "1:999" || cp.TailFingerprint != "deadbeef" || !scan2.IsRootInitialized("agy_app|/tmp/a") {
 		t.Fatalf("unexpected reloaded checkpoint: ok=%v cp=%+v", ok, cp)
 	}
-
-	// 2. ConversationOwnerStore
-	os1, err := NewConversationOwnerStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	os1.Set("agy_app|conv-1", ConversationOwner{Email: "Alice@Gmail.com", GroupID: "home-ultra", VerifiedAt: "2026-12-07T14:00:00Z"})
-	if err := os1.Save(); err != nil {
-		t.Fatal(err)
-	}
-	os2, err := NewConversationOwnerStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	own, ok := os2.Get("agy_app|conv-1")
+	own, ok := scan2.GetOwner("agy_app|conv-1")
 	if !ok || !own.MatchesEmail("alice@gmail.com") || own.Email != "" || own.GroupID != "home-ultra" {
 		t.Fatalf("unexpected reloaded owner: ok=%v own=%+v", ok, own)
 	}
-	rawOwners, err := os.ReadFile(os1.Path())
+	rawScan, err := os.ReadFile(scan1.Path())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(strings.ToLower(string(rawOwners)), "alice@gmail.com") {
-		t.Fatalf("conversation_owners.json leaked plaintext email:\n%s", string(rawOwners))
+	if strings.Contains(strings.ToLower(string(rawScan)), "alice@gmail.com") {
+		t.Fatalf("state/scan.json leaked plaintext email:\n%s", string(rawScan))
 	}
 
-	// 3. RevocationStore
-	rs1, err := NewRevocationStore(dir)
+	// 2. SyncStore (watermarks + revoked in state/sync.json)
+	sync1, err := NewSyncStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rs1.MarkRevoked("friends-pro", "tok-old", time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)); err != nil {
-		t.Fatal(err)
-	}
-	rs2, err := NewRevocationStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !rs2.IsRevoked("friends-pro", "tok-old") {
-		t.Fatalf("expected tok-old to remain revoked across restart")
-	}
-	if rs2.IsRevoked("friends-pro", "tok-new") {
-		t.Fatalf("new token MUST NOT be treated as revoked")
-	}
-
-	// 4. WatermarkStore
-	wm1, err := NewWatermarkStore(dir)
-	if err != nil {
+	if err := sync1.MarkRevoked("friends-pro", "tok-old", time.Date(2026, 12, 7, 14, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
 	wantTS := time.Date(2026, 12, 7, 14, 30, 0, 0, time.UTC)
-	if err := wm1.Set("home-ultra", wantTS); err != nil {
+	if err := sync1.SetWatermark("home-ultra", wantTS); err != nil {
 		t.Fatal(err)
 	}
-	wm2, err := NewWatermarkStore(dir)
+	sync2, err := NewSyncStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotTS, ok := wm2.Get("home-ultra")
+	if !sync2.IsRevoked("friends-pro", "tok-old") {
+		t.Fatalf("expected tok-old to remain revoked across restart")
+	}
+	if sync2.IsRevoked("friends-pro", "tok-new") {
+		t.Fatalf("new token MUST NOT be treated as revoked")
+	}
+	gotTS, ok := sync2.GetWatermark("home-ultra")
 	if !ok || !gotTS.Equal(wantTS) {
 		t.Fatalf("expected watermark %v, got ok=%v ts=%v", wantTS, ok, gotTS)
 	}
 
 	if runtime.GOOS != "windows" {
-		for _, p := range []string{cs1.Path(), os1.Path(), rs1.Path()} {
+		for _, p := range []string{scan1.Path(), sync1.Path()} {
 			st, err := os.Stat(p)
 			if err != nil {
 				t.Fatalf("stat %s: %v", p, err)
@@ -378,6 +359,7 @@ func TestTurnAccountStore_RecordDedupeReloadTruncationAndLookup(t *testing.T) {
 		Offset:  100,
 		Step:    2,
 		Account: "  Alice@Gmail.com ",
+		Client:  "antigravity-app",
 		TS:      "2026-12-08T01:00:00Z",
 	})
 	if err != nil || !wrote {
@@ -389,7 +371,7 @@ func TestTurnAccountStore_RecordDedupeReloadTruncationAndLookup(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(st1.Path())
 		if err != nil {
-			t.Fatalf("stat turn-accounts.jsonl: %v", err)
+			t.Fatalf("stat state/turn-accounts.jsonl: %v", err)
 		}
 		if perm := info.Mode().Perm(); perm != 0o600 {
 			t.Fatalf("expected 0600 permissions, got %04o", perm)
@@ -400,24 +382,41 @@ func TestTurnAccountStore_RecordDedupeReloadTruncationAndLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(string(rawBefore), `"client":"agy-app"`) {
+		t.Fatalf("expected normalized client agy-app in marker, got:\n%s", string(rawBefore))
+	}
 
-	// 2. Duplicate account & gcp_tos at higher offset MUST return (false, nil) with ZERO disk write!
+	// 2. Duplicate account, gcp_tos, and client at higher offset MUST return (false, nil) with ZERO disk write!
 	wrote, err = st1.RecordIfChanged(TurnAccountMarker{
 		Path:    txPath,
 		Offset:  350,
 		Step:    3,
 		Account: "alice@gmail.com",
+		Client:  "agy-app",
 		TS:      "2026-12-08T01:01:00Z",
 	})
 	if err != nil || wrote {
-		t.Fatalf("expected duplicate account to skip write, got wrote=%v err=%v", wrote, err)
+		t.Fatalf("expected duplicate account+client to skip write, got wrote=%v err=%v", wrote, err)
 	}
 	rawAfter, err := os.ReadFile(st1.Path())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(rawAfter) != string(rawBefore) {
-		t.Fatalf("expected zero disk write on unchanged account")
+		t.Fatalf("expected zero disk write on unchanged account+client")
+	}
+
+	// 2b. Same account but switched client (agy-app -> agy-ide) MUST append!
+	wrote, err = st1.RecordIfChanged(TurnAccountMarker{
+		Path:    txPath,
+		Offset:  375,
+		Step:    3,
+		Account: "alice@gmail.com",
+		Client:  "antigravity-ide",
+		TS:      "2026-12-08T01:01:30Z",
+	})
+	if err != nil || !wrote {
+		t.Fatalf("expected append when client type changes (agy-app -> agy-ide), got wrote=%v err=%v", wrote, err)
 	}
 
 	// 3. Switch to personal account at offset 400 -> MUST append.
@@ -426,6 +425,7 @@ func TestTurnAccountStore_RecordDedupeReloadTruncationAndLookup(t *testing.T) {
 		Offset:  400,
 		Step:    4,
 		Account: "personal@gmail.com",
+		Client:  "agy-ide",
 		TS:      "2026-12-08T01:02:00Z",
 	})
 	if err != nil || !wrote {
@@ -559,48 +559,45 @@ func TestSpool_DottedGroupIDAllowedAndTraversalRejected(t *testing.T) {
 	}
 }
 
-func TestConversationOwnerStore_LegacyPlaintextUpgradeAndPruneCap(t *testing.T) {
+func TestScanStore_PruneCap(t *testing.T) {
 	dir := t.TempDir()
-	// Write a legacy plaintext conversation_owners.json file.
-	legacyJSON := `{"conversations":{"agy_app|conv-legacy":{"email":"LegacyUser@Gmail.com","group_id":"g1","verified_at":"2026-12-01T00:00:00Z"}}}`
-	if err := os.WriteFile(filepath.Join(dir, "conversation_owners.json"), []byte(legacyJSON), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	st, err := NewConversationOwnerStore(dir)
+	st, err := NewScanStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, ok := st.Get("agy_app|conv-legacy")
-	if !ok || !o.MatchesEmail("legacyuser@gmail.com") || o.Email != "" || o.EmailHash != model.HashAccountEmail("legacyuser@gmail.com") {
-		t.Fatalf("legacy plaintext owner did not normalize to hash: ok=%v o=%+v", ok, o)
-	}
-	if err := st.Save(); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(st.Path())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(strings.ToLower(string(raw)), "legacyuser@gmail.com") {
-		t.Fatalf("Save wrote plaintext email back to disk:\n%s", string(raw))
-	}
 
-	// Verify pruneLocked evicts oldest entries cleanly.
-	st.Set("k1", ConversationOwner{Email: "a@example.com", GroupID: "g1", VerifiedAt: "2026-12-01T00:00:00Z"})
-	st.Set("k2", ConversationOwner{Email: "b@example.com", GroupID: "g1", VerifiedAt: "2026-12-03T00:00:00Z"})
-	st.Set("k3", ConversationOwner{Email: "c@example.com", GroupID: "g1", VerifiedAt: "2026-12-02T00:00:00Z"})
+	// Verify owner pruneLocked evicts oldest entries cleanly.
+	st.SetOwner("k1", ConversationOwner{Email: "a@example.com", GroupID: "g1", VerifiedAt: "2026-12-01T00:00:00Z"})
+	st.SetOwner("k2", ConversationOwner{Email: "b@example.com", GroupID: "g1", VerifiedAt: "2026-12-03T00:00:00Z"})
+	st.SetOwner("k3", ConversationOwner{Email: "c@example.com", GroupID: "g1", VerifiedAt: "2026-12-02T00:00:00Z"})
 	st.mu.Lock()
-	st.pruneLocked(2)
+	st.pruneOwnersLocked(2)
 	st.mu.Unlock()
-	if _, ok := st.Get("k2"); !ok {
+	if _, ok := st.GetOwner("k2"); !ok {
 		t.Fatalf("expected newest entry k2 preserved after prune")
 	}
-	if _, ok := st.Get("k3"); !ok {
+	if _, ok := st.GetOwner("k3"); !ok {
 		t.Fatalf("expected second-newest entry k3 preserved after prune")
 	}
-	if _, ok := st.Get("k1"); ok {
+	if _, ok := st.GetOwner("k1"); ok {
 		t.Fatalf("expected older entry k1 evicted by prune")
+	}
+
+	// Verify checkpoint pruneLocked removes missing files before existing files.
+	existing := filepath.Join(dir, "exists.jsonl")
+	if err := os.WriteFile(existing, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st.SetCheckpoint(filepath.Join(dir, "missing.jsonl"), FileCheckpoint{ModTimeUnix: 999999})
+	st.SetCheckpoint(existing, FileCheckpoint{ModTimeUnix: 100})
+	st.mu.Lock()
+	st.pruneCheckpointsLocked(1)
+	st.mu.Unlock()
+	if _, ok := st.GetCheckpoint(existing); !ok {
+		t.Fatalf("expected existing file checkpoint preserved when missing file can be pruned first")
+	}
+	if _, ok := st.GetCheckpoint(filepath.Join(dir, "missing.jsonl")); ok {
+		t.Fatalf("expected missing file checkpoint pruned first")
 	}
 }
 
@@ -649,25 +646,284 @@ func TestTurnAccountStore_RecordNone_SwitchDetection_AndDeferredCompact(t *testi
 	}
 }
 
-func TestCheckpointStore_PruneCap(t *testing.T) {
+func TestSpool_BackpressureErrSpoolFullAndNoDrop(t *testing.T) {
 	dir := t.TempDir()
-	cs, err := NewCheckpointStore(dir)
+	sp, err := NewSpool(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	existing := filepath.Join(dir, "exists.jsonl")
-	if err := os.WriteFile(existing, []byte("{}\n"), 0o600); err != nil {
+
+	batch := make([]model.UsageEvent, MaxSpoolEventsPerGroup)
+	for i := 0; i < MaxSpoolEventsPerGroup; i++ {
+		batch[i] = sampleEvent(i + 1)
+	}
+	if err := sp.Enqueue("home-ultra", batch); err != nil {
+		t.Fatalf("initial enqueue of %d events failed: %v", MaxSpoolEventsPerGroup, err)
+	}
+
+	// Adding 1 new event above 10k cap MUST return ErrSpoolFull without dropping oldest events.
+	overflow := sampleEvent(MaxSpoolEventsPerGroup + 1)
+	err = sp.Enqueue("home-ultra", []model.UsageEvent{overflow})
+	if !errors.Is(err, ErrSpoolFull) {
+		t.Fatalf("expected ErrSpoolFull backpressure, got %v", err)
+	}
+	n, err := sp.Len("home-ultra")
+	if err != nil || n != MaxSpoolEventsPerGroup {
+		t.Fatalf("expected %d events retained without dropping, got len=%d err=%v", MaxSpoolEventsPerGroup, n, err)
+	}
+	first, err := sp.Peek("home-ultra", 1, 0)
+	if err != nil || len(first) != 1 || first[0].EventID != batch[0].EventID {
+		t.Fatalf("expected oldest event %s preserved, got %+v err=%v", batch[0].EventID, first, err)
+	}
+
+	// Updating an existing event_id in place MUST still succeed even at 10k cap.
+	updatedEv := batch[0]
+	updatedEv.InputTokens = 999999
+	if err := sp.Enqueue("home-ultra", []model.UsageEvent{updatedEv}); err != nil {
+		t.Fatalf("in-place update at cap failed: %v", err)
+	}
+	firstAfter, err := sp.Peek("home-ultra", 1, 0)
+	if err != nil || len(firstAfter) != 1 || firstAfter[0].InputTokens != 999999 {
+		t.Fatalf("expected in-place update preserved, got %+v err=%v", firstAfter, err)
+	}
+
+	// Draining 1 event frees room for the backpressured event.
+	if err := sp.AckIDs("home-ultra", map[string]struct{}{batch[0].EventID: {}}); err != nil {
 		t.Fatal(err)
 	}
-	cs.Set(filepath.Join(dir, "missing.jsonl"), FileCheckpoint{ModTimeUnix: 999999})
-	cs.Set(existing, FileCheckpoint{ModTimeUnix: 100})
-	cs.mu.Lock()
-	cs.pruneLocked(1)
-	cs.mu.Unlock()
-	if _, ok := cs.Get(existing); !ok {
-		t.Fatalf("expected existing file checkpoint preserved when missing file can be pruned first")
+	if err := sp.Enqueue("home-ultra", []model.UsageEvent{overflow}); err != nil {
+		t.Fatalf("expected enqueue to succeed after draining, got %v", err)
 	}
-	if _, ok := cs.Get(filepath.Join(dir, "missing.jsonl")); ok {
-		t.Fatalf("expected missing file checkpoint pruned first")
+}
+
+func TestSpool_QuarantineDirRotatedToMax5Files(t *testing.T) {
+	dir := t.TempDir()
+	sp, err := NewSpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 7; i++ {
+		if err := sp.Enqueue("home-ultra", []model.UsageEvent{sampleEvent(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sp.EnsureEnrollment("home-ultra", fmt.Sprintf("https://hub-%d.example.com", i), "alice"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	qEntries, err := os.ReadDir(filepath.Join(dir, "spool", "quarantine"))
+	if err != nil {
+		t.Fatalf("read quarantine dir: %v", err)
+	}
+	if len(qEntries) != MaxQuarantineFiles {
+		t.Fatalf("expected quarantine dir rotated to %d files, got %d", MaxQuarantineFiles, len(qEntries))
+	}
+}
+
+func TestSpool_ReadOnlyInspectDoesNotMutateOrCreate(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "nonexistent")
+	roMissing := NewSpoolReadOnly(missingDir)
+	v, c, err := roMissing.InspectPending()
+	if err != nil || v != 0 || c != 0 {
+		t.Fatalf("expected (0, 0, nil) on missing dir, got (%d, %d, %v)", v, c, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(missingDir, "spool")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("read-only InspectPending MUST NOT create spool dir, statErr=%v", statErr)
+	}
+
+	dir := t.TempDir()
+	sp, err := NewSpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.Enqueue("home-ultra", []model.UsageEvent{sampleEvent(1)}); err != nil {
+		t.Fatal(err)
+	}
+	spoolPath, _ := sp.FilePath("home-ultra")
+	f, err := os.OpenFile(spoolPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("{corrupt line\n")
+	_ = f.Close()
+	beforeRaw, err := os.ReadFile(spoolPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ro := NewSpoolReadOnly(dir)
+	v, c, err = ro.InspectPending()
+	if err != nil || v != 1 || c != 1 {
+		t.Fatalf("expected (1 valid, 1 corrupt, nil), got (%d, %d, %v)", v, c, err)
+	}
+	afterRaw, err := os.ReadFile(spoolPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterRaw) != string(beforeRaw) {
+		t.Fatalf("read-only InspectPending mutated spool file")
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "spool", "quarantine")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("read-only InspectPending MUST NOT create quarantine dir, statErr=%v", statErr)
+	}
+}
+
+func TestSyncStore_CrossInstanceInterleavedWritesSurvive(t *testing.T) {
+	dir := t.TempDir()
+	daemonSync, err := NewSyncStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backfillSync, err := NewSyncStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wm1 := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	wm2 := time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)
+	revAt := time.Date(2026, 12, 8, 10, 30, 0, 0, time.UTC)
+
+	// Daemon writes watermark for group A, backfill revokes group B, then daemon updates group C watermark.
+	if err := daemonSync.SetWatermark("group-a", wm1); err != nil {
+		t.Fatalf("daemon SetWatermark(group-a) failed: %v", err)
+	}
+	if err := backfillSync.MarkRevoked("group-b", "tok-b", revAt); err != nil {
+		t.Fatalf("backfill MarkRevoked(group-b) failed: %v", err)
+	}
+	if err := daemonSync.SetWatermark("group-c", wm2); err != nil {
+		t.Fatalf("daemon SetWatermark(group-c) failed: %v", err)
+	}
+
+	reloaded, err := NewSyncStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reloaded.GetWatermark("group-a"); !ok || !got.Equal(wm1) {
+		t.Fatalf("expected group-a watermark %v preserved, got %v (ok=%v)", wm1, got, ok)
+	}
+	if got, ok := reloaded.GetWatermark("group-c"); !ok || !got.Equal(wm2) {
+		t.Fatalf("expected group-c watermark %v preserved, got %v (ok=%v)", wm2, got, ok)
+	}
+	if !reloaded.IsRevoked("group-b", "tok-b") {
+		t.Fatalf("expected group-b revocation preserved across interleaved SyncStore writes")
+	}
+
+	// Clearing revocation from backfillSync MUST reload and preserve daemon's watermarks.
+	if err := backfillSync.ClearRevoked("group-b"); err != nil {
+		t.Fatalf("ClearRevoked failed: %v", err)
+	}
+	reloaded2, err := NewSyncStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded2.HasRevokedEntry("group-b") {
+		t.Fatalf("expected group-b revocation cleared")
+	}
+	if got, ok := reloaded2.GetWatermark("group-c"); !ok || !got.Equal(wm2) {
+		t.Fatalf("expected group-c watermark preserved after ClearRevoked, got %v (ok=%v)", got, ok)
+	}
+}
+
+func TestSpool_StepKeyDeduplicationAndServerJSONOmission(t *testing.T) {
+	dir := t.TempDir()
+	sp, err := NewSpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plannerEv := sampleEvent(1)
+	plannerEv.StepKey = "conv-1:5"
+	plannerEv.InputTokens = 100
+	plannerEv.OutputTokens = 20
+
+	checkpointEv := sampleEvent(2) // Different EventID (different step_type), same StepKey!
+	checkpointEv.StepKey = "conv-1:5"
+	checkpointEv.InputTokens = 150
+	checkpointEv.OutputTokens = 40
+
+	if err := sp.Enqueue("home-ultra", []model.UsageEvent{plannerEv}); err != nil {
+		t.Fatalf("enqueue planner event failed: %v", err)
+	}
+	if err := sp.Enqueue("home-ultra", []model.UsageEvent{checkpointEv}); err != nil {
+		t.Fatalf("enqueue checkpoint event failed: %v", err)
+	}
+
+	n, err := sp.Len("home-ultra")
+	if err != nil || n != 1 {
+		t.Fatalf("expected 1 pending event after StepKey replacement, got len=%d err=%v", n, err)
+	}
+	peeked, err := sp.Peek("home-ultra", 10, 0)
+	if err != nil || len(peeked) != 1 {
+		t.Fatalf("peek failed: len=%d err=%v", len(peeked), err)
+	}
+	if peeked[0].EventID != checkpointEv.EventID || peeked[0].InputTokens != 150 {
+		t.Fatalf("expected checkpoint event to replace planner event, got %+v", peeked[0])
+	}
+
+	// Reload from disk in a fresh Spool instance to verify StepKey persistence and HTTP JSON omission.
+	sp2, err := NewSpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peeked2, err := sp2.Peek("home-ultra", 10, 0)
+	if err != nil || len(peeked2) != 1 || peeked2[0].StepKey != "conv-1:5" {
+		t.Fatalf("expected StepKey persisted in local spool, got %+v err=%v", peeked2, err)
+	}
+	batchJSON, err := json.Marshal(model.IngestBatch{
+		SchemaVersion:    model.SchemaVersion,
+		ClientSentAt:     "2026-12-08T10:00:00Z",
+		LogsFlushedUntil: "2026-12-08T10:00:00Z",
+		AgentVersion:     model.DefaultAgentVersion,
+		Events:           peeked2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(batchJSON), "step_key") {
+		t.Fatalf("HTTP ingest JSON MUST NOT contain local step_key: %s", string(batchJSON))
+	}
+}
+
+func TestSpool_EnqueueBoundedChunking(t *testing.T) {
+	dir := t.TempDir()
+	sp, err := NewSpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	total := MaxSpoolEventsPerGroup + 250
+	batch := make([]model.UsageEvent, total)
+	for i := 0; i < total; i++ {
+		batch[i] = sampleEvent(i + 1)
+	}
+
+	accepted, err := sp.EnqueueBounded("home-ultra", batch)
+	if !errors.Is(err, ErrSpoolFull) {
+		t.Fatalf("expected ErrSpoolFull when >%d events given, got err=%v", MaxSpoolEventsPerGroup, err)
+	}
+	if accepted != MaxSpoolEventsPerGroup {
+		t.Fatalf("expected %d accepted events on empty spool, got %d", MaxSpoolEventsPerGroup, accepted)
+	}
+	n, err := sp.Len("home-ultra")
+	if err != nil || n != MaxSpoolEventsPerGroup {
+		t.Fatalf("expected %d queued events, got %d (err=%v)", MaxSpoolEventsPerGroup, n, err)
+	}
+
+	// Drain 300 events, then remaining 250 fit cleanly.
+	ackSet := make(map[string]struct{}, 300)
+	for i := 0; i < 300; i++ {
+		ackSet[batch[i].EventID] = struct{}{}
+	}
+	if err := sp.AckIDs("home-ultra", ackSet); err != nil {
+		t.Fatal(err)
+	}
+
+	accepted2, err := sp.EnqueueBounded("home-ultra", batch[accepted:])
+	if err != nil {
+		t.Fatalf("expected remaining 250 events to fit after drain, got err=%v", err)
+	}
+	if accepted2 != 250 {
+		t.Fatalf("expected 250 accepted on second chunk, got %d", accepted2)
 	}
 }

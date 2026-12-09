@@ -47,6 +47,7 @@ type ParseUsageOptions struct {
 type ParseUsageResult struct {
 	Events          []model.UsageEvent
 	EventOffsets    []int64
+	EventEndOffsets []int64
 	NextOffset      int64
 	Size            int64
 	ModTimeUnix     int64
@@ -168,6 +169,19 @@ func ComputeTailFingerprint(f *os.File, offset int64) (string, error) {
 	}
 	sum := sha256.Sum256(buf)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// TailFingerprintAt opens path and computes the pre-offset tail fingerprint at offset.
+func TailFingerprintAt(path string, offset int64) (string, error) {
+	if offset <= 0 {
+		return "", nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	return ComputeTailFingerprint(f, offset)
 }
 
 // InspectTranscriptEOF opens path once and returns the offset of the last complete
@@ -326,8 +340,10 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	curOffset := startOffset
-	var events []model.UsageEvent
-	var eventOffsets []int64
+	var entries []parsedUsageEntry
+	lastIdxByKey := make(map[string]int)
+	lastModel := ""
+	checkedPrecedingModel := false
 
 	for {
 		lineStart := curOffset
@@ -341,9 +357,33 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 			if !oversized {
 				trimmed := bytes.TrimSpace(lineBytes)
 				if len(trimmed) > 0 {
-					if ev, ok := ParseUsageLineInRange(trimmed, opts.ClientApp, normOS, rootID, fallbackConvID, lineStart, opts.Since, opts.Until); ok {
-						events = append(events, ev)
-						eventOffsets = append(eventOffsets, lineStart)
+					if rec, ok := parseUsageRecord(trimmed); ok {
+						if isModelSource(rec) {
+							if m := extractModel(rec); m != "" {
+								lastModel = m
+							}
+						}
+						fallbackModel := ""
+						if isSystemCheckpoint(rec) && extractModel(rec) == "" {
+							if lastModel == "" && startOffset > 0 && !checkedPrecedingModel {
+								lastModel = findPrecedingModel(f, startOffset)
+								checkedPrecedingModel = true
+							}
+							fallbackModel = lastModel
+						}
+						if ev, dedupeKey, ok := parseUsageRecordInRange(rec, opts.ClientApp, normOS, rootID, fallbackConvID, lineStart, opts.Since, opts.Until, fallbackModel); ok {
+							if prevIdx, dup := lastIdxByKey[dedupeKey]; dup {
+								entries[prevIdx].active = false
+							}
+							lastIdxByKey[dedupeKey] = len(entries)
+							entries = append(entries, parsedUsageEntry{
+								ev:        ev,
+								offset:    lineStart,
+								endOffset: curOffset,
+								dedupeKey: dedupeKey,
+								active:    true,
+							})
+						}
 					}
 				}
 			}
@@ -352,34 +392,40 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 			if err == io.EOF {
 				break
 			}
+			events, eventOffsets, eventEndOffsets := collectActiveEntries(entries)
 			return ParseUsageResult{
-				Events:       events,
-				EventOffsets: eventOffsets,
-				NextOffset:   curOffset,
-				Size:         size,
-				ModTimeUnix:  st.ModTime().UnixNano(),
-				FileID:       actualFileID,
-				Rewound:      rewound,
+				Events:          events,
+				EventOffsets:    eventOffsets,
+				EventEndOffsets: eventEndOffsets,
+				NextOffset:      curOffset,
+				Size:            size,
+				ModTimeUnix:     st.ModTime().UnixNano(),
+				FileID:          actualFileID,
+				Rewound:         rewound,
 			}, fmt.Errorf("read usage log %q: %w", path, err)
 		}
 	}
 
+	events, eventOffsets, eventEndOffsets := collectActiveEntries(entries)
+
 	tailFP, err := ComputeTailFingerprint(f, curOffset)
 	if err != nil {
 		return ParseUsageResult{
-			Events:       events,
-			EventOffsets: eventOffsets,
-			NextOffset:   curOffset,
-			Size:         size,
-			ModTimeUnix:  st.ModTime().UnixNano(),
-			FileID:       actualFileID,
-			Rewound:      rewound,
+			Events:          events,
+			EventOffsets:    eventOffsets,
+			EventEndOffsets: eventEndOffsets,
+			NextOffset:      curOffset,
+			Size:            size,
+			ModTimeUnix:     st.ModTime().UnixNano(),
+			FileID:          actualFileID,
+			Rewound:         rewound,
 		}, err
 	}
 
 	return ParseUsageResult{
 		Events:          events,
 		EventOffsets:    eventOffsets,
+		EventEndOffsets: eventEndOffsets,
 		NextOffset:      curOffset,
 		Size:            size,
 		ModTimeUnix:     st.ModTime().UnixNano(),
@@ -387,6 +433,29 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 		TailFingerprint: tailFP,
 		Rewound:         rewound,
 	}, nil
+}
+
+type parsedUsageEntry struct {
+	ev        model.UsageEvent
+	offset    int64
+	endOffset int64
+	dedupeKey string
+	active    bool
+}
+
+func collectActiveEntries(entries []parsedUsageEntry) ([]model.UsageEvent, []int64, []int64) {
+	events := make([]model.UsageEvent, 0, len(entries))
+	eventOffsets := make([]int64, 0, len(entries))
+	eventEndOffsets := make([]int64, 0, len(entries))
+	for _, ent := range entries {
+		if !ent.active {
+			continue
+		}
+		events = append(events, ent.ev)
+		eventOffsets = append(eventOffsets, ent.offset)
+		eventEndOffsets = append(eventEndOffsets, ent.endOffset)
+	}
+	return events, eventOffsets, eventEndOffsets
 }
 
 // readLineBounded reads up to a '\n' terminator while capping buffered memory at maxBytes.
@@ -431,70 +500,105 @@ func ParseUsageLine(line []byte, clientApp, normOS, rootID, fallbackConversation
 // ParseUsageLineInRange parses a single finalized JSONL record into a strictly anonymized UsageEvent,
 // filtering event_ts into the half-open interval [since, until) when bounds are non-nil.
 func ParseUsageLineInRange(line []byte, clientApp, normOS, rootID, fallbackConversationID string, lineByteOffset int64, since, until *time.Time) (model.UsageEvent, bool) {
+	rec, ok := parseUsageRecord(line)
+	if !ok {
+		return model.UsageEvent{}, false
+	}
+	ev, _, ok := parseUsageRecordInRange(rec, clientApp, normOS, rootID, fallbackConversationID, lineByteOffset, since, until, "")
+	return ev, ok
+}
+
+func parseUsageRecord(line []byte) (map[string]any, bool) {
 	var raw map[string]any
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.UseNumber()
 	if err := dec.Decode(&raw); err != nil || raw == nil {
-		return model.UsageEvent{}, false
+		return nil, false
 	}
 
 	// Unwrap optional nested "step" container if present.
-	rec := raw
 	if nested, ok := asMap(raw["step"]); ok {
-		rec = mergeMaps(raw, nested)
+		return mergeMaps(raw, nested), true
+	}
+	return raw, true
+}
+
+func parseUsageRecordInRange(rec map[string]any, clientApp, normOS, rootID, fallbackConversationID string, lineByteOffset int64, since, until *time.Time, fallbackModel string) (model.UsageEvent, string, bool) {
+	// 1. Check source & status:
+	//    - MODEL steps accept finalized statuses (DONE/COMPLETED/FINALIZED/3,5,6,7) OR CANCELED when model+tokens > 0.
+	//    - SYSTEM/CHECKPOINT steps accept finalized statuses (DONE/COMPLETED/FINALIZED/3,5,6,7) when tokens > 0.
+	isModel := isModelSource(rec)
+	isCheckpoint := !isModel && isSystemCheckpoint(rec)
+	if !isModel && !isCheckpoint {
+		return model.UsageEvent{}, "", false
+	}
+	if isCheckpoint {
+		if !isFinalizedStatus(rec) {
+			return model.UsageEvent{}, "", false
+		}
+	} else if !isFinalizedStatus(rec) && !isCanceledStatus(rec) {
+		return model.UsageEvent{}, "", false
 	}
 
-	// 1. Check source is MODEL (reject USER / TOOL / SYSTEM / non-model entries).
-	if !isModelSource(rec) {
-		return model.UsageEvent{}, false
-	}
-
-	// 2. Check finalized status: numeric in {3,5,6,7} or string DONE/COMPLETED.
-	if !isFinalizedStatus(rec) {
-		return model.UsageEvent{}, false
-	}
-
-	// 3. Extract model name, skip *byom* models, and enforce strict slug validation.
+	// 3. Extract model name (inheriting preceding MODEL step's model for CHECKPOINT),
+	//    skip *byom* models, and enforce strict slug validation.
 	modelName := extractModel(rec)
+	if modelName == "" && isCheckpoint {
+		modelName = strings.TrimSpace(fallbackModel)
+	}
 	if modelName == "" {
-		return model.UsageEvent{}, false
+		return model.UsageEvent{}, "", false
 	}
 	if strings.Contains(strings.ToLower(modelName), "byom") {
-		return model.UsageEvent{}, false
+		return model.UsageEvent{}, "", false
 	}
 	if !IsValidModelSlug(modelName) {
-		return model.UsageEvent{}, false
+		return model.UsageEvent{}, "", false
 	}
 
 	// 4. Extract 4-bucket token counts (must total > 0, no negative values).
 	inTok, cacheReadTok, cacheCreateTok, outTok := extractTokens(rec)
 	if inTok < 0 || cacheReadTok < 0 || cacheCreateTok < 0 || outTok < 0 {
-		return model.UsageEvent{}, false
+		return model.UsageEvent{}, "", false
 	}
 	if inTok+cacheReadTok+cacheCreateTok+outTok == 0 {
-		return model.UsageEvent{}, false
+		return model.UsageEvent{}, "", false
 	}
 
 	// 5. Parse and UTC-normalize timestamp.
 	ts, ok := extractTimestamp(rec)
 	if !ok {
-		return model.UsageEvent{}, false
+		return model.UsageEvent{}, "", false
 	}
 	tsUTC := ts.UTC()
 	if since != nil && tsUTC.Before(since.UTC()) {
-		return model.UsageEvent{}, false
+		return model.UsageEvent{}, "", false
 	}
 	if until != nil && !tsUTC.Before(until.UTC()) {
-		return model.UsageEvent{}, false
+		return model.UsageEvent{}, "", false
 	}
 	eventTS := tsUTC.Format("2006-01-02T15:04:05Z")
 
 	// 6. Compute deterministic 64-hex SHA-256 event_id from frozen contract tuple:
 	//    sha256(root_id | conversation_id | step_index | step_type)
 	convID := extractConversationIDFromRecord(rec, fallbackConversationID)
-	stepIndex := extractStepID(rec, lineByteOffset)
+	stepIndex, hasExplicitStep := extractStepIDWithExplicit(rec, lineByteOffset)
 	stepType := extractStepType(rec)
 	eventID := ComputeEventID(rootID, convID, stepIndex, stepType)
+
+	dedupeKey := eventID
+	stepKey := ""
+	if hasExplicitStep {
+		// Keep dedupeKey and StepKey 1:1 with the frozen (rootID, convID, stepIndex, stepType)
+		// event_id contract so full parse, pre-flush spool, and post-flush Hub dedupe agree
+		// identically and distinct roots never collide.
+		stepKey = fmt.Sprintf("%s:%s:%s:%s",
+			strings.TrimSpace(rootID),
+			strings.TrimSpace(convID),
+			strings.TrimSpace(stepIndex),
+			strings.TrimSpace(stepType),
+		)
+	}
 
 	if clientApp == "" {
 		clientApp = "acp-other"
@@ -514,7 +618,8 @@ func ParseUsageLineInRange(line []byte, clientApp, normOS, rootID, fallbackConve
 		CacheCreationTokens: cacheCreateTok,
 		OutputTokens:        outTok,
 		EventTS:             eventTS,
-	}, true
+		StepKey:             stepKey,
+	}, dedupeKey, true
 }
 
 // ComputeEventID computes a deterministic 32-byte (64 lowercase hex chars) SHA-256 digest
@@ -586,21 +691,54 @@ func isModelSource(rec map[string]any) bool {
 	return false
 }
 
-func isFinalizedStatus(rec map[string]any) bool {
-	val, exists := rec["status"]
-	if !exists || val == nil {
-		// Also check metadata.status or step_status.
-		if v, ok := rec["step_status"]; ok {
-			val = v
-			exists = true
-		} else if meta, ok := asMap(rec["metadata"]); ok {
-			if v, ok := meta["status"]; ok {
-				val = v
-				exists = true
+func isSystemSource(rec map[string]any) bool {
+	for _, key := range []string{"source", "step_source", "stepSource", "role", "actor"} {
+		if v, exists := rec[key]; exists && v != nil {
+			s := strings.ToUpper(strings.TrimSpace(fmt.Sprint(v)))
+			switch s {
+			case "SYSTEM", "CORTEX_STEP_SOURCE_SYSTEM":
+				return true
+			default:
+				return false
 			}
 		}
 	}
-	if !exists || val == nil {
+	return false
+}
+
+func isSystemCheckpoint(rec map[string]any) bool {
+	if !isSystemSource(rec) {
+		return false
+	}
+	for _, key := range []string{"type", "step_type", "stepType", "event_type", "eventType", "kind"} {
+		if v, exists := rec[key]; exists && v != nil {
+			s := strings.ToUpper(strings.TrimSpace(fmt.Sprint(v)))
+			if s == "CHECKPOINT" || strings.HasSuffix(s, "_CHECKPOINT") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractStatusValue(rec map[string]any) (any, bool) {
+	if val, exists := rec["status"]; exists && val != nil {
+		return val, true
+	}
+	if v, ok := rec["step_status"]; ok && v != nil {
+		return v, true
+	}
+	if meta, ok := asMap(rec["metadata"]); ok {
+		if v, ok := meta["status"]; ok && v != nil {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func isFinalizedStatus(rec map[string]any) bool {
+	val, exists := extractStatusValue(rec)
+	if !exists {
 		return false
 	}
 
@@ -642,6 +780,133 @@ func isFinalizedStatus(rec map[string]any) bool {
 	}
 }
 
+func isCanceledStatus(rec map[string]any) bool {
+	val, exists := extractStatusValue(rec)
+	if !exists {
+		return false
+	}
+	s, ok := val.(string)
+	if !ok {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "CANCELED", "CANCELLED", "CORTEX_STEP_STATUS_CANCELED", "CORTEX_STEP_STATUS_CANCELLED":
+		return true
+	default:
+		return false
+	}
+}
+
+func findPrecedingModel(f *os.File, beforeOffset int64) string {
+	if f == nil || beforeOffset <= 0 {
+		return ""
+	}
+	const chunkSize int64 = 64 * 1024
+	pos := beforeOffset
+	var carryChunks [][]byte
+	var carryLen int64
+	oversizedCarry := false
+	buf := make([]byte, chunkSize)
+
+	checkLine := func(line []byte) string {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			return ""
+		}
+		rec, ok := parseUsageRecord(trimmed)
+		if !ok {
+			return ""
+		}
+		if isModelSource(rec) {
+			return extractModel(rec)
+		}
+		return ""
+	}
+
+	assembleCarry := func(prefix []byte) []byte {
+		out := make([]byte, 0, len(prefix)+int(carryLen))
+		out = append(out, prefix...)
+		for i := len(carryChunks) - 1; i >= 0; i-- {
+			out = append(out, carryChunks[i]...)
+		}
+		return out
+	}
+
+	for pos > 0 {
+		readLen := chunkSize
+		if pos < readLen {
+			readLen = pos
+		}
+		start := pos - readLen
+		n, err := f.ReadAt(buf[:readLen], start)
+		if err != nil && err != io.EOF {
+			return ""
+		}
+		chunk := buf[:n]
+		lastNL := bytes.LastIndexByte(chunk, '\n')
+		if lastNL < 0 {
+			if !oversizedCarry {
+				if carryLen+int64(len(chunk)) > maxUsageLineBytes {
+					oversizedCarry = true
+					carryChunks = nil
+					carryLen = 0
+				} else if len(chunk) > 0 {
+					cp := make([]byte, len(chunk))
+					copy(cp, chunk)
+					carryChunks = append(carryChunks, cp)
+					carryLen += int64(len(chunk))
+				}
+			}
+			if start == 0 && !oversizedCarry && carryLen > 0 {
+				if m := checkLine(assembleCarry(nil)); m != "" {
+					return m
+				}
+			}
+			pos = start
+			continue
+		}
+
+		tail := chunk[lastNL+1:]
+		if !oversizedCarry {
+			// Include +1 for the trailing '\n' on disk to match readLineBounded's 16 MiB cap exactly.
+			if carryLen+int64(len(tail))+1 > maxUsageLineBytes {
+				// Exceeds 16 MiB limit: discard without parsing.
+			} else if carryLen+int64(len(tail)) > 0 {
+				if m := checkLine(assembleCarry(tail)); m != "" {
+					return m
+				}
+			}
+		}
+		carryChunks = nil
+		carryLen = 0
+		oversizedCarry = false
+
+		midLines := bytes.Split(chunk[:lastNL], []byte{'\n'})
+		firstCompleteIdx := 0
+		if start > 0 {
+			firstCompleteIdx = 1
+			head := midLines[0]
+			if len(head) > 0 {
+				if int64(len(head)) > maxUsageLineBytes {
+					oversizedCarry = true
+				} else {
+					cp := make([]byte, len(head))
+					copy(cp, head)
+					carryChunks = append(carryChunks, cp)
+					carryLen = int64(len(head))
+				}
+			}
+		}
+		for i := len(midLines) - 1; i >= firstCompleteIdx; i-- {
+			if m := checkLine(midLines[i]); m != "" {
+				return m
+			}
+		}
+		pos = start
+	}
+	return ""
+}
+
 func isFinalizedStatusCode(code int) bool {
 	return code == 3 || code == 5 || code == 6 || code == 7
 }
@@ -676,10 +941,20 @@ func extractTokens(rec map[string]any) (inTok, cacheReadTok, cacheCreateTok, out
 		}
 	}
 
-	inTok = firstInt64(containers, "input_tokens", "inputTokens", "prompt_tokens", "promptTokenCount", "input")
-	cacheReadTok = firstInt64(containers, "cache_read_tokens", "cacheReadTokens", "cache_read_input_tokens", "cacheReadInputTokens", "cached_content_token_count", "cachedContentTokenCount", "cache_read")
+	inTok, inKey := firstInt64WithKey(containers, "input_tokens", "inputTokens", "prompt_tokens", "promptTokenCount", "prompt_token_count", "input")
+	cacheReadTok, cacheReadKey := firstInt64WithKey(containers, "cache_read_tokens", "cacheReadTokens", "cache_read_input_tokens", "cacheReadInputTokens", "cached_content_token_count", "cachedContentTokenCount", "cache_read")
 	cacheCreateTok = firstInt64(containers, "cache_creation_tokens", "cacheCreationTokens", "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_tokens", "cacheWriteTokens", "cache_creation")
 	outTok, outKey := firstInt64WithKey(containers, "output_tokens", "outputTokens", "completion_tokens", "candidates_token_count", "candidatesTokenCount", "output")
+
+	// Google Gemini promptTokenCount includes cachedContentTokenCount; subtract to keep input_tokens uncached-only.
+	if (inKey == "promptTokenCount" || inKey == "prompt_token_count") &&
+		(cacheReadKey == "cachedContentTokenCount" || cacheReadKey == "cached_content_token_count") &&
+		cacheReadTok > 0 {
+		inTok -= cacheReadTok
+		if inTok < 0 {
+			inTok = 0
+		}
+	}
 
 	// Extract Gemini thinking model thoughtsTokenCount when not already included in output tokens.
 	thoughtsTok := firstInt64(containers, "thoughtsTokenCount", "thoughts_token_count")
@@ -720,30 +995,30 @@ func extractTimestamp(rec map[string]any) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func extractStepID(rec map[string]any, lineByteOffset int64) string {
+func extractStepIDWithExplicit(rec map[string]any, lineByteOffset int64) (string, bool) {
 	for _, k := range []string{"step_index", "stepIndex", "step_id", "stepId", "id", "seq"} {
 		if v, exists := rec[k]; exists && v != nil {
 			switch t := v.(type) {
 			case string:
 				s := strings.TrimSpace(t)
 				if s != "" {
-					return s
+					return s, true
 				}
 			case json.Number:
 				s := strings.TrimSpace(t.String())
 				if s != "" {
-					return s
+					return s, true
 				}
 			case float64:
-				return strconv.FormatInt(int64(t), 10)
+				return strconv.FormatInt(int64(t), 10), true
 			case int64:
-				return strconv.FormatInt(t, 10)
+				return strconv.FormatInt(t, 10), true
 			case int:
-				return strconv.Itoa(t)
+				return strconv.Itoa(t), true
 			}
 		}
 	}
-	return fmt.Sprintf("offset:%d", lineByteOffset)
+	return fmt.Sprintf("offset:%d", lineByteOffset), false
 }
 
 func parseFlexibleTime(v any) (time.Time, bool) {

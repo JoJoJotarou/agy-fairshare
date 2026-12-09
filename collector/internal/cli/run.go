@@ -14,10 +14,11 @@ import (
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/i18n"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/syncer"
 )
 
-func cmdRun(args []string, stdout, stderr io.Writer) int {
+func cmdRun(args []string, flagLang string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -25,16 +26,17 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		configFlag string
 		once       bool
 	)
-	fs.StringVar(&configFlag, "config", "", "Path to device-config.json")
+	fs.StringVar(&configFlag, "config", "", "Path to config.json")
 	fs.BoolVar(&once, "once", false, "Run a single scan, flush, anchor, and state poll cycle then exit")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	lang := resolveLang(flagLang, configFlag)
 
 	cfgPath, err := resolveConfigPath(configFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrPrefix, err))
 		return 1
 	}
 
@@ -42,23 +44,25 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	// P0-3: Acquire cross-process exclusive lock before loading or mutating shared data dir.
 	lock, err := fsutil.TryAcquireLock(fsutil.DataDirLockPath(dataDir))
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrPrefix, err))
 		return 1
 	}
 	defer func() { _ = lock.Release() }()
 
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "load config failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrLoadConfig, err))
 		return 1
 	}
+	lang = resolveLangWithConfig(flagLang, cfg)
+
 	if len(cfg.Groups) == 0 {
-		fmt.Fprintln(stderr, "no enrolled groups found; run `agy-fairshare enroll` first")
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyRunErrNoGroups))
 		return 1
 	}
 	tokens, err := config.LoadTokens(config.TokensPathForConfig(cfgPath))
 	if err != nil {
-		fmt.Fprintf(stderr, "load tokens failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrLoadTokens, err))
 		return 1
 	}
 
@@ -69,7 +73,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		syncer.WithConfigPath(cfgPath),
 	)
 	if err != nil {
-		fmt.Fprintf(stderr, "init daemon failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyRunErrInitDaemon, err))
 		return 1
 	}
 
@@ -78,22 +82,22 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 
 	if once {
 		if err := daemon.RunOnce(ctx); err != nil {
-			fmt.Fprintf(stderr, "run --once failed: %v\n", err)
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyRunErrOnceFailed, err))
 			return 1
 		}
-		fmt.Fprintln(stdout, "Sync pass completed.")
-		warnUnmatchedBindings(cfg, stderr)
+		fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyRunOnceDone))
+		warnUnmatchedBindings(cfg, lang, stderr)
 		return 0
 	}
 
-	pidPath := filepath.Join(dataDir, "collector.pid")
+	pidPath := filepath.Join(dataDir, "state", "collector.pid")
 	if err := fsutil.WriteFileAtomic(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err == nil {
 		defer func() { _ = os.Remove(pidPath) }()
 	}
 
-	fmt.Fprintf(stderr, "[agy-fairshare] starting collector daemon for %d group(s)\n", len(cfg.Groups))
+	fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyRunDaemonStart, len(cfg.Groups)))
 	if err := daemon.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		fmt.Fprintf(stderr, "daemon stopped: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyRunDaemonStop, err))
 		return 1
 	}
 	return 0

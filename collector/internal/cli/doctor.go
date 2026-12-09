@@ -12,10 +12,11 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/i18n"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/lifecycle"
 )
 
-func cmdDoctor(args []string, stdout, stderr io.Writer) int {
+func cmdDoctor(args []string, flagLang string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -25,11 +26,11 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		verbose    bool
 		redact     bool
 	)
-	fs.StringVar(&configFlag, "config", "", "Path to device-config.json")
+	fs.StringVar(&configFlag, "config", "", "Path to config.json")
 	fs.BoolVar(&jsonOut, "json", false, "Output diagnostic report as JSON")
 	fs.BoolVar(&verbose, "verbose", false, "Show full file paths and raw diagnostic details")
 	fs.BoolVar(&verbose, "v", false, "Alias for --verbose")
-	fs.BoolVar(&redact, "redact", false, "Mask email addresses in diagnostic output for safe sharing")
+	fs.BoolVar(&redact, "redact", false, "Mask paths, emails, tokens, and hostnames in diagnostic output for safe sharing")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -37,7 +38,8 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 
 	cfgPath, err := resolveConfigPath(configFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		lang := i18n.Detect(flagLang, "")
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrPrefix, err))
 		return 1
 	}
 
@@ -65,13 +67,14 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		ServiceDeps:  newServiceDepsFunc(cfgPath),
 		HTTPClient:   httpClient,
 		RedactEmails: redact,
+		FlagLang:     flagLang,
 	})
 
 	if jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(report); err != nil {
-			fmt.Fprintf(stderr, "encode doctor json: %v\n", err)
+			fmt.Fprintln(stderr, i18n.T(report.Lang, i18n.KeyDoctorErrEncodeJSON, err))
 			return 1
 		}
 	} else {

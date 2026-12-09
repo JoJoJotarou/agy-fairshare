@@ -20,6 +20,7 @@ const pluginDescription = "Antigravity Fairshare PreInvocation plugin for per-tu
 type PluginOptions struct {
 	PluginDir  string
 	BinaryPath string
+	ConfigPath string
 	Version    string
 	GOOS       string
 }
@@ -114,11 +115,11 @@ func InstallPlugin(opts PluginOptions) (PluginInstallResult, error) {
 	if goos == "windows" {
 		hookRelCmd = "./hooks/pre-invocation.cmd"
 		hookScriptPath = filepath.Join(hooksDir, "pre-invocation.cmd")
-		scriptContent = []byte(buildWindowsHookScript(opts.BinaryPath))
+		scriptContent = []byte(buildWindowsHookScript(opts.BinaryPath, opts.ConfigPath))
 	} else {
 		hookRelCmd = "./hooks/pre-invocation.sh"
 		hookScriptPath = filepath.Join(hooksDir, "pre-invocation.sh")
-		scriptContent = []byte(buildUnixHookScript(opts.BinaryPath))
+		scriptContent = []byte(buildUnixHookScript(opts.BinaryPath, opts.ConfigPath))
 	}
 
 	hooksJSONPath := filepath.Join(pluginDir, "hooks.json")
@@ -190,18 +191,67 @@ func ValidateSafePurgeDir(cfgPath string) (string, error) {
 		return "", fmt.Errorf("refusing to purge non-directory %q", dir)
 	}
 
-	// Prove this directory actually belongs to agy-fairshare before RemoveAll.
-	hasMarker := false
-	for _, marker := range []string{config.DefaultConfigFilename, config.DefaultTokensFilename} {
-		if st, err := os.Lstat(filepath.Join(dir, marker)); err == nil && st.Mode().IsRegular() {
-			hasMarker = true
-			break
+	// Prove this directory actually belongs to agy-fairshare before RemoveAll by validating
+	// collector-specific structure inside config.json (never accept an arbitrary config.json).
+	cfgSt, err := os.Lstat(absCfg)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("refusing to purge %q: missing %s", dir, config.DefaultConfigFilename)
 		}
+		return "", fmt.Errorf("stat %q: %w", absCfg, err)
 	}
-	if !hasMarker {
-		return "", fmt.Errorf("refusing to purge %q: does not contain %s or %s", dir, config.DefaultConfigFilename, config.DefaultTokensFilename)
+	if !cfgSt.Mode().IsRegular() {
+		return "", fmt.Errorf("refusing to purge %q: %s is not a regular file", dir, config.DefaultConfigFilename)
+	}
+	rawCfg, err := os.ReadFile(absCfg)
+	if err != nil {
+		return "", fmt.Errorf("refusing to purge %q: read %s: %w", dir, config.DefaultConfigFilename, err)
+	}
+	if err := validateCollectorConfigJSON(rawCfg); err != nil {
+		return "", fmt.Errorf("refusing to purge %q: %w", dir, err)
 	}
 	return dir, nil
+}
+
+func validateCollectorConfigJSON(raw []byte) error {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return errors.New("config.json is not a valid JSON object")
+	}
+
+	hasNonEmptyStr := func(m map[string]any, key string) bool {
+		v, ok := m[key]
+		if !ok || v == nil {
+			return false
+		}
+		s, ok := v.(string)
+		return ok && strings.TrimSpace(s) != ""
+	}
+
+	// Accept flat/legacy collector layout ONLY when BOTH device_id and hub_url are non-empty.
+	if hasNonEmptyStr(obj, "device_id") && hasNonEmptyStr(obj, "hub_url") {
+		return nil
+	}
+
+	// Accept standard DeviceConfig layout: at least one group binding containing non-empty
+	// device_id AND non-empty hub_url (never accept bare device_id + schema_version).
+	for _, listKey := range []string{"groups", "bindings"} {
+		rawList, ok := obj[listKey].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range rawList {
+			entry, ok := item.(map[string]any)
+			if !ok || entry == nil {
+				continue
+			}
+			if hasNonEmptyStr(entry, "device_id") && hasNonEmptyStr(entry, "hub_url") {
+				return nil
+			}
+		}
+	}
+
+	return errors.New("config.json does not contain agy-fairshare collector ownership fields (device_id + hub_url/bindings/schema_version)")
 }
 
 // ValidateSafePluginDir verifies that pluginDir is a genuine, non-symlink agy-fairshare plugin
@@ -400,35 +450,45 @@ func normalizeGOOS(goos string) string {
 	}
 }
 
-func buildUnixHookScript(binaryPath string) string {
-	var b strings.Builder
-	b.WriteString("#!/usr/bin/env sh\n")
-	b.WriteString("# agy-fairshare Antigravity PreInvocation hook (<50ms local read, 100% Fail-Open, zero network calls).\n")
-	b.WriteString("set -u\n\n")
-	b.WriteString("BIN=\"$(command -v agy-fairshare 2>/dev/null || true)\"\n")
-	b.WriteString("if [ -z \"$BIN\" ] && [ -x \"${HOME:-}/.local/bin/agy-fairshare\" ]; then\n")
-	b.WriteString("  BIN=\"${HOME:-}/.local/bin/agy-fairshare\"\n")
-	b.WriteString("fi\n")
+const unixHookScriptTemplate = `#!/usr/bin/env sh
+# agy-fairshare Antigravity PreInvocation hook (<50ms local read, 100% Fail-Open, zero network calls).
+set -u
+
+BIN="$(command -v agy-fairshare 2>/dev/null || true)"
+if [ -z "$BIN" ] && [ -x "${HOME:-}/.local/bin/agy-fairshare" ]; then
+  BIN="${HOME:-}/.local/bin/agy-fairshare"
+fi
+{{BIN_FALLBACK}}
+if [ -n "$BIN" ] && [ -x "$BIN" ]; then
+  if "$BIN" hook pre-invocation{{CONFIG_ARG}} 2>/dev/null; then
+    exit 0
+  fi
+fi
+
+printf '{}\n'
+exit 0
+`
+
+func buildUnixHookScript(binaryPath, configPath string) string {
+	fallbackBlock := ""
 	if cleanBin := strings.TrimSpace(binaryPath); cleanBin != "" {
 		quoted := shellSingleQuote(cleanBin)
-		b.WriteString(fmt.Sprintf("if [ -z \"$BIN\" ] && [ -x %s ]; then\n", quoted))
-		b.WriteString(fmt.Sprintf("  BIN=%s\n", quoted))
-		b.WriteString("fi\n")
+		fallbackBlock = fmt.Sprintf("if [ -z \"$BIN\" ] && [ -x %s ]; then\n  BIN=%s\nfi\n", quoted, quoted)
 	}
-	b.WriteString("\nif [ -n \"$BIN\" ] && [ -x \"$BIN\" ]; then\n")
-	b.WriteString("  if \"$BIN\" hook pre-invocation 2>/dev/null; then\n")
-	b.WriteString("    exit 0\n")
-	b.WriteString("  fi\n")
-	b.WriteString("fi\n\n")
-	b.WriteString("printf '{}\\n'\n")
-	b.WriteString("exit 0\n")
-	return b.String()
+	configArg := ""
+	if cleanCfg := strings.TrimSpace(configPath); cleanCfg != "" {
+		configArg = " --config " + shellSingleQuote(cleanCfg)
+	}
+	return strings.NewReplacer(
+		"{{BIN_FALLBACK}}", fallbackBlock,
+		"{{CONFIG_ARG}}", configArg,
+	).Replace(unixHookScriptTemplate)
 }
 
-func buildWindowsHookScript(binaryPath string) string {
+func buildWindowsHookScript(binaryPath, configPath string) string {
 	var b strings.Builder
 	b.WriteString("@echo off\r\n")
-	b.WriteString("setlocal\r\n")
+	b.WriteString("setlocal DisableDelayedExpansion\r\n")
 	b.WriteString("set \"BIN=\"\r\n")
 	b.WriteString("for /f \"delims=\" %%I in ('where agy-fairshare.exe 2^>nul') do if not defined BIN set \"BIN=%%I\"\r\n")
 	b.WriteString("if defined BIN goto :run_hook\r\n")
@@ -443,7 +503,12 @@ func buildWindowsHookScript(binaryPath string) string {
 	b.WriteString(":run_hook\r\n")
 	b.WriteString("if not defined BIN goto :fail_open\r\n")
 	b.WriteString("if not exist \"%BIN%\" goto :fail_open\r\n")
-	b.WriteString("\"%BIN%\" hook pre-invocation 2>nul\r\n")
+	if cleanCfg := strings.TrimSpace(configPath); cleanCfg != "" {
+		escapedCfg := escapeBatchPath(toWindowsScriptPath(cleanCfg))
+		b.WriteString(fmt.Sprintf("\"%s\" hook pre-invocation --config \"%s\" 2>nul\r\n", "%BIN%", escapedCfg))
+	} else {
+		b.WriteString("\"%BIN%\" hook pre-invocation 2>nul\r\n")
+	}
 	b.WriteString("if not errorlevel 1 exit /b 0\r\n")
 	b.WriteString(":fail_open\r\n")
 	b.WriteString("echo {}\r\n")

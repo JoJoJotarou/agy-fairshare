@@ -16,7 +16,6 @@ import (
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/identity"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
-	"github.com/JoJoJotarou/agy-fairshare/collector/internal/router"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
 )
 
@@ -62,6 +61,7 @@ type groupRuntime struct {
 	latestMinRemainingPct     *float64
 	lastConfirmedFlushedUntil time.Time
 	pendingScannedAt          time.Time
+	spoolBlocked              bool
 	firstQueuedAt             time.Time
 	lastQueuedAt              time.Time
 	consecutiveFails          int
@@ -170,12 +170,10 @@ type Daemon struct {
 	dataDir          string
 	configPath       string
 	tokens           *config.TokenStore
-	router           *router.Router
+	router           *identity.Router
 	spool            *spool.Spool
-	checkpoints      *spool.CheckpointStore
-	owners           *spool.ConversationOwnerStore
-	revokedStore     *spool.RevocationStore
-	watermarks       *spool.WatermarkStore
+	scan             *spool.ScanStore
+	syncState        *spool.SyncStore
 	backfills        *spool.BackfillStore
 	turnAccounts     *spool.TurnAccountStore
 	identity         *identity.Resolver
@@ -207,7 +205,7 @@ func WithClient(c *Client) DaemonOption {
 	return func(d *Daemon) { d.client = c }
 }
 
-// WithConfigPath enables persisting device-config.json when Hub updates member google_email.
+// WithConfigPath enables persisting config.json when Hub updates member google_email.
 func WithConfigPath(path string) DaemonOption {
 	return func(d *Daemon) { d.configPath = strings.TrimSpace(path) }
 }
@@ -327,19 +325,11 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 	if err != nil {
 		return nil, err
 	}
-	cp, err := spool.NewCheckpointStore(dataDir)
+	scanStore, err := spool.NewScanStore(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	owners, err := spool.NewConversationOwnerStore(dataDir)
-	if err != nil {
-		return nil, err
-	}
-	revStore, err := spool.NewRevocationStore(dataDir)
-	if err != nil {
-		return nil, err
-	}
-	wmStore, err := spool.NewWatermarkStore(dataDir)
+	syncStore, err := spool.NewSyncStore(dataDir)
 	if err != nil {
 		return nil, err
 	}
@@ -356,12 +346,10 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 		cfg:                     cfg,
 		dataDir:                 dataDir,
 		tokens:                  tokens,
-		router:                  router.New(cfg.Groups),
+		router:                  identity.NewRouter(cfg.Groups),
 		spool:                   sp,
-		checkpoints:             cp,
-		owners:                  owners,
-		revokedStore:            revStore,
-		watermarks:              wmStore,
+		scan:                    scanStore,
+		syncState:               syncStore,
 		backfills:               bfStore,
 		turnAccounts:            turnAccounts,
 		identity:                identity.NewResolver(),
@@ -414,19 +402,19 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 		tok, _ := tokens.GetForBinding(g.HubURL, g.GroupID, allowLegacyBare)
 		isRevoked := false
 		if tok != "" {
-			if revStore.IsRevoked(storageKey, tok) {
+			if syncStore.IsRevoked(storageKey, tok) {
 				isRevoked = true
 				// Ensure stale state cache is removed for already-revoked group.
 				if !d.backfillOnly && g.StateCachePath != "" {
 					_ = os.Remove(g.StateCachePath)
 				}
-			} else if !d.backfillOnly && revStore.HasEntry(storageKey) {
+			} else if !d.backfillOnly && syncStore.HasRevokedEntry(storageKey) {
 				// Re-enrollment replaced the token -> automatically clear stale revocation!
-				_ = revStore.Clear(storageKey)
+				_ = syncStore.ClearRevoked(storageKey)
 			}
 		}
 
-		confirmedWM := initialGroupWatermark(storageKey, g, wmStore)
+		confirmedWM := initialGroupWatermark(storageKey, g, syncStore)
 		d.groups[storageKey] = &groupRuntime{
 			binding:                   g,
 			token:                     tok,
@@ -454,7 +442,7 @@ func (d *Daemon) keyForBinding(b *config.GroupBinding) string {
 	return b.GroupID
 }
 
-func (d *Daemon) currentRouter() *router.Router {
+func (d *Daemon) currentRouter() *identity.Router {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.router
@@ -496,9 +484,9 @@ func cloneDeviceConfig(src *config.DeviceConfig) config.DeviceConfig {
 	return cp
 }
 
-func initialGroupWatermark(storageKey string, g config.GroupBinding, wmStore *spool.WatermarkStore) time.Time {
-	if wmStore != nil {
-		if ts, ok := wmStore.Get(storageKey); ok {
+func initialGroupWatermark(storageKey string, g config.GroupBinding, syncStore *spool.SyncStore) time.Time {
+	if syncStore != nil {
+		if ts, ok := syncStore.GetWatermark(storageKey); ok {
 			return ts
 		}
 	}
@@ -559,23 +547,23 @@ func (d *Daemon) LastConfirmedFlushedUntil(groupID string) time.Time {
 	return gr.lastConfirmedFlushedUntil
 }
 
-// RecordConversationOwner records verified ownership of a conversation in local conversation_owners.json.
+// RecordConversationOwner records verified ownership of a conversation in local state/scan.json.
 func (d *Daemon) RecordConversationOwner(rootID, conversationID, email, groupID string, verifiedAt time.Time) error {
 	if verifiedAt.IsZero() {
 		verifiedAt = d.now()
 	}
 	key := conversationOwnerKey(rootID, conversationID)
-	d.owners.Set(key, spool.ConversationOwner{
+	d.scan.SetOwner(key, spool.ConversationOwner{
 		Email:      strings.ToLower(strings.TrimSpace(email)),
 		GroupID:    strings.TrimSpace(groupID),
 		VerifiedAt: verifiedAt.UTC().Format("2006-01-02T15:04:05Z"),
 	})
-	return d.owners.Save()
+	return d.scan.Save()
 }
 
 // ConversationOwner returns the persisted owner for (rootID, conversationID).
 func (d *Daemon) ConversationOwner(rootID, conversationID string) (spool.ConversationOwner, bool) {
-	return d.owners.Get(conversationOwnerKey(rootID, conversationID))
+	return d.scan.GetOwner(conversationOwnerKey(rootID, conversationID))
 }
 
 func conversationOwnerKey(rootID, conversationID string) string {
@@ -586,8 +574,7 @@ func conversationOwnerKey(rootID, conversationID string) string {
 // until ctx is cancelled so launchd/systemd do not enter an infinite crash-restart loop.
 func (d *Daemon) waitWhileAllRevoked(ctx context.Context) error {
 	d.logger.Printf("all configured groups have been revoked (HTTP 401); idling cleanly until re-enrolled or stopped")
-	_ = d.checkpoints.Save()
-	_ = d.owners.Save()
+	_ = d.scan.Save()
 	<-ctx.Done()
 	return nil
 }
@@ -622,9 +609,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			// Best-effort checkpoint flush on shutdown.
-			_ = d.checkpoints.Save()
-			_ = d.owners.Save()
+			// Best-effort scan state flush on shutdown.
+			_ = d.scan.Save()
 			return ctx.Err()
 		case <-ticker.C:
 			if d.allGroupsRevoked() {
@@ -717,6 +703,7 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
 		token := gr.token
 		confirmedWM := gr.lastConfirmedFlushedUntil
 		scannedAt := gr.pendingScannedAt
+		spoolBlocked := gr.spoolBlocked
 		d.mu.Unlock()
 
 		pendingCount, err := d.spool.Len(groupID)
@@ -743,9 +730,10 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
 			}
 		}
 
-		// Target watermark is scannedAt (recorded before upload); never use time.Now() if no scan occurred.
+		// Target watermark is scannedAt (recorded before upload); never use time.Now() if no scan occurred,
+		// and never advance past confirmedWM while events for this binding remain blocked by ErrSpoolFull.
 		targetWM := confirmedWM
-		if !scannedAt.IsZero() && scannedAt.After(targetWM) {
+		if !spoolBlocked && !scannedAt.IsZero() && scannedAt.After(targetWM) {
 			targetWM = scannedAt
 		}
 
@@ -786,9 +774,9 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
 				break
 			}
 
-			// P1-6: Only the final chunk that drains the entire queue may carry targetWM (scannedAt).
-			// Intermediate chunks carry lastConfirmedFlushedUntil!
-			isFinalChunk := len(deferredIDs) == 0 && len(events) == remAll
+			// P1-6: Only the final chunk that drains the entire queue (with no ErrSpoolFull backpressure)
+			// may carry targetWM (scannedAt). Intermediate or blocked chunks carry lastConfirmedFlushedUntil!
+			isFinalChunk := !spoolBlocked && len(deferredIDs) == 0 && len(events) == remAll
 			sentAny, chunkErr := d.sendLiveChunkWithSplit(ctx, groupID, hubURL, token, events, confirmedWM, targetWM, isFinalChunk, deferredIDs)
 			if sentAny {
 				flushedAny = true
@@ -807,11 +795,13 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
 		}
 
 		// P1-6: Advance logs_flushed_until ONLY after ALL scanned/spooled live events up to
-		// scannedAt have been acknowledged (no failures and no retryable events remaining in spool).
+		// scannedAt have been acknowledged (no failures, no spool backpressure, and no retryable events remaining).
 		if !hadFailure && !d.IsGroupRevoked(groupID) {
 			rem, remErr := d.spool.Len(groupID)
 			if remErr == nil && rem == 0 && len(deferredIDs) == 0 {
-				d.commitConfirmedWatermark(groupID, targetWM)
+				if !spoolBlocked {
+					d.commitConfirmedWatermark(groupID, targetWM)
+				}
 				d.clearGroupQueued(groupID)
 				d.clearFlushBackoff(groupID)
 			} else if len(deferredIDs) > 0 {
@@ -1122,7 +1112,7 @@ func (d *Daemon) pollGroupState(ctx context.Context, groupID string) bool {
 				gr.binding.AccountFilter.FamilyEmails = merged
 				gr.binding.AccountFilter.Enabled = true
 				d.cfg.UpsertGroup(gr.binding)
-				d.router = router.New(d.cfg.Groups)
+				d.router = identity.NewRouter(d.cfg.Groups)
 				emailUpdated = true
 			}
 		}
@@ -1164,8 +1154,8 @@ func (d *Daemon) commitConfirmedWatermark(groupID string, ts time.Time) {
 		changed = true
 	}
 	d.mu.Unlock()
-	if changed && d.watermarks != nil {
-		if err := d.watermarks.Set(groupID, ts); err != nil {
+	if changed && d.syncState != nil {
+		if err := d.syncState.SetWatermark(groupID, ts); err != nil {
 			d.logger.Printf("watermark save error for group %s: %v", groupID, err)
 		}
 	}
@@ -1205,8 +1195,8 @@ func (d *Daemon) markGroupRevoked(groupID string) {
 	d.mu.Unlock()
 
 	// P1-17: Persist revoked enrollment state (group_id, sha256(token)) and remove stale state cache!
-	if d.revokedStore != nil && token != "" {
-		if err := d.revokedStore.MarkRevoked(groupID, token, d.now()); err != nil {
+	if d.syncState != nil && token != "" {
+		if err := d.syncState.MarkRevoked(groupID, token, d.now()); err != nil {
 			d.logger.Printf("persist revoked state error for group %s: %v", groupID, err)
 		}
 	}

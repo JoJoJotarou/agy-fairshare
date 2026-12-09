@@ -1,4 +1,4 @@
-package router
+package identity
 
 import (
 	"testing"
@@ -37,7 +37,7 @@ func testGroups() []config.GroupBinding {
 }
 
 func TestMultiGroupRouting(t *testing.T) {
-	r := New(testGroups())
+	r := NewRouter(testGroups())
 
 	// Case-insensitive email match -> home-ultra
 	got, verified := r.RouteVerified("antigravity-app", "ALICE@GMAIL.COM", "", false)
@@ -71,7 +71,7 @@ func TestMultiGroupRouting(t *testing.T) {
 }
 
 func TestPersonalAccountDropped_EvenWhenT3InstanceAllowlisted(t *testing.T) {
-	r := New(testGroups())
+	r := NewRouter(testGroups())
 
 	if got := r.Route("antigravity-app", "personal-work@company.com", "", false); got != nil {
 		t.Fatalf("expected personal account to be dropped, got %s", got.GroupID)
@@ -89,7 +89,7 @@ func TestPersonalAccountDropped_EvenWhenT3InstanceAllowlisted(t *testing.T) {
 }
 
 func TestGcpTosAccountDropped(t *testing.T) {
-	r := New(testGroups())
+	r := NewRouter(testGroups())
 
 	// Even if email is in allowlist, isGcpTos=true with ignore_gcp_tos_accounts=true MUST drop.
 	if got := r.Route("antigravity-app", "alice@gmail.com", "", true); got != nil {
@@ -103,7 +103,7 @@ func TestGcpTosAccountDropped(t *testing.T) {
 	// If a group explicitly sets ignore_gcp_tos_accounts=false, allow routing.
 	groups := testGroups()
 	groups[0].AccountFilter.IgnoreGcpTosAccounts = false
-	r2 := New(groups)
+	r2 := NewRouter(groups)
 	got, verified := r2.RouteVerified("antigravity-app", "alice@gmail.com", "", true)
 	if got == nil || got.GroupID != "home-ultra" || !verified {
 		t.Fatalf("expected routing when ignore_gcp_tos_accounts=false, got=%v verified=%v", got, verified)
@@ -111,7 +111,7 @@ func TestGcpTosAccountDropped(t *testing.T) {
 }
 
 func TestNoCrossGroupLeakage(t *testing.T) {
-	r := New(testGroups())
+	r := NewRouter(testGroups())
 
 	// If T3 instance belongs to home-ultra but email explicitly belongs to friends-pro, drop instead of leaking!
 	if got := r.Route("t3-code", "alice-pro@gmail.com", "china0001-20x", false); got != nil {
@@ -120,7 +120,7 @@ func TestNoCrossGroupLeakage(t *testing.T) {
 }
 
 func TestRouteVerified_AccountEmailHash(t *testing.T) {
-	r := New(testGroups())
+	r := NewRouter(testGroups())
 
 	aliceHash := model.HashAccountEmail("ALICE@Gmail.com")
 	personalHash := model.HashAccountEmail("personal@gmail.com")
@@ -143,7 +143,7 @@ func TestRouteVerified_TrustedClients(t *testing.T) {
 	// 1. Single enabled group trusting antigravity-cli with empty email -> routes verified.
 	groups := testGroups()
 	groups[0].AccountFilter.TrustedClients = []string{"  Antigravity-CLI "}
-	r := New(groups)
+	r := NewRouter(groups)
 
 	got, verified := r.RouteVerified("antigravity-cli", "", "", false)
 	if got == nil || got.GroupID != "home-ultra" || !verified {
@@ -175,14 +175,14 @@ func TestRouteVerified_TrustedClients(t *testing.T) {
 	ambig := testGroups()
 	ambig[0].AccountFilter.TrustedClients = []string{"antigravity-cli"}
 	ambig[1].AccountFilter.TrustedClients = []string{"antigravity-cli"}
-	rAmbig := New(ambig)
+	rAmbig := NewRouter(ambig)
 	if got, verified := rAmbig.RouteVerified("antigravity-cli", "", "", false); got != nil || verified {
 		t.Fatalf("expected ambiguous trusted_clients across two enabled groups to be dropped, got=%v verified=%v", got, verified)
 	}
 
 	// If one of the two trusting groups has AccountFilter.Enabled=false, only the enabled group participates -> not ambiguous.
 	ambig[1].AccountFilter.Enabled = false
-	rOneEnabled := New(ambig)
+	rOneEnabled := NewRouter(ambig)
 	got, verified = rOneEnabled.RouteVerified("antigravity-cli", "", "", false)
 	if got == nil || got.GroupID != "home-ultra" || !verified {
 		t.Fatalf("expected disabled group not to cause ambiguity, got=%v verified=%v", got, verified)

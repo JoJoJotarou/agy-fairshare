@@ -1,4 +1,4 @@
-package router
+package identity
 
 import (
 	"strings"
@@ -21,8 +21,8 @@ type compiledGroup struct {
 	trustedClients map[string]struct{}
 }
 
-// New constructs a deterministic multi-group Router preserving the order of groups.
-func New(groups []config.GroupBinding) *Router {
+// NewRouter constructs a deterministic multi-group Router preserving the order of groups.
+func NewRouter(groups []config.GroupBinding) *Router {
 	compiled := make([]compiledGroup, 0, len(groups))
 	for _, g := range groups {
 		cg := compiledGroup{

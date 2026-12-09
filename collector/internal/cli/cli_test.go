@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,9 +15,11 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/i18n"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/lifecycle"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
@@ -43,6 +46,7 @@ func withTestTLSClient(t *testing.T, srv *httptest.Server) {
 }
 
 func TestCLI_VersionEnrollStatusAndBackfillDryRun(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
 	// 1. version
 	var out, errOut bytes.Buffer
 	if code := runCLI([]string{"version"}, &out, &errOut); code != 0 {
@@ -75,7 +79,7 @@ func TestCLI_VersionEnrollStatusAndBackfillDryRun(t *testing.T) {
 	withTestTLSClient(t, srv)
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "device-config.json")
+	cfgPath := filepath.Join(dir, "config.json")
 
 	out.Reset()
 	errOut.Reset()
@@ -129,7 +133,9 @@ func TestCLI_VersionEnrollStatusAndBackfillDryRun(t *testing.T) {
 	if code := runCLI([]string{"status", "--config", cfgPath, "--group", "home-ultra"}, &out, &errOut); code != 0 {
 		t.Fatalf("status human exited %d: %s", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "Home Ultra") || !strings.Contains(out.String(), "OK card") {
+	if !strings.Contains(out.String(), "Group: Home Ultra · Member: alice") ||
+		!strings.Contains(out.String(), "Gemini Pool") ||
+		!strings.Contains(out.String(), "Personal used 20.0%") {
 		t.Fatalf("unexpected status human output: %s", out.String())
 	}
 
@@ -145,8 +151,9 @@ func TestCLI_VersionEnrollStatusAndBackfillDryRun(t *testing.T) {
 }
 
 func TestCLI_EnrollRejectsInsecureHTTPByDefault(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "device-config.json")
+	cfgPath := filepath.Join(dir, "config.json")
 
 	var out, errOut bytes.Buffer
 	code := runCLI([]string{
@@ -184,7 +191,7 @@ func TestCLI_RunOnceExclusiveLockAndNonZeroExitOnUploadFailure(t *testing.T) {
 	withTestTLSClient(t, srv)
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "device-config.json")
+	cfgPath := filepath.Join(dir, "config.json")
 
 	var out, errOut bytes.Buffer
 	if code := runCLI([]string{"enroll", "--hub", srv.URL, "--code", "abc", "--config", cfgPath}, &out, &errOut); code != 0 {
@@ -229,6 +236,10 @@ func TestCLI_RunOnceExclusiveLockAndNonZeroExitOnUploadFailure(t *testing.T) {
 		_ = lock.Release()
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Dir(loadedCfg.Groups[0].StateCachePath), 0o700); err != nil {
+		_ = lock.Release()
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(loadedCfg.Groups[0].StateCachePath, []byte(`{"schema_version":"2.1.0","group_id":"home-ultra","status":"OK","advisory_markdown":"ok"}`), 0o600); err != nil {
 		_ = lock.Release()
 		t.Fatal(err)
@@ -255,6 +266,7 @@ func TestCLI_RunOnceExclusiveLockAndNonZeroExitOnUploadFailure(t *testing.T) {
 }
 
 func TestCLI_ReenrollQuarantinesOldSpoolOnUserChange(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
 	enrollUser := "alice"
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/enroll" {
@@ -273,7 +285,7 @@ func TestCLI_ReenrollQuarantinesOldSpoolOnUserChange(t *testing.T) {
 	withTestTLSClient(t, srv)
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "device-config.json")
+	cfgPath := filepath.Join(dir, "config.json")
 
 	var out, errOut bytes.Buffer
 	if code := runCLI([]string{"enroll", "--hub", srv.URL, "--code", "c1", "--config", cfgPath}, &out, &errOut); code != 0 {
@@ -314,6 +326,7 @@ func TestCLI_ReenrollQuarantinesOldSpoolOnUserChange(t *testing.T) {
 }
 
 func TestCLI_MultiHubSameGroupIDCoexistenceAndEmailConflict(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
 	srvB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/enroll" {
 			_ = json.NewEncoder(w).Encode(model.EnrollResponse{
@@ -359,7 +372,7 @@ func TestCLI_MultiHubSameGroupIDCoexistenceAndEmailConflict(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "device-config.json")
+	cfgPath := filepath.Join(dir, "config.json")
 	var out, errOut bytes.Buffer
 
 	// 1. Enroll into Hub B without passing --group or --email (auto-populated from Hub response)
@@ -423,6 +436,7 @@ func TestCLI_MultiHubSameGroupIDCoexistenceAndEmailConflict(t *testing.T) {
 }
 
 func TestCLI_BackfillUntilSourceListRollback_AndNoLockContention(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
 	var lastBackfillID string
 	var rolledBackID string
 
@@ -472,7 +486,7 @@ func TestCLI_BackfillUntilSourceListRollback_AndNoLockContention(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfgPath := filepath.Join(dir, "device-config.json")
+	cfgPath := filepath.Join(dir, "config.json")
 	cfg := &config.DeviceConfig{
 		SchemaVersion: model.SchemaVersion,
 		OS:            "macos",
@@ -485,7 +499,7 @@ func TestCLI_BackfillUntilSourceListRollback_AndNoLockContention(t *testing.T) {
 			UserID:         "alice",
 			DeviceID:       "alice-mac",
 			EnrolledAt:     "2026-12-08T01:00:00Z",
-			StateCachePath: filepath.Join(dir, "state-home-ultra.json"),
+			StateCachePath: filepath.Join(dir, "state", "quota-home-ultra.json"),
 			AccountFilter: config.AccountFilter{
 				Enabled:              true,
 				FamilyEmails:         []string{"alice@gmail.com"},
@@ -523,7 +537,7 @@ func TestCLI_BackfillUntilSourceListRollback_AndNoLockContention(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("backfill --dry-run failed while daemon lock held: code=%d stderr=%s", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "matched=1") || !strings.Contains(out.String(), "agy_app=1") || !strings.Contains(out.String(), "unowned=1") {
+	if !strings.Contains(out.String(), "scanned 1 events") || !strings.Contains(out.String(), "agy_app=1") || !strings.Contains(out.String(), "1 unowned") {
 		t.Fatalf("unexpected dry-run breakdown output: %s", out.String())
 	}
 
@@ -540,8 +554,8 @@ func TestCLI_BackfillUntilSourceListRollback_AndNoLockContention(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("real backfill failed: code=%d stderr=%s", code, errOut.String())
 	}
-	if lastBackfillID == "" || !strings.Contains(out.String(), "backfill_id="+lastBackfillID) || !strings.Contains(out.String(), "--rollback "+lastBackfillID) {
-		t.Fatalf("expected backfill_id & undo hint in output, got: %s", out.String())
+	if lastBackfillID == "" || !strings.Contains(out.String(), "Scanned 1 events: 1 uploaded, 0 already existed") || !strings.Contains(out.String(), "--rollback "+lastBackfillID) {
+		t.Fatalf("expected summary & undo hint in output, got: %s", out.String())
 	}
 
 	// 3. --list MUST show the active backfill record.
@@ -556,23 +570,23 @@ func TestCLI_BackfillUntilSourceListRollback_AndNoLockContention(t *testing.T) {
 	out.Reset()
 	errOut.Reset()
 	code = runCLI([]string{"backfill", "--rollback", lastBackfillID, "--config", cfgPath}, &out, &errOut)
-	if code != 0 || rolledBackID != lastBackfillID || !strings.Contains(out.String(), "deleted=1") {
+	if code != 0 || rolledBackID != lastBackfillID || !strings.Contains(out.String(), "deleted 1 events") {
 		t.Fatalf("unexpected --rollback output (code=%d err=%s): %s", code, errOut.String(), out.String())
 	}
 
 	out.Reset()
 	errOut.Reset()
 	code = runCLI([]string{"backfill", "--list", "--config", cfgPath}, &out, &errOut)
-	if code != 0 || !strings.Contains(out.String(), "status=rolled_back") {
-		t.Fatalf("expected rolled_back status in --list (code=%d err=%s): %s", code, errOut.String(), out.String())
+	if code != 0 || !strings.Contains(out.String(), "status=rolled back") {
+		t.Fatalf("expected rolled back status in --list (code=%d err=%s): %s", code, errOut.String(), out.String())
 	}
 }
 
 func TestCLI_HookPreInvocation_MarkersAdvisoriesAndFailOpen(t *testing.T) {
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "device-config.json")
+	cfgPath := filepath.Join(dir, "config.json")
 	appStoragePath := filepath.Join(dir, "app_storage.json")
-	statePath := filepath.Join(dir, "state-home-ultra.json")
+	statePath := filepath.Join(dir, "state", "quota-home-ultra.json")
 	txPath := filepath.Join(dir, ".gemini", "antigravity", "brain", "conv-1", ".system_generated", "logs", "transcript.jsonl")
 
 	// Clear VS Code env vars so /antigravity/ classifies deterministically as antigravity-app.
@@ -626,6 +640,9 @@ func TestCLI_HookPreInvocation_MarkersAdvisoriesAndFailOpen(t *testing.T) {
 
 	writeState := func(status, advisory string) {
 		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
 		raw := fmt.Sprintf(`{"schema_version":"2.1.0","group_id":"home-ultra","group_name":"Home Ultra","state_version":1,"synced_at":"2026-12-08T01:00:00Z","valid_until":"2026-12-08T01:05:00Z","user_id":"alice","status":%q,"advisory_markdown":%q,"members_online":[],"pools":{}}`, status, advisory)
 		if err := os.WriteFile(statePath, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
@@ -650,15 +667,15 @@ func TestCLI_HookPreInvocation_MarkersAdvisoriesAndFailOpen(t *testing.T) {
 	if code != 0 || strings.TrimSpace(out.String()) != "{}" {
 		t.Fatalf("expected {} on OK status, got code=%d out=%q", code, out.String())
 	}
-	turnPath := filepath.Join(dir, "turn-accounts.jsonl")
+	turnPath := filepath.Join(dir, "state", "turn-accounts.jsonl")
 	rawMarkers1, err := os.ReadFile(turnPath)
 	if err != nil {
-		t.Fatalf("expected turn-accounts.jsonl created: %v", err)
+		t.Fatalf("expected state/turn-accounts.jsonl created: %v", err)
 	}
 	lines1 := strings.Split(strings.TrimSpace(string(rawMarkers1)), "\n")
 	aliceHash := model.HashAccountEmail("alice@gmail.com")
-	if len(lines1) != 1 || !strings.Contains(lines1[0], aliceHash) {
-		t.Fatalf("expected 1 hashed marker for alice (%s), got: %s", aliceHash, string(rawMarkers1))
+	if len(lines1) != 1 || !strings.Contains(lines1[0], aliceHash) || !strings.Contains(lines1[0], `"client":"agy-app"`) {
+		t.Fatalf("expected 1 hashed marker for alice (%s) with client agy-app, got: %s", aliceHash, string(rawMarkers1))
 	}
 	if strings.Contains(string(rawMarkers1), "alice@gmail.com") || strings.Contains(string(rawMarkers1), "transcript.jsonl") {
 		t.Fatalf("turn-accounts.jsonl MUST NOT leak plaintext email or raw path: %s", string(rawMarkers1))
@@ -698,6 +715,15 @@ func TestCLI_HookPreInvocation_MarkersAdvisoriesAndFailOpen(t *testing.T) {
 	}
 	if string(rawMarkers2) != string(rawMarkers1) {
 		t.Fatalf("expected zero duplicate marker write when account unchanged, got:\n%s", string(rawMarkers2))
+	}
+
+	// Verify state/hook-seen.json exists and drops unused seen_at field.
+	seenRaw, err := os.ReadFile(filepath.Join(dir, "state", "hook-seen.json"))
+	if err != nil {
+		t.Fatalf("expected state/hook-seen.json created: %v", err)
+	}
+	if strings.Contains(string(seenRaw), "seen_at") {
+		t.Fatalf("state/hook-seen.json must not contain dropped seen_at field: %s", string(seenRaw))
 	}
 
 	// 4b. Repeated WARN_80 in same cycle MUST be deduplicated (returns {})!
@@ -862,8 +888,8 @@ func TestCLI_HookPreInvocation_MarkersAdvisoriesAndFailOpen(t *testing.T) {
 	if strings.Contains(string(rawAfterIDE), spool.HashMarkerPath(ideTx)+`"`+`,`+`"offset":0`+`,"step":1,"account_hash":"`+aliceHash) {
 		t.Fatalf("IDE session MUST NOT borrow App credentials to write alice hash")
 	}
-	if !strings.Contains(string(rawAfterIDE), spool.HashMarkerPath(ideTx)) || !strings.Contains(string(rawAfterIDE), `"account_hash":"none"`) {
-		t.Fatalf("IDE session without ide_vscdb_path should record \"none\" cutoff marker, got:\n%s", string(rawAfterIDE))
+	if !strings.Contains(string(rawAfterIDE), spool.HashMarkerPath(ideTx)) || !strings.Contains(string(rawAfterIDE), `"account_hash":"none"`) || !strings.Contains(string(rawAfterIDE), `"client":"agy-ide"`) {
+		t.Fatalf("IDE session without ide_vscdb_path should record \"none\" cutoff marker with client agy-ide, got:\n%s", string(rawAfterIDE))
 	}
 
 	// 11. Corrupt/unreadable app_storage.json (transientErr) MUST also record "none" cutoff marker when prior marker was family account.
@@ -970,6 +996,7 @@ func withMockServiceDeps(t *testing.T, homeDir string, runCmd lifecycle.RunCmdFu
 }
 
 func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 
@@ -985,7 +1012,7 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 	withTestTLSClient(t, srv)
 
 	dataDir := filepath.Join(homeDir, ".agy-fairshare")
-	cfgPath := filepath.Join(dataDir, "device-config.json")
+	cfgPath := filepath.Join(dataDir, "config.json")
 	pluginDir := lifecycle.DefaultPluginDir(homeDir)
 
 	cfg := &config.DeviceConfig{
@@ -997,7 +1024,7 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 			UserID:         "alice",
 			DeviceID:       "alice-mac",
 			EnrolledAt:     "2026-12-08T01:00:00Z",
-			StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+			StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
 			AccountFilter: config.AccountFilter{
 				Enabled:              true,
 				FamilyEmails:         []string{"alice@gmail.com"},
@@ -1050,13 +1077,20 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 
 	var out, errOut bytes.Buffer
 
-	// 1. install-plugin sets cfg.PluginHooksInstalled = true
+	// 1. install-plugin --config passes custom --config into generated hook script (and never writes config.json).
 	if code := runCLI([]string{"install-plugin", "--plugin-dir", pluginDir, "--config", cfgPath}, &out, &errOut); code != 0 {
 		t.Fatalf("install-plugin failed (%d): %s", code, errOut.String())
 	}
-	cfgLoaded, err := config.LoadConfig(cfgPath)
-	if err != nil || !cfgLoaded.PluginHooksInstalled {
-		t.Fatalf("expected PluginHooksInstalled=true after install-plugin, got err=%v cfg=%+v", err, cfgLoaded)
+	stPlugin := lifecycle.InspectPlugin(pluginDir, runtime.GOOS)
+	if !stPlugin.Installed {
+		t.Fatalf("expected plugin installed, got %+v", stPlugin)
+	}
+	hookScriptBytes, err := os.ReadFile(stPlugin.HookScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(hookScriptBytes), "hook pre-invocation --config ") || !strings.Contains(string(hookScriptBytes), cfgPath) {
+		t.Fatalf("expected custom --config %q in generated hook script:\n%s", cfgPath, string(hookScriptBytes))
 	}
 
 	// 2. trust --t3 & --cli (auto-selects single group), then --untrust
@@ -1065,7 +1099,7 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 	if code := runCLI([]string{"trust", "--t3", "china0001-20x", "--cli", "--config", cfgPath}, &out, &errOut); code != 0 {
 		t.Fatalf("trust failed (%d): %s", code, errOut.String())
 	}
-	cfgLoaded, _ = config.LoadConfig(cfgPath)
+	cfgLoaded, _ := config.LoadConfig(cfgPath)
 	if len(cfgLoaded.Groups[0].AccountFilter.T3Instances) != 1 || cfgLoaded.Groups[0].AccountFilter.T3Instances[0] != "china0001-20x" {
 		t.Fatalf("expected T3Instances=[china0001-20x], got %+v", cfgLoaded.Groups[0].AccountFilter.T3Instances)
 	}
@@ -1080,7 +1114,7 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 		UserID:         "alice2",
 		DeviceID:       "alice-mac",
 		EnrolledAt:     "2026-12-08T01:00:00Z",
-		StateCachePath: filepath.Join(dataDir, "state-friends-pro.json"),
+		StateCachePath: filepath.Join(dataDir, "state", "quota-friends-pro.json"),
 		AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice2@gmail.com"}, IgnoreGcpTosAccounts: true},
 	})
 	if err := config.SaveConfig(cfgPath, cfgLoaded); err != nil {
@@ -1128,8 +1162,20 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 	}
 	out.Reset()
 	errOut.Reset()
-	if code := runCLI([]string{"service", "status", "--config", cfgPath}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "Running:   true") {
+	if code := runCLI([]string{"service", "status", "--config", cfgPath}, &out, &errOut); code != 0 ||
+		!strings.Contains(out.String(), "Background sync: Running (PID 7777)") ||
+		!strings.Contains(out.String(), "Auto-start: Enabled") ||
+		!strings.Contains(out.String(), "Log file:") {
 		t.Fatalf("unexpected service status (%d): out=%s err=%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"service", "status", "--json", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("service status --json failed (%d): %s", code, errOut.String())
+	}
+	var svcStatus lifecycle.ServiceStatus
+	if err := json.Unmarshal(out.Bytes(), &svcStatus); err != nil || !svcStatus.Running || svcStatus.PID != 7777 {
+		t.Fatalf("unexpected service status --json (%v): %s", err, out.String())
 	}
 	if err := os.WriteFile(filepath.Join(dataDir, "logs", "collector.log"), []byte("boot\nready\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1176,15 +1222,14 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 		t.Fatalf("expected redacted email a***@gmail.com in doctor --redact --json output:\n%s", out.String())
 	}
 
-	// 5. uninstall-plugin sets PluginHooksInstalled=false
+	// 5. uninstall-plugin removes plugin cleanly
 	out.Reset()
 	errOut.Reset()
 	if code := runCLI([]string{"uninstall-plugin", "--plugin-dir", pluginDir, "--config", cfgPath}, &out, &errOut); code != 0 {
 		t.Fatalf("uninstall-plugin failed (%d): %s", code, errOut.String())
 	}
-	cfgLoaded, _ = config.LoadConfig(cfgPath)
-	if cfgLoaded.PluginHooksInstalled {
-		t.Fatalf("expected PluginHooksInstalled=false after uninstall-plugin")
+	if lifecycle.InspectPlugin(pluginDir, runtime.GOOS).Installed {
+		t.Fatalf("expected plugin uninstalled")
 	}
 
 	// 6. uninstall --purge without --yes on non-TTY refuses cleanly
@@ -1194,23 +1239,23 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 		t.Fatalf("expected uninstall --purge without --yes on non-TTY to fail")
 	}
 
-	// 6b. P0 safety guard: uninstall --purge --yes MUST refuse /device-config.json and $HOME/device-config.json without touching disk.
+	// 6b. P0 safety guard: uninstall --purge --yes MUST refuse /config.json and $HOME/config.json without touching disk.
 	out.Reset()
 	errOut.Reset()
-	if code := runCLI([]string{"uninstall", "--purge", "--yes", "--config", "/device-config.json"}, &out, &errOut); code == 0 {
-		t.Fatalf("expected uninstall --purge --yes --config /device-config.json to be refused")
+	if code := runCLI([]string{"uninstall", "--purge", "--yes", "--config", "/config.json"}, &out, &errOut); code == 0 {
+		t.Fatalf("expected uninstall --purge --yes --config /config.json to be refused")
 	}
-	homeCfg := filepath.Join(homeDir, "device-config.json")
+	homeCfg := filepath.Join(homeDir, "config.json")
 	if err := os.WriteFile(homeCfg, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()
 	errOut.Reset()
 	if code := runCLI([]string{"uninstall", "--purge", "--yes", "--config", homeCfg}, &out, &errOut); code == 0 {
-		t.Fatalf("expected uninstall --purge --yes --config $HOME/device-config.json to be refused")
+		t.Fatalf("expected uninstall --purge --yes --config $HOME/config.json to be refused")
 	}
 	if _, err := os.Stat(homeCfg); err != nil {
-		t.Fatalf("$HOME/device-config.json MUST NOT be deleted when purge is refused: %v", err)
+		t.Fatalf("$HOME/config.json MUST NOT be deleted when purge is refused: %v", err)
 	}
 
 	// 7. uninstall --purge --yes removes plugin, service, and dataDir
@@ -1240,6 +1285,7 @@ func (blockingReader) Read([]byte) (int, error) {
 }
 
 func TestCLI_EnrollInteractivePromptsAndNonTTYNeverBlocks(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/enroll" {
 			var req model.EnrollRequest
@@ -1264,7 +1310,7 @@ func TestCLI_EnrollInteractivePromptsAndNonTTYNeverBlocks(t *testing.T) {
 	t.Run("non_tty_never_blocks_and_removed_flags_rejected", func(t *testing.T) {
 		homeDir := t.TempDir()
 		t.Setenv("HOME", homeDir)
-		cfgPath := filepath.Join(homeDir, ".agy-fairshare", "device-config.json")
+		cfgPath := filepath.Join(homeDir, ".agy-fairshare", "config.json")
 
 		// Seed T3 & CLI dirs so prompts WOULD trigger if TTY guard failed.
 		userdataDir := filepath.Join(homeDir, ".t3", "userdata")
@@ -1310,9 +1356,6 @@ func TestCLI_EnrollInteractivePromptsAndNonTTYNeverBlocks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.PluginHooksInstalled {
-			t.Fatalf("expected PluginHooksInstalled=false after pure enroll")
-		}
 		if len(cfg.Groups[0].AccountFilter.T3Instances) != 0 || len(cfg.Groups[0].AccountFilter.TrustedClients) != 0 {
 			t.Fatalf("non-TTY enroll should not auto-trust without prompt/flag, got %+v", cfg.Groups[0].AccountFilter)
 		}
@@ -1325,7 +1368,7 @@ func TestCLI_EnrollInteractivePromptsAndNonTTYNeverBlocks(t *testing.T) {
 	t.Run("interactive_tty_t3_and_cli_prompts", func(t *testing.T) {
 		homeDir := t.TempDir()
 		t.Setenv("HOME", homeDir)
-		cfgPath := filepath.Join(homeDir, ".agy-fairshare", "device-config.json")
+		cfgPath := filepath.Join(homeDir, ".agy-fairshare", "config.json")
 
 		userdataDir := filepath.Join(homeDir, ".t3", "userdata")
 		_ = os.MkdirAll(userdataDir, 0o755)
@@ -1382,7 +1425,7 @@ func TestCLI_WarnUnmatchedBindings_RedactsLocalEmails(t *testing.T) {
 	}
 
 	var errOut bytes.Buffer
-	warnUnmatchedBindings(cfg, &errOut)
+	warnUnmatchedBindings(cfg, i18n.LangEN, &errOut)
 	got := errOut.String()
 	if got == "" {
 		t.Fatalf("expected unmatched binding warning on stderr")
@@ -1416,7 +1459,7 @@ func TestCLI_RunOnce_ConfiguresRotatingLogFile(t *testing.T) {
 	withTestTLSClient(t, srv)
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "device-config.json")
+	cfgPath := filepath.Join(dir, "config.json")
 	var out, errOut bytes.Buffer
 	if code := runCLI([]string{"enroll", "--hub", srv.URL, "--code", "c1", "--config", cfgPath}, &out, &errOut); code != 0 {
 		t.Fatalf("enroll failed: %s", errOut.String())
@@ -1453,9 +1496,28 @@ func TestCLI_RunOnce_ConfiguresRotatingLogFile(t *testing.T) {
 	if err != nil || len(rawLog) == 0 {
 		t.Fatalf("expected rotating log file %q to be created with daemon logs, err=%v len=%d", logPath, err, len(rawLog))
 	}
+
+	// Verify clean 5-item ~/.agy-fairshare/ top-level directory layout!
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowedTop := map[string]bool{
+		"config.json": true,
+		"tokens.json": true,
+		"state":       true,
+		"spool":       true,
+		"logs":        true,
+	}
+	for _, e := range entries {
+		if !allowedTop[e.Name()] {
+			t.Fatalf("unexpected top-level item %q in dataDir (expected only 5-item layout)", e.Name())
+		}
+	}
 }
 
 func TestCLI_HelpUsageOmitsRemovedEnrollFlags(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
 	var out, errOut bytes.Buffer
 	if code := runCLI([]string{"--help"}, &out, &errOut); code != 0 {
 		t.Fatalf("--help exited %d: %s", code, errOut.String())
@@ -1467,14 +1529,24 @@ func TestCLI_HelpUsageOmitsRemovedEnrollFlags(t *testing.T) {
 	if !strings.Contains(usage, "install-plugin") || !strings.Contains(usage, "service") {
 		t.Fatalf("usage missing install-plugin or service subcommands:\n%s", usage)
 	}
-	if !strings.Contains(usage, "doctor           [--config <path>] [--redact] [--verbose|-v] [--json]") {
-		t.Fatalf("usage missing updated doctor [--redact] line:\n%s", usage)
+	if !strings.Contains(usage, "--redact") || !strings.Contains(usage, "--verbose|-v") || !strings.Contains(usage, "--lang zh|en") {
+		t.Fatalf("usage missing expected flags:\n%s", usage)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"--lang", "zh", "--help"}, &out, &errOut); code != 0 {
+		t.Fatalf("--lang zh --help exited %d: %s", code, errOut.String())
+	}
+	zhUsage := out.String()
+	if !strings.Contains(zhUsage, "可用子命令：") || !strings.Contains(zhUsage, "install-plugin") || !strings.Contains(zhUsage, "service") {
+		t.Fatalf("zh usage missing expected headings or commands:\n%s", zhUsage)
 	}
 }
 
 func TestCLI_HookPreInvocation_NeverCompactsTurnAccounts(t *testing.T) {
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "device-config.json")
+	cfgPath := filepath.Join(dir, "config.json")
 	appStoragePath := filepath.Join(dir, "app_storage.json")
 	txPath := filepath.Join(dir, ".gemini", "antigravity", "brain", "conv-nocompact", "transcript.jsonl")
 	if err := os.MkdirAll(filepath.Dir(txPath), 0o755); err != nil {
@@ -1501,7 +1573,7 @@ func TestCLI_HookPreInvocation_NeverCompactsTurnAccounts(t *testing.T) {
 			UserID:         "alice",
 			DeviceID:       "alice-mac",
 			EnrolledAt:     "2026-12-08T01:00:00Z",
-			StateCachePath: filepath.Join(dir, "state.json"),
+			StateCachePath: filepath.Join(dir, "state", "quota-home-ultra.json"),
 			AccountFilter: config.AccountFilter{
 				Enabled:              true,
 				FamilyEmails:         []string{"alice@gmail.com"},
@@ -1514,8 +1586,11 @@ func TestCLI_HookPreInvocation_NeverCompactsTurnAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pre-populate turn-accounts.jsonl above 2 MiB compaction threshold with old paths.
-	turnPath := filepath.Join(dir, "turn-accounts.jsonl")
+	// Pre-populate state/turn-accounts.jsonl above 2 MiB compaction threshold with old paths.
+	turnPath := filepath.Join(dir, "state", "turn-accounts.jsonl")
+	if err := os.MkdirAll(filepath.Dir(turnPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	var seed bytes.Buffer
 	line := fmt.Sprintf(`{"path_hash":%q,"offset":0,"step":1,"account_hash":%q,"ts":"2026-12-08T00:00:00Z"}`+"\n",
 		strings.Repeat("a", 64), strings.Repeat("b", 64))
@@ -1542,5 +1617,669 @@ func TestCLI_HookPreInvocation_NeverCompactsTurnAccounts(t *testing.T) {
 	}
 	if int(st.Size()) <= initialSize {
 		t.Fatalf("hook MUST be O(1) append-only and NEVER compact turn-accounts.jsonl (initial=%d, after=%d)", initialSize, st.Size())
+	}
+}
+
+func TestCLI_BilingualOutputAndLangFlagPrecedence(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "")
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_MESSAGES", "")
+	t.Setenv("LANG", "en_US.UTF-8")
+
+	fixedNow := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	prevNow := nowFunc
+	nowFunc = func() time.Time { return fixedNow }
+	t.Cleanup(func() { nowFunc = prevNow })
+
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	dataDir := filepath.Join(homeDir, ".agy-fairshare")
+	cfgPath := filepath.Join(dataDir, "config.json")
+	statePath := filepath.Join(dataDir, "state", "quota-home-ultra.json")
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": "2.1.0"})
+		case r.URL.Path == "/v1/ingest" && r.Method == http.MethodPost:
+			var batch model.IngestBatch
+			_ = json.NewDecoder(r.Body).Decode(&batch)
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount:  len(batch.Events) - 1,
+				DuplicateCount: 1,
+				Rejected:       []model.IngestRejectedItem{},
+				ServerTimeUTC:  "2026-12-09T12:00:00Z",
+				BackfillID:     batch.BackfillID,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	withTestTLSClient(t, srv)
+
+	appStoragePath := filepath.Join(homeDir, "app_storage.json")
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"alice@gmail.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brainApp := filepath.Join(homeDir, "brain-app")
+	logFile := filepath.Join(brainApp, "conv-bilingual", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(logFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eventTS := fixedNow.Add(-2 * time.Hour).Format("2006-01-02T15:04:05Z")
+	eventTS2 := fixedNow.Add(-1 * time.Hour).Format("2006-01-02T15:04:05Z")
+	if err := os.WriteFile(logFile, []byte(
+		fmt.Sprintf(`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":50,"event_ts":%q}`+"\n"+
+			`{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":120,"output_tokens":60,"event_ts":%q}`+"\n", eventTS, eventTS2),
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            config.NormalizeOS(runtime.GOOS),
+		Lang:          "zh", // Verify config.json "lang" field is respected by default.
+		WatchRoots: []config.WatchRoot{
+			{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainApp, Enabled: true},
+		},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "alice-mac",
+			EnrolledAt:     "2026-12-08T01:00:00Z",
+			StateCachePath: statePath,
+			AccountFilter: config.AccountFilter{
+				Enabled:              true,
+				FamilyEmails:         []string{"alice@gmail.com"},
+				IgnoreGcpTosAccounts: true,
+				AppStoragePath:       &appStoragePath,
+			},
+		}},
+	}
+	if err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{
+		config.BindingKey(srv.URL, "home-ultra"): "agy_dev_supersecret_token",
+	}}
+	if err := config.SaveTokens(config.TokensPathForConfig(cfgPath), tokens); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed rich state cache (2m ago sync, 3h 18m reset on 5h Gemini, WARN_80 on Gemini 5h, OVER_100 on 3P 5h, null fallback on 3P 7d).
+	syncedAt := fixedNow.Add(-2 * time.Minute).Format("2006-01-02T15:04:05Z")
+	validUntil := fixedNow.Add(3 * time.Minute).Format("2006-01-02T15:04:05Z")
+	reset5h := fixedNow.Add(3*time.Hour + 18*time.Minute).Format("2006-01-02T15:04:05Z")
+	stateJSON := fmt.Sprintf(`{
+		"schema_version":"2.1.0",
+		"group_id":"home-ultra",
+		"group_name":"家庭尊享组",
+		"state_version":12,
+		"synced_at":%q,
+		"valid_until":%q,
+		"user_id":"alice",
+		"status":"WARN_80",
+		"advisory_markdown":"",
+		"members_online":[],
+		"pools":{
+			"gemini":{
+				"member_7d_exhausted":false,
+				"w5h":{"idle":false,"cap_usd":600,"cap_source":"calibrated","official_remaining_pct":76.4,"logged_group_used_pct":23.6,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":%q,"observed_at":null,"user_api_usd":72,"user_quota_usd":144,"user_pool_pct":24,"user_fair_share_pct":50,"user_share_progress_pct":48.0,"user_remaining_quota_usd":156.0,"remaining_reason":"normal","status":"WARN_80"},
+				"w7d":{"idle":true,"cap_usd":1200,"cap_source":"preset","official_remaining_pct":100,"logged_group_used_pct":0,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":null,"observed_at":null,"user_api_usd":0,"user_quota_usd":0,"user_pool_pct":0,"user_fair_share_pct":50,"user_share_progress_pct":0,"user_remaining_quota_usd":600,"remaining_reason":"normal","status":"OK"}
+			},
+			"3p":{
+				"member_7d_exhausted":false,
+				"w5h":{"idle":false,"cap_usd":20,"cap_source":"preset","official_remaining_pct":10,"logged_group_used_pct":90,"unexplained_pct":0,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":%q,"observed_at":null,"user_api_usd":11,"user_quota_usd":11,"user_pool_pct":55,"user_fair_share_pct":50,"user_share_progress_pct":110,"user_remaining_quota_usd":0,"remaining_reason":"over","status":"OVER_100"},
+				"w7d":{"idle":false,"cap_usd":40,"cap_source":"preset","official_remaining_pct":null,"logged_group_used_pct":0,"unexplained_pct":null,"tail_borrow_open":false,"shared_borrow_usd":0,"reset_at":null,"observed_at":null,"user_api_usd":0,"user_quota_usd":0,"user_pool_pct":0,"user_fair_share_pct":50,"user_share_progress_pct":null,"user_remaining_quota_usd":0,"remaining_reason":"unavailable","status":"OK"}
+			}
+		}
+	}`, syncedAt, validUntil, reset5h, reset5h)
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte(stateJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+
+	// 1. Invalid --lang flag rejected both before and after subcommand.
+	for _, badArgs := range [][]string{{"--lang", "fr", "status"}, {"status", "--lang", "invalid"}, {"--lang=jp", "doctor"}} {
+		out.Reset()
+		errOut.Reset()
+		if code := runCLI(badArgs, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "--lang") {
+			t.Fatalf("expected exit 2 with --lang usage error for %v, got code=%d stderr=%q", badArgs, code, errOut.String())
+		}
+	}
+
+	// 2. status with config.json "lang":"zh" AND `--lang zh` before/after subcommand.
+	for _, zhArgs := range [][]string{
+		{"status", "--config", cfgPath},
+		{"--lang", "zh", "status", "--config", cfgPath},
+		{"status", "--lang", "zh", "--config", cfgPath},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := runCLI(zhArgs, &out, &errOut); code != 0 {
+			t.Fatalf("status zh (%v) failed: code=%d stderr=%s", zhArgs, code, errOut.String())
+		}
+		got := out.String()
+		for _, want := range []string{
+			"家庭组：家庭尊享组 · 成员：alice",
+			"Gemini 模型池",
+			"第三方模型池（Claude / GPT）",
+			"  5 小时周期   个人已用 48.0%（约剩 ~$156） · 全池剩余 76.4% · 3小时 18分钟后重置 [接近上限]",
+			"[已达上限]",
+			"个人配额暂未就绪",
+			"全池剩余未知（等待校准）",
+			"上次同步：2 分钟前 · 美元为估算分摊参考，非 Google 官方账单",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("status zh (%v) missing %q in:\n%s", zhArgs, want, got)
+			}
+		}
+	}
+
+	// 3. status --lang en (overrides config.json "lang":"zh") + --verbose + --json.
+	for _, enArgs := range [][]string{
+		{"--lang", "en", "status", "--config", cfgPath, "--verbose"},
+		{"status", "--lang", "en", "--config", cfgPath, "--verbose"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := runCLI(enArgs, &out, &errOut); code != 0 {
+			t.Fatalf("status en (%v) failed: code=%d stderr=%s", enArgs, code, errOut.String())
+		}
+		got := out.String()
+		for _, want := range []string{
+			"Group: 家庭尊享组 · Member: alice",
+			"Gemini Pool",
+			"3P Pool (Claude / GPT)",
+			"  5h Window    Personal used 48.0% (~$156 left) · Pool left 76.4% · Resets in 3h 18m [Near limit]",
+			"[Limit reached]",
+			"Personal quota unavailable",
+			"Pool left unknown (awaiting anchor)",
+			"Last synced: 2m ago · USD figures are fair-share estimates, not official Google billing",
+			"[Technical Details]",
+			"Group ID: home-ultra",
+			"calibration=calibrated",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("status en (%v) missing %q in:\n%s", enArgs, want, got)
+			}
+		}
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"status", "--lang", "zh", "--json", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("status --json failed: %s", errOut.String())
+	}
+	var parsedState model.LocalStateCache
+	if err := json.Unmarshal(out.Bytes(), &parsedState); err != nil || parsedState.GroupID != "home-ultra" {
+		t.Fatalf("status --json contract broken (%v): %s", err, out.String())
+	}
+
+	// 4. service status (stopped & running) in ZH and EN.
+	running := false
+	withMockServiceDeps(t, homeDir, func(_ context.Context, name string, args ...string) (string, error) {
+		joined := name + " " + strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "MainPID"):
+			if running {
+				return "48210\n", nil
+			}
+			return "0\n", nil
+		case strings.Contains(joined, "is-enabled"):
+			if running {
+				return "enabled\n", nil
+			}
+			return "disabled\n", errors.New("exit 1")
+		case name == "tasklist":
+			if running {
+				return "\"agy-fairshare.exe\",\"48210\",\"Console\",\"1\",\"12,000 K\"\n", nil
+			}
+			return "", nil
+		case strings.Contains(joined, "print"), strings.Contains(joined, "is-active"), strings.Contains(joined, "/Query"):
+			if running {
+				if strings.Contains(joined, "print") {
+					return "state = running\npid = 48210\n", nil
+				}
+				if strings.Contains(joined, "is-active") {
+					return "active\n", nil
+				}
+				return "Status: Running\n", nil
+			}
+			return "not loaded", errors.New("exit 1")
+		default:
+			return "", nil
+		}
+	})
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"service", "status", "--lang", "zh", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("service status zh failed: %s", errOut.String())
+	}
+	if !strings.Contains(out.String(), "后台同步：未运行") || !strings.Contains(out.String(), "开机自启：未开启") || !strings.Contains(out.String(), "日志文件：") {
+		t.Fatalf("unexpected stopped service status zh:\n%s", out.String())
+	}
+
+	running = true
+	if err := os.WriteFile(filepath.Join(dataDir, "state", "collector.pid"), []byte("48210\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "darwin" {
+		_ = os.MkdirAll(filepath.Join(homeDir, "Library", "LaunchAgents"), 0o755)
+		_ = os.WriteFile(filepath.Join(homeDir, "Library", "LaunchAgents", "com.agy-fairshare.collector.plist"), []byte("<plist/>"), 0o600)
+	} else if runtime.GOOS == "linux" {
+		_ = os.MkdirAll(filepath.Join(homeDir, ".config", "systemd", "user"), 0o755)
+		_ = os.WriteFile(filepath.Join(homeDir, ".config", "systemd", "user", "agy-fairshare.service"), []byte("[Unit]\n"), 0o600)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"service", "status", "--lang", "en", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("service status en failed: %s", errOut.String())
+	}
+	if !strings.Contains(out.String(), "Background sync: Running (PID 48210)") || !strings.Contains(out.String(), "Log file:") {
+		t.Fatalf("unexpected running service status en:\n%s", out.String())
+	}
+
+	// 5. doctor in ZH and EN with --redact.
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{
+			args: []string{"doctor", "--lang", "zh", "--redact", "--verbose", "--config", cfgPath},
+			want: []string{"配置与账号认证", "同步与本地队列", "后台服务", "插件与日志", "a***@gmail.com", "✓", "!"},
+		},
+		{
+			args: []string{"doctor", "--lang", "en", "--redact", "--verbose", "--config", cfgPath},
+			want: []string{"Config & Auth", "Sync & Spool", "Background Service", "Plugin & Logs", "a***@gmail.com", "✓", "!"},
+		},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := runCLI(tc.args, &out, &errOut); code != 0 {
+			t.Fatalf("doctor (%v) failed (%d): out=%s err=%s", tc.args, code, out.String(), errOut.String())
+		}
+		got := out.String()
+		if strings.Contains(got, "alice@gmail.com") || strings.Contains(got, "agy_dev_supersecret_token") || strings.Contains(got, homeDir) {
+			t.Fatalf("doctor --redact leaked email, token, or homeDir (%s) in:\n%s", homeDir, got)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(got, w) {
+				t.Fatalf("doctor (%v) missing %q in:\n%s", tc.args, w, got)
+			}
+		}
+	}
+
+	// 6. backfill in ZH and EN (using --days 1).
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"backfill", "--lang", "zh", "--days", "1", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("backfill zh failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "共扫描到 2 条记录：新补传 1 条，已存在跳过 1 条") ||
+		!strings.Contains(out.String(), "撤销本次补传：agy-fairshare backfill --rollback ") {
+		t.Fatalf("unexpected backfill zh output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"backfill", "--lang", "en", "--days", "1", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("backfill en failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Scanned 2 events: 1 uploaded, 1 already existed (skipped)") ||
+		!strings.Contains(out.String(), "Undo this backfill: agy-fairshare backfill --rollback ") {
+		t.Fatalf("unexpected backfill en output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"backfill", "--days", "1", "--dry-run", "--json", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("backfill --json failed (%d): %s", code, errOut.String())
+	}
+	var bfRes syncer.BackfillResult
+	if err := json.Unmarshal(out.Bytes(), &bfRes); err != nil || !bfRes.DryRun {
+		t.Fatalf("unexpected backfill --json (%v): %s", err, out.String())
+	}
+}
+
+func TestCLI_UninstallPurge_RejectsUnrelatedConfigAndHeldLock(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	withMockServiceDeps(t, homeDir, func(_ context.Context, _ string, _ ...string) (string, error) {
+		return "", nil
+	})
+
+	// 1. Unrelated temp directory containing config.json with {"unrelated": true} MUST be rejected and NOT deleted.
+	unrelatedDir := filepath.Join(t.TempDir(), "my-app")
+	if err := os.MkdirAll(unrelatedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedCfg := filepath.Join(unrelatedDir, "config.json")
+	importantFile := filepath.Join(unrelatedDir, "keep-me.txt")
+	if err := os.WriteFile(unrelatedCfg, []byte(`{"unrelated": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(importantFile, []byte("precious data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := runCLI([]string{"uninstall", "--purge", "--yes", "--config", unrelatedCfg}, &out, &errOut); code == 0 {
+		t.Fatalf("expected uninstall --purge on unrelated config.json to be rejected")
+	}
+	if _, err := os.Stat(importantFile); err != nil {
+		t.Fatalf("unrelated directory contents MUST NOT be deleted: %v", err)
+	}
+
+	// 2. Valid collector dir with actively held daemon.lock MUST NOT be deleted.
+	dataDir := filepath.Join(homeDir, ".agy-fairshare")
+	cfgPath := filepath.Join(dataDir, "config.json")
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            config.NormalizeOS(runtime.GOOS),
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         "https://hub.example.com",
+			UserID:         "alice",
+			DeviceID:       "alice-mac",
+			EnrolledAt:     "2026-12-08T01:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+		}},
+	}
+	if err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := fsutil.TryAcquireLock(fsutil.DataDirLockPath(dataDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	prevTimeout := uninstallLockWaitTimeout
+	uninstallLockWaitTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { uninstallLockWaitTimeout = prevTimeout })
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"uninstall", "--purge", "--yes", "--config", cfgPath}, &out, &errOut); code == 0 {
+		t.Fatalf("expected uninstall --purge to fail when daemon.lock is held")
+	}
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("collector directory MUST NOT be deleted while daemon.lock is held: %v", err)
+	}
+}
+
+func TestCLI_Hook_OAuthToTrustedCLITransition(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	dataDir := filepath.Join(homeDir, ".agy-fairshare")
+	cfgPath := filepath.Join(dataDir, "config.json")
+	cliTokenPath := filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	brainCLI := filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain")
+	txPath := filepath.Join(brainCLI, "conv-cli-switch", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(txPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cliTokenPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	groupA := config.GroupBinding{
+		GroupID:        "group-a",
+		HubURL:         "https://hub-a.example.com",
+		UserID:         "alice",
+		DeviceID:       "mac",
+		EnrolledAt:     "2026-12-08T01:00:00Z",
+		StateCachePath: filepath.Join(dataDir, "state", "quota-a.json"),
+		AccountFilter: config.AccountFilter{
+			Enabled:            true,
+			FamilyEmails:       []string{"alice@gmail.com"},
+			CLIOAuthTokenPaths: []string{cliTokenPath},
+		},
+	}
+	groupB := config.GroupBinding{
+		GroupID:        "group-b",
+		HubURL:         "https://hub-b.example.com",
+		UserID:         "bob",
+		DeviceID:       "mac",
+		EnrolledAt:     "2026-12-08T01:00:00Z",
+		StateCachePath: filepath.Join(dataDir, "state", "quota-b.json"),
+		AccountFilter: config.AccountFilter{
+			Enabled:            true,
+			TrustedClients:     []string{"antigravity-cli"},
+			CLIOAuthTokenPaths: []string{cliTokenPath},
+		},
+	}
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            config.NormalizeOS(runtime.GOOS),
+		WatchRoots:    []config.WatchRoot{{SourceRootID: "agy_cli", ClientApp: "antigravity-cli", Path: brainCLI, Enabled: true}},
+		Groups:        []config.GroupBinding{groupA, groupB},
+	}
+	if err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: readable OAuth account (Group A).
+	if err := os.WriteFile(cliTokenPath, []byte(`{"id_token_email":"alice@gmail.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	line1 := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":111,"output_tokens":11,"event_ts":"2026-12-08T08:00:00Z"}` + "\n"
+	if err := os.WriteFile(txPath, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hookPayload := fmt.Sprintf(`{"conversationId":"conv-cli-switch","transcriptPath":%q,"initialNumSteps":1,"hookEventName":"PreInvocation"}`, txPath)
+	var out, errOut bytes.Buffer
+	if code := RunWithStdin([]string{"hook", "pre-invocation", "--config", cfgPath}, strings.NewReader(hookPayload), &out, &errOut); code != 0 || strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("hook turn 1 failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	if err := os.WriteFile(txPath, []byte(line1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2: switch to tokenless trusted-CLI mode (Group B) by removing OAuth token file.
+	if err := os.Remove(cliTokenPath); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	hookPayload2 := fmt.Sprintf(`{"conversationId":"conv-cli-switch","transcriptPath":%q,"initialNumSteps":2,"hookEventName":"PreInvocation"}`, txPath)
+	if code := RunWithStdin([]string{"hook", "pre-invocation", "--config", cfgPath}, strings.NewReader(hookPayload2), &out, &errOut); code != 0 || strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("hook turn 2 failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	line2 := `{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":222,"output_tokens":22,"event_ts":"2026-12-08T08:05:00Z"}` + "\n"
+	if err := os.WriteFile(txPath, []byte(line1+line2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run daemon ScanLogs -> Turn 1 MUST route to Group A and Turn 2 MUST route to Group B!
+	tokens := &config.TokenStore{Tokens: map[string]string{
+		config.BindingKey(groupA.HubURL, groupA.GroupID): "tok-a",
+		config.BindingKey(groupB.HubURL, groupB.GroupID): "tok-b",
+	}}
+	scanStore, err := spool.NewScanStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanStore.MarkRootInitialized("agy_cli|"+filepath.Clean(brainCLI), time.Now().UTC())
+	if err := scanStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := syncer.NewDaemon(cfg, tokens, dataDir, syncer.WithLogger(log.New(io.Discard, "", 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enq := d.ScanLogs(); enq != 2 {
+		t.Fatalf("expected 2 events routed across OAuth -> trusted-CLI transition, got %d", enq)
+	}
+	sp := d.Spool()
+	evsA, err := sp.Peek(config.BindingKey(groupA.HubURL, groupA.GroupID), 10, 0)
+	if err != nil || len(evsA) != 1 || evsA[0].InputTokens != 111 {
+		t.Fatalf("expected Turn 1 (111 tokens) in Group A spool, got %+v err=%v", evsA, err)
+	}
+	evsB, err := sp.Peek(config.BindingKey(groupB.HubURL, groupB.GroupID), 10, 0)
+	if err != nil || len(evsB) != 1 || evsB[0].InputTokens != 222 {
+		t.Fatalf("expected Turn 2 (222 tokens) in Group B spool (not Group A), got %+v err=%v", evsB, err)
+	}
+}
+
+func TestCLI_LangParsing_FlagAwareHookFailOpenAndInvalidEnv(t *testing.T) {
+	// 1. --config --lang=zh MUST NOT steal --lang=zh as a language flag!
+	flagLang, rest, errMsg := extractLangFlag([]string{"status", "--config", "--lang=zh", "--json"})
+	if errMsg != "" || flagLang != "" {
+		t.Fatalf("expected --lang=zh after --config not to be stolen, got flagLang=%q errMsg=%q", flagLang, errMsg)
+	}
+	if strings.Join(rest, " ") != "status --config --lang=zh --json" {
+		t.Fatalf("unexpected rest args: %v", rest)
+	}
+
+	// Arguments after "--" MUST NOT be parsed for --lang.
+	flagLang, rest, errMsg = extractLangFlag([]string{"status", "--", "--lang=invalid"})
+	if errMsg != "" || flagLang != "" || strings.Join(rest, " ") != "status -- --lang=invalid" {
+		t.Fatalf("expected args after -- untouched, got flagLang=%q rest=%v err=%q", flagLang, rest, errMsg)
+	}
+
+	// 2. hook with invalid --lang MUST stay fail-open (exit 0, stdout "{}").
+	var out, errOut bytes.Buffer
+	code := RunWithStdin([]string{"hook", "pre-invocation", "--lang=bogus"}, strings.NewReader("{}"), &out, &errOut)
+	if code != 0 || strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected hook with invalid --lang to exit 0 with {}, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	code = RunWithStdin([]string{"--lang=bogus", "hook", "pre-invocation"}, strings.NewReader("{}"), &out, &errOut)
+	if code != 0 || strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected hook with leading invalid --lang to exit 0 with {}, got code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+
+	// 3. Invalid AGY_FAIRSHARE_LANG MUST NOT mask config.json "lang": "zh".
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		Lang:          "zh",
+	}
+	if err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGY_FAIRSHARE_LANG", "fr-FR")
+	if got := resolveLang("", cfgPath); got != i18n.LangZH {
+		t.Fatalf("expected invalid AGY_FAIRSHARE_LANG not to mask config.json lang=zh, got %q", got)
+	}
+}
+
+func TestCLI_BackfillDaysBoundsLocalizedAndEnrollConfigHint(t *testing.T) {
+	// 1. --days 106752 (duration overflow) MUST fail cleanly with exit 2.
+	var out, errOut bytes.Buffer
+	if code := runCLI([]string{"backfill", "--days", "106752", "--lang", "en"}, &out, &errOut); code != 2 {
+		t.Fatalf("expected exit 2 for --days 106752 overflow, got %d (err=%s)", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "3650") {
+		t.Fatalf("expected --days bound error mentioning 3650, got %q", errOut.String())
+	}
+
+	// 2. Localized skipped source reasons and since/all labels in ZH.
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	dataDir := filepath.Join(homeDir, ".agy-fairshare")
+	cfgPath := filepath.Join(dataDir, "config.json")
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            config.NormalizeOS(runtime.GOOS),
+		WatchRoots: []config.WatchRoot{{
+			SourceRootID: "agy_cli",
+			ClientApp:    "antigravity-cli",
+			Path:         filepath.Join(homeDir, "missing-cli"),
+			Enabled:      true,
+		}},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         "https://hub.example.com",
+			UserID:         "alice",
+			DeviceID:       "mac",
+			EnrolledAt:     "2026-12-08T01:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state", "quota.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}},
+		}},
+	}
+	if err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveTokens(config.TokensPathForConfig(cfgPath), &config.TokenStore{Tokens: map[string]string{
+		config.BindingKey("https://hub.example.com", "home-ultra"): "tok",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	bfStore, err := spool.NewBackfillStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bfStore.Record(spool.BackfillRecord{
+		BackfillID:    "bf_20261208_abc12345",
+		GroupID:       "home-ultra",
+		HubURL:        "https://hub.example.com",
+		Since:         "2026-12-01T00:00:00Z",
+		AcceptedCount: 5,
+		CreatedAt:     "2026-12-08T01:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"backfill", "--list", "--lang", "zh", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("backfill --list zh failed: %s", errOut.String())
+	}
+	if !strings.Contains(out.String(), "自 2026-12-01T00:00:00Z 起") || !strings.Contains(out.String(), "来源=全部") {
+		t.Fatalf("expected localized since/all in backfill --list zh:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"backfill", "--days", "1", "--dry-run", "--lang", "zh", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("backfill --dry-run zh failed: %s", errOut.String())
+	}
+	if !strings.Contains(out.String(), "自 ") || !strings.Contains(out.String(), "缺少 CLI 凭证") {
+		t.Fatalf("expected localized since and skipped reason in backfill zh:\n%s", out.String())
+	}
+
+	// 3. enroll with non-default --config preserves --config in follow-up hints.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/enroll" {
+			_ = json.NewEncoder(w).Encode(model.EnrollResponse{
+				GroupID:     "home-ultra",
+				UserID:      "alice",
+				DeviceID:    "mac",
+				DeviceToken: "agy_dev_tok",
+				EnrolledAt:  "2026-12-08T01:00:00Z",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	withTestTLSClient(t, srv)
+
+	customCfg := filepath.Join(t.TempDir(), "custom-cfg", "config.json")
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"enroll", "--hub", srv.URL, "--code", "CODE1234", "--non-interactive", "--lang", "en", "--config", customCfg}, &out, &errOut); code != 0 {
+		t.Fatalf("enroll failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "install-plugin --config "+customCfg) ||
+		!strings.Contains(out.String(), "service install --config "+customCfg) ||
+		!strings.Contains(out.String(), "doctor --config "+customCfg) {
+		t.Fatalf("expected non-default --config preserved in enroll next steps:\n%s", out.String())
 	}
 }

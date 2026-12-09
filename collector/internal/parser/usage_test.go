@@ -2,6 +2,7 @@ package parser
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -524,11 +525,26 @@ func TestParseUsageLine_FirstInt64ZeroFallbackAndThoughtsTokens(t *testing.T) {
 		t.Fatalf("expected outer positive input_tokens=400 to win, got ok=%v ev=%+v", ok, ev2)
 	}
 
-	// 3. Gemini usageMetadata: thoughtsTokenCount added to candidatesTokenCount (even with cachedContentTokenCount).
+	// 3. Gemini usageMetadata: promptTokenCount (2000) includes cachedContentTokenCount (1200) -> uncached input=800;
+	//    thoughtsTokenCount (750) added to candidatesTokenCount (300) = 1050.
 	lineGeminiThoughts := `{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":2000,"cachedContentTokenCount":1200,"candidatesTokenCount":300,"thoughtsTokenCount":750,"totalTokenCount":3050},"event_ts":"2026-12-08T01:00:00Z"}`
 	ev3, ok := ParseUsageLine([]byte(lineGeminiThoughts), "antigravity-app", "macos", "agy_app", "conv-1", 0, nil)
-	if !ok || ev3.InputTokens != 2000 || ev3.CacheReadTokens != 1200 || ev3.OutputTokens != 1050 {
-		t.Fatalf("expected thoughtsTokenCount (750) added to candidatesTokenCount (300) = 1050, got ok=%v ev=%+v", ok, ev3)
+	if !ok || ev3.InputTokens != 800 || ev3.CacheReadTokens != 1200 || ev3.OutputTokens != 1050 {
+		t.Fatalf("expected uncached input=800 (2000-1200), cache_read=1200, output=1050 (300+750), got ok=%v ev=%+v", ok, ev3)
+	}
+
+	// 3b. Antigravity flat input_tokens MUST NOT subtract cache_read_tokens (already uncached-only).
+	lineAgyFlat := `{"step_index":30,"source":"MODEL","status":"DONE","model":"claude-sonnet-4-5","usage":{"input_tokens":3149,"cache_read_tokens":16783,"output_tokens":420},"event_ts":"2026-12-08T01:00:00Z"}`
+	evFlat, ok := ParseUsageLine([]byte(lineAgyFlat), "antigravity-app", "macos", "agy_app", "conv-1", 0, nil)
+	if !ok || evFlat.InputTokens != 3149 || evFlat.CacheReadTokens != 16783 || evFlat.OutputTokens != 420 {
+		t.Fatalf("flat input_tokens must NOT subtract cache_read_tokens: got ok=%v ev=%+v", ok, evFlat)
+	}
+
+	// 3c. Gemini promptTokenCount < cachedContentTokenCount clamps uncached input_tokens to 0 (>= 0).
+	lineGeminiClamp := `{"step_index":31,"source":"MODEL","status":"DONE","model":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":1200,"candidatesTokenCount":100},"event_ts":"2026-12-08T01:00:00Z"}`
+	evClamp, ok := ParseUsageLine([]byte(lineGeminiClamp), "antigravity-app", "macos", "agy_app", "conv-1", 0, nil)
+	if !ok || evClamp.InputTokens != 0 || evClamp.CacheReadTokens != 1200 || evClamp.OutputTokens != 100 {
+		t.Fatalf("expected promptTokenCount clamped to >= 0, got ok=%v ev=%+v", ok, evClamp)
 	}
 
 	// 4. If output_tokens ALREADY includes thoughtsTokenCount (verified via total_tokens), do NOT double-count.
@@ -618,5 +634,169 @@ func TestParseUsageFileDetailed_SkipsOversizedLineWithoutOOM(t *testing.T) {
 	}
 	if res.NextOffset != int64(len(line1)+len(oversizedLine)+len(line3)) {
 		t.Fatalf("unexpected NextOffset: got %d", res.NextOffset)
+	}
+}
+
+func TestParseUsageFileDetailed_CheckpointCanceledAndDuplicateStepIndex(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "conv-real", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CHECKPOINT before any MODEL step -> skipped (no resolvable model).
+	l0 := `{"step_index":0,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","model":null,"usage":{"input_tokens":50,"output_tokens":10},"timestamp":"2026-12-08T01:00:00Z"}` + "\n"
+	// 2. MODEL/DONE establishes preceding model "gemini-4-carbon-high".
+	l1 := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","usage":{"input_tokens":3149,"cache_read_tokens":16783,"output_tokens":200},"timestamp":"2026-12-08T01:01:00Z"}` + "\n"
+	// 3. Duplicate step_index=1 (updated final row) -> MUST replace earlier step_index=1 with LAST valid row!
+	l2 := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-high","usage":{"input_tokens":3500,"cache_read_tokens":16783,"output_tokens":450},"timestamp":"2026-12-08T01:01:05Z"}` + "\n"
+	// 4. Invalid/STREAMING duplicate step_index=1 -> ignored, does NOT overwrite valid l2.
+	l3 := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"STREAMING","model":"gemini-4-carbon-high","usage":{"input_tokens":9999,"output_tokens":999},"timestamp":"2026-12-08T01:01:06Z"}` + "\n"
+	// 5. SYSTEM/CHECKPOINT with model:null and FINALIZED status -> inherits "gemini-4-carbon-high"!
+	l4 := `{"step_index":2,"source":"SYSTEM","type":"CHECKPOINT","status":"FINALIZED","model":null,"usage":{"input_tokens":400,"output_tokens":80},"timestamp":"2026-12-08T01:02:00Z"}` + "\n"
+	// 6. SYSTEM/CHECKPOINT with zero tokens -> skipped.
+	l5 := `{"step_index":3,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","model":null,"usage":{"input_tokens":0,"output_tokens":0},"timestamp":"2026-12-08T01:02:30Z"}` + "\n"
+	// 7. MODEL/CANCELED with model and positive tokens -> accepted!
+	l6 := `{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","model":"gemini-4-neon","usage":{"input_tokens":1200,"output_tokens":35},"timestamp":"2026-12-08T01:03:00Z"}` + "\n"
+	// 8. GENERIC/CANCELED (non-MODEL) and zero-token MODEL/CANCELED -> skipped!
+	l7 := `{"step_index":5,"source":"GENERIC","type":"GENERIC","status":"CANCELED","model":"gemini-4-neon","usage":{"input_tokens":100,"output_tokens":10},"timestamp":"2026-12-08T01:03:10Z"}` + "\n"
+	l8 := `{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","model":"gemini-4-neon","usage":{"input_tokens":0,"output_tokens":0},"timestamp":"2026-12-08T01:03:20Z"}` + "\n"
+	l9 := `{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","model":"","usage":{"input_tokens":100,"output_tokens":10},"timestamp":"2026-12-08T01:03:30Z"}` + "\n"
+
+	content := l0 + l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8 + l9
+	if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := ParseUsageOptions{
+		ClientApp: "antigravity-app",
+		OS:        "macos",
+		RootID:    "agy_app",
+	}
+	res, err := ParseUsageFileDetailed(logPath, opts)
+	if err != nil {
+		t.Fatalf("ParseUsageFileDetailed failed: %v", err)
+	}
+	if len(res.Events) != 3 {
+		t.Fatalf("expected 3 events (last valid step 1, checkpoint step 2, canceled model step 4), got %d: %+v", len(res.Events), res.Events)
+	}
+
+	// Event 0: last valid step_index=1 (l2 at offset len(l0)+len(l1)), NOT l1!
+	if res.Events[0].InputTokens != 3500 || res.Events[0].CacheReadTokens != 16783 || res.Events[0].OutputTokens != 450 {
+		t.Fatalf("expected last valid step_index=1 (3500/450), got %+v", res.Events[0])
+	}
+	if res.EventOffsets[0] != int64(len(l0)+len(l1)) {
+		t.Fatalf("expected EventOffsets[0]=%d, got %d", len(l0)+len(l1), res.EventOffsets[0])
+	}
+
+	// Event 1: SYSTEM/CHECKPOINT inherited model gemini-4-carbon-high.
+	if res.Events[1].Model != "gemini-4-carbon-high" || res.Events[1].InputTokens != 400 || res.Events[1].OutputTokens != 80 {
+		t.Fatalf("expected CHECKPOINT to inherit gemini-4-carbon-high, got %+v", res.Events[1])
+	}
+
+	// Event 2: MODEL/CANCELED with positive tokens accepted.
+	if res.Events[2].Model != "gemini-4-neon" || res.Events[2].InputTokens != 1200 || res.Events[2].OutputTokens != 35 {
+		t.Fatalf("expected MODEL/CANCELED accepted, got %+v", res.Events[2])
+	}
+
+	// Incremental resume starting right at l6..l9 + a new CHECKPOINT at EOF MUST look back before startOffset
+	// and inherit "gemini-4-neon" from l6!
+	offsetBeforeCheckpoint := int64(len(content))
+	l10 := `{"step_index":8,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","model":null,"usage":{"input_tokens":250,"output_tokens":40},"timestamp":"2026-12-08T01:04:00Z"}` + "\n"
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(l10); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	resInc, err := ParseUsageFileDetailed(logPath, ParseUsageOptions{
+		ClientApp: "antigravity-app",
+		OS:        "macos",
+		RootID:    "agy_app",
+		Offset:    offsetBeforeCheckpoint,
+	})
+	if err != nil {
+		t.Fatalf("incremental resume failed: %v", err)
+	}
+	if len(resInc.Events) != 1 || resInc.Events[0].Model != "gemini-4-neon" || resInc.Events[0].InputTokens != 250 {
+		t.Fatalf("expected incremental CHECKPOINT to inherit preceding model gemini-4-neon, got %+v", resInc.Events)
+	}
+}
+
+func TestFindPrecedingModel_Enforces16MiBLimit(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "conv-oversize", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	padding := strings.Repeat("x", int(maxUsageLineBytes)+1024)
+	oversizedModelRow := fmt.Sprintf(
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":20},"timestamp":"2026-12-08T01:00:00Z","blob":"%s"}`+"\n",
+		padding,
+	)
+	checkpointRow := `{"step_index":2,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","model":null,"usage":{"input_tokens":50,"output_tokens":10},"timestamp":"2026-12-08T01:01:00Z"}` + "\n"
+
+	// Case 1: Only an oversized (>16 MiB) MODEL row precedes CHECKPOINT -> MUST NOT inherit its model!
+	if err := os.WriteFile(logPath, []byte(oversizedModelRow+checkpointRow), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resInc, err := ParseUsageFileDetailed(logPath, ParseUsageOptions{
+		ClientApp: "antigravity-app",
+		OS:        "macos",
+		RootID:    "agy_app",
+		Offset:    int64(len(oversizedModelRow)),
+	})
+	if err != nil {
+		t.Fatalf("ParseUsageFileDetailed (no valid preceding) failed: %v", err)
+	}
+	if len(resInc.Events) != 0 {
+		t.Fatalf("expected 0 events when only >16 MiB MODEL row precedes CHECKPOINT, got %+v", resInc.Events)
+	}
+
+	// Case 2: Valid MODEL row -> oversized (>16 MiB) MODEL row -> CHECKPOINT.
+	// Both full parse and incremental parse MUST skip the >16 MiB row and inherit the earlier valid model.
+	validEarlierRow := `{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-2.5-pro","usage":{"input_tokens":200,"output_tokens":30},"timestamp":"2026-12-08T00:59:00Z"}` + "\n"
+	content := validEarlierRow + oversizedModelRow + checkpointRow
+	if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fullRes, err := ParseUsageFileDetailed(logPath, ParseUsageOptions{
+		ClientApp: "antigravity-app",
+		OS:        "macos",
+		RootID:    "agy_app",
+	})
+	if err != nil {
+		t.Fatalf("full parse failed: %v", err)
+	}
+	incRes, err := ParseUsageFileDetailed(logPath, ParseUsageOptions{
+		ClientApp: "antigravity-app",
+		OS:        "macos",
+		RootID:    "agy_app",
+		Offset:    int64(len(validEarlierRow) + len(oversizedModelRow)),
+	})
+	if err != nil {
+		t.Fatalf("incremental parse failed: %v", err)
+	}
+	if len(fullRes.Events) != 2 || fullRes.Events[1].Model != "gemini-2.5-pro" {
+		t.Fatalf("expected full parse to inherit gemini-2.5-pro, got %+v", fullRes.Events)
+	}
+	if len(incRes.Events) != 1 || incRes.Events[0].Model != "gemini-2.5-pro" {
+		t.Fatalf("expected incremental parse to skip >16 MiB row and inherit gemini-2.5-pro, got %+v", incRes.Events)
+	}
+	if incRes.Events[0].StepKey != "agy_app:conv-oversize:2:checkpoint" {
+		t.Fatalf("expected StepKey agy_app:conv-oversize:2:checkpoint, got %q", incRes.Events[0].StepKey)
+	}
+	rawJSON, err := json.Marshal(incRes.Events[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawJSON), "step_key") || strings.Contains(string(rawJSON), "StepKey") {
+		t.Fatalf("UsageEvent JSON MUST NOT serialize StepKey: %s", string(rawJSON))
 	}
 }

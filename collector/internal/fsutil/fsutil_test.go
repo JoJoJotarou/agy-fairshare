@@ -67,7 +67,27 @@ func TestTryAcquireLock_ExclusiveAndRelease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TryAcquireLock after release failed: %v", err)
 	}
-	defer func() { _ = lock3.Release() }()
+	_ = lock3.Release()
+
+	// WithFileLock acquires, executes fn, and releases cleanly.
+	ran := false
+	if err := WithFileLock(lockPath, func() error {
+		ran = true
+		if l, lErr := TryAcquireLock(lockPath); !errors.Is(lErr, ErrLockHeld) {
+			if l != nil {
+				_ = l.Release()
+			}
+			t.Fatalf("expected ErrLockHeld inside WithFileLock, got %v", lErr)
+		}
+		return nil
+	}); err != nil || !ran {
+		t.Fatalf("WithFileLock failed: ran=%v err=%v", ran, err)
+	}
+	lock4, err := TryAcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("expected lock released after WithFileLock: %v", err)
+	}
+	defer func() { _ = lock4.Release() }()
 }
 
 func TestFileIDFromFile_StableAndChangesOnRotation(t *testing.T) {

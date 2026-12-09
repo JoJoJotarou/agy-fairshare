@@ -640,7 +640,7 @@ func TestDaemon_FirstInstallEOFInit_AndConversationOwnerConflictSuppression(t *t
 	if n := d.ScanLogs(); n != 0 {
 		t.Fatalf("first live scan MUST NOT upload historical lines, got %d enqueued", n)
 	}
-	cp, ok := d.checkpoints.Get(logFile)
+	cp, ok := d.scan.GetCheckpoint(logFile)
 	if !ok || cp.Offset != int64(len(histLine)) {
 		t.Fatalf("expected checkpoint initialized at last newline boundary (%d), got ok=%v cp=%+v", len(histLine), ok, cp)
 	}
@@ -654,8 +654,8 @@ func TestDaemon_FirstInstallEOFInit_AndConversationOwnerConflictSuppression(t *t
 	if !hasOwner || !owner.MatchesEmail("alice@gmail.com") || owner.Email != "" || owner.GroupID != "home-ultra" {
 		t.Fatalf("expected hashed owner alice@gmail.com persisted, got hasOwner=%v owner=%+v", hasOwner, owner)
 	}
-	if rawOwners, err := os.ReadFile(filepath.Join(dataDir, "conversation_owners.json")); err != nil || strings.Contains(strings.ToLower(string(rawOwners)), "alice@gmail.com") {
-		t.Fatalf("conversation_owners.json must not contain plaintext email: err=%v raw=%s", err, string(rawOwners))
+	if rawScan, err := os.ReadFile(filepath.Join(dataDir, "state", "scan.json")); err != nil || strings.Contains(strings.ToLower(string(rawScan)), "alice@gmail.com") {
+		t.Fatalf("state/scan.json must not contain plaintext email: err=%v raw=%s", err, string(rawScan))
 	}
 
 	// 3. Switch signed-in account to bob@gmail.com (different owner in same family group!) ->
@@ -1359,7 +1359,7 @@ func TestDaemon_Persistent401HaltAcrossRestart_AutoClearsOnNewToken_AndPostWrite
 		}},
 	}
 
-	// 1. First daemon hits 401 -> persists revoked.json AND deletes stale state cache!
+	// 1. First daemon hits 401 -> persists state/sync.json AND deletes stale state cache!
 	d1, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok-revoked-v1"}}, dataDir,
 		WithClient(newTestClient("0.1.0")),
 		WithLogger(log.New(io.Discard, "", 0)),
@@ -1384,7 +1384,7 @@ func TestDaemon_Persistent401HaltAcrossRestart_AutoClearsOnNewToken_AndPostWrite
 		t.Fatal(err)
 	}
 	if !d2.IsGroupRevoked("home-ultra") {
-		t.Fatalf("expected revoked state loaded from revoked.json on restart")
+		t.Fatalf("expected revoked state loaded from state/sync.json on restart")
 	}
 	_ = d2.RunOnce(context.Background())
 	if oldTokenCalls.Load() != 1 {
@@ -1730,7 +1730,7 @@ func TestDaemon_TurnAccountMarkers_MixedConversationsScanLogsAndBackfill(t *test
 			t.Fatalf("personal turn input_tokens=%d leaked into spool!", forbid)
 		}
 	}
-	// Static conversation_owners.json MUST NOT be recorded for marker-tracked conversations.
+	// Static state/scan.json owner MUST NOT be recorded for marker-tracked conversations.
 	if _, hasOwner := d.ConversationOwner("agy_app", "conv-fpf"); hasOwner {
 		t.Fatalf("expected no static conversation owner recorded for marker-tracked conversation")
 	}
@@ -1818,7 +1818,7 @@ func TestDaemon_TransientMalformedAppStorage_DoesNotAdvanceCheckpointAndRecovers
 	if n := d.ScanLogs(); n != 0 {
 		t.Fatalf("expected 0 events during transient malformed app_storage.json, got %d", n)
 	}
-	cp, ok := d.checkpoints.Get(txFile)
+	cp, ok := d.scan.GetCheckpoint(txFile)
 	if !ok || cp.Offset != int64(len(line1)) {
 		t.Fatalf("expected checkpoint NOT to advance past line1 (%d), got ok=%v cp=%+v", len(line1), ok, cp)
 	}
@@ -2092,5 +2092,796 @@ func TestDaemon_CLITokenEnvForAgy_AndHasCLIOAuthTokenFile(t *testing.T) {
 	}
 	if !d.hasCLIOAuthTokenFile() {
 		t.Fatalf("expected hasCLIOAuthTokenFile() == true for non-empty regular token file")
+	}
+}
+
+func TestDaemon_ScanLogsSpoolBackpressurePreservesCursorUntilDrained(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/ingest":
+			var batch model.IngestBatch
+			_ = json.NewDecoder(r.Body).Decode(&batch)
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount: len(batch.Events),
+				ServerTimeUTC: "2026-12-08T10:00:00Z",
+			})
+		case "/v1/state":
+			w.WriteHeader(http.StatusNotModified)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	brainApp := filepath.Join(dir, "brain-app")
+	dataDir := filepath.Join(dir, "data")
+	convDir := filepath.Join(brainApp, "conv-bp", ".system_generated", "logs")
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(convDir, "transcript.jsonl")
+	if err := os.WriteFile(logFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		Upload:        config.UploadConfig{DebounceSeconds: 1, MaxBatchSeconds: 1, StatePollSeconds: 60},
+		WatchRoots:    []config.WatchRoot{{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainApp, Enabled: true}},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
+		WithClient(client),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First scan initializes root.
+	d.ScanLogs()
+	cpBefore, hasCP := d.scan.GetCheckpoint(logFile)
+	if !hasCP || cpBefore.Offset != 0 {
+		t.Fatalf("expected initial checkpoint at 0, got %+v", cpBefore)
+	}
+
+	// Pre-fill spool to 10k cap.
+	fullBatch := make([]model.UsageEvent, spool.MaxSpoolEventsPerGroup)
+	for i := 0; i < spool.MaxSpoolEventsPerGroup; i++ {
+		fullBatch[i] = model.UsageEvent{
+			SchemaVersion: model.SchemaVersion,
+			EventID:       fmt.Sprintf("%064x", i+1),
+			OS:            "macos",
+			ClientApp:     "antigravity-app",
+			Model:         "gemini-4-neon",
+			InputTokens:   10,
+			OutputTokens:  1,
+			EventTS:       "2026-12-08T09:00:00Z",
+		}
+	}
+	if err := d.spool.Enqueue("home-ultra", fullBatch); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append a new event to transcript -> ScanLogs hits ErrSpoolFull backpressure and MUST NOT advance checkpoint!
+	appendTranscript(t, logFile, `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":777,"output_tokens":77,"event_ts":"2026-12-08T09:30:00Z"}`+"\n")
+	if enq := d.ScanLogs(); enq != 0 {
+		t.Fatalf("expected 0 enqueued under ErrSpoolFull backpressure, got %d", enq)
+	}
+	cpBlocked, _ := d.scan.GetCheckpoint(logFile)
+	if cpBlocked.Offset != 0 {
+		t.Fatalf("checkpoint MUST NOT advance when spool is full, got offset=%d", cpBlocked.Offset)
+	}
+
+	// Drain spool via FlushDueGroups -> next ScanLogs picks up the waiting event cleanly!
+	if err := d.FlushDueGroups(context.Background(), true); err != nil {
+		t.Fatalf("FlushDueGroups failed: %v", err)
+	}
+	if enq := d.ScanLogs(); enq != 1 {
+		t.Fatalf("expected 1 enqueued after spool drained, got %d", enq)
+	}
+	spooled, err := d.spool.Peek("home-ultra", 10, 0)
+	if err != nil || len(spooled) != 1 || spooled[0].InputTokens != 777 {
+		t.Fatalf("expected backpressured event (777) recovered after drain, got %+v err=%v", spooled, err)
+	}
+}
+
+func TestDaemon_BackfillMidBatch401PersistsBackfillIDBeforeError(t *testing.T) {
+	var batchNum atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/ingest":
+			n := batchNum.Add(1)
+			if n == 1 {
+				var batch model.IngestBatch
+				_ = json.NewDecoder(r.Body).Decode(&batch)
+				_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+					AcceptedCount: len(batch.Events),
+					BackfillID:    batch.BackfillID,
+					ServerTimeUTC: "2026-12-08T10:00:00Z",
+				})
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"revoked"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	brainApp := filepath.Join(dir, "brain-app")
+	dataDir := filepath.Join(dir, "data")
+	convDir := filepath.Join(brainApp, "conv-bf", ".system_generated", "logs")
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Write 205 events (> MaxIngestBatchEvents=200) so backfill splits into 2 batches.
+	var sb strings.Builder
+	for i := 1; i <= 205; i++ {
+		sb.WriteString(fmt.Sprintf(`{"step_index":%d,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":10,"event_ts":"2026-12-08T05:00:00Z"}`+"\n", i))
+	}
+	if err := os.WriteFile(filepath.Join(convDir, "transcript.jsonl"), []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots:    []config.WatchRoot{{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainApp, Enabled: true}},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
+		WithClient(client),
+		WithBackfillOnly(),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := d.Backfill(context.Background(), BackfillOptions{
+		Since: time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC),
+	})
+	if err == nil || !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on mid-batch 401, got err=%v", err)
+	}
+	if g := res.Groups["home-ultra"]; g == nil || !g.Revoked || !validBackfillIDRe.MatchString(g.BackfillID) {
+		t.Fatalf("expected revoked group with persisted backfill_id, got %+v", g)
+	}
+	hist := d.ListBackfills("home-ultra")
+	if len(hist) != 1 || hist[0].AcceptedCount != 200 || hist[0].BackfillID != res.Groups["home-ultra"].BackfillID {
+		t.Fatalf("expected partial backfill_id persisted in state/backfills.json for --rollback, got %+v", hist)
+	}
+}
+
+func TestDaemon_ResolveTurnOwner_UsesMarkerClientType(t *testing.T) {
+	dir := t.TempDir()
+	brainShared := filepath.Join(dir, "brain-shared")
+	dataDir := filepath.Join(dir, "data")
+	txPath := filepath.Join(brainShared, "conv-ide", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(txPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(txPath, []byte(`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":123,"output_tokens":12,"event_ts":"2026-12-08T08:00:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	turnStore, err := spool.NewTurnAccountStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wrote, err := turnStore.RecordIfChanged(spool.TurnAccountMarker{
+		Path:    txPath,
+		Offset:  0,
+		Step:    1,
+		Account: "alice@gmail.com",
+		Client:  "agy-ide",
+		TS:      "2026-12-08T08:00:00Z",
+	}); err != nil || !wrote {
+		t.Fatalf("record marker failed: wrote=%v err=%v", wrote, err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots:    []config.WatchRoot{{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainShared, Enabled: true}},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         "https://hub.example.com",
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.scan.MarkRootInitialized("agy_app|"+filepath.Clean(brainShared), time.Now().UTC())
+	_ = d.scan.Save()
+
+	if enq := d.ScanLogs(); enq != 1 {
+		t.Fatalf("expected 1 enqueued event via marker, got %d", enq)
+	}
+	spooled, err := d.spool.Peek("home-ultra", 10, 0)
+	if err != nil || len(spooled) != 1 || spooled[0].ClientApp != "antigravity-ide" {
+		t.Fatalf("expected marker client agy-ide mapped to ClientApp=antigravity-ide, got %+v err=%v", spooled, err)
+	}
+}
+
+func TestDaemon_SpoolBackpressure_Over10kTranscriptMakesForwardProgress(t *testing.T) {
+	var uploadedMu sync.Mutex
+	var uploadedIDs []string
+	var sentWatermarks []string
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/ingest":
+			var batch model.IngestBatch
+			if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			uploadedMu.Lock()
+			for _, ev := range batch.Events {
+				uploadedIDs = append(uploadedIDs, ev.EventID)
+			}
+			sentWatermarks = append(sentWatermarks, batch.LogsFlushedUntil)
+			uploadedMu.Unlock()
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount: len(batch.Events),
+				ServerTimeUTC: "2026-12-08T12:00:00Z",
+			})
+		case "/v1/state":
+			_ = json.NewEncoder(w).Encode(map[string]any{"group_id": "home-ultra", "state_version": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	brainDir := filepath.Join(dir, "brain")
+	dataDir := filepath.Join(dir, "data")
+	txPath := filepath.Join(brainDir, "conv-10k", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(txPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const totalEvents = spool.MaxSpoolEventsPerGroup + 250
+	var sb strings.Builder
+	for i := 1; i <= totalEvents; i++ {
+		sb.WriteString(fmt.Sprintf(`{"step_index":%d,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":10,"output_tokens":5,"event_ts":"2026-12-08T10:00:00Z"}`+"\n", i))
+	}
+	if err := os.WriteFile(txPath, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	now := t0
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		Upload:        config.UploadConfig{DebounceSeconds: 1, MaxBatchSeconds: 5, StatePollSeconds: 60},
+		WatchRoots:    []config.WatchRoot{{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainDir, Enabled: true}},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
+		WithClient(client),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithNowFunc(func() time.Time { return now }),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.scan.MarkRootInitialized("agy_app|"+filepath.Clean(brainDir), now)
+	_ = d.scan.Save()
+
+	// Cycle 1: Scans >10k transcript against empty spool -> enqueues 10,000, advances cursor partway.
+	enq1 := d.ScanLogs()
+	if enq1 != spool.MaxSpoolEventsPerGroup {
+		t.Fatalf("cycle 1 expected %d enqueued events, got %d", spool.MaxSpoolEventsPerGroup, enq1)
+	}
+	cp1, ok := d.scan.GetCheckpoint(txPath)
+	if !ok || cp1.Offset <= 0 || cp1.Offset >= int64(sb.Len()) {
+		t.Fatalf("expected partial checkpoint offset in (0, %d), got %+v (ok=%v)", sb.Len(), cp1, ok)
+	}
+	if err := d.FlushDueGroups(context.Background(), true); err != nil {
+		t.Fatalf("cycle 1 FlushDueGroups failed: %v", err)
+	}
+	enrolledAt := time.Date(2026, 12, 7, 4, 0, 0, 0, time.UTC)
+	if wm := d.LastConfirmedFlushedUntil("home-ultra"); !wm.Equal(enrolledAt) {
+		t.Fatalf("logs_flushed_until MUST NOT advance while 250 transcript events remain blocked, got %v (want %v)", wm, enrolledAt)
+	}
+
+	// Cycle 2: Resumes from cp1.Offset (no rewind!), enqueues remaining 250, drains, and advances watermark.
+	now = now.Add(10 * time.Second)
+	enq2 := d.ScanLogs()
+	if enq2 != 250 {
+		t.Fatalf("cycle 2 expected 250 remaining events enqueued, got %d", enq2)
+	}
+	cp2, ok := d.scan.GetCheckpoint(txPath)
+	if !ok || cp2.Offset != int64(sb.Len()) {
+		t.Fatalf("expected EOF checkpoint offset %d after cycle 2, got %+v", sb.Len(), cp2)
+	}
+	if err := d.FlushDueGroups(context.Background(), true); err != nil {
+		t.Fatalf("cycle 2 FlushDueGroups failed: %v", err)
+	}
+	if wm := d.LastConfirmedFlushedUntil("home-ultra"); !wm.Equal(now) {
+		t.Fatalf("expected logs_flushed_until to advance to %v after full drain, got %v", now, wm)
+	}
+
+	uploadedMu.Lock()
+	defer uploadedMu.Unlock()
+	if len(uploadedIDs) != totalEvents {
+		t.Fatalf("expected %d total uploaded events across 2 cycles, got %d", totalEvents, len(uploadedIDs))
+	}
+	// Cycle 1 batches MUST NOT carry t0 watermark.
+	for i, wm := range sentWatermarks {
+		if i < len(sentWatermarks)-1 && wm == t0.Format("2006-01-02T15:04:05Z") {
+			t.Fatalf("blocked cycle 1 batch %d unexpectedly sent t0 watermark %q", i, wm)
+		}
+	}
+}
+
+func TestDaemon_SpoolBackpressure_FullSpoolBlocksWatermarkAdvancement(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/ingest":
+			var batch model.IngestBatch
+			_ = json.NewDecoder(r.Body).Decode(&batch)
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount: len(batch.Events),
+				ServerTimeUTC: "2026-12-08T12:00:00Z",
+			})
+		case "/v1/state":
+			_ = json.NewEncoder(w).Encode(map[string]any{"group_id": "home-ultra", "state_version": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	brainDir := filepath.Join(dir, "brain")
+	dataDir := filepath.Join(dir, "data")
+	txPath := filepath.Join(brainDir, "conv-full", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(txPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(txPath, []byte(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":50,"output_tokens":10,"event_ts":"2026-12-08T11:00:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		Upload:        config.UploadConfig{DebounceSeconds: 1, MaxBatchSeconds: 5, StatePollSeconds: 60},
+		WatchRoots:    []config.WatchRoot{{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainDir, Enabled: true}},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
+		WithClient(client),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithNowFunc(func() time.Time { return now }),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.scan.MarkRootInitialized("agy_app|"+filepath.Clean(brainDir), now)
+	_ = d.scan.Save()
+
+	// Pre-fill spool to 10,000 events.
+	fullBatch := make([]model.UsageEvent, spool.MaxSpoolEventsPerGroup)
+	for i := 0; i < spool.MaxSpoolEventsPerGroup; i++ {
+		fullBatch[i] = makeSampleUsageEvent(i + 1)
+	}
+	if err := d.spool.Enqueue("home-ultra", fullBatch); err != nil {
+		t.Fatal(err)
+	}
+
+	// ScanLogs hits ErrSpoolFull on the 1 new transcript event -> 0 accepted, checkpoint stays at 0.
+	if enq := d.ScanLogs(); enq != 0 {
+		t.Fatalf("expected 0 enqueued on full spool, got %d", enq)
+	}
+	if _, hasCP := d.scan.GetCheckpoint(txPath); hasCP {
+		t.Fatalf("checkpoint MUST NOT advance past blocked unqueued event")
+	}
+
+	// FlushDueGroups drains the 10,000 events, but MUST NOT advance logs_flushed_until past blocked transcript event!
+	if err := d.FlushDueGroups(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	enrolledAt := time.Date(2026, 12, 7, 4, 0, 0, 0, time.UTC)
+	if wm := d.LastConfirmedFlushedUntil("home-ultra"); !wm.Equal(enrolledAt) {
+		t.Fatalf("logs_flushed_until MUST NOT advance while transcript event remained blocked, got %v (want %v)", wm, enrolledAt)
+	}
+
+	// Next scan + flush picks up the blocked event and THEN advances logs_flushed_until.
+	now = now.Add(5 * time.Second)
+	if enq := d.ScanLogs(); enq != 1 {
+		t.Fatalf("expected blocked event picked up after drain, got %d", enq)
+	}
+	if err := d.FlushDueGroups(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if wm := d.LastConfirmedFlushedUntil("home-ultra"); !wm.Equal(now) {
+		t.Fatalf("expected logs_flushed_until to advance to %v after unblocking, got %v", now, wm)
+	}
+}
+
+func TestDaemon_TurnMarkers_OAuthToTrustedCLITransition(t *testing.T) {
+	dir := t.TempDir()
+	brainCLI := filepath.Join(dir, "brain-cli")
+	dataDir := filepath.Join(dir, "data")
+	txPath := filepath.Join(brainCLI, "conv-switch", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(txPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	l1 := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":20,"event_ts":"2026-12-08T08:00:00Z"}` + "\n"
+	l2 := `{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":200,"output_tokens":40,"event_ts":"2026-12-08T08:05:00Z"}` + "\n"
+	if err := os.WriteFile(txPath, []byte(l1+l2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	groupABinding := config.GroupBinding{
+		GroupID:        "group-a",
+		HubURL:         "https://hub-a.example.com",
+		UserID:         "alice",
+		DeviceID:       "mbp",
+		EnrolledAt:     "2026-12-07T04:00:00Z",
+		StateCachePath: filepath.Join(dataDir, "state", "quota-a.json"),
+		AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+	}
+	groupBBinding := config.GroupBinding{
+		GroupID:        "group-b",
+		HubURL:         "https://hub-b.example.com",
+		UserID:         "bob",
+		DeviceID:       "mbp",
+		EnrolledAt:     "2026-12-07T04:00:00Z",
+		StateCachePath: filepath.Join(dataDir, "state", "quota-b.json"),
+		AccountFilter:  config.AccountFilter{Enabled: true, TrustedClients: []string{"antigravity-cli"}, IgnoreGcpTosAccounts: true},
+	}
+
+	turnStore, err := spool.NewTurnAccountStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Turn 1: readable OAuth account (Group A).
+	if wrote, err := turnStore.RecordIfChanged(spool.TurnAccountMarker{
+		Path:    txPath,
+		Offset:  0,
+		Step:    1,
+		Account: "alice@gmail.com",
+		Client:  "agy-cli",
+		TS:      "2026-12-08T08:00:00Z",
+	}); err != nil || !wrote {
+		t.Fatalf("record OAuth Group A marker failed: wrote=%v err=%v", wrote, err)
+	}
+	// Turn 2: explicit trusted-CLI boundary marker (Group B).
+	if wrote, err := turnStore.RecordIfChanged(spool.TurnAccountMarker{
+		Path:       txPath,
+		Offset:     int64(len(l1)),
+		Step:       2,
+		Client:     "agy-cli",
+		TrustedCLI: true,
+		BindingID:  config.BindingKey(groupBBinding.HubURL, groupBBinding.GroupID),
+		TS:         "2026-12-08T08:05:00Z",
+	}); err != nil || !wrote {
+		t.Fatalf("record trusted-CLI Group B marker failed: wrote=%v err=%v", wrote, err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots:    []config.WatchRoot{{SourceRootID: "agy_cli", ClientApp: "antigravity-cli", Path: brainCLI, Enabled: true}},
+		Groups:        []config.GroupBinding{groupABinding, groupBBinding},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{
+		config.BindingKey(groupABinding.HubURL, groupABinding.GroupID): "tok-a",
+		config.BindingKey(groupBBinding.HubURL, groupBBinding.GroupID): "tok-b",
+	}}
+	d, err := NewDaemon(cfg, tokens, dataDir,
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.scan.MarkRootInitialized("agy_cli|"+filepath.Clean(brainCLI), time.Now().UTC())
+	_ = d.scan.Save()
+
+	if enq := d.ScanLogs(); enq != 2 {
+		t.Fatalf("expected 2 enqueued events across Group A and Group B, got %d", enq)
+	}
+	evsA, err := d.spool.Peek(config.BindingKey(groupABinding.HubURL, groupABinding.GroupID), 10, 0)
+	if err != nil || len(evsA) != 1 || evsA[0].InputTokens != 100 {
+		t.Fatalf("expected Turn 1 (100 input_tokens) routed to Group A, got %+v err=%v", evsA, err)
+	}
+	evsB, err := d.spool.Peek(config.BindingKey(groupBBinding.HubURL, groupBBinding.GroupID), 10, 0)
+	if err != nil || len(evsB) != 1 || evsB[0].InputTokens != 200 {
+		t.Fatalf("expected Turn 2 (200 input_tokens) routed to Group B (not Group A), got %+v err=%v", evsB, err)
+	}
+}
+
+func TestDaemon_CrossScanLastValidStepKeyDeduplication(t *testing.T) {
+	var rawBodies []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/ingest":
+			b, _ := io.ReadAll(r.Body)
+			rawBodies = append(rawBodies, string(b))
+			var batch model.IngestBatch
+			_ = json.Unmarshal(b, &batch)
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount: len(batch.Events),
+				ServerTimeUTC: "2026-12-08T12:00:00Z",
+			})
+		case "/v1/state":
+			_ = json.NewEncoder(w).Encode(map[string]any{"group_id": "home-ultra", "state_version": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	brainDir := filepath.Join(dir, "brain")
+	dataDir := filepath.Join(dir, "data")
+	txPath := filepath.Join(brainDir, "conv-dedupe", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(txPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	line1 := `{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":20,"event_ts":"2026-12-08T09:00:00Z"}` + "\n"
+	if err := os.WriteFile(txPath, []byte(line1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots:    []config.WatchRoot{{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainDir, Enabled: true}},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
+		WithClient(client),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.scan.MarkRootInitialized("agy_app|"+filepath.Clean(brainDir), time.Now().UTC())
+	_ = d.scan.Save()
+
+	// Scan 1: PLANNER_RESPONSE at step_index=5.
+	if enq := d.ScanLogs(); enq != 1 {
+		t.Fatalf("scan 1 expected 1 event, got %d", enq)
+	}
+
+	// Scan 2: updated PLANNER_RESPONSE at same step_index=5 arrives incrementally -> MUST replace pending event with identical event_id!
+	line2 := `{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":180,"output_tokens":45,"event_ts":"2026-12-08T09:00:02Z"}` + "\n"
+	f, err := os.OpenFile(txPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(line2); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	if enq := d.ScanLogs(); enq != 1 {
+		t.Fatalf("scan 2 expected 1 updated event, got %d", enq)
+	}
+
+	pending, err := d.spool.Peek("home-ultra", 10, 0)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("expected exactly 1 pending event in spool after cross-scan StepKey dedupe, got %d (%+v, err=%v)", len(pending), pending, err)
+	}
+	if pending[0].InputTokens != 180 || pending[0].OutputTokens != 45 {
+		t.Fatalf("expected pending event to be the CHECKPOINT (180/45), got %+v", pending[0])
+	}
+
+	if err := d.FlushDueGroups(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if len(rawBodies) != 1 || strings.Contains(rawBodies[0], "step_key") {
+		t.Fatalf("expected 1 HTTP ingest batch without local step_key, got %v", rawBodies)
+	}
+}
+
+func TestDaemon_BackfillPersistsIDBeforeFirstBatchAndFailsFast(t *testing.T) {
+	var httpCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ingest" {
+			n := httpCalls.Add(1)
+			if n == 1 {
+				var batch model.IngestBatch
+				_ = json.NewDecoder(r.Body).Decode(&batch)
+				_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+					AcceptedCount: len(batch.Events),
+					BackfillID:    batch.BackfillID,
+					ServerTimeUTC: "2026-12-08T10:00:00Z",
+				})
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"unavailable"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	// Part 1: Unwritable state/backfills.json MUST fail fast with ZERO HTTP batches uploaded!
+	dir1 := t.TempDir()
+	brain1 := filepath.Join(dir1, "brain")
+	data1 := filepath.Join(dir1, "data")
+	conv1 := filepath.Join(brain1, "conv-bf1", ".system_generated", "logs")
+	if err := os.MkdirAll(conv1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(conv1, "transcript.jsonl"), []byte(`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":50,"output_tokens":10,"event_ts":"2026-12-08T05:00:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots:    []config.WatchRoot{{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brain1, Enabled: true}},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(data1, "state", "quota-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	d1, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, data1,
+		WithClient(client),
+		WithBackfillOnly(),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace state/backfills.json with a directory so saving backfills.json fails cross-platform (including root).
+	if err := os.MkdirAll(filepath.Join(data1, "state", "backfills.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d1.Backfill(context.Background(), BackfillOptions{
+		Since: time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC),
+	}); err == nil {
+		t.Fatalf("expected Backfill to fail fast when state/backfills.json is unwritable")
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("expected ZERO HTTP batches uploaded when state/backfills.json is unwritable, got %d", httpCalls.Load())
+	}
+
+	// Part 2: Batch 1 succeeds, Batch 2 returns HTTP 503 -> backfill_id is already durably on disk!
+	dir2 := t.TempDir()
+	brain2 := filepath.Join(dir2, "brain")
+	data2 := filepath.Join(dir2, "data")
+	conv2 := filepath.Join(brain2, "conv-bf2", ".system_generated", "logs")
+	if err := os.MkdirAll(conv2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var sb strings.Builder
+	for i := 1; i <= 205; i++ {
+		sb.WriteString(fmt.Sprintf(`{"step_index":%d,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":10,"output_tokens":5,"event_ts":"2026-12-08T05:00:00Z"}`+"\n", i))
+	}
+	if err := os.WriteFile(filepath.Join(conv2, "transcript.jsonl"), []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := *cfg
+	cfg2.WatchRoots = []config.WatchRoot{{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brain2, Enabled: true}}
+	cfg2.Groups = []config.GroupBinding{cfg.Groups[0]}
+	cfg2.Groups[0].StateCachePath = filepath.Join(data2, "state", "quota-home-ultra.json")
+
+	d2, err := NewDaemon(&cfg2, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, data2,
+		WithClient(client),
+		WithBackfillOnly(),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := d2.Backfill(context.Background(), BackfillOptions{
+		Since: time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC),
+	})
+	if err == nil {
+		t.Fatalf("expected error on batch 2 HTTP 503")
+	}
+	reloadedStore, err := spool.NewBackfillStore(data2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs := reloadedStore.List("home-ultra")
+	if len(recs) != 1 || recs[0].AcceptedCount != 200 || recs[0].BackfillID != res2.Groups["home-ultra"].BackfillID {
+		t.Fatalf("expected backfill_id durably persisted on disk after batch 2 503, got %+v", recs)
 	}
 }

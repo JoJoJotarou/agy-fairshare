@@ -9,9 +9,10 @@ import (
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/i18n"
 )
 
-func cmdTrust(args []string, stdout, stderr io.Writer) int {
+func cmdTrust(args []string, flagLang string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("trust", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -26,38 +27,41 @@ func cmdTrust(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&t3Flag, "t3", "", "T3 Code provider instance ID to trust/untrust")
 	fs.BoolVar(&cliFlag, "cli", false, "Trust/untrust antigravity-cli in single-account mode")
 	fs.BoolVar(&untrust, "untrust", false, "Remove the specified trust entry instead of adding it")
-	fs.StringVar(&configFlag, "config", "", "Path to device-config.json")
+	fs.StringVar(&configFlag, "config", "", "Path to config.json")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	lang := resolveLang(flagLang, configFlag)
 
 	t3ID := strings.TrimSpace(t3Flag)
 	groupQuery := strings.TrimSpace(groupFlag)
 	if t3ID == "" && !cliFlag {
-		fmt.Fprintln(stderr, "error: specify --t3 <instance-id> and/or --cli")
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyTrustErrMissingTarget))
 		return 2
 	}
 
 	cfgPath, err := resolveConfigPath(configFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrPrefix, err))
 		return 1
 	}
 	lock, err := fsutil.TryAcquireLock(fsutil.DataDirLockPath(filepath.Dir(cfgPath)))
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v (if the collector service is running, stop it first via `agy-fairshare service stop`)\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyTrustErrLock, err))
 		return 1
 	}
 	defer func() { _ = lock.Release() }()
 
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "load config failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrLoadConfig, err))
 		return 1
 	}
+	lang = resolveLangWithConfig(flagLang, cfg)
+
 	if len(cfg.Groups) == 0 {
-		fmt.Fprintln(stderr, "no enrolled groups found; run `agy-fairshare enroll` first")
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyTrustErrNoGroups))
 		return 1
 	}
 
@@ -66,7 +70,7 @@ func cmdTrust(args []string, stdout, stderr io.Writer) int {
 		if len(cfg.Groups) == 1 {
 			targetIdx = 0
 		} else {
-			fmt.Fprintln(stderr, "error: multiple groups configured; specify --group <id>")
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyTrustErrMultiGroups))
 			return 2
 		}
 	} else {
@@ -78,12 +82,12 @@ func cmdTrust(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		if len(matches) == 0 {
-			fmt.Fprintf(stderr, "error: group %q not found in config\n", groupQuery)
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyTrustErrGroupNotFound, groupQuery))
 			return 1
 		}
 		if len(matches) > 1 {
-			fmt.Fprintf(stderr, "error: multiple Hubs share group_id %q; specify binding key (e.g. %s)\n",
-				groupQuery, config.BindingKey(cfg.Groups[matches[0]].HubURL, cfg.Groups[matches[0]].GroupID))
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyTrustErrAmbiguousGroup,
+				groupQuery, config.BindingKey(cfg.Groups[matches[0]].HubURL, cfg.Groups[matches[0]].GroupID)))
 			return 1
 		}
 		targetIdx = matches[0]
@@ -93,14 +97,14 @@ func cmdTrust(args []string, stdout, stderr io.Writer) int {
 	if !untrust {
 		if cliFlag {
 			if conflict := findTrustedClientConflict(cfg, target.HubURL, target.GroupID, "antigravity-cli"); conflict != nil {
-				fmt.Fprintf(stderr, "error: antigravity-cli is already trusted by group %q (%s)\n", conflict.GroupID, conflict.HubURL)
+				fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrCLIConflict, conflict.GroupID, conflict.HubURL))
 				return 1
 			}
 			target.AccountFilter.TrustedClients = appendUniqueString(target.AccountFilter.TrustedClients, "antigravity-cli", true)
 		}
 		if t3ID != "" {
 			if conflict := findT3InstanceConflict(cfg, target.HubURL, target.GroupID, t3ID); conflict != nil {
-				fmt.Fprintf(stderr, "error: T3 instance %q is already trusted by group %q (%s)\n", t3ID, conflict.GroupID, conflict.HubURL)
+				fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrT3Conflict, t3ID, conflict.GroupID, conflict.HubURL))
 				return 1
 			}
 			target.AccountFilter.T3Instances = appendUniqueString(target.AccountFilter.T3Instances, t3ID, false)
@@ -115,15 +119,15 @@ func cmdTrust(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if err := config.SaveConfig(cfgPath, cfg); err != nil {
-		fmt.Fprintf(stderr, "save config failed: %v\n", err)
+		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrSaveConfig, err))
 		return 1
 	}
 
-	verb := "Updated trust"
 	if untrust {
-		verb = "Removed trust"
+		fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyTrustRemoved, target.GroupID, target.HubURL))
+	} else {
+		fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyTrustUpdated, target.GroupID, target.HubURL))
 	}
-	fmt.Fprintf(stdout, "%s for group %s (%s)\n", verb, target.GroupID, target.HubURL)
 	fmt.Fprintf(stdout, "  t3_instances:    %v\n", target.AccountFilter.T3Instances)
 	fmt.Fprintf(stdout, "  trusted_clients: %v\n", target.AccountFilter.TrustedClients)
 	return 0

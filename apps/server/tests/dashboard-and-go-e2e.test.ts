@@ -200,7 +200,7 @@ describe('Real Cross-Language E2E: Compiled Go CLI -> HTTPS Hub -> Dashboard + P
     // 2. Run REAL compiled Go CLI `enroll` over HTTPS
     const dataDir = path.join(tmpDir, 'client-data');
     fs.mkdirSync(dataDir, { recursive: true });
-    const cfgPath = path.join(dataDir, 'device-config.json');
+    const cfgPath = path.join(dataDir, 'config.json');
     const goEnv = { ...process.env, AGY_FAIRSHARE_CA_CERT: certPath, HOME: tmpDir };
 
     await execFileAsync(

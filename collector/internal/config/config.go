@@ -17,20 +17,20 @@ import (
 )
 
 const (
-	DefaultConfigFilename = "device-config.json"
+	DefaultConfigFilename = "config.json"
 	DefaultTokensFilename = "tokens.json"
 )
 
-// DeviceConfig matches schema/json/device-config.schema.json (additionalProperties: false).
+// DeviceConfig defines the local collector configuration stored in ~/.agy-fairshare/config.json.
 type DeviceConfig struct {
-	SchemaVersion        string                `json:"schema_version"`
-	OS                   string                `json:"os"`
-	PluginHooksInstalled bool                  `json:"plugin_hooks_installed"`
-	Upload               UploadConfig          `json:"upload"`
-	QuotaProbe           QuotaProbeConfig      `json:"quota_probe"`
-	T3AutoDiscovery      T3AutoDiscoveryConfig `json:"t3_auto_discovery"`
-	WatchRoots           []WatchRoot           `json:"watch_roots"`
-	Groups               []GroupBinding        `json:"groups"`
+	SchemaVersion   string                `json:"schema_version"`
+	OS              string                `json:"os"`
+	Lang            string                `json:"lang,omitempty"`
+	Upload          UploadConfig          `json:"upload"`
+	QuotaProbe      QuotaProbeConfig      `json:"quota_probe"`
+	T3AutoDiscovery T3AutoDiscoveryConfig `json:"t3_auto_discovery"`
+	WatchRoots      []WatchRoot           `json:"watch_roots"`
+	Groups          []GroupBinding        `json:"groups"`
 }
 
 // UploadConfig configures debounce, batching, and state polling cadence.
@@ -118,7 +118,7 @@ func DefaultConfigDir() (string, error) {
 	return filepath.Join(home, ".agy-fairshare"), nil
 }
 
-// DefaultConfigPath returns ~/.agy-fairshare/device-config.json.
+// DefaultConfigPath returns ~/.agy-fairshare/config.json.
 func DefaultConfigPath() (string, error) {
 	dir, err := DefaultConfigDir()
 	if err != nil {
@@ -127,14 +127,19 @@ func DefaultConfigPath() (string, error) {
 	return filepath.Join(dir, DefaultConfigFilename), nil
 }
 
+// StateDir returns <configDir>/state.
+func StateDir(configDir string) string {
+	return filepath.Join(configDir, "state")
+}
+
 // TokensPathForConfig returns the sibling 0600 tokens.json path for a given config file path.
 func TokensPathForConfig(configPath string) string {
 	return filepath.Join(filepath.Dir(configPath), DefaultTokensFilename)
 }
 
-// DefaultStateCachePath returns an absolute path for a group's local state cache.
+// DefaultStateCachePath returns an absolute path for a group's local quota cache.
 func DefaultStateCachePath(configDir, groupID string) string {
-	return filepath.Join(configDir, fmt.Sprintf("state-%s.json", groupID))
+	return filepath.Join(StateDir(configDir), fmt.Sprintf("quota-%s.json", groupID))
 }
 
 // DefaultConfig builds a cross-platform default DeviceConfig for the given homeDir and OS.
@@ -155,9 +160,8 @@ func DefaultConfig(homeDir, goos string) DeviceConfig {
 	}
 
 	return DeviceConfig{
-		SchemaVersion:        model.SchemaVersion,
-		OS:                   normOS,
-		PluginHooksInstalled: false,
+		SchemaVersion: model.SchemaVersion,
+		OS:            normOS,
 		Upload: UploadConfig{
 			DebounceSeconds:  2,
 			MaxBatchSeconds:  15,
@@ -313,9 +317,9 @@ func BindingKey(hubURL, groupID string) string {
 	return fmt.Sprintf("%s__%s", cleanID, hex.EncodeToString(sum[:4]))
 }
 
-// DefaultStateCachePathForBinding returns the per-(hub_origin, group_id) local state cache path.
+// DefaultStateCachePathForBinding returns the per-(hub_origin, group_id) local quota cache path under state/.
 func DefaultStateCachePathForBinding(configDir, hubURL, groupID string) string {
-	return filepath.Join(configDir, fmt.Sprintf("state-cache-%s.json", BindingKey(hubURL, groupID)))
+	return filepath.Join(StateDir(configDir), fmt.Sprintf("quota-%s.json", BindingKey(hubURL, groupID)))
 }
 
 // UpsertGroup adds or updates a GroupBinding keyed by (normalized hub_origin, group_id).
