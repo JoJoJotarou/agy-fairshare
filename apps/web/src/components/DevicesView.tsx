@@ -22,6 +22,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { useNowTick } from '@/hooks/useHubData';
+import { useI18n } from '@/i18n';
 import type { DeviceRecord, MemberRecord } from '@/types';
 import { formatRelativeTime } from '@/utils';
 
@@ -44,6 +45,7 @@ export function DevicesView({
   onRefresh,
   notify,
 }: DevicesViewProps) {
+  const { locale, t } = useI18n();
   const [showRevoked, setShowRevoked] = useState(false);
   const [renaming, setRenaming] = useState<DeviceRecord | null>(null);
   const [renameVal, setRenameVal] = useState('');
@@ -83,7 +85,7 @@ export function DevicesView({
         });
       } else {
         if (!adminMember) {
-          notify('先在「成员与份额」将自己标记为管理员账号后，即可绑定本机设备');
+          notify(t('devices.adminRequiredToast'));
           return;
         }
         const res = await hubApi.issueAdminEnrollCode(groupId, adminMember.user_id, 10);
@@ -95,7 +97,7 @@ export function DevicesView({
         });
       }
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : '生成绑定命令失败，请稍后重试');
+      notify(err instanceof ApiError ? err.message : t('devices.enrollFailed'));
     } finally {
       setEnrollBusy(false);
     }
@@ -106,7 +108,7 @@ export function DevicesView({
     if (!renaming) return;
     const trimmed = renameVal.trim();
     if (!trimmed) {
-      setRenameErr('请输入设备名称');
+      setRenameErr(t('devices.renameRequired'));
       return;
     }
     setRenameBusy(true);
@@ -117,11 +119,11 @@ export function DevicesView({
       } else {
         await hubApi.renameAdminDevice(groupId, renaming.device_id, trimmed);
       }
-      notify('已修改设备名称');
+      notify(t('devices.renamedToast'));
       setRenaming(null);
       await onRefresh();
     } catch (err) {
-      setRenameErr(err instanceof ApiError ? err.message : '修改设备名称失败，请稍后重试');
+      setRenameErr(err instanceof ApiError ? err.message : t('devices.renameFailed'));
     } finally {
       setRenameBusy(false);
     }
@@ -138,11 +140,11 @@ export function DevicesView({
       } else {
         await hubApi.revokeAdminDevice(groupId, d.device_id);
       }
-      notify(`已解绑设备「${label}」`);
+      notify(t('devices.revokedToast', { name: label }));
       setRevoking(null);
       await onRefresh();
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : '解绑设备失败，请稍后重试');
+      notify(err instanceof ApiError ? err.message : t('devices.revokeFailed'));
     } finally {
       setRevokeBusy(false);
     }
@@ -153,14 +155,14 @@ export function DevicesView({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <h2 className="text-lg font-semibold tracking-tight text-foreground">
-            {mode === 'member' ? '我的设备' : '设备管理'}
+            {mode === 'member' ? t('devices.titleMember') : t('devices.titleAdmin')}
           </h2>
           <p className="mt-1 text-sm text-muted-foreground">
             {mode === 'member'
               ? myGoogleEmail
-                ? `绑定 Google 账号：${myGoogleEmail}。支持在多台电脑上同时安装并自动汇总用量。`
-                : '在这里自助生成绑定命令，管理已连接的电脑设备。'
-              : '查看家庭组内所有已连接设备的心跳状态，支持重命名或解绑；可在此生成管理员本机绑定命令（其他成员可通过各自专属链接自助绑定）。'}
+                ? t('devices.descMemberEmail', { email: myGoogleEmail })
+                : t('devices.descMemberNoEmail')
+              : t('devices.descAdmin')}
           </p>
         </div>
 
@@ -171,12 +173,14 @@ export function DevicesView({
             onClick={handleConnectDevice}
             disabled={enrollBusy || (mode === 'admin' && !adminMember)}
           >
-            {enrollBusy ? '生成中…' : mode === 'admin' ? '+ 连接我的设备' : '+ 连接新设备'}
+            {enrollBusy
+              ? t('devices.connecting')
+              : mode === 'admin'
+                ? t('devices.connectMine')
+                : t('devices.connectNew')}
           </Button>
           {mode === 'admin' && !adminMember && (
-            <p className="text-xs text-muted-foreground">
-              先在「成员与份额」将自己标记为管理员账号后，即可绑定本机设备
-            </p>
+            <p className="text-xs text-muted-foreground">{t('devices.adminHint')}</p>
           )}
         </div>
       </div>
@@ -184,33 +188,35 @@ export function DevicesView({
       <div className="flex flex-col gap-4 rounded-2xl bg-card p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span className="tnum text-sm text-muted-foreground">
-            活跃设备{' '}
-            <strong className="font-semibold text-foreground">
-              {devices.filter((d) => d.status === 'active').length}
-            </strong>{' '}
-            台
+            {t('devices.activeCount', {
+              count: devices.filter((d) => d.status === 'active').length,
+            })}
           </span>
           <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-foreground select-none">
             <Switch checked={showRevoked} onCheckedChange={setShowRevoked} />
-            <span className="leading-snug">显示已解绑设备</span>
+            <span className="leading-snug">{t('devices.showRevoked')}</span>
           </label>
         </div>
 
         {visibleDevices.length === 0 ? (
           <EmptyStateCard
             icon={<Laptop className="size-5" aria-hidden="true" />}
-            title={mode === 'member' ? '尚未连接任何电脑' : '当前家庭组尚无活跃设备'}
+            title={mode === 'member' ? t('devices.emptyTitleMember') : t('devices.emptyTitleAdmin')}
             description={
               mode === 'member'
-                ? '获取 1 条终端命令并在电脑上执行，即可自动汇总 4 端用量与官方配额快照。'
+                ? t('devices.emptyDescMember')
                 : adminMember
-                  ? '点击「+ 连接我的设备」即可为自己生成本机绑定命令；其他成员可通过各自专属链接自助绑定。'
-                  : '先在「成员与份额」将自己标记为管理员账号后，即可绑定本机设备；家庭成员可通过各自专属链接自助绑定。'
+                  ? t('devices.emptyDescAdminHasAdmin')
+                  : t('devices.emptyDescAdminNoAdmin')
             }
             action={
               (mode === 'member' || Boolean(adminMember)) && (
                 <Button type="button" size="sm" onClick={handleConnectDevice} disabled={enrollBusy}>
-                  {enrollBusy ? '生成中…' : mode === 'admin' ? '+ 连接我的设备' : '+ 连接新设备'}
+                  {enrollBusy
+                    ? t('devices.connecting')
+                    : mode === 'admin'
+                      ? t('devices.connectMine')
+                      : t('devices.connectNew')}
                 </Button>
               )
             }
@@ -221,12 +227,14 @@ export function DevicesView({
             <table className="w-full min-w-160 border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-                  <th className="px-4 py-2.5 font-medium">设备名称</th>
-                  {mode === 'admin' && <th className="px-4 py-2.5 font-medium">所属成员</th>}
-                  <th className="px-4 py-2.5 font-medium">系统 / 版本</th>
-                  <th className="px-4 py-2.5 font-medium">最近同步</th>
-                  <th className="px-4 py-2.5 font-medium">状态</th>
-                  <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                  <th className="px-4 py-2.5 font-medium">{t('devices.colName')}</th>
+                  {mode === 'admin' && (
+                    <th className="px-4 py-2.5 font-medium">{t('devices.colOwner')}</th>
+                  )}
+                  <th className="px-4 py-2.5 font-medium">{t('devices.colOs')}</th>
+                  <th className="px-4 py-2.5 font-medium">{t('devices.colLastSeen')}</th>
+                  <th className="px-4 py-2.5 font-medium">{t('devices.colStatus')}</th>
+                  <th className="px-4 py-2.5 text-right font-medium">{t('devices.colActions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
@@ -267,17 +275,19 @@ export function DevicesView({
                         </span>
                       </td>
                       <td className="tnum px-4 py-3 text-muted-foreground">
-                        {formatRelativeTime(d.last_seen_at, nowMs)}
+                        {formatRelativeTime(d.last_seen_at, nowMs, locale)}
                       </td>
                       <td className="px-4 py-3">
                         <Badge variant={d.status === 'active' ? 'success' : 'muted'}>
-                          {d.status === 'active' ? '在线' : '已解绑'}
+                          {d.status === 'active'
+                            ? t('devices.statusActive')
+                            : t('devices.statusRevoked')}
                         </Badge>
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center justify-end gap-1">
                           <ActionIconButton
-                            label="重命名设备"
+                            label={t('devices.renameAria')}
                             onClick={() => {
                               setRenaming(d);
                               setRenameVal(d.device_name || d.device_id);
@@ -288,7 +298,7 @@ export function DevicesView({
                           </ActionIconButton>
                           {d.status === 'active' && (
                             <ActionIconButton
-                              label="解绑设备"
+                              label={t('devices.revokeAria')}
                               destructive
                               onClick={() => setRevoking(d)}
                             >
@@ -315,7 +325,7 @@ export function DevicesView({
       >
         <DialogContent className="sm:max-w-105">
           <DialogHeader>
-            <DialogTitle>重命名设备</DialogTitle>
+            <DialogTitle>{t('devices.renameTitle')}</DialogTitle>
           </DialogHeader>
           <form
             onSubmit={handleSaveRename}
@@ -323,7 +333,7 @@ export function DevicesView({
           >
             <DialogBody className="flex flex-col gap-2">
               <label htmlFor={renameInputId} className="text-xs font-medium text-muted-foreground">
-                设备备注名
+                {t('devices.renameLabel')}
               </label>
               <Input
                 id={renameInputId}
@@ -352,7 +362,7 @@ export function DevicesView({
                 disabled={renameBusy}
                 onClick={() => setRenaming(null)}
               >
-                取消
+                {t('action.cancel')}
               </Button>
               <Button
                 type="submit"
@@ -364,7 +374,7 @@ export function DevicesView({
                   renameVal.trim() === (renaming.device_name ?? '').trim()
                 }
               >
-                {renameBusy ? '保存中…' : '保存'}
+                {renameBusy ? t('devices.saving') : t('devices.renameSave')}
               </Button>
             </DialogFooter>
           </form>
@@ -383,9 +393,11 @@ export function DevicesView({
 
       <ConfirmDialog
         open={Boolean(revoking)}
-        title={`解绑设备「${revoking ? revoking.device_name || revoking.device_id : ''}」？`}
-        description="解绑后该电脑将立即停止上报，可在「显示已解绑设备」中查看历史记录。"
-        confirmLabel="解绑设备"
+        title={t('devices.revokeConfirmTitle', {
+          name: revoking ? revoking.device_name || revoking.device_id : '',
+        })}
+        description={t('devices.revokeConfirmDesc')}
+        confirmLabel={t('devices.revokeConfirmBtn')}
         danger
         busy={revokeBusy}
         onConfirm={confirmRevoke}

@@ -4,6 +4,8 @@ import { BrandMark } from '@/components/Header';
 import { ThemeSwitcher } from '@/components/shared/AppPrimitives';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useI18n } from '@/i18n';
 
 export interface LoginScreenProps {
   initialError: string | null;
@@ -15,6 +17,7 @@ export function LoginScreen({ initialError, onLoginSuccess, onOpenHelp }: LoginS
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [localErr, setLocalErr] = useState<string | null>(null);
+  const { locale, toggleLocale, t } = useI18n();
   const tokenId = useId();
 
   const errorMessage = localErr ?? initialError;
@@ -23,7 +26,7 @@ export function LoginScreen({ initialError, onLoginSuccess, onOpenHelp }: LoginS
     e.preventDefault();
     const trimmed = token.trim();
     if (!trimmed) {
-      setLocalErr('请输入 ADMIN_TOKENS');
+      setLocalErr(t('login.error.emptyToken'));
       return;
     }
     setBusy(true);
@@ -33,7 +36,7 @@ export function LoginScreen({ initialError, onLoginSuccess, onOpenHelp }: LoginS
       setToken('');
       await onLoginSuccess();
     } catch (err) {
-      setLocalErr(err instanceof ApiError ? err.message : '登录失败，请检查 ADMIN_TOKENS');
+      setLocalErr(err instanceof ApiError ? err.message : t('login.error.failed'));
     } finally {
       setBusy(false);
     }
@@ -41,8 +44,27 @@ export function LoginScreen({ initialError, onLoginSuccess, onOpenHelp }: LoginS
 
   return (
     <div className="relative min-h-dvh">
-      <div className="fixed top-4 right-4 z-40">
+      <div className="fixed top-4 right-4 z-40 flex items-center gap-1.5">
         <ThemeSwitcher />
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={toggleLocale}
+                aria-label={locale === 'zh-CN' ? t('lang.toggleToEn') : t('lang.toggleToZh')}
+                className="h-8"
+              />
+            }
+          >
+            {locale === 'zh-CN' ? t('lang.shortEn') : t('lang.shortZh')}
+          </TooltipTrigger>
+          <TooltipContent>
+            {locale === 'zh-CN' ? t('lang.toggleToEn') : t('lang.toggleToZh')}
+          </TooltipContent>
+        </Tooltip>
       </div>
       <main
         id="main-content"
@@ -53,7 +75,9 @@ export function LoginScreen({ initialError, onLoginSuccess, onOpenHelp }: LoginS
           className="flex flex-col gap-4 rounded-4xl bg-card p-6 sm:p-7"
         >
           <BrandMark />
-          <h1 className="text-lg font-semibold tracking-tight text-foreground">管理员登录</h1>
+          <h1 className="text-lg font-semibold tracking-tight text-foreground">
+            {t('login.title')}
+          </h1>
           <div className="flex flex-col gap-1.5">
             <label htmlFor={tokenId} className="sr-only">
               ADMIN_TOKENS
@@ -65,7 +89,7 @@ export function LoginScreen({ initialError, onLoginSuccess, onOpenHelp }: LoginS
               className="h-10"
               value={token}
               onChange={(e) => setToken(e.target.value)}
-              placeholder="粘贴 ADMIN_TOKENS"
+              placeholder={t('login.tokenPlaceholder')}
               autoComplete="current-password"
               autoFocus
             />
@@ -80,11 +104,9 @@ export function LoginScreen({ initialError, onLoginSuccess, onOpenHelp }: LoginS
             disabled={busy || token.trim().length === 0}
             className="h-10 w-full"
           >
-            {busy ? '登录中…' : '登录'}
+            {busy ? t('login.submitting') : t('login.submit')}
           </Button>
-          <p className="text-center text-xs text-muted-foreground">
-            家庭成员请通过管理员分享的专属链接免密登录
-          </p>
+          <p className="text-center text-xs text-muted-foreground">{t('login.memberHint')}</p>
           <Button
             type="button"
             variant="ghost"
@@ -92,7 +114,7 @@ export function LoginScreen({ initialError, onLoginSuccess, onOpenHelp }: LoginS
             onClick={onOpenHelp}
             className="self-center"
           >
-            查看使用指南与 4 端配置
+            {t('login.guideCta')}
           </Button>
         </form>
       </main>

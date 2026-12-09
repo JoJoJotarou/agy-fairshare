@@ -1,6 +1,7 @@
 import { AlertCircle, History, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
+import { clientAppLabel } from '@/components/breakdown/clientAppLabels';
 import { formatEventTimestamp } from '@/components/breakdown/rangeUtils';
 import {
   ActionIconButton,
@@ -20,19 +21,21 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useNowTick } from '@/hooks/useHubData';
+import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
-import type { BreakdownRange, ClientApp, PoolId, RecentEventItem } from '@/types';
-import { CLIENT_APP_LABELS, formatRelativeTime, formatTokens, formatUsd } from '@/utils';
+import type { BreakdownRange, PoolId, RecentEventItem } from '@/types';
+import { formatRelativeTime, formatTokens, formatUsd } from '@/utils';
 
 const PAGE_LIMIT = 30;
 const ALL_MEMBERS_FILTER = '__all__';
 
 function RecentEventsSkeleton() {
+  const { t } = useI18n();
   return (
     <div
       className="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-background"
       aria-busy="true"
-      aria-label="正在加载最近调用记录"
+      aria-label={t('events.loadingAria')}
     >
       {Array.from({ length: 6 }).map((_, idx) => (
         <div key={idx} className="flex items-center justify-between gap-4 px-4 py-3.5 sm:px-5">
@@ -87,10 +90,11 @@ export function RecentEventsTab({
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [error, setError] = useState<{ raw?: string } | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<{ raw?: string } | null>(null);
   const [reloadSeq, setReloadSeq] = useState(0);
   const nowMs = useNowTick();
+  const { locale, t } = useI18n();
 
   const spanCallbackRef = useRef(onWindowSpanResolved);
   spanCallbackRef.current = onWindowSpanResolved;
@@ -122,10 +126,10 @@ export function RecentEventsTab({
       }
     }
     return [
-      { value: ALL_MEMBERS_FILTER, label: '全部成员' },
+      { value: ALL_MEMBERS_FILTER, label: t('events.filter.allMembers') },
       ...Array.from(map.entries()).map(([value, label]) => ({ value, label })),
     ];
-  }, [members, extraMembers, events]);
+  }, [members, extraMembers, events, t]);
 
   // Keep reset guard consistent with selectable memberOptions
   useEffect(() => {
@@ -179,7 +183,7 @@ export function RecentEventsTab({
         setNextCursor(null);
         setHasMore(false);
         spanCallbackRef.current?.(null);
-        setError(err instanceof ApiError ? err.message : '加载最近调用记录失败');
+        setError(err instanceof ApiError && err.message ? { raw: err.message } : {});
       } finally {
         if (!cancelled && requestSeqRef.current === seq) {
           setLoading(false);
@@ -223,7 +227,7 @@ export function RecentEventsTab({
       setHasMore(res.has_more);
     } catch (err) {
       if (requestSeqRef.current !== seq) return;
-      setLoadMoreError(err instanceof ApiError ? err.message : '加载更多调用记录失败');
+      setLoadMoreError(err instanceof ApiError && err.message ? { raw: err.message } : {});
     } finally {
       if (requestSeqRef.current === seq) {
         setLoadingMore(false);
@@ -240,16 +244,16 @@ export function RecentEventsTab({
         <Tabs value={poolFilter} onValueChange={(v) => setPoolFilter(v as 'all' | PoolId)}>
           <TabsList
             tone={poolFilter === 'all' ? 'default' : poolFilter}
-            aria-label="按池筛选最近调用"
+            aria-label={t('events.filter.poolAria')}
           >
-            <TabsTrigger value="all">全部池</TabsTrigger>
+            <TabsTrigger value="all">{t('breakdown.filter.allPools')}</TabsTrigger>
             <TabsTrigger value="gemini" tone="gemini">
               <PoolBrandIcon poolId="gemini" className="size-3.5" />
-              <span>Gemini 池</span>
+              <span>{t('dashboard.pool.gemini')}</span>
             </TabsTrigger>
             <TabsTrigger value="3p" tone="3p">
               <PoolBrandIcon poolId="3p" className="size-3.5" />
-              <span>3P 池</span>
+              <span>{t('dashboard.pool.thirdParty')}</span>
             </TabsTrigger>
           </TabsList>
         </Tabs>
@@ -257,13 +261,13 @@ export function RecentEventsTab({
         <div className="flex items-center gap-2">
           <SimpleSelect
             variant="compact"
-            ariaLabel="按成员筛选最近调用"
+            ariaLabel={t('events.filter.memberAria')}
             value={memberFilter}
             options={memberOptions}
             onValueChange={setMemberFilter}
           />
           <ActionIconButton
-            label="刷新最近调用"
+            label={t('events.refresh')}
             disabled={loading}
             onClick={() => setReloadSeq((s) => s + 1)}
           >
@@ -278,8 +282,8 @@ export function RecentEventsTab({
       ) : error ? (
         <EmptyStateCard
           icon={<AlertCircle className="size-5 text-destructive" aria-hidden="true" />}
-          title="最近调用加载失败"
-          description={error}
+          title={t('events.error.title')}
+          description={error.raw || t('events.error.load')}
           action={
             <Button
               type="button"
@@ -288,18 +292,16 @@ export function RecentEventsTab({
               onClick={() => setReloadSeq((s) => s + 1)}
             >
               <RefreshCw className="size-3.5" aria-hidden="true" />
-              重新加载
+              {t('action.retry')}
             </Button>
           }
         />
       ) : events.length === 0 ? (
         <EmptyStateCard
           icon={<History className="size-5" aria-hidden="true" />}
-          title="当前时间范围内暂无调用记录"
+          title={t('events.empty.title')}
           description={
-            hasFilters
-              ? '当前池或成员筛选条件下没有调用记录，可尝试放宽筛选条件或切换时间范围。'
-              : '设备同步日志后，每次模型调用的时间、Token 构成与计额金额都会实时显示在这里。'
+            hasFilters ? t('events.empty.filteredDescription') : t('events.empty.description')
           }
           action={
             hasFilters && (
@@ -312,7 +314,7 @@ export function RecentEventsTab({
                   setMemberFilter(ALL_MEMBERS_FILTER);
                 }}
               >
-                清除筛选
+                {t('breakdown.empty.clearFilters')}
               </Button>
             )
           }
@@ -324,36 +326,37 @@ export function RecentEventsTab({
             <table className="tnum w-full border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-                  <th className="px-4 py-2.5 font-medium">时间</th>
-                  <th className="px-4 py-2.5 font-medium">成员</th>
-                  <th className="px-4 py-2.5 font-medium">模型</th>
+                  <th className="px-4 py-2.5 font-medium">{t('events.table.time')}</th>
+                  <th className="px-4 py-2.5 font-medium">{t('breakdown.table.member')}</th>
+                  <th className="px-4 py-2.5 font-medium">{t('breakdown.table.model')}</th>
                   <th className="px-4 py-2.5 text-right font-medium">
                     <span className="inline-flex items-center justify-end gap-1">
-                      <span>Token（入 / 缓读 / 出）</span>
+                      <span>{t('events.table.tokens')}</span>
                       <InfoTip
-                        content="依次显示：未缓存输入 / 缓存读取 / 输出 Token 数量；若存在缓存写入会在下方补充提示。"
-                        label="Token 列说明"
+                        content={t('events.table.tokensTip')}
+                        label={t('events.table.tokensTipLabel')}
                         align="right"
                       />
                     </span>
                   </th>
-                  <th className="px-4 py-2.5 text-right font-medium">计额消耗</th>
-                  <th className="px-4 py-2.5 font-medium">来源端</th>
+                  <th className="px-4 py-2.5 text-right font-medium">
+                    {t('breakdown.table.quota')}
+                  </th>
+                  <th className="px-4 py-2.5 font-medium">{t('events.table.source')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {events.map((ev) => {
                   const hasMult = ev.quota_multiplier !== 1;
-                  const clientLabel =
-                    CLIENT_APP_LABELS[ev.client_app as ClientApp] || ev.client_app;
+                  const clientLabel = clientAppLabel(t, ev.client_app);
                   return (
                     <tr key={ev.event_id} className="transition-colors hover:bg-muted/40">
                       <td className="px-4 py-3 whitespace-nowrap">
                         <div className="font-medium text-foreground">
-                          {formatEventTimestamp(ev.event_ts, groupTimezone)}
+                          {formatEventTimestamp(ev.event_ts, groupTimezone, locale)}
                         </div>
                         <div className="text-xs text-muted-foreground">
-                          {formatRelativeTime(ev.event_ts, nowMs)}
+                          {formatRelativeTime(ev.event_ts, nowMs, locale)}
                         </div>
                       </td>
                       <td className="px-4 py-3">
@@ -380,7 +383,9 @@ export function RecentEventsTab({
                         </div>
                         {ev.cache_creation_tokens > 0 && (
                           <div className="text-xs text-muted-foreground">
-                            +写 {formatTokens(ev.cache_creation_tokens)}
+                            {t('events.table.cacheWrite', {
+                              tokens: formatTokens(ev.cache_creation_tokens),
+                            })}
                           </div>
                         )}
                       </td>
@@ -418,7 +423,7 @@ export function RecentEventsTab({
           <div className="tnum divide-y divide-border overflow-hidden rounded-2xl border border-border bg-background md:hidden">
             {events.map((ev) => {
               const hasMult = ev.quota_multiplier !== 1;
-              const clientLabel = CLIENT_APP_LABELS[ev.client_app as ClientApp] || ev.client_app;
+              const clientLabel = clientAppLabel(t, ev.client_app);
               return (
                 <div key={ev.event_id} className="flex flex-col gap-2 px-4 py-3.5">
                   <div className="flex items-start justify-between gap-2">
@@ -429,8 +434,8 @@ export function RecentEventsTab({
                           {ev.display_name}
                         </div>
                         <div className="text-xs text-muted-foreground">
-                          {formatEventTimestamp(ev.event_ts, groupTimezone)} ·{' '}
-                          {formatRelativeTime(ev.event_ts, nowMs)}
+                          {formatEventTimestamp(ev.event_ts, groupTimezone, locale)} ·{' '}
+                          {formatRelativeTime(ev.event_ts, nowMs, locale)}
                         </div>
                       </div>
                     </div>
@@ -454,11 +459,18 @@ export function RecentEventsTab({
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                     <span>
-                      入 {formatTokens(ev.input_tokens)} · 缓读 {formatTokens(ev.cache_read_tokens)}{' '}
-                      · 出 {formatTokens(ev.output_tokens)}
                       {ev.cache_creation_tokens > 0
-                        ? ` · 写 ${formatTokens(ev.cache_creation_tokens)}`
-                        : ''}
+                        ? t('events.mobileTokensWithWrite', {
+                            input: formatTokens(ev.input_tokens),
+                            cache: formatTokens(ev.cache_read_tokens),
+                            output: formatTokens(ev.output_tokens),
+                            write: formatTokens(ev.cache_creation_tokens),
+                          })
+                        : t('events.mobileTokens', {
+                            input: formatTokens(ev.input_tokens),
+                            cache: formatTokens(ev.cache_read_tokens),
+                            output: formatTokens(ev.output_tokens),
+                          })}
                     </span>
                     <div className="flex shrink-0 items-center gap-1.5">
                       <Badge variant="muted" size="xs">
@@ -479,14 +491,14 @@ export function RecentEventsTab({
           {/* Cursor Pagination */}
           {loadMoreError && (
             <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-destructive">
-              <span>{loadMoreError}</span>
+              <span>{loadMoreError.raw || t('events.error.loadMore')}</span>
               <Button
                 type="button"
                 variant="secondary"
                 size="xs"
                 onClick={() => void handleLoadMore()}
               >
-                重试
+                {t('events.retryMore')}
               </Button>
             </div>
           )}
@@ -504,7 +516,7 @@ export function RecentEventsTab({
                   className={cn('size-3.5', loadingMore && 'animate-spin')}
                   aria-hidden="true"
                 />
-                {loadingMore ? '加载中…' : '加载更多'}
+                {loadingMore ? t('ui.loading') : t('events.loadMore')}
               </Button>
             </div>
           )}

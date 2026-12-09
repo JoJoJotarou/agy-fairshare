@@ -9,6 +9,7 @@ import {
 } from 'react';
 import useSWR, { SWRConfig, useSWRConfig, type SWRConfiguration } from 'swr';
 import { ApiError, hubApi } from '@/api';
+import { useI18n } from '@/i18n';
 import type {
   AdminOverview,
   BreakdownRange,
@@ -244,6 +245,7 @@ export function useHubWorkspace({
 }) {
   const { mutate: globalMutate } = useSWRConfig();
   const clearCache = useClearHubCache();
+  const { t } = useI18n();
   const [nav, setNav] = useState<NavState>(() => readNavFromLocation());
   const [breakdownRange, setBreakdownRange] = useState<BreakdownRange>('7d');
   const [prefetchedBreakdownGroupId, setPrefetchedBreakdownGroupId] = useState<string | null>(null);
@@ -461,7 +463,7 @@ export function useHubWorkspace({
     setBreakdownRange('7d');
     void clearCache();
     navigate(DEFAULT_NAV, { replace: true });
-    notify('已退出登录');
+    notify(t('header.account.signedOutToast'));
   };
 
   const memberNameMap = useMemo(() => {

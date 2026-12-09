@@ -27,9 +27,11 @@ import {
   type SettingsSubTab,
   useHubWorkspace,
 } from '@/hooks/useHubData';
+import { useI18n } from '@/i18n';
 import type { GroupSummary } from '@/types';
 
 function BootingShell() {
+  const { t } = useI18n();
   return (
     <>
       <div
@@ -58,7 +60,7 @@ function BootingShell() {
       <main
         id="main-content"
         aria-busy="true"
-        aria-label="正在加载家庭配额看板"
+        aria-label={t('app.loadingDashboardAria')}
         className="mx-auto max-w-260 px-4 pt-5 pb-10 sm:px-6 sm:pt-7 sm:pb-12"
       >
         <div className="flex flex-col gap-5">
@@ -87,6 +89,7 @@ function EmptyOperatorGroupsState({
   onSelectGroup: (groupId: string) => void;
   notify: (msg: string) => void;
 }) {
+  const { t } = useI18n();
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [deletingGroup, setDeletingGroup] = useState<GroupSummary | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -95,11 +98,11 @@ function EmptyOperatorGroupsState({
     setRestoringId(g.group_id);
     try {
       await hubApi.updateGroup(g.group_id, { status: 'active' });
-      notify(`已恢复「${g.group_name}」`);
+      notify(t('header.group.restoredToast', { name: g.group_name }));
       await onGroupsChanged();
       onSelectGroup(g.group_id);
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : '恢复家庭组失败');
+      notify(err instanceof ApiError ? err.message : t('header.group.restoreFailed'));
     } finally {
       setRestoringId(null);
     }
@@ -110,11 +113,11 @@ function EmptyOperatorGroupsState({
     setDeleteBusy(true);
     try {
       await hubApi.deleteGroup(deletingGroup.group_id);
-      notify(`已永久删除「${deletingGroup.group_name}」`);
+      notify(t('header.group.deletedToast', { name: deletingGroup.group_name }));
       setDeletingGroup(null);
       await onGroupsChanged();
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : '删除家庭组失败');
+      notify(err instanceof ApiError ? err.message : t('header.group.deleteFailed'));
     } finally {
       setDeleteBusy(false);
     }
@@ -123,19 +126,19 @@ function EmptyOperatorGroupsState({
   return (
     <div className="mx-auto flex max-w-130 flex-col gap-5 py-6">
       <section className="rounded-2xl bg-card px-6 py-10 text-center">
-        <h1 className="text-base font-semibold text-foreground">还没有家庭组</h1>
+        <h1 className="text-base font-semibold text-foreground">{t('app.emptyGroups.title')}</h1>
         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-          创建一个家庭组，添加成员的 Google 邮箱并分配配额份额，即可开始实时统计用量。
+          {t('app.emptyGroups.description')}
         </p>
         <Button type="button" className="mt-5" onClick={onOpenCreate}>
-          + 创建第一个家庭组
+          {t('app.emptyGroups.create')}
         </Button>
       </section>
 
       {archivedGroups.length > 0 && (
         <section className="rounded-2xl bg-card p-4">
           <h2 className="text-xs font-medium text-muted-foreground">
-            已归档家庭组 ({archivedGroups.length})
+            {t('header.group.archived', { count: archivedGroups.length })}
           </h2>
           <div className="mt-2 flex flex-col divide-y divide-border">
             {archivedGroups.map((g) => (
@@ -144,7 +147,7 @@ function EmptyOperatorGroupsState({
                   <div className="truncate text-sm font-medium text-foreground">{g.group_name}</div>
                   <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
                     <PlanTierBadge tier={g.plan_tier} size="xs" />
-                    <span>{g.member_count}人</span>
+                    <span>{t('header.group.memberCount', { count: g.member_count })}</span>
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
@@ -156,10 +159,12 @@ function EmptyOperatorGroupsState({
                     onClick={() => void handleRestore(g)}
                   >
                     <RotateCcw className="size-3" />
-                    {restoringId === g.group_id ? '恢复中…' : '恢复运行'}
+                    {restoringId === g.group_id
+                      ? t('app.emptyGroups.restoring')
+                      : t('app.emptyGroups.restore')}
                   </Button>
                   <ActionIconButton
-                    label={`永久删除「${g.group_name}」`}
+                    label={t('header.group.deleteAria', { name: g.group_name })}
                     size="icon-xs"
                     destructive
                     onClick={() => setDeletingGroup(g)}
@@ -175,9 +180,11 @@ function EmptyOperatorGroupsState({
 
       <ConfirmDialog
         open={Boolean(deletingGroup)}
-        title="彻底删除家庭组"
-        description={`此操作不可恢复，将永久清空「${deletingGroup?.group_name ?? ''}」下的所有成员、设备和历史用量记录。`}
-        confirmLabel="确认永久删除"
+        title={t('header.group.deleteConfirmTitle')}
+        description={t('header.group.deleteConfirmDesc', {
+          name: deletingGroup?.group_name ?? '',
+        })}
+        confirmLabel={t('header.group.deleteConfirmBtn')}
         danger
         busy={deleteBusy}
         onConfirm={handleDelete}
@@ -206,6 +213,7 @@ function AppShell({
 }) {
   const [showCreateGroup, setShowCreateGroup] = useState(false);
   const [showHelpGuide, setShowHelpGuide] = useState(false);
+  const { t } = useI18n();
 
   const ws = useHubWorkspace({
     sessionReady,
@@ -257,7 +265,12 @@ function AppShell({
           group_id: gid ?? '',
           google_email: adminMember.google_email ?? null,
         }
-      : ws.me;
+      : ws.me?.is_operator && !ws.me.user_id
+        ? {
+            ...ws.me,
+            display_name: t('header.account.admin'),
+          }
+        : ws.me;
   const currentUserId = adminMember?.user_id ?? (!ws.isOperator ? (ws.me?.user_id ?? null) : null);
 
   return (
@@ -314,8 +327,8 @@ function AppShell({
         ) : !ws.isOperator && !gid ? (
           <EmptyStateCard
             icon={<Archive className="size-5 text-muted-foreground" />}
-            title="家庭组已暂停"
-            description="管理员已归档当前家庭组，历史数据已保留，请联系管理员恢复访问。"
+            title={t('app.groupArchived.title')}
+            description={t('app.groupArchived.description')}
           />
         ) : (
           <>
@@ -393,12 +406,12 @@ function AppShell({
                     value={ws.settingsSub}
                     onValueChange={(v) => ws.setSettingsSub(v as SettingsSubTab)}
                   >
-                    <TabsList aria-label="组设置子项">
-                      <TabsTrigger value="general">常规</TabsTrigger>
-                      <TabsTrigger value="members">成员与份额</TabsTrigger>
-                      <TabsTrigger value="devices">设备管理</TabsTrigger>
-                      <TabsTrigger value="rules">配额与通知</TabsTrigger>
-                      <TabsTrigger value="rates">模型费率</TabsTrigger>
+                    <TabsList aria-label={t('app.settings.tabAria')}>
+                      <TabsTrigger value="general">{t('app.settings.general')}</TabsTrigger>
+                      <TabsTrigger value="members">{t('app.settings.members')}</TabsTrigger>
+                      <TabsTrigger value="devices">{t('app.settings.devices')}</TabsTrigger>
+                      <TabsTrigger value="rules">{t('app.settings.rules')}</TabsTrigger>
+                      <TabsTrigger value="rates">{t('app.settings.rates')}</TabsTrigger>
                     </TabsList>
                   </Tabs>
                 </div>
@@ -486,6 +499,7 @@ function AppShell({
 const TOAST_DURATION_MS = 5000;
 
 export function App() {
+  const { t } = useI18n();
   const [sessionReady, setSessionReady] = useState<boolean>(() => !hasHashToken());
   const [explicitGuest, setExplicitGuest] = useState(false);
   const [loginErr, setLoginErr] = useState<string | null>(null);
@@ -560,7 +574,7 @@ export function App() {
       } catch (err) {
         if (!cancelled) {
           setExplicitGuest(true);
-          setLoginErr(err instanceof ApiError ? err.message : '登录链接无效或已过期');
+          setLoginErr(err instanceof ApiError ? err.message : t('login.error.invalidLink'));
         }
       }
     })();
@@ -576,7 +590,7 @@ export function App() {
 
   const handleSwrError = useCallback(
     (err: unknown) => {
-      const msg = err instanceof ApiError ? err.message : '数据同步失败';
+      const msg = err instanceof ApiError ? err.message : t('app.syncFailed');
       if (!sessionReady || explicitGuest) {
         return;
       }
@@ -585,7 +599,7 @@ export function App() {
       }
       notify(msg);
     },
-    [sessionReady, explicitGuest, loginErr, notify],
+    [sessionReady, explicitGuest, loginErr, notify, t],
   );
 
   return (
@@ -594,7 +608,7 @@ export function App() {
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-4 focus:z-70 focus:rounded-lg focus:bg-primary focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-primary-foreground focus:shadow-pop"
       >
-        跳到主要内容
+        {t('app.skipToContent')}
       </a>
       <HubSWRProvider onUnauthorized={handleUnauthorized} onError={handleSwrError}>
         <AppShell

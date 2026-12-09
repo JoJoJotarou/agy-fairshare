@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { useI18n } from '@/i18n';
 import type { GroupSummary, PlanTier } from '@/types';
 import { EMAIL_RE, PLAN_TIER_OPTIONS } from '@/utils';
 
@@ -37,10 +38,11 @@ export function CreateGroupModal({
   onCreated,
   notify,
 }: CreateGroupModalProps) {
+  const { t } = useI18n();
   const [name, setName] = useState('');
   const [planTier, setPlanTier] = useState<PlanTier>('ultra_20x');
   const [addSelf, setAddSelf] = useState(true);
-  const [selfName, setSelfName] = useState('我');
+  const [selfName, setSelfName] = useState(() => t('modals.create.selfNameDefault'));
   const [selfEmail, setSelfEmail] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -54,7 +56,7 @@ export function CreateGroupModal({
       setName('');
       setPlanTier('ultra_20x');
       setAddSelf(true);
-      setSelfName('我');
+      setSelfName(t('modals.create.selfNameDefault'));
       setSelfEmail('');
       setErr(null);
     }
@@ -64,16 +66,16 @@ export function CreateGroupModal({
     e.preventDefault();
     const cleanName = name.trim();
     if (!cleanName) {
-      setErr('请输入家庭组名称');
+      setErr(t('modals.create.errName'));
       return;
     }
     if (addSelf) {
       if (!selfName.trim()) {
-        setErr('请输入你的成员昵称');
+        setErr(t('modals.create.errSelfName'));
         return;
       }
       if (!selfEmail.trim() || !EMAIL_RE.test(selfEmail.trim())) {
-        setErr('请输入有效的 Google 邮箱（用于 CLI 自动识别账号）');
+        setErr(t('modals.create.errEmail'));
         return;
       }
     }
@@ -89,10 +91,10 @@ export function CreateGroupModal({
           ? { display_name: selfName.trim(), google_email: selfEmail.trim().toLowerCase() }
           : null,
       });
-      notify(`已创建家庭组「${res.group.group_name}」`);
+      notify(t('modals.create.createdToast', { name: res.group.group_name }));
       onCreated(res.group);
     } catch (error) {
-      setErr(error instanceof ApiError ? error.message : '创建家庭组失败');
+      setErr(error instanceof ApiError ? error.message : t('modals.create.failed'));
     } finally {
       setBusy(false);
     }
@@ -107,20 +109,20 @@ export function CreateGroupModal({
     >
       <DialogContent className="sm:max-w-130">
         <DialogHeader>
-          <DialogTitle>新建家庭组</DialogTitle>
+          <DialogTitle>{t('modals.create.title')}</DialogTitle>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <DialogBody className="flex flex-col gap-4">
             <div className="flex flex-col gap-1.5">
               <label htmlFor={nameId} className="text-xs font-medium text-muted-foreground">
-                家庭组名称
+                {t('modals.create.nameLabel')}
               </label>
               <Input
                 id={nameId}
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="我家的 Ultra"
+                placeholder={t('modals.create.namePlaceholder')}
                 maxLength={64}
                 autoFocus
               />
@@ -128,17 +130,19 @@ export function CreateGroupModal({
 
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">订阅套餐</span>
+                <span className="text-xs font-medium text-muted-foreground">
+                  {t('modals.create.planLabel')}
+                </span>
                 <InfoTip
-                  content="预设金额仅为初始估算基准（非 Google 官方额度），积累 3 段官方快照后将自动校准，也可随时在设置中手动调整。"
-                  label="订阅套餐估算基准说明"
+                  content={t('modals.create.planTip')}
+                  label={t('modals.create.planTipLabel')}
                 />
               </div>
               <SimpleSelect
                 value={planTier}
                 options={PLAN_TIER_OPTIONS}
                 onValueChange={(val) => setPlanTier(val as PlanTier)}
-                ariaLabel="订阅套餐"
+                ariaLabel={t('modals.create.planAria')}
               />
             </div>
 
@@ -146,23 +150,21 @@ export function CreateGroupModal({
 
             <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-foreground select-none">
               <Switch checked={addSelf} onCheckedChange={setAddSelf} />
-              <span className="leading-snug">
-                同时将我加入为本组成员（方便直接绑定设备统计用量）
-              </span>
+              <span className="leading-snug">{t('modals.create.addSelf')}</span>
             </label>
 
             {addSelf && (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
                   <label htmlFor={selfNameId} className="text-xs font-medium text-muted-foreground">
-                    我的昵称
+                    {t('modals.create.selfNameLabel')}
                   </label>
                   <Input
                     id={selfNameId}
                     type="text"
                     value={selfName}
                     onChange={(e) => setSelfName(e.target.value)}
-                    placeholder="例如：Me"
+                    placeholder={t('modals.create.selfNamePlaceholder')}
                     maxLength={32}
                   />
                 </div>
@@ -171,7 +173,7 @@ export function CreateGroupModal({
                     htmlFor={selfEmailId}
                     className="text-xs font-medium text-muted-foreground"
                   >
-                    Google 邮箱
+                    {t('modals.create.emailLabel')}
                   </label>
                   <Input
                     id={selfEmailId}
@@ -192,10 +194,10 @@ export function CreateGroupModal({
           </DialogBody>
           <DialogFooter>
             <Button type="button" variant="ghost" size="sm" onClick={onClose} disabled={busy}>
-              取消
+              {t('modals.create.cancel')}
             </Button>
             <Button type="submit" size="sm" disabled={busy || name.trim().length === 0}>
-              {busy ? '创建中…' : '创建家庭组'}
+              {busy ? t('modals.create.busy') : t('modals.create.submit')}
             </Button>
           </DialogFooter>
         </form>

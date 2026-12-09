@@ -3,27 +3,31 @@ import { type ReactNode, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 
 export function MultiSelectDropdown({
   label,
+  allLabel,
   options,
   selected,
   onChange,
   renderIcon,
 }: {
   label: string;
+  allLabel?: string;
   options: Array<{ value: string; label: string }>;
   selected: string[];
   onChange: (next: string[]) => void;
   renderIcon?: (value: string) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const { t } = useI18n();
 
   const hasFilter = selected.length > 0;
   const summary =
     selected.length === 0
-      ? `全部${label}`
+      ? (allLabel ?? t('breakdown.filter.allOf', { label }))
       : selected.length === 1
         ? (options.find((o) => o.value === selected[0])?.label ?? selected[0])
         : `${label} (${selected.length})`;
@@ -47,17 +51,19 @@ export function MultiSelectDropdown({
       <PopoverContent align="end" className="w-57">
         <div className="flex items-center justify-between px-2 py-1">
           <span className="text-xs font-medium tracking-wide text-muted-foreground">
-            筛选{label}（可多选）
+            {t('breakdown.filter.panelTitle', { label })}
           </span>
           {hasFilter && (
             <Button type="button" variant="ghost" size="auto" onClick={() => onChange([])}>
-              重置
+              {t('breakdown.filter.reset')}
             </Button>
           )}
         </div>
         <div className="mt-0.5 flex max-h-60 flex-col gap-0.5 overflow-y-auto overscroll-contain">
           {options.length === 0 ? (
-            <div className="px-2 py-2 text-xs text-muted-foreground">暂无可选项</div>
+            <div className="px-2 py-2 text-xs text-muted-foreground">
+              {t('breakdown.filter.noOptions')}
+            </div>
           ) : (
             options.map((opt) => {
               const checked = selected.includes(opt.value);

@@ -1,4 +1,7 @@
 export const commonZh = {
+  // App
+  'app.pageTitle': 'FairShare · 家庭配额管理',
+
   // Navigation
   'nav.overview': '总览',
   'nav.breakdown': '消费明细',
@@ -48,11 +51,13 @@ export const commonZh = {
   'header.sync.manageMembers': '添加或管理成员',
   'header.sync.addMember': '添加成员',
   'header.role.operator': '管理员',
+  'header.account.admin': '管理员',
   'header.role.member': '成员',
   'header.role.platformOperator': '平台管理员',
   'header.role.familyMember': '家庭成员',
   'header.account.menuAria': '{name}账号菜单',
   'header.account.logout': '退出登录',
+  'header.account.signedOutToast': '已退出登录',
   'header.account.memberLogoutHint': '退出后重新打开专属链接即可进入',
   'header.group.switchAria': '切换家庭组，当前为{name}',
   'header.group.switchTitle': '切换家庭组',
@@ -88,6 +93,9 @@ export const commonZh = {
 } as const;
 
 export const commonEn: Record<keyof typeof commonZh, string> = {
+  // App
+  'app.pageTitle': 'FairShare · Family Quota Manager',
+
   // Navigation
   'nav.overview': 'Overview',
   'nav.breakdown': 'Breakdown',
@@ -137,11 +145,13 @@ export const commonEn: Record<keyof typeof commonZh, string> = {
   'header.sync.manageMembers': 'Add or manage members',
   'header.sync.addMember': 'Add member',
   'header.role.operator': 'Admin',
+  'header.account.admin': 'Admin',
   'header.role.member': 'Member',
   'header.role.platformOperator': 'Platform Admin',
   'header.role.familyMember': 'Family Member',
   'header.account.menuAria': '{name} account menu',
   'header.account.logout': 'Sign out',
+  'header.account.signedOutToast': 'Signed out',
   'header.account.memberLogoutHint': 'Reopen your personal link to sign back in',
   'header.group.switchAria': 'Switch group, current: {name}',
   'header.group.switchTitle': 'Switch group',

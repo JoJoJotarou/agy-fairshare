@@ -20,6 +20,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { useI18n } from '@/i18n';
 import type { ModelRateEntry, ModelRates, PoolId } from '@/types';
 import { formatRateUsd } from '@/utils';
 
@@ -61,6 +62,7 @@ export function ModelRatesView({
   onRefresh,
   notify,
 }: ModelRatesViewProps) {
+  const { t } = useI18n();
   const [editing, setEditing] = useState<EditModelState | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -80,7 +82,7 @@ export function ModelRatesView({
 
   if (!rates) {
     return (
-      <div className="flex flex-col gap-5" aria-busy="true" aria-label="正在加载模型费率">
+      <div className="flex flex-col gap-5" aria-busy="true" aria-label={t('rates.loadingAria')}>
         <div className="flex items-start justify-between gap-3">
           <div className="flex flex-col gap-2">
             <div className="h-6 w-28 rounded bg-muted" />
@@ -129,11 +131,11 @@ export function ModelRatesView({
     if (!editing || !rates) return;
     const id = editing.modelId.trim().toLowerCase();
     if (!id) {
-      setErr('请输入模型 ID');
+      setErr(t('rates.errModelId'));
       return;
     }
     if ((editing.isNew || editing.originalId !== id) && Object.hasOwn(rates.models, id)) {
-      setErr(`模型 ID「${id}」已存在，请直接编辑原条目或更换 ID`);
+      setErr(t('rates.errDuplicate', { id }));
       return;
     }
     const entry: ModelRateEntry = {
@@ -157,7 +159,7 @@ export function ModelRatesView({
       entry.quota_multiplier <= 0 ||
       entry.quota_multiplier > 20
     ) {
-      setErr('单价须不小于 0，且计额倍率须在 0 至 20 之间');
+      setErr(t('rates.errRange'));
       return;
     }
 
@@ -184,10 +186,10 @@ export function ModelRatesView({
         await hubApi.updateGroupRates(groupId, nextRates);
       }
       await onRefresh();
-      notify(`已保存本组模型「${id}」`);
+      notify(t('rates.savedToast', { id }));
       setEditing(null);
     } catch (error) {
-      setErr(error instanceof ApiError ? error.message : '保存失败，请检查网络后重试');
+      setErr(error instanceof ApiError ? error.message : t('rates.errSaveFailed'));
     } finally {
       setBusy(false);
     }
@@ -196,7 +198,7 @@ export function ModelRatesView({
   function requestDeleteModel(modelId: string) {
     if (!rates) return;
     if (Object.keys(rates.models).length <= 1) {
-      notify('至少需保留 1 个模型费率');
+      notify(t('rates.keepOneToast'));
       return;
     }
     const referencingAliases = Object.entries(rates.aliases)
@@ -223,10 +225,10 @@ export function ModelRatesView({
         await hubApi.updateGroupRates(groupId, nextRates);
       }
       await onRefresh();
-      notify(`已删除模型「${modelId}」`);
+      notify(t('rates.deletedToast', { id: modelId }));
       setDeletingModel(null);
     } catch (e) {
-      notify(e instanceof ApiError ? e.message : '删除失败，请稍后重试');
+      notify(e instanceof ApiError ? e.message : t('rates.deleteFailed'));
     } finally {
       setDeleteBusy(false);
     }
@@ -236,21 +238,20 @@ export function ModelRatesView({
     <div className="flex flex-col gap-4 rounded-2xl bg-card p-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <h2 className="text-lg font-semibold tracking-tight text-foreground">模型费率</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            本家庭组使用的参考 API 单价与计额倍率（用于将 Token
-            折算为估算美元与共享池计额，非官方账单）。
-          </p>
+          <h2 className="text-lg font-semibold tracking-tight text-foreground">
+            {t('rates.title')}
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">{t('rates.desc')}</p>
         </div>
         {!readOnly ? (
           <Button type="button" size="sm" onClick={openNew}>
-            + 新增模型
+            {t('rates.add')}
           </Button>
         ) : (
           onEditClick && (
             <Button type="button" variant="secondary" size="sm" onClick={onEditClick}>
               <Pencil className="size-3.5" />
-              编辑费率
+              {t('rates.editRates')}
             </Button>
           )
         )}
@@ -260,14 +261,16 @@ export function ModelRatesView({
         <table className="w-full min-w-185 border-collapse text-left text-sm">
           <thead>
             <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-              <th className="px-4 py-2.5 font-medium">模型 ID</th>
-              <th className="px-4 py-2.5 font-medium">所属池</th>
-              <th className="px-4 py-2.5 text-right font-medium">未缓存输入 $/1M</th>
-              <th className="px-4 py-2.5 text-right font-medium">缓存读 $/1M</th>
-              <th className="px-4 py-2.5 text-right font-medium">缓存写 $/1M</th>
-              <th className="px-4 py-2.5 text-right font-medium">输出 $/1M</th>
-              <th className="px-4 py-2.5 text-right font-medium">计额倍率</th>
-              {!readOnly && <th className="px-4 py-2.5 text-right font-medium">操作</th>}
+              <th className="px-4 py-2.5 font-medium">{t('rates.colModel')}</th>
+              <th className="px-4 py-2.5 font-medium">{t('rates.colPool')}</th>
+              <th className="px-4 py-2.5 text-right font-medium">{t('rates.colInput')}</th>
+              <th className="px-4 py-2.5 text-right font-medium">{t('rates.colCacheRead')}</th>
+              <th className="px-4 py-2.5 text-right font-medium">{t('rates.colCacheWrite')}</th>
+              <th className="px-4 py-2.5 text-right font-medium">{t('rates.colOutput')}</th>
+              <th className="px-4 py-2.5 text-right font-medium">{t('rates.colMultiplier')}</th>
+              {!readOnly && (
+                <th className="px-4 py-2.5 text-right font-medium">{t('rates.colActions')}</th>
+              )}
             </tr>
           </thead>
           <tbody className="divide-y divide-border">
@@ -300,11 +303,14 @@ export function ModelRatesView({
                 {!readOnly && (
                   <td className="px-4 py-3 text-right">
                     <div className="inline-flex items-center justify-end gap-1">
-                      <ActionIconButton label="编辑模型" onClick={() => openEdit(id, entry)}>
+                      <ActionIconButton
+                        label={t('rates.editAria')}
+                        onClick={() => openEdit(id, entry)}
+                      >
                         <Pencil className="size-3.5" />
                       </ActionIconButton>
                       <ActionIconButton
-                        label="删除模型"
+                        label={t('rates.deleteAria')}
                         destructive
                         onClick={() => requestDeleteModel(id)}
                       >
@@ -330,7 +336,9 @@ export function ModelRatesView({
           <DialogContent className="sm:max-w-130">
             <DialogHeader>
               <DialogTitle>
-                {editing?.isNew ? '新增模型费率' : `编辑模型：${editing?.originalId ?? ''}`}
+                {editing?.isNew
+                  ? t('rates.newTitle')
+                  : t('rates.editTitle', { id: editing?.originalId ?? '' })}
               </DialogTitle>
             </DialogHeader>
             {editing && (
@@ -342,14 +350,14 @@ export function ModelRatesView({
                         htmlFor={modelIdFieldId}
                         className="text-xs font-medium text-muted-foreground"
                       >
-                        模型 ID
+                        {t('rates.modelIdLabel')}
                       </label>
                       <Input
                         id={modelIdFieldId}
                         type="text"
                         value={editing.modelId}
                         onChange={(e) => setEditing({ ...editing, modelId: e.target.value })}
-                        placeholder="gemini-4-hydrogen"
+                        placeholder={t('rates.modelIdPlaceholder')}
                         autoFocus
                       />
                     </div>
@@ -358,7 +366,7 @@ export function ModelRatesView({
                         htmlFor={poolFieldId}
                         className="text-xs font-medium text-muted-foreground"
                       >
-                        所属额度池
+                        {t('rates.poolLabel')}
                       </label>
                       <SimpleSelect
                         id={poolFieldId}
@@ -373,7 +381,7 @@ export function ModelRatesView({
                             pool_id: val as PoolId,
                           })
                         }
-                        ariaLabel="所属额度池"
+                        ariaLabel={t('rates.poolAria')}
                       />
                     </div>
                   </div>
@@ -384,7 +392,7 @@ export function ModelRatesView({
                         htmlFor={inputPriceId}
                         className="text-xs font-medium text-muted-foreground"
                       >
-                        未缓存输入单价 ($/1M tokens)
+                        {t('rates.inputLabel')}
                       </label>
                       <NumberInput
                         id={inputPriceId}
@@ -398,7 +406,7 @@ export function ModelRatesView({
                         min={0}
                         step="any"
                         prefix="$"
-                        ariaLabel="未缓存输入单价"
+                        ariaLabel={t('rates.inputAria')}
                       />
                     </div>
                     <div className="flex flex-col gap-1.5">
@@ -406,7 +414,7 @@ export function ModelRatesView({
                         htmlFor={outputPriceId}
                         className="text-xs font-medium text-muted-foreground"
                       >
-                        输出单价 ($/1M tokens)
+                        {t('rates.outputLabel')}
                       </label>
                       <NumberInput
                         id={outputPriceId}
@@ -420,7 +428,7 @@ export function ModelRatesView({
                         min={0}
                         step="any"
                         prefix="$"
-                        ariaLabel="输出单价"
+                        ariaLabel={t('rates.outputAria')}
                       />
                     </div>
                   </div>
@@ -431,7 +439,7 @@ export function ModelRatesView({
                         htmlFor={cacheReadId}
                         className="text-xs font-medium text-muted-foreground"
                       >
-                        缓存读取 ($/1M tokens)
+                        {t('rates.cacheReadLabel')}
                       </label>
                       <NumberInput
                         id={cacheReadId}
@@ -445,7 +453,7 @@ export function ModelRatesView({
                         min={0}
                         step="any"
                         prefix="$"
-                        ariaLabel="缓存读取单价"
+                        ariaLabel={t('rates.cacheReadAria')}
                       />
                     </div>
                     <div className="flex flex-col gap-1.5">
@@ -453,7 +461,7 @@ export function ModelRatesView({
                         htmlFor={cacheWriteId}
                         className="text-xs font-medium text-muted-foreground"
                       >
-                        缓存写入 ($/1M tokens)
+                        {t('rates.cacheWriteLabel')}
                       </label>
                       <NumberInput
                         id={cacheWriteId}
@@ -467,7 +475,7 @@ export function ModelRatesView({
                         min={0}
                         step="any"
                         prefix="$"
-                        ariaLabel="缓存写入单价"
+                        ariaLabel={t('rates.cacheWriteAria')}
                       />
                     </div>
                   </div>
@@ -477,7 +485,7 @@ export function ModelRatesView({
                       htmlFor={multiplierId}
                       className="text-xs font-medium text-muted-foreground"
                     >
-                      计额倍率（范围 0 ~ 20）
+                      {t('rates.multiplierLabel')}
                     </label>
                     <NumberInput
                       id={multiplierId}
@@ -492,7 +500,7 @@ export function ModelRatesView({
                       max={20}
                       step="any"
                       suffix="×"
-                      ariaLabel="计额倍率"
+                      ariaLabel={t('rates.multiplierAria')}
                     />
                   </div>
 
@@ -510,7 +518,7 @@ export function ModelRatesView({
                     disabled={busy}
                     onClick={() => setEditing(null)}
                   >
-                    取消
+                    {t('rates.cancel')}
                   </Button>
                   <Button
                     type="submit"
@@ -550,7 +558,7 @@ export function ModelRatesView({
                           })())
                     }
                   >
-                    {busy ? '保存中…' : '保存'}
+                    {busy ? t('rates.saving') : t('rates.save')}
                   </Button>
                 </DialogFooter>
               </form>
@@ -562,17 +570,20 @@ export function ModelRatesView({
       {!readOnly && (
         <ConfirmDialog
           open={Boolean(deletingModel)}
-          title={`删除模型「${deletingModel?.modelId ?? ''}」？`}
+          title={t('rates.deleteConfirmTitle', { id: deletingModel?.modelId ?? '' })}
           description={
             deletingModel
-              ? `删除后将按默认回退逻辑估算该模型用量。${
+              ? `${t('rates.deleteConfirmDesc')}${
                   deletingModel.referencingAliases.length > 0
-                    ? `同时将移除指向该模型的 ${deletingModel.referencingAliases.length} 条别名（${deletingModel.referencingAliases.join('、')}）。`
+                    ? t('rates.deleteConfirmDescAliases', {
+                        count: deletingModel.referencingAliases.length,
+                        aliases: deletingModel.referencingAliases.join(t('rates.aliasSeparator')),
+                      })
                     : ''
                 }`
               : ''
           }
-          confirmLabel="删除模型"
+          confirmLabel={t('rates.deleteConfirmBtn')}
           danger
           busy={deleteBusy}
           onConfirm={confirmDeleteModel}

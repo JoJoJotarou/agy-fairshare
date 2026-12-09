@@ -181,8 +181,10 @@ export function Header({
           { value: 'my-devices', label: t('nav.myDevices') },
         ];
 
+  const isUnresolvedOperator = Boolean(me?.is_operator && !me.user_id);
+  const resolvedMeName = isUnresolvedOperator ? t('header.account.admin') : me?.display_name;
   const displayName =
-    me?.display_name || (isOperator ? t('header.role.operator') : t('header.role.member'));
+    resolvedMeName || (isOperator ? t('header.role.operator') : t('header.role.member'));
   const accountLabel = t('header.account.menuAria', { name: displayName });
 
   async function handleRestoreGroup(g: GroupSummary) {
@@ -572,20 +574,20 @@ export function Header({
                   <UserAvatar
                     isAdmin={isOperator || canManageGroup}
                     showAdminBadge={isOperator || canManageGroup}
-                    name={me?.display_name}
+                    name={resolvedMeName}
                   />
                 </PopoverTrigger>
                 <TooltipContent>{accountLabel}</TooltipContent>
               </Tooltip>
-              <PopoverContent align="end" className={me?.display_name ? 'w-60' : 'w-44'}>
-                {me?.display_name ? (
+              <PopoverContent align="end" className={resolvedMeName ? 'w-60' : 'w-44'}>
+                {resolvedMeName ? (
                   <>
                     <div className="px-2.5 py-2">
                       <div className="truncate text-sm font-semibold text-foreground">
-                        {me.display_name}
+                        {resolvedMeName}
                       </div>
                       <div className="mono mt-0.5 truncate text-xs text-muted-foreground">
-                        {me.google_email ||
+                        {me?.google_email ||
                           myDevicesEmail ||
                           (isOperator
                             ? t('header.role.platformOperator')

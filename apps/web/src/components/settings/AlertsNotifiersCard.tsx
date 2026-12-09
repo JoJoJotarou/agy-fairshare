@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 import type { GroupConfig } from '@/types';
 import {
@@ -48,6 +49,7 @@ function NotifierChannelCard({
   onEnabledChange,
   fields,
 }: NotifierChannelCardProps) {
+  const { t } = useI18n();
   const baseId = useId();
   return (
     <div className="rounded-xl border border-border bg-background p-3.5">
@@ -65,7 +67,7 @@ function NotifierChannelCard({
                 <label htmlFor={inputId} className="text-xs font-medium text-muted-foreground">
                   {f.label}
                   {f.hasSaved && !f.clearChecked && (
-                    <span className="ml-1 text-success">（已配置）</span>
+                    <span className="ml-1 text-success">{t('settings.alerts.configured')}</span>
                   )}
                 </label>
                 <Input
@@ -141,6 +143,7 @@ export function AlertsNotifiersCard({
   onRefresh,
   notify,
 }: GroupSettingsCardProps) {
+  const { t } = useI18n();
   const savedPoolLowThresholds = resolvePoolLowThresholds(groupConfig.fairness);
   const savedPoolLowKey = savedPoolLowThresholds.join(',');
   const [warnPct, setWarnPct] = useState(String(groupConfig.fairness.warn_pct));
@@ -232,15 +235,20 @@ export function AlertsNotifiersCard({
       num < POOL_LOW_THRESHOLD_MIN ||
       num > POOL_LOW_THRESHOLD_MAX
     ) {
-      setPoolLowErr(`提醒水位须为 ${POOL_LOW_THRESHOLD_MIN} 至 ${POOL_LOW_THRESHOLD_MAX} 的整数`);
+      setPoolLowErr(
+        t('settings.alerts.poolLowMinInvalid', {
+          min: POOL_LOW_THRESHOLD_MIN,
+          max: POOL_LOW_THRESHOLD_MAX,
+        }),
+      );
       return;
     }
     if (poolLowThresholds.includes(num)) {
-      setPoolLowErr(`${num}% 提醒档位已存在`);
+      setPoolLowErr(t('settings.alerts.poolLowDup', { pct: num }));
       return;
     }
     if (poolLowThresholds.length >= POOL_LOW_THRESHOLD_MAX_COUNT) {
-      setPoolLowErr(`最多配置 ${POOL_LOW_THRESHOLD_MAX_COUNT} 个提醒档位`);
+      setPoolLowErr(t('settings.alerts.poolLowMax', { count: POOL_LOW_THRESHOLD_MAX_COUNT }));
       return;
     }
     setPoolLowThresholds((prev) => [...prev, num].sort((a, b) => b - a));
@@ -271,15 +279,15 @@ export function AlertsNotifiersCard({
     let nextPoolLowErr: string | null = null;
 
     if (!Number.isFinite(w) || w < 70 || w > 89) {
-      nextWarnErr = '预警阈值须在 70 至 89 之间';
+      nextWarnErr = t('settings.alerts.warnInvalid');
     }
     if (!Number.isFinite(n) || n < 90 || n > 99) {
-      nextNearErr = '临界告警阈值须在 90 至 99 之间';
+      nextNearErr = t('settings.alerts.nearInvalid');
     } else if (Number.isFinite(w) && w >= n) {
-      nextNearErr = '临界告警阈值须大于预警阈值';
+      nextNearErr = t('settings.alerts.nearMustExceed');
     }
     if (poolLowEnabled && poolLowThresholds.length === 0) {
-      nextPoolLowErr = '请至少保留 1 个提醒档位，或关闭全池低余量提醒';
+      nextPoolLowErr = t('settings.alerts.poolLowRequired');
     }
 
     setWarnErr(nextWarnErr);
@@ -329,10 +337,10 @@ export function AlertsNotifiersCard({
           },
         },
       });
-      notify('已保存预警阈值与通知配置');
+      notify(t('settings.alerts.savedToast'));
       await onRefresh();
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : '保存失败，请检查网络后重试');
+      notify(err instanceof ApiError ? err.message : t('settings.alerts.saveFailed'));
     } finally {
       setAlertBusy(false);
     }
@@ -340,26 +348,34 @@ export function AlertsNotifiersCard({
 
   async function handleTestNotify() {
     if (hasUnsavedAlerts) {
-      notify('通知配置有未保存修改，请先点击「保存更改」再测试');
+      notify(t('settings.alerts.testDirty'));
       return;
     }
     setTestBusy(true);
     try {
       const res = await hubApi.testNotify(groupId);
       if (res.results.length === 0) {
-        notify('当前未启用任何通知渠道');
+        notify(t('settings.alerts.testNone'));
       } else {
         const okCount = res.results.filter((r) => r.ok).length;
         const failed = res.results.filter((r) => !r.ok);
         if (failed.length === 0) {
-          notify(`测试通知成功（${okCount}/${res.results.length} 个渠道）`);
+          notify(t('settings.alerts.testOk', { ok: okCount, total: res.results.length }));
         } else {
-          const detail = failed.map((f) => `${f.channel}: ${f.error || '失败'}`).join('；');
-          notify(`测试通知：${okCount}/${res.results.length} 成功（${detail}）`);
+          const detail = failed
+            .map((f) => `${f.channel}: ${f.error || t('settings.alerts.testFailFallback')}`)
+            .join(t('settings.alerts.testJoin'));
+          notify(
+            t('settings.alerts.testPartial', {
+              ok: okCount,
+              total: res.results.length,
+              detail,
+            }),
+          );
         }
       }
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : '发送测试通知失败，请稍后重试');
+      notify(err instanceof ApiError ? err.message : t('settings.alerts.testFailed'));
     } finally {
       setTestBusy(false);
     }
@@ -371,24 +387,21 @@ export function AlertsNotifiersCard({
     <form className="flex flex-col gap-4 rounded-2xl bg-card p-5" onSubmit={saveAlerts}>
       <div>
         <h3 className="inline-flex items-center gap-1.5 text-base font-semibold text-foreground">
-          <span>预警阈值与群机器人通知</span>
-          <InfoTip
-            content="支持企业微信 / 飞书 / Telegram / 通用 Webhook；飞书可选填加签密钥，Telegram 需填 Bot Token 与群 Chat ID（负整数）。"
-            label="群机器人通知说明"
-          />
+          <span>{t('settings.alerts.title')}</span>
+          <InfoTip content={t('settings.alerts.tip')} label={t('settings.alerts.tipLabel')} />
         </h3>
-        <p className="mt-0.5 text-xs text-muted-foreground">
-          个人份额或全池剩余触达阈值时，向已配置的 Webhook / Bot 渠道推送提醒。
-        </p>
+        <p className="mt-0.5 text-xs text-muted-foreground">{t('settings.alerts.desc')}</p>
       </div>
 
       <div className="flex flex-col gap-3.5">
-        <span className="text-xs font-medium text-foreground">告警阈值</span>
+        <span className="text-xs font-medium text-foreground">
+          {t('settings.alerts.thresholds')}
+        </span>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
             <div className="flex min-h-5 items-center">
               <label htmlFor={warnPctId} className="text-xs font-medium text-muted-foreground">
-                个人预警阈值（70 - 89%）
+                {t('settings.alerts.warnLabel')}
               </label>
             </div>
             <NumberInput
@@ -402,7 +415,7 @@ export function AlertsNotifiersCard({
               max={89}
               step={1}
               suffix="%"
-              ariaLabel="个人预警阈值"
+              ariaLabel={t('settings.alerts.warnAria')}
               ariaInvalid={Boolean(warnErr)}
               ariaDescribedBy={warnErr ? warnErrId : undefined}
             />
@@ -416,7 +429,7 @@ export function AlertsNotifiersCard({
           <div className="flex flex-col gap-1.5">
             <div className="flex min-h-5 items-center">
               <label htmlFor={nearPctId} className="text-xs font-medium text-muted-foreground">
-                个人临界告警（90 - 99%）
+                {t('settings.alerts.nearLabel')}
               </label>
             </div>
             <NumberInput
@@ -430,7 +443,7 @@ export function AlertsNotifiersCard({
               max={99}
               step={1}
               suffix="%"
-              ariaLabel="个人临界告警"
+              ariaLabel={t('settings.alerts.nearAria')}
               ariaInvalid={Boolean(nearErr)}
               ariaDescribedBy={nearErr ? nearErrId : undefined}
             />
@@ -446,11 +459,11 @@ export function AlertsNotifiersCard({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <label htmlFor={poolLowInputId} className="text-xs font-medium text-muted-foreground">
-                全池低余量提醒（多档水位）
+                {t('settings.alerts.poolLowLabel')}
               </label>
               <InfoTip
-                content="当 Gemini 或 3P 共享池的 5h / 7d 总剩余（优先按官方快照，否则按估算消耗）依次跌破以下任一水位时，每档每周期在群内广播 1 次；单次大幅下跌时仅按最低触达档位广播 1 次，窗口重置后自动恢复。"
-                label="全池低余量提醒说明"
+                content={t('settings.alerts.poolLowTip')}
+                label={t('settings.alerts.poolLowTipLabel')}
               />
             </div>
             <Switch
@@ -463,7 +476,7 @@ export function AlertsNotifiersCard({
                   setPoolLowThresholds([...DEFAULT_POOL_LOW_THRESHOLDS]);
                 }
               }}
-              aria-label="开启全池低余量提醒"
+              aria-label={t('settings.alerts.poolLowSwitchAria')}
             />
           </div>
 
@@ -486,7 +499,7 @@ export function AlertsNotifiersCard({
                         type="button"
                         variant={pct <= 10 ? 'ghost-destructive' : 'ghost'}
                         size="icon-xs"
-                        aria-label={`移除 ${pct}% 提醒档位`}
+                        aria-label={t('settings.alerts.poolLowRemoveAria', { pct })}
                         onClick={() => removePoolLowThreshold(pct)}
                       >
                         <X className="size-3" />
@@ -494,7 +507,9 @@ export function AlertsNotifiersCard({
                     </span>
                   ))}
                   {poolLowThresholds.length === 0 && (
-                    <span className="text-xs text-muted-foreground">暂无提醒档位</span>
+                    <span className="text-xs text-muted-foreground">
+                      {t('settings.alerts.poolLowEmpty')}
+                    </span>
                   )}
                 </div>
 
@@ -511,10 +526,10 @@ export function AlertsNotifiersCard({
                     max={POOL_LOW_THRESHOLD_MAX}
                     step={1}
                     suffix="%"
-                    placeholder="1–80"
+                    placeholder={t('settings.alerts.poolLowPlaceholder')}
                     compact
                     className="w-28"
-                    ariaLabel="新增全池低余量提醒水位"
+                    ariaLabel={t('settings.alerts.poolLowInputAria')}
                     ariaInvalid={Boolean(poolLowErr)}
                     ariaDescribedBy={poolLowErr ? poolLowErrId : undefined}
                   />
@@ -526,7 +541,7 @@ export function AlertsNotifiersCard({
                     onClick={() => addPoolLowThreshold()}
                   >
                     <Plus className="size-3.5" />
-                    添加
+                    {t('settings.alerts.poolLowAdd')}
                   </Button>
                 </div>
               </div>
@@ -539,7 +554,9 @@ export function AlertsNotifiersCard({
 
               {POOL_LOW_PRESET_OPTIONS.some((p) => !poolLowThresholds.includes(p)) && (
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs text-muted-foreground">快捷添加：</span>
+                  <span className="text-xs text-muted-foreground">
+                    {t('settings.alerts.poolLowQuickAdd')}
+                  </span>
                   {POOL_LOW_PRESET_OPTIONS.filter((p) => !poolLowThresholds.includes(p)).map(
                     (preset) => (
                       <Button
@@ -558,107 +575,110 @@ export function AlertsNotifiersCard({
               )}
 
               <p className="text-xs text-muted-foreground">
-                剩余依次跌破各档水位时每周期各广播 1 次（最多 {POOL_LOW_THRESHOLD_MAX_COUNT}{' '}
-                档，范围 {POOL_LOW_THRESHOLD_MIN} - {POOL_LOW_THRESHOLD_MAX}%）
+                {t('settings.alerts.poolLowRangeHint', {
+                  count: POOL_LOW_THRESHOLD_MAX_COUNT,
+                  min: POOL_LOW_THRESHOLD_MIN,
+                  max: POOL_LOW_THRESHOLD_MAX,
+                })}
               </p>
             </div>
           ) : (
-            <p className="text-xs text-muted-foreground">已关闭</p>
+            <p className="text-xs text-muted-foreground">{t('settings.alerts.poolLowOff')}</p>
           )}
         </div>
       </div>
 
       <div className="flex flex-col gap-2.5 border-t border-border pt-4">
-        <span className="text-xs font-medium text-foreground">推送渠道</span>
+        <span className="text-xs font-medium text-foreground">{t('settings.alerts.channels')}</span>
         <NotifierChannelCard
           channel="wecom"
-          title="启用企业微信 Webhook"
+          title={t('settings.alerts.wecom.title')}
           enabled={notifierDraft.wecomOn}
           onEnabledChange={(wecomOn) => patchDraft({ wecomOn })}
           fields={[
             {
               key: 'wecom-url',
-              label: '企业微信 Webhook URL',
+              label: t('settings.alerts.wecom.urlLabel'),
               type: 'url',
               value: notifierDraft.wecomUrl,
               onChange: (wecomUrl) => patchDraft({ wecomUrl }),
               hasSaved: Boolean(groupConfig.notifiers.wecom_webhook?.has_webhook_url),
               clearChecked: notifierDraft.clearWecomUrl,
               onClearChange: (clearWecomUrl) => patchDraft({ clearWecomUrl }),
-              clearLabel: '清除已保存的 Webhook URL',
+              clearLabel: t('settings.alerts.clearUrl'),
               placeholder:
                 groupConfig.notifiers.wecom_webhook?.has_webhook_url && !notifierDraft.clearWecomUrl
-                  ? '已安全保存，留空保持不变；输入新 URL 可覆盖'
-                  : 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…',
+                  ? t('settings.alerts.urlPlaceholderSaved')
+                  : t('settings.alerts.wecom.placeholder'),
             },
           ]}
         />
 
         <NotifierChannelCard
           channel="feishu"
-          title="启用飞书 Webhook"
+          title={t('settings.alerts.feishu.title')}
           enabled={notifierDraft.feishuOn}
           onEnabledChange={(feishuOn) => patchDraft({ feishuOn })}
           fields={[
             {
               key: 'feishu-url',
-              label: '飞书 Webhook URL',
+              label: t('settings.alerts.feishu.urlLabel'),
               type: 'url',
               value: notifierDraft.feishuUrl,
               onChange: (feishuUrl) => patchDraft({ feishuUrl }),
               hasSaved: Boolean(groupConfig.notifiers.feishu_webhook?.has_webhook_url),
               clearChecked: notifierDraft.clearFeishuUrl,
               onClearChange: (clearFeishuUrl) => patchDraft({ clearFeishuUrl }),
-              clearLabel: '清除已保存的 Webhook URL',
+              clearLabel: t('settings.alerts.clearUrl'),
               placeholder:
                 groupConfig.notifiers.feishu_webhook?.has_webhook_url &&
                 !notifierDraft.clearFeishuUrl
-                  ? '已安全保存，留空保持不变；输入新 URL 可覆盖'
-                  : 'https://open.feishu.cn/open-apis/bot/v2/hook/…',
+                  ? t('settings.alerts.urlPlaceholderSaved')
+                  : t('settings.alerts.feishu.placeholder'),
             },
             {
               key: 'feishu-secret',
-              label: '飞书签名密钥（可选）',
+              label: t('settings.alerts.feishu.secretLabel'),
               type: 'password',
               value: notifierDraft.feishuSecret,
               onChange: (feishuSecret) => patchDraft({ feishuSecret }),
               hasSaved: Boolean(groupConfig.notifiers.feishu_webhook?.has_signing_secret),
               clearChecked: notifierDraft.clearFeishuSecret,
               onClearChange: (clearFeishuSecret) => patchDraft({ clearFeishuSecret }),
-              clearLabel: '清除已保存的签名密钥',
+              clearLabel: t('settings.alerts.clearSecret'),
               placeholder:
                 groupConfig.notifiers.feishu_webhook?.has_signing_secret &&
                 !notifierDraft.clearFeishuSecret
-                  ? '已安全保存，留空保持不变'
-                  : '留空则不签名',
+                  ? t('settings.alerts.feishu.secretPlaceholderSaved')
+                  : t('settings.alerts.feishu.secretPlaceholder'),
             },
           ]}
         />
 
         <NotifierChannelCard
           channel="telegram"
-          title="启用 Telegram Bot 通知"
+          title={t('settings.alerts.telegram.title')}
           enabled={notifierDraft.tgOn}
           onEnabledChange={(tgOn) => patchDraft({ tgOn })}
           fields={[
             {
               key: 'tg-token',
-              label: 'Telegram Bot Token',
+              label: t('settings.alerts.telegram.tokenLabel'),
               type: 'password',
               value: notifierDraft.tgBotToken,
               onChange: (tgBotToken) => patchDraft({ tgBotToken }),
               hasSaved: Boolean(groupConfig.notifiers.telegram_bot?.has_bot_token),
               clearChecked: notifierDraft.clearTgToken,
               onClearChange: (clearTgToken) => patchDraft({ clearTgToken }),
-              clearLabel: '清除已保存的 Bot Token',
+              clearLabel: t('settings.alerts.clearToken'),
               placeholder:
                 groupConfig.notifiers.telegram_bot?.has_bot_token && !notifierDraft.clearTgToken
-                  ? '已安全保存，留空保持不变；输入新 Token 可覆盖'
-                  : '123456789:ABCdefGHIjklMNO…',
+                  ? t('settings.alerts.telegram.tokenPlaceholderSaved')
+                  : t('settings.alerts.telegram.tokenPlaceholder'),
             },
             {
               key: 'tg-chat-id',
-              label: 'Telegram Chat ID',
+              label: t('settings.alerts.telegram.chatLabel'),
               type: 'text',
               value: notifierDraft.tgChatId,
               onChange: (tgChatId) => patchDraft({ tgChatId }),
@@ -669,24 +689,24 @@ export function AlertsNotifiersCard({
 
         <NotifierChannelCard
           channel="generic_webhook"
-          title="启用通用 Webhook"
+          title={t('settings.alerts.generic.title')}
           enabled={notifierDraft.genericOn}
           onEnabledChange={(genericOn) => patchDraft({ genericOn })}
           fields={[
             {
               key: 'generic-url',
-              label: '通用 Webhook URL（POST JSON）',
+              label: t('settings.alerts.generic.urlLabel'),
               type: 'url',
               value: notifierDraft.genericUrl,
               onChange: (genericUrl) => patchDraft({ genericUrl }),
               hasSaved: Boolean(groupConfig.notifiers.generic_webhook?.has_url),
               clearChecked: notifierDraft.clearGenericUrl,
               onClearChange: (clearGenericUrl) => patchDraft({ clearGenericUrl }),
-              clearLabel: '清除已保存的 Webhook URL',
+              clearLabel: t('settings.alerts.clearUrl'),
               placeholder:
                 groupConfig.notifiers.generic_webhook?.has_url && !notifierDraft.clearGenericUrl
-                  ? '已安全保存，留空保持不变；输入新 URL 可覆盖'
-                  : 'https://example.com/webhook/fairshare',
+                  ? t('settings.alerts.urlPlaceholderSaved')
+                  : t('settings.alerts.generic.placeholder'),
             },
           ]}
         />
@@ -701,7 +721,9 @@ export function AlertsNotifiersCard({
         )}
       >
         {hasUnsavedAlerts && (
-          <span className="text-xs font-medium text-muted-foreground">通知配置有未保存更改</span>
+          <span className="text-xs font-medium text-muted-foreground">
+            {t('settings.alerts.dirtyHint')}
+          </span>
         )}
         <div className="flex flex-wrap items-center justify-end gap-2">
           {hasUnsavedAlerts && (
@@ -712,7 +734,7 @@ export function AlertsNotifiersCard({
               onClick={discardAlerts}
               disabled={alertBusy}
             >
-              放弃更改
+              {t('settings.alerts.discard')}
             </Button>
           )}
           <Button
@@ -722,10 +744,10 @@ export function AlertsNotifiersCard({
             onClick={handleTestNotify}
             disabled={testBusy}
           >
-            {testBusy ? '发送中…' : '发送测试通知'}
+            {testBusy ? t('settings.alerts.testBusy') : t('settings.alerts.sendTest')}
           </Button>
           <Button type="submit" size="sm" disabled={alertBusy || !hasUnsavedAlerts}>
-            {alertBusy ? '保存中…' : '保存更改'}
+            {alertBusy ? t('settings.alerts.saving') : t('settings.alerts.saveChanges')}
           </Button>
         </div>
       </div>

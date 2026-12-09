@@ -24,6 +24,7 @@ import {
 } from '@/components/ui/select';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { type ThemeMode, useTheme } from '@/hooks/useTheme';
+import { useI18n, type MessageKey } from '@/i18n';
 import { cn } from '@/lib/utils';
 import type { PlanTier } from '@/types';
 import { copyText, normalizePlanTier, PLAN_TIER_LABELS } from '@/utils';
@@ -53,13 +54,14 @@ export function ConfirmDialog({
   open,
   title,
   description,
-  confirmLabel = '确认',
-  cancelLabel = '取消',
+  confirmLabel,
+  cancelLabel,
   danger = false,
   busy = false,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
+  const { t } = useI18n();
   return (
     <AlertDialog
       open={open}
@@ -76,7 +78,7 @@ export function ConfirmDialog({
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel type="button" size="sm" disabled={busy}>
-            {cancelLabel}
+            {cancelLabel ?? t('action.cancel')}
           </AlertDialogCancel>
           <AlertDialogAction
             type="button"
@@ -85,7 +87,7 @@ export function ConfirmDialog({
             disabled={busy}
             onClick={() => void onConfirm()}
           >
-            {busy ? '处理中…' : confirmLabel}
+            {busy ? t('action.processing') : (confirmLabel ?? t('action.confirm'))}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -100,7 +102,9 @@ export interface InfoTipProps {
   className?: string;
 }
 
-export function InfoTip({ content, label = '说明', align = 'center', className }: InfoTipProps) {
+export function InfoTip({ content, label, align = 'center', className }: InfoTipProps) {
+  const { t } = useI18n();
+  const resolvedLabel = label ?? t('ui.infoTipLabel');
   const mappedAlign = align === 'left' ? 'start' : align === 'right' ? 'end' : 'center';
   return (
     <Tooltip>
@@ -110,7 +114,7 @@ export function InfoTip({ content, label = '说明', align = 'center', className
             type="button"
             variant="ghost"
             size="icon-tip"
-            aria-label={label}
+            aria-label={resolvedLabel}
             onClick={(e) => e.stopPropagation()}
             className={className}
           />
@@ -181,15 +185,18 @@ export interface CopyIconButtonProps {
 
 export function CopyIconButton({
   text,
-  label = '复制',
-  copiedLabel = '已复制',
+  label,
+  copiedLabel,
   onCopied,
   variant = 'ghost',
   size = 'icon-sm',
   side = 'top',
   className,
 }: CopyIconButtonProps) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
+  const resolvedLabel = label ?? t('action.copy');
+  const resolvedCopiedLabel = copiedLabel ?? t('action.copied');
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -223,7 +230,7 @@ export function CopyIconButton({
             type="button"
             variant={variant}
             size={size}
-            aria-label={copied ? copiedLabel : label}
+            aria-label={copied ? resolvedCopiedLabel : resolvedLabel}
             onClick={() => void handleCopy()}
             className={className}
           />
@@ -246,7 +253,7 @@ export function CopyIconButton({
           />
         </span>
       </TooltipTrigger>
-      <TooltipContent side={side}>{copied ? copiedLabel : label}</TooltipContent>
+      <TooltipContent side={side}>{copied ? resolvedCopiedLabel : resolvedLabel}</TooltipContent>
     </Tooltip>
   );
 }
@@ -367,16 +374,17 @@ export function MultiplierBadge({
 
 const THEME_OPTIONS: ReadonlyArray<{
   value: ThemeMode;
-  label: string;
+  labelKey: MessageKey;
   icon: typeof Sun;
 }> = [
-  { value: 'light', label: '浅色', icon: Sun },
-  { value: 'dark', label: '深色', icon: Moon },
-  { value: 'system', label: '跟随系统', icon: Monitor },
+  { value: 'light', labelKey: 'theme.light', icon: Sun },
+  { value: 'dark', labelKey: 'theme.dark', icon: Moon },
+  { value: 'system', labelKey: 'theme.system', icon: Monitor },
 ];
 
 export function ThemeSwitcher() {
   const { mode, setMode } = useTheme();
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
 
   const ActiveIcon = mode === 'light' ? Sun : mode === 'dark' ? Moon : Monitor;
@@ -388,14 +396,19 @@ export function ThemeSwitcher() {
           render={
             <TooltipTrigger
               render={
-                <Button type="button" variant="ghost" size="icon-sm" aria-label="切换外观主题" />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={t('theme.switchAria')}
+                />
               }
             />
           }
         >
           <ActiveIcon className="size-4" />
         </PopoverTrigger>
-        <TooltipContent>切换外观主题</TooltipContent>
+        <TooltipContent>{t('theme.switchAria')}</TooltipContent>
       </Tooltip>
       <PopoverContent align="end" className="w-40">
         {THEME_OPTIONS.map((opt) => {
@@ -412,7 +425,7 @@ export function ThemeSwitcher() {
             >
               <span className="flex items-center gap-2">
                 <Icon className="size-3.5 text-muted-foreground" />
-                <span>{opt.label}</span>
+                <span>{t(opt.labelKey)}</span>
               </span>
               {active && <Check className="size-3.5 shrink-0 text-foreground" />}
             </PopoverItem>
@@ -576,11 +589,12 @@ export function SimpleSelect({
   options,
   onValueChange,
   ariaLabel,
-  placeholder = '请选择',
+  placeholder,
   variant = 'field',
   disabled = false,
   className,
 }: SimpleSelectProps) {
+  const { t } = useI18n();
   const selectedOption = options.find((o) => o.value === value);
 
   return (
@@ -602,7 +616,9 @@ export function SimpleSelect({
             selectedOption ? (
               <span className="truncate">{selectedOption.label}</span>
             ) : (
-              <span className="text-muted-foreground">{placeholder}</span>
+              <span className="text-muted-foreground">
+                {placeholder ?? t('ui.selectPlaceholder')}
+              </span>
             )
           }
         </SelectValue>

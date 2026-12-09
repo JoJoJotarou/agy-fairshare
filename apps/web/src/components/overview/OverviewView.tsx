@@ -13,6 +13,7 @@ import { PoolWindowSwitcher } from '@/components/overview/PoolWindowSwitcher';
 import { EmptyStateCard } from '@/components/shared/AppPrimitives';
 import { Button } from '@/components/ui/button';
 import { useNowTick } from '@/hooks/useHubData';
+import { useI18n } from '@/i18n';
 import type { DashboardResponse, PoolId, WindowType } from '@/types';
 
 export interface OverviewViewProps {
@@ -47,6 +48,7 @@ export function OverviewView({
   const [dismissedAdminKey, setDismissedAdminKey] = useState<string | null>(null);
   const [dismissedMemberKey, setDismissedMemberKey] = useState<string | null>(null);
   const nowMs = useNowTick();
+  const { t } = useI18n();
 
   if (!dashboard) {
     return <OverviewSkeleton />;
@@ -55,16 +57,16 @@ export function OverviewView({
   if (dashboard.empty_members || !dashboard.state) {
     return (
       <div className="mx-auto max-w-130 py-4">
-        <h1 className="sr-only">配额总览</h1>
+        <h1 className="sr-only">{t('overview.title')}</h1>
         <EmptyStateCard
           icon={<Users className="size-5" aria-hidden="true" />}
-          title="该家庭组还没有成员"
-          description="请先在「设置 → 成员与份额」中添加至少 1 位成员并绑定 Google 邮箱，随后即可查看实时配额总览。"
+          title={t('overview.emptyMembers.title')}
+          description={t('overview.emptyMembers.description')}
           action={
             canManageGroup &&
             onNavigateManageMembers && (
               <Button type="button" size="sm" onClick={onNavigateManageMembers}>
-                前往添加成员
+                {t('overview.emptyMembers.cta')}
               </Button>
             )
           }
@@ -108,7 +110,7 @@ export function OverviewView({
 
   return (
     <div className="flex flex-col gap-5">
-      <h1 className="sr-only">配额总览</h1>
+      <h1 className="sr-only">{t('overview.title')}</h1>
 
       {showAdminZeroState && (
         <AdminOnboardingCard

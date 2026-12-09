@@ -2,6 +2,7 @@ import { AlertsNotifiersCard } from '@/components/settings/AlertsNotifiersCard';
 import { GroupBasicCard } from '@/components/settings/GroupBasicCard';
 import { SurplusSharingCard } from '@/components/settings/SurplusSharingCard';
 import { WindowCapsCard } from '@/components/settings/WindowCapsCard';
+import { useI18n } from '@/i18n';
 import type { GroupConfig, QuotaWindowRecord } from '@/types';
 
 interface GroupSettingsViewProps {
@@ -25,16 +26,16 @@ export function GroupSettingsView({
   onGroupDeleted,
   notify,
 }: GroupSettingsViewProps) {
+  const { t } = useI18n();
+
   return (
     <div className="flex flex-col gap-5">
       <div>
         <h2 className="text-lg font-semibold tracking-tight text-foreground">
-          {section === 'rules' ? '配额与通知' : '常规设置'}
+          {section === 'rules' ? t('settings.group.titleRules') : t('settings.group.titleGeneral')}
         </h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          {section === 'rules'
-            ? '配置各模型池窗口估算基准、7 日末期余量共享及告警通知渠道。'
-            : '修改当前家庭组的基本信息、日志保留天数与生命周期操作。'}
+          {section === 'rules' ? t('settings.group.descRules') : t('settings.group.descGeneral')}
         </p>
       </div>
 

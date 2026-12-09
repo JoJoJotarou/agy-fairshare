@@ -1,3 +1,4 @@
+import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 import type { TokenStats } from '@/types';
 import { formatTokens } from '@/utils';
@@ -32,11 +33,16 @@ export function TokenBuckets({
   className?: string;
   itemClassName?: string;
 }) {
+  const { t } = useI18n();
   const buckets = [
-    { label: '缓存读取', color: 'var(--chart-1)', value: stats.cache_read_tokens },
-    { label: '未缓存输入', color: 'var(--chart-2)', value: stats.input_tokens },
-    { label: '输出', color: 'var(--chart-3)', value: stats.output_tokens },
-    { label: '缓存写入', color: 'var(--chart-4)', value: stats.cache_creation_tokens },
+    { label: t('ui.token.cacheRead'), color: 'var(--chart-1)', value: stats.cache_read_tokens },
+    { label: t('ui.token.input'), color: 'var(--chart-2)', value: stats.input_tokens },
+    { label: t('ui.token.output'), color: 'var(--chart-3)', value: stats.output_tokens },
+    {
+      label: t('ui.token.cacheWrite'),
+      color: 'var(--chart-4)',
+      value: stats.cache_creation_tokens,
+    },
   ];
   return (
     <div className={cn('grid grid-cols-2 gap-2.5 sm:grid-cols-4', className)}>
@@ -59,6 +65,7 @@ export function TokenBuckets({
 }
 
 export function TokenBar({ stats }: { stats: TokenStats }) {
+  const { t } = useI18n();
   const total = sumTokens(stats);
   if (total <= 0) {
     return <div className="h-2 w-full overflow-hidden rounded-full bg-secondary" />;
@@ -72,7 +79,7 @@ export function TokenBar({ stats }: { stats: TokenStats }) {
   return (
     <div
       className="flex h-2 w-full overflow-hidden rounded-full bg-secondary"
-      aria-label="Token 构成比例"
+      aria-label={t('ui.tokenBarAria')}
     >
       {segs.map((seg) =>
         seg.pct > 0.2 ? (

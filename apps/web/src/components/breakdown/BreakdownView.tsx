@@ -4,15 +4,12 @@ import {
   BreakdownSkeleton,
   BreakdownSummaryTab,
 } from '@/components/breakdown/BreakdownSummaryTab';
-import {
-  BREAKDOWN_RANGE_OPTIONS,
-  BREAKDOWN_RANGE_TITLES,
-  formatWindowSpan,
-} from '@/components/breakdown/rangeUtils';
+import { BREAKDOWN_RANGE_OPTIONS, formatWindowSpan } from '@/components/breakdown/rangeUtils';
 import { RecentEventsTab } from '@/components/breakdown/RecentEventsTab';
 import { ModelRatesView } from '@/components/ModelRatesView';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import type { BreakdownSubTab } from '@/hooks/useHubData';
+import { useI18n } from '@/i18n';
 import type { BreakdownRange, BreakdownResponse } from '@/types';
 
 export interface BreakdownViewProps {
@@ -54,6 +51,7 @@ export function BreakdownView({
     windowEnd: string;
   } | null>(null);
 
+  const { locale, t } = useI18n();
   const currentSubTab = activeSubTab ?? localSubTab;
   const handleSubTabChange = onSubTabChange ?? setLocalSubTab;
 
@@ -84,6 +82,7 @@ export function BreakdownView({
         eventsWindowSpan.windowEnd,
         breakdownRange,
         groupTimezone,
+        locale,
       );
     }
     if (breakdown && breakdown.range === breakdownRange) {
@@ -92,32 +91,33 @@ export function BreakdownView({
         breakdown.window_end,
         breakdownRange,
         groupTimezone,
+        locale,
       );
     }
     return '';
-  }, [currentSubTab, eventsWindowSpan, breakdown, breakdownRange, groupTimezone]);
+  }, [currentSubTab, eventsWindowSpan, breakdown, breakdownRange, groupTimezone, locale]);
 
   return (
     <div className="flex flex-col gap-5">
-      <h1 className="sr-only">消费明细</h1>
+      <h1 className="sr-only">{t('breakdown.title')}</h1>
 
       {/* Sub-tabs + Time-Range Selector */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Tabs value={currentSubTab} onValueChange={(v) => handleSubTabChange(v as BreakdownSubTab)}>
-          <TabsList aria-label="消费明细子项">
-            <TabsTrigger value="usage">汇总分析</TabsTrigger>
-            <TabsTrigger value="events">最近调用</TabsTrigger>
-            <TabsTrigger value="rates">模型费率</TabsTrigger>
+          <TabsList aria-label={t('breakdown.subtabsAria')}>
+            <TabsTrigger value="usage">{t('breakdown.tab.usage')}</TabsTrigger>
+            <TabsTrigger value="events">{t('breakdown.tab.events')}</TabsTrigger>
+            <TabsTrigger value="rates">{t('breakdown.tab.rates')}</TabsTrigger>
           </TabsList>
         </Tabs>
 
         {currentSubTab !== 'rates' && (
           <div className="flex flex-wrap items-center gap-2.5">
             <Tabs value={breakdownRange} onValueChange={(v) => onRangeChange(v as BreakdownRange)}>
-              <TabsList size="sm" aria-label="统计时间范围">
+              <TabsList size="sm" aria-label={t('breakdown.rangeAria')}>
                 {BREAKDOWN_RANGE_OPTIONS.map((opt) => (
                   <TabsTrigger key={opt.value} value={opt.value} size="sm">
-                    {opt.label}
+                    {t(opt.labelKey)}
                   </TabsTrigger>
                 ))}
               </TabsList>
@@ -156,7 +156,7 @@ export function BreakdownView({
           <BreakdownErrorState
             error={breakdownError}
             loading={breakdownLoading}
-            rangeTitle={BREAKDOWN_RANGE_TITLES[breakdownRange]}
+            range={breakdownRange}
             onRetry={onRetryBreakdown}
           />
         ) : (

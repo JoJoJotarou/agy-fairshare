@@ -1,9 +1,10 @@
 import { AlertCircle, FilterX, RefreshCw } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { clientAppLabel, clientAppOptions } from '@/components/breakdown/clientAppLabels';
 import { MultiSelectDropdown } from '@/components/breakdown/MultiSelectDropdown';
 import {
-  BREAKDOWN_RANGE_KPI_PREFIX,
-  BREAKDOWN_RANGE_TITLES,
+  BREAKDOWN_RANGE_KPI_KEYS,
+  BREAKDOWN_RANGE_TITLE_KEYS,
   formatDailyLabel,
 } from '@/components/breakdown/rangeUtils';
 import { EmptyStateCard, InfoTip, MultiplierBadge } from '@/components/shared/AppPrimitives';
@@ -18,13 +19,15 @@ import {
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 import type { BreakdownRange, BreakdownResponse, ClientApp, PoolId, TokenStats } from '@/types';
-import { CLIENT_APP_LABELS, formatTokens, formatUsd } from '@/utils';
+import { formatTokens, formatUsd } from '@/utils';
 
 export function BreakdownSkeleton() {
+  const { t } = useI18n();
   return (
-    <div className="flex flex-col gap-5" aria-busy="true" aria-label="正在加载消费明细">
+    <div className="flex flex-col gap-5" aria-busy="true" aria-label={t('breakdown.loadingAria')}>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="h-24 rounded-2xl bg-card" />
         <div className="h-24 rounded-2xl bg-card" />
@@ -43,23 +46,24 @@ export function BreakdownSkeleton() {
 export function BreakdownErrorState({
   error,
   loading,
-  rangeTitle,
+  range,
   onRetry,
 }: {
   error: unknown;
   loading: boolean;
-  rangeTitle: string;
+  range: BreakdownRange;
   onRetry?: () => void | Promise<void>;
 }) {
+  const { t } = useI18n();
   const errDesc =
     error instanceof Error && error.message
       ? error.message
-      : `请检查网络连接后重试加载${rangeTitle}消费明细。`;
+      : t('breakdown.error.description', { range: t(BREAKDOWN_RANGE_TITLE_KEYS[range]) });
   return (
     <div className="mx-auto max-w-130 py-4">
       <EmptyStateCard
         icon={<AlertCircle className="size-5 text-destructive" aria-hidden="true" />}
-        title="消费明细加载失败"
+        title={t('breakdown.error.title')}
         description={errDesc}
         action={
           onRetry && (
@@ -71,7 +75,7 @@ export function BreakdownErrorState({
               onClick={() => void onRetry()}
             >
               <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} aria-hidden="true" />
-              {loading ? '加载中…' : '重新加载'}
+              {loading ? t('ui.loading') : t('action.retry')}
             </Button>
           )
         }
@@ -100,6 +104,7 @@ export function BreakdownSummaryTab({
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [selectedClients, setSelectedClients] = useState<ClientApp[]>([]);
   const [shareDim, setShareDim] = useState<'model' | 'client' | 'member'>('model');
+  const { t } = useI18n();
 
   const items = breakdown?.items ?? [];
   const daily = breakdown?.daily ?? [];
@@ -180,7 +185,7 @@ export function BreakdownSummaryTab({
         shareDim === 'model'
           ? item.model
           : shareDim === 'client'
-            ? CLIENT_APP_LABELS[item.client_app] || item.client_app
+            ? clientAppLabel(t, item.client_app)
             : memberNames[item.user_id] || item.user_id;
       const mult = shareDim === 'model' ? getModelMultiplier(item.model) : null;
       const prev = map.get(key) ?? { label, quotaUsd: 0, multiplier: mult };
@@ -200,7 +205,7 @@ export function BreakdownSummaryTab({
       const restUsd = sorted.slice(3).reduce((acc, s) => acc + s.quotaUsd, 0);
       top.push({
         key: '__other__',
-        label: `其余 ${sorted.length - 3} 项`,
+        label: t('breakdown.share.other', { count: sorted.length - 3 }),
         quotaUsd: restUsd,
         pct: (restUsd / sum) * 100,
         multiplier: null,
@@ -208,7 +213,7 @@ export function BreakdownSummaryTab({
       });
     }
     return top;
-  }, [filteredBreakdown, shareDim, memberNames, modelRatesMap]);
+  }, [filteredBreakdown, shareDim, memberNames, modelRatesMap, t]);
 
   const dailySeries = useMemo(() => {
     const byDay = new Map<
@@ -238,8 +243,8 @@ export function BreakdownSummaryTab({
     return { rows, maxUsd };
   }, [daily, breakdownPool]);
 
-  const rangeTitle = BREAKDOWN_RANGE_TITLES[range];
-  const kpiPrefix = BREAKDOWN_RANGE_KPI_PREFIX[range];
+  const rangeTitle = t(BREAKDOWN_RANGE_TITLE_KEYS[range]);
+  const kpiRange = t(BREAKDOWN_RANGE_KPI_KEYS[range]);
 
   if (!breakdown) {
     if (breakdownError) {
@@ -247,7 +252,7 @@ export function BreakdownSummaryTab({
         <BreakdownErrorState
           error={breakdownError}
           loading={breakdownLoading}
-          rangeTitle={rangeTitle}
+          range={range}
           onRetry={onRetryBreakdown}
         />
       );
@@ -273,42 +278,52 @@ export function BreakdownSummaryTab({
       {/* 4 KPI Strip */}
       <section className="tnum grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="flex flex-col gap-1 rounded-2xl bg-card p-4">
-          <span className="text-xs text-muted-foreground">{kpiPrefix}计额消耗</span>
+          <span className="text-xs text-muted-foreground">
+            {t('breakdown.kpi.quotaSpent', { range: kpiRange })}
+          </span>
           <span className="text-2xl font-semibold tracking-tight text-foreground">
             {formatUsd(totalQuota)}
           </span>
           <span className="text-xs text-muted-foreground">
-            含倍率差额{' '}
-            {multiplierDelta >= 0
-              ? `+${formatUsd(multiplierDelta)}`
-              : `-${formatUsd(Math.abs(multiplierDelta))}`}
+            {t('breakdown.kpi.multiplierDelta', {
+              delta:
+                multiplierDelta >= 0
+                  ? `+${formatUsd(multiplierDelta)}`
+                  : `-${formatUsd(Math.abs(multiplierDelta))}`,
+            })}
           </span>
         </div>
         <div className="flex flex-col gap-1 rounded-2xl bg-card p-4">
-          <span className="text-xs text-muted-foreground">总 Token 吞吐</span>
+          <span className="text-xs text-muted-foreground">{t('breakdown.kpi.tokens')}</span>
           <span className="text-2xl font-semibold tracking-tight text-foreground">
             {formatTokens(breakdownTotalTokens)}
           </span>
           <span className="text-xs text-muted-foreground">
-            未缓存输入 {formatTokens(breakdownTokens.input_tokens)} · 输出{' '}
-            {formatTokens(breakdownTokens.output_tokens)}
+            {t('breakdown.kpi.inputOutput', {
+              input: formatTokens(breakdownTokens.input_tokens),
+              output: formatTokens(breakdownTokens.output_tokens),
+            })}
           </span>
         </div>
         <div className="flex flex-col gap-1 rounded-2xl bg-card p-4">
-          <span className="text-xs text-muted-foreground">缓存命中率</span>
+          <span className="text-xs text-muted-foreground">{t('breakdown.kpi.cacheHit')}</span>
           <span className="text-2xl font-semibold tracking-tight text-foreground">
             {breakdownCacheHit === null ? '—' : `${breakdownCacheHit.toFixed(1)}%`}
           </span>
           <span className="text-xs text-muted-foreground">
-            缓存读取 {formatTokens(breakdownTokens.cache_read_tokens)}
+            {t('breakdown.kpi.cacheRead', {
+              tokens: formatTokens(breakdownTokens.cache_read_tokens),
+            })}
           </span>
         </div>
         <div className="flex flex-col gap-1 rounded-2xl bg-card p-4">
-          <span className="text-xs text-muted-foreground">API 估算</span>
+          <span className="text-xs text-muted-foreground">{t('breakdown.kpi.apiEstimate')}</span>
           <span className="text-2xl font-semibold tracking-tight text-foreground">
             {formatUsd(totalApi)}
           </span>
-          <span className="text-xs text-muted-foreground">按参考单价折算（非官方账单）</span>
+          <span className="text-xs text-muted-foreground">
+            {t('breakdown.kpi.apiEstimateNote')}
+          </span>
         </div>
       </section>
 
@@ -316,8 +331,10 @@ export function BreakdownSummaryTab({
       <section className="tnum grid grid-cols-1 gap-3.5 md:grid-cols-2">
         <div className="flex flex-col justify-between gap-4 rounded-2xl bg-card p-5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-foreground">Token 构成</span>
-            <span className="text-xs text-muted-foreground">命中越高越省额度</span>
+            <span className="text-sm font-semibold text-foreground">
+              {t('breakdown.tokenMix.title')}
+            </span>
+            <span className="text-xs text-muted-foreground">{t('breakdown.tokenMix.hint')}</span>
           </div>
           <TokenBar stats={breakdownTokens} />
           <TokenBuckets
@@ -329,20 +346,22 @@ export function BreakdownSummaryTab({
 
         <div className="flex flex-col gap-3.5 rounded-2xl bg-card p-5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-foreground">计额占比</span>
+            <span className="text-sm font-semibold text-foreground">
+              {t('breakdown.share.title')}
+            </span>
             <Tabs
               value={shareDim}
               onValueChange={(v) => setShareDim(v as 'model' | 'client' | 'member')}
             >
-              <TabsList aria-label="占比维度" surface="card" size="sm">
+              <TabsList aria-label={t('breakdown.share.aria')} surface="card" size="sm">
                 <TabsTrigger value="model" size="sm">
-                  按模型
+                  {t('breakdown.share.byModel')}
                 </TabsTrigger>
                 <TabsTrigger value="client" size="sm">
-                  按端
+                  {t('breakdown.share.byClient')}
                 </TabsTrigger>
                 <TabsTrigger value="member" size="sm">
-                  按成员
+                  {t('breakdown.share.byMember')}
                 </TabsTrigger>
               </TabsList>
             </Tabs>
@@ -350,7 +369,7 @@ export function BreakdownSummaryTab({
 
           <div
             className="flex h-2 w-full overflow-hidden rounded-full bg-secondary"
-            aria-label="计额占比分布"
+            aria-label={t('breakdown.share.distAria')}
           >
             {shareBreakdown.map((item, idx) =>
               item.pct > 0.3 ? (
@@ -384,7 +403,9 @@ export function BreakdownSummaryTab({
                 variant="filter-row"
                 size="filter-row"
                 disabled={item.isOther}
-                aria-label={item.isOther ? item.label : `按 ${item.label} 快速筛选`}
+                aria-label={
+                  item.isOther ? item.label : t('breakdown.share.filterAria', { label: item.label })
+                }
                 onClick={() => {
                   if (item.isOther) return;
                   if (shareDim === 'model') {
@@ -439,7 +460,9 @@ export function BreakdownSummaryTab({
               </Button>
             ))}
             {shareBreakdown.length === 0 && (
-              <span className="py-2 text-xs text-muted-foreground">当前筛选条件下暂无记录</span>
+              <span className="py-2 text-xs text-muted-foreground">
+                {t('breakdown.share.empty')}
+              </span>
             )}
           </div>
         </div>
@@ -449,7 +472,9 @@ export function BreakdownSummaryTab({
       {dailySeries.rows.length > 0 && dailySeries.maxUsd > 0 && (
         <section className="tnum flex flex-col gap-3 rounded-2xl bg-card p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-foreground">每日计额趋势</span>
+            <span className="text-sm font-semibold text-foreground">
+              {t('breakdown.daily.title')}
+            </span>
             <div className="flex items-center gap-3 text-xs text-muted-foreground">
               {(breakdownPool === 'all' || breakdownPool === 'gemini') && (
                 <span className="inline-flex items-center gap-1.5">
@@ -457,13 +482,13 @@ export function BreakdownSummaryTab({
                     className="size-2 shrink-0 rounded-full bg-pool-gemini"
                     aria-hidden="true"
                   />
-                  <span>Gemini 池</span>
+                  <span>{t('dashboard.pool.gemini')}</span>
                 </span>
               )}
               {(breakdownPool === 'all' || breakdownPool === '3p') && (
                 <span className="inline-flex items-center gap-1.5">
                   <span className="size-2 shrink-0 rounded-full bg-pool-3p" aria-hidden="true" />
-                  <span>3P 池</span>
+                  <span>{t('dashboard.pool.thirdParty')}</span>
                 </span>
               )}
             </div>
@@ -472,14 +497,20 @@ export function BreakdownSummaryTab({
           <div
             className="flex h-24 items-end gap-1 sm:gap-1.5"
             role="img"
-            aria-label={`${rangeTitle}每日计额消费趋势`}
+            aria-label={t('breakdown.daily.aria', { range: rangeTitle })}
           >
             {dailySeries.rows.map((row) => {
               const totalPct = Math.max(4, (row.totalUsd / dailySeries.maxUsd) * 100);
               const geminiShare = row.totalUsd > 0 ? (row.geminiUsd / row.totalUsd) * 100 : 0;
               const threePShare = row.totalUsd > 0 ? (row.threePUsd / row.totalUsd) * 100 : 0;
               const dayLabel = formatDailyLabel(row.day);
-              const tipText = `${dayLabel} · 合计 ${formatUsd(row.totalUsd)}（Gemini ${formatUsd(row.geminiUsd)} / 3P ${formatUsd(row.threePUsd)} · ${formatTokens(row.totalTokens)} tok）`;
+              const tipText = t('breakdown.daily.tip', {
+                day: dayLabel,
+                total: formatUsd(row.totalUsd),
+                gemini: formatUsd(row.geminiUsd),
+                third: formatUsd(row.threePUsd),
+                tokens: formatTokens(row.totalTokens),
+              });
 
               return (
                 <Tooltip key={row.day}>
@@ -530,40 +561,40 @@ export function BreakdownSummaryTab({
         <Tabs value={breakdownPool} onValueChange={(v) => setBreakdownPool(v as 'all' | PoolId)}>
           <TabsList
             tone={breakdownPool === 'all' ? 'default' : breakdownPool}
-            aria-label="按池筛选"
+            aria-label={t('breakdown.filter.poolAria')}
           >
-            <TabsTrigger value="all">全部池</TabsTrigger>
+            <TabsTrigger value="all">{t('breakdown.filter.allPools')}</TabsTrigger>
             <TabsTrigger value="gemini" tone="gemini">
               <PoolBrandIcon poolId="gemini" className="size-3.5" />
-              <span>Gemini 池</span>
+              <span>{t('dashboard.pool.gemini')}</span>
             </TabsTrigger>
             <TabsTrigger value="3p" tone="3p">
               <PoolBrandIcon poolId="3p" className="size-3.5" />
-              <span>3P 池</span>
+              <span>{t('dashboard.pool.thirdParty')}</span>
             </TabsTrigger>
           </TabsList>
         </Tabs>
 
         <div className="flex flex-wrap items-center gap-2">
           <MultiSelectDropdown
-            label="成员"
+            label={t('breakdown.filter.member')}
+            allLabel={t('breakdown.filter.allMembers')}
             options={breakdownMembers}
             selected={selectedMembers}
             onChange={setSelectedMembers}
           />
           <MultiSelectDropdown
-            label="模型"
+            label={t('breakdown.filter.model')}
+            allLabel={t('breakdown.filter.allModels')}
             options={breakdownModels}
             selected={selectedModels}
             onChange={setSelectedModels}
             renderIcon={(val) => <ModelBrandIcon modelId={val} className="size-3.5" />}
           />
           <MultiSelectDropdown
-            label="客户端"
-            options={Object.entries(CLIENT_APP_LABELS).map(([value, label]) => ({
-              value,
-              label,
-            }))}
+            label={t('breakdown.filter.client')}
+            allLabel={t('breakdown.filter.allClients')}
+            options={clientAppOptions(t)}
             selected={selectedClients}
             onChange={(vals) => setSelectedClients(vals as ClientApp[])}
             renderIcon={(val) => (
@@ -577,16 +608,20 @@ export function BreakdownSummaryTab({
       {filteredBreakdown.length === 0 ? (
         <EmptyStateCard
           icon={<FilterX className="size-5" aria-hidden="true" />}
-          title={items.length === 0 ? `${rangeTitle}暂无消费记录` : '当前筛选条件下暂无消费记录'}
+          title={
+            items.length === 0
+              ? t('breakdown.empty.title', { range: rangeTitle })
+              : t('breakdown.empty.filteredTitle')
+          }
           description={
             items.length === 0
-              ? `设备绑定并同步用量后，这里将按成员、模型与客户端汇总${rangeTitle}明细。`
-              : '可以调整上方的池、成员、模型或客户端筛选，或一键恢复显示全部记录。'
+              ? t('breakdown.empty.description', { range: rangeTitle })
+              : t('breakdown.empty.filteredDescription')
           }
           action={
             hasActiveFilters && (
               <Button type="button" variant="secondary" size="sm" onClick={clearAllFilters}>
-                清除筛选
+                {t('breakdown.empty.clearFilters')}
               </Button>
             )
           }
@@ -596,28 +631,32 @@ export function BreakdownSummaryTab({
           <table className="tnum w-full min-w-180 border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-                <th className="px-4 py-2.5 font-medium">成员</th>
-                <th className="px-4 py-2.5 font-medium">模型</th>
-                <th className="px-4 py-2.5 font-medium">客户端</th>
-                <th className="px-4 py-2.5 text-right font-medium">调用次数</th>
-                <th className="px-4 py-2.5 text-right font-medium">总 Token</th>
-                <th className="px-4 py-2.5 text-right font-medium">缓存命中</th>
+                <th className="px-4 py-2.5 font-medium">{t('breakdown.table.member')}</th>
+                <th className="px-4 py-2.5 font-medium">{t('breakdown.table.model')}</th>
+                <th className="px-4 py-2.5 font-medium">{t('breakdown.table.client')}</th>
+                <th className="px-4 py-2.5 text-right font-medium">{t('breakdown.table.calls')}</th>
+                <th className="px-4 py-2.5 text-right font-medium">
+                  {t('breakdown.table.tokens')}
+                </th>
+                <th className="px-4 py-2.5 text-right font-medium">
+                  {t('breakdown.table.cacheHit')}
+                </th>
                 <th className="px-4 py-2.5 text-right font-medium">
                   <span className="inline-flex items-center justify-end gap-1">
-                    <span>API 估算</span>
+                    <span>{t('breakdown.table.apiEstimate')}</span>
                     <InfoTip
-                      content="按参考 API 单价直接折算的估算金额，未乘模型倍率，非官方账单。"
-                      label="API 估算说明"
+                      content={t('breakdown.table.apiEstimateTip')}
+                      label={t('breakdown.table.apiEstimateTipLabel')}
                       align="right"
                     />
                   </span>
                 </th>
                 <th className="px-4 py-2.5 text-right font-medium">
                   <span className="inline-flex items-center justify-end gap-1">
-                    <span>计额消耗</span>
+                    <span>{t('breakdown.table.quota')}</span>
                     <InfoTip
-                      content="按参考单价 × 模型倍率估算并计入共享池的金额（例如 Gemini 4 Carbon 按 3× 计入，非官方账单）。"
-                      label="计额消耗说明"
+                      content={t('breakdown.table.quotaTip')}
+                      label={t('breakdown.table.quotaTipLabel')}
                       align="right"
                     />
                   </span>
@@ -648,7 +687,7 @@ export function BreakdownSummaryTab({
                           source={item.client_app}
                           className="size-3.5 text-muted-foreground"
                         />
-                        <span>{CLIENT_APP_LABELS[item.client_app] || item.client_app}</span>
+                        <span>{clientAppLabel(t, item.client_app)}</span>
                       </div>
                     </td>
                     <td className="px-4 py-3 text-right text-muted-foreground">
@@ -671,7 +710,7 @@ export function BreakdownSummaryTab({
             <tfoot>
               <tr className="border-t border-input bg-muted/60 font-semibold text-foreground">
                 <td colSpan={4} className="px-4 py-3">
-                  筛选合计
+                  {t('breakdown.table.footerTotal')}
                 </td>
                 <td className="px-4 py-3 text-right">{formatTokens(breakdownTotalTokens)}</td>
                 <td className="px-4 py-3 text-right">

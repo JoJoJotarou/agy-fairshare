@@ -24,14 +24,10 @@ import {
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { type MessageKey, useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 import type { GroupConfig, MemberRecord, MemberStatus, ShareMode } from '@/types';
-import {
-  buildEqualMemberShares,
-  EMAIL_RE,
-  MEMBER_STATUS_LABELS,
-  normalizeMemberSharesTo100,
-} from '@/utils';
+import { buildEqualMemberShares, EMAIL_RE, normalizeMemberSharesTo100 } from '@/utils';
 
 interface MembersSharesViewProps {
   groupId: string;
@@ -42,6 +38,22 @@ interface MembersSharesViewProps {
   notify: (msg: string) => void;
 }
 
+const PROTECTED_ADMIN_REMOVAL_MSG = '不能直接移除管理员本人，请先取消或转移管理员标识';
+
+function formatMemberMutationError(
+  err: unknown,
+  fallback: string,
+  t: (key: MessageKey) => string,
+): string {
+  if (err instanceof ApiError) {
+    if (err.code === 'protected_admin_removal' || err.message === PROTECTED_ADMIN_REMOVAL_MSG) {
+      return t('members.err.protectedAdminRemoval');
+    }
+    return err.message;
+  }
+  return fallback;
+}
+
 export function MembersSharesView({
   groupId,
   members,
@@ -50,6 +62,7 @@ export function MembersSharesView({
   onRefresh,
   notify,
 }: MembersSharesViewProps) {
+  const { t } = useI18n();
   const serverShareMode: ShareMode = groupConfig.share_mode === 'custom' ? 'custom' : 'equal';
   const [shareMode, setShareMode] = useState<ShareMode>(serverShareMode);
   const [draftPcts, setDraftPcts] = useState<Record<string, string>>({});
@@ -138,6 +151,12 @@ export function MembersSharesView({
       editIsAdmin !== (editing.role === 'admin')),
   );
 
+  function memberStatusLabel(status: MemberStatus): string {
+    if (status === 'active') return t('memberStatus.active');
+    if (status === 'paused') return t('memberStatus.paused');
+    return t('memberStatus.removed');
+  }
+
   function applyEqualDraft() {
     if (activeMembers.length === 0) return;
     const next = buildEqualMemberShares(
@@ -168,11 +187,11 @@ export function MembersSharesView({
         setShareBusy(true);
         try {
           await hubApi.saveGroupShares(groupId, { mode: 'equal' });
-          notify('已切换为自动均分模式');
+          notify(t('members.switchedEqualToast'));
           await onRefresh();
         } catch (err) {
           setShareMode(serverShareMode);
-          setShareErr(err instanceof ApiError ? err.message : '保存失败，请检查网络后重试');
+          setShareErr(err instanceof ApiError ? err.message : t('members.shareSaveFailed'));
         } finally {
           setShareBusy(false);
         }
@@ -182,7 +201,7 @@ export function MembersSharesView({
 
   async function saveCustomShares() {
     if (!isCustomSumValid) {
-      setShareErr(`活跃成员合计必须为 100.0%（当前为 ${draftSum.toFixed(1)}%）`);
+      setShareErr(t('members.shareSumInvalid', { sum: draftSum.toFixed(1) }));
       return;
     }
     setShareBusy(true);
@@ -195,10 +214,10 @@ export function MembersSharesView({
           percent: Number(draftPcts[m.user_id] ?? 0),
         })),
       });
-      notify('已保存自定义份额分配');
+      notify(t('members.customSavedToast'));
       await onRefresh();
     } catch (err) {
-      setShareErr(err instanceof ApiError ? err.message : '保存份额失败，请检查网络后重试');
+      setShareErr(err instanceof ApiError ? err.message : t('members.shareSaveFailed'));
     } finally {
       setShareBusy(false);
     }
@@ -209,11 +228,11 @@ export function MembersSharesView({
     const dn = addName.trim();
     const em = addEmail.trim().toLowerCase();
     if (!dn) {
-      setAddErr('请输入成员昵称');
+      setAddErr(t('members.addErrName'));
       return;
     }
     if (!em || !EMAIL_RE.test(em)) {
-      setAddErr('请输入有效的 Google 邮箱');
+      setAddErr(t('members.addErrEmail'));
       return;
     }
     setAddBusy(true);
@@ -254,11 +273,11 @@ export function MembersSharesView({
       }
       notify(
         serverShareMode === 'custom'
-          ? `已添加成员「${dn}」（已按默认均分比例接入，可在下方微调自定义份额）`
-          : `已添加成员「${dn}」`,
+          ? t('members.addedToastCustom', { name: dn })
+          : t('members.addedToast', { name: dn }),
       );
     } catch (err) {
-      setAddErr(err instanceof ApiError ? err.message : '添加成员失败，请检查网络后重试');
+      setAddErr(err instanceof ApiError ? err.message : t('members.addFailed'));
     } finally {
       setAddBusy(false);
     }
@@ -279,11 +298,11 @@ export function MembersSharesView({
     const dn = editName.trim();
     const em = editEmail.trim().toLowerCase();
     if (!dn) {
-      setEditErr('昵称不能为空');
+      setEditErr(t('members.editErrName'));
       return;
     }
     if (em && !EMAIL_RE.test(em)) {
-      setEditErr('Google 邮箱格式不正确');
+      setEditErr(t('members.editErrEmail'));
       return;
     }
     setEditBusy(true);
@@ -299,11 +318,11 @@ export function MembersSharesView({
       if (statusChanged && serverShareMode === 'equal') {
         await hubApi.saveGroupShares(groupId, { mode: 'equal' });
       }
-      notify(`已更新成员「${dn}」`);
+      notify(t('members.updatedToast', { name: dn }));
       setEditing(null);
       await onRefresh();
     } catch (err) {
-      setEditErr(err instanceof ApiError ? err.message : '保存失败，请检查网络后重试');
+      setEditErr(formatMemberMutationError(err, t('members.editFailed'), t));
     } finally {
       setEditBusy(false);
     }
@@ -316,12 +335,12 @@ export function MembersSharesView({
     setEditErr(null);
     try {
       await hubApi.deleteMember(groupId, m.user_id);
-      notify(`已移除成员「${m.display_name}」`);
+      notify(t('members.removedToast', { name: m.display_name }));
       setDeletingMember(null);
       setEditing(null);
       await onRefresh();
     } catch (err) {
-      setEditErr(err instanceof ApiError ? err.message : '移除失败，请稍后重试');
+      setEditErr(formatMemberMutationError(err, t('members.removeFailed'), t));
       setDeletingMember(null);
     } finally {
       setEditBusy(false);
@@ -340,10 +359,10 @@ export function MembersSharesView({
     try {
       const res = await hubApi.rotateMemberWebLink(groupId, m.user_id);
       setLinkModal({ member: { ...m, has_web_link: true }, url: res.web_login_url });
-      notify('已生成新的专属登录链接，旧链接已自动作废');
+      notify(t('members.linkRotatedToast'));
       await onRefresh();
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : '生成链接失败，请稍后重试');
+      notify(err instanceof ApiError ? err.message : t('members.linkRotateFailed'));
     } finally {
       setLinkBusy(false);
     }
@@ -354,10 +373,10 @@ export function MembersSharesView({
     try {
       await hubApi.revokeMemberWebLink(groupId, m.user_id);
       setLinkModal({ member: { ...m, has_web_link: false }, url: null });
-      notify('已作废该成员的专属登录链接');
+      notify(t('members.linkRevokedToast'));
       await onRefresh();
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : '作废链接失败，请稍后重试');
+      notify(err instanceof ApiError ? err.message : t('members.linkRevokeFailed'));
     } finally {
       setLinkBusy(false);
     }
@@ -375,32 +394,31 @@ export function MembersSharesView({
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold tracking-tight text-foreground">成员与份额</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            为每位成员绑定 Google 邮箱并管理配额占比；发给家人仅需 1
-            个专属链接，成员可在看板内自助连接设备。
-          </p>
+          <h2 className="text-lg font-semibold tracking-tight text-foreground">
+            {t('members.title')}
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">{t('members.desc')}</p>
         </div>
         <Button type="button" size="sm" onClick={openAddModal}>
-          + 添加成员
+          {t('members.add')}
         </Button>
       </div>
 
       <div className="flex flex-col gap-4 rounded-2xl bg-card p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <span className="text-sm font-medium text-foreground">份额分配模式</span>
+          <span className="text-sm font-medium text-foreground">{t('members.modeLabel')}</span>
           <Tabs
             value={shareMode}
             onValueChange={(v) => {
               if (!shareBusy) void switchShareMode(v as ShareMode);
             }}
           >
-            <TabsList aria-label="份额分配模式" surface="card">
+            <TabsList aria-label={t('members.modeAria')} surface="card">
               <TabsTrigger value="equal" disabled={shareBusy}>
-                自动均分（活跃成员平分 100%）
+                {t('members.modeEqual')}
               </TabsTrigger>
               <TabsTrigger value="custom" disabled={shareBusy}>
-                自定义份额
+                {t('members.modeCustom')}
               </TabsTrigger>
             </TabsList>
           </Tabs>
@@ -409,11 +427,11 @@ export function MembersSharesView({
         {visibleMembers.length === 0 ? (
           <EmptyStateCard
             icon={<Users className="size-5" aria-hidden="true" />}
-            title="该家庭组还没有成员"
-            description="添加家庭成员的 Google 邮箱并分配份额，随后可分享专属链接或绑定设备。"
+            title={t('members.emptyTitle')}
+            description={t('members.emptyDesc')}
             action={
               <Button type="button" size="sm" onClick={openAddModal}>
-                + 添加成员
+                {t('members.add')}
               </Button>
             }
             className="rounded-xl border border-border bg-background"
@@ -423,19 +441,19 @@ export function MembersSharesView({
             <table className="w-full min-w-170 border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-                  <th className="px-4 py-2.5 font-medium">成员</th>
-                  <th className="px-4 py-2.5 font-medium">Google 邮箱</th>
+                  <th className="px-4 py-2.5 font-medium">{t('members.colMember')}</th>
+                  <th className="px-4 py-2.5 font-medium">{t('members.colEmail')}</th>
                   <th className="px-4 py-2.5 font-medium">
                     <span className="inline-flex items-center gap-1">
-                      <span>状态</span>
+                      <span>{t('members.colStatus')}</span>
                       <InfoTip
-                        content="暂停份额：休假时临时暂停分配（份额置为 0%），不吊销权限；移出家庭组：立即吊销专属链接与设备，但本周期已用额度保留在物理总消耗中以防虚高。"
-                        label="状态说明"
+                        content={t('members.statusTip')}
+                        label={t('members.statusTipLabel')}
                       />
                     </span>
                   </th>
-                  <th className="px-4 py-2.5 text-right font-medium">份额占比</th>
-                  <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                  <th className="px-4 py-2.5 text-right font-medium">{t('members.colShare')}</th>
+                  <th className="px-4 py-2.5 text-right font-medium">{t('members.colActions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
@@ -455,8 +473,8 @@ export function MembersSharesView({
                           <div className="flex min-w-0 items-center">
                             <span className="truncate">{m.display_name}</span>
                             {isMe && (
-                              <span className="shrink-0 text-xs font-normal text-muted-foreground">
-                                （我）
+                              <span className="shrink-0 whitespace-pre text-xs font-normal text-muted-foreground">
+                                {t('members.meSuffix')}
                               </span>
                             )}
                           </div>
@@ -468,12 +486,12 @@ export function MembersSharesView({
                             {m.google_email}
                           </span>
                         ) : (
-                          <Badge variant="warning">未绑定邮箱</Badge>
+                          <Badge variant="warning">{t('members.emailUnbound')}</Badge>
                         )}
                       </td>
                       <td className="px-4 py-3">
                         <Badge variant={isActive ? 'success' : 'muted'}>
-                          {MEMBER_STATUS_LABELS[m.status]}
+                          {memberStatusLabel(m.status)}
                         </Badge>
                       </td>
                       <td className="px-4 py-3 text-right">
@@ -493,7 +511,7 @@ export function MembersSharesView({
                               suffix="%"
                               compact
                               className="w-24"
-                              ariaLabel={`${m.display_name} 份额占比`}
+                              ariaLabel={t('members.shareAria', { name: m.display_name })}
                             />
                           </div>
                         ) : (
@@ -504,13 +522,16 @@ export function MembersSharesView({
                         <div className="inline-flex items-center justify-end gap-1">
                           {m.role !== 'admin' && (
                             <ActionIconButton
-                              label="专属链接"
+                              label={t('members.linkAria')}
                               onClick={() => void openLinkModal(m)}
                             >
                               <Link2 className="size-3.5" />
                             </ActionIconButton>
                           )}
-                          <ActionIconButton label="编辑成员" onClick={() => openEditMember(m)}>
+                          <ActionIconButton
+                            label={t('members.editAria')}
+                            onClick={() => openEditMember(m)}
+                          >
                             <Pencil className="size-3.5" />
                           </ActionIconButton>
                         </div>
@@ -526,17 +547,18 @@ export function MembersSharesView({
         {shareMode === 'custom' && activeMembers.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3.5">
             <div className={cn('text-sm', isCustomSumValid ? 'text-success' : 'text-destructive')}>
-              活跃成员合计：<strong className="tnum font-semibold">{draftSum.toFixed(1)}%</strong>
+              {t('members.sumPrefix')}
+              <strong className="tnum font-semibold">{draftSum.toFixed(1)}%</strong>
               {!isCustomSumValid && (
-                <span className="ml-1 text-xs">（必须等于 100.0% 才能保存）</span>
+                <span className="ml-1 text-xs">{t('members.sumMustBe100')}</span>
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Button type="button" variant="ghost" size="sm" onClick={applyEqualDraft}>
-                一键均分
+                {t('members.equalize')}
               </Button>
               <Button type="button" variant="secondary" size="sm" onClick={normalizeDraftTo100}>
-                按比例折算为 100%
+                {t('members.normalize')}
               </Button>
               <Button
                 type="button"
@@ -544,7 +566,7 @@ export function MembersSharesView({
                 onClick={saveCustomShares}
                 disabled={shareBusy || !isCustomSumValid || !hasShareChanges}
               >
-                {shareBusy ? '保存中…' : '保存份额'}
+                {shareBusy ? t('members.saving') : t('members.saveShare')}
               </Button>
             </div>
           </div>
@@ -566,13 +588,13 @@ export function MembersSharesView({
       >
         <DialogContent className="sm:max-w-115">
           <DialogHeader>
-            <DialogTitle>添加家庭成员</DialogTitle>
+            <DialogTitle>{t('members.addTitle')}</DialogTitle>
           </DialogHeader>
           <form onSubmit={handleAddMember} className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <DialogBody className="flex flex-col gap-4">
               <div className="flex flex-col gap-1.5">
                 <label htmlFor={addNameId} className="text-xs font-medium text-muted-foreground">
-                  成员昵称
+                  {t('members.nameLabel')}
                 </label>
                 <Input
                   id={addNameId}
@@ -586,7 +608,7 @@ export function MembersSharesView({
               </div>
               <div className="flex flex-col gap-1.5">
                 <label htmlFor={addEmailId} className="text-xs font-medium text-muted-foreground">
-                  Google 邮箱
+                  {t('members.emailLabel')}
                 </label>
                 <Input
                   id={addEmailId}
@@ -596,17 +618,16 @@ export function MembersSharesView({
                   placeholder="bob@gmail.com"
                 />
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  成员在电脑上运行 CLI 绑定后，将自动锁定并只采集此 Google
-                  邮箱的用量，忽略其个人账号。
+                  {t('members.emailHint')}
                 </p>
               </div>
               <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
                 <div className="min-w-0 flex-1">
                   <label htmlFor={addIsAdminId} className="text-sm font-medium text-foreground">
-                    标记为我（管理员本组账号）
+                    {t('members.markAsMe')}
                   </label>
                   <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                    开启后右上角与看板将以此成员显示你的个人配额
+                    {t('members.markAsMeHint')}
                   </p>
                 </div>
                 <Switch
@@ -631,10 +652,14 @@ export function MembersSharesView({
                 disabled={addBusy}
                 onClick={() => setShowAdd(false)}
               >
-                取消
+                {t('members.addCancel')}
               </Button>
               <Button type="submit" size="sm" disabled={addBusy || addName.trim().length === 0}>
-                {addBusy ? '添加中…' : addIsAdmin ? '添加成员' : '添加并生成专属链接'}
+                {addBusy
+                  ? t('members.addBusy')
+                  : addIsAdmin
+                    ? t('members.addSubmit')
+                    : t('members.addAndLink')}
               </Button>
             </DialogFooter>
           </form>
@@ -650,7 +675,7 @@ export function MembersSharesView({
       >
         <DialogContent className="sm:max-w-115">
           <DialogHeader>
-            <DialogTitle>编辑成员</DialogTitle>
+            <DialogTitle>{t('members.editTitle')}</DialogTitle>
           </DialogHeader>
           <form
             onSubmit={handleSaveMember}
@@ -659,7 +684,7 @@ export function MembersSharesView({
             <DialogBody className="flex flex-col gap-4">
               <div className="flex flex-col gap-1.5">
                 <label htmlFor={editNameId} className="text-xs font-medium text-muted-foreground">
-                  成员昵称
+                  {t('members.nameLabel')}
                 </label>
                 <Input
                   id={editNameId}
@@ -672,7 +697,7 @@ export function MembersSharesView({
               </div>
               <div className="flex flex-col gap-1.5">
                 <label htmlFor={editEmailId} className="text-xs font-medium text-muted-foreground">
-                  Google 邮箱
+                  {t('members.emailLabel')}
                 </label>
                 <Input
                   id={editEmailId}
@@ -684,30 +709,30 @@ export function MembersSharesView({
               </div>
               <div className="flex flex-col gap-1.5">
                 <label htmlFor={editStatusId} className="text-xs font-medium text-muted-foreground">
-                  配额状态
+                  {t('members.statusLabel')}
                 </label>
                 <SimpleSelect
                   id={editStatusId}
                   value={editStatus}
                   options={[
-                    { value: 'active', label: '正常（参与配额分配）' },
+                    { value: 'active', label: t('members.statusActiveOption') },
                     {
                       value: 'paused',
-                      label: '暂停份额',
-                      hint: '保留成员与查看权限，本周期份额为 0%',
+                      label: t('memberStatus.paused'),
+                      hint: t('members.statusPausedHint'),
                     },
                   ]}
                   onValueChange={(val) => setEditStatus(val as MemberStatus)}
-                  ariaLabel="配额状态"
+                  ariaLabel={t('members.statusAria')}
                 />
               </div>
               <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
                 <div className="min-w-0 flex-1">
                   <label htmlFor={editIsAdminId} className="text-sm font-medium text-foreground">
-                    标记为我（管理员本组账号）
+                    {t('members.markAsMe')}
                   </label>
                   <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                    开启后右上角与看板将以此成员显示你的个人配额
+                    {t('members.markAsMeHint')}
                   </p>
                 </div>
                 <Switch
@@ -734,7 +759,7 @@ export function MembersSharesView({
                 }}
                 disabled={editBusy}
               >
-                移除该成员
+                {t('members.remove')}
               </Button>
               <div className="flex items-center gap-2">
                 <Button
@@ -744,10 +769,10 @@ export function MembersSharesView({
                   disabled={editBusy}
                   onClick={() => setEditing(null)}
                 >
-                  取消
+                  {t('members.addCancel')}
                 </Button>
                 <Button type="submit" size="sm" disabled={editBusy || !hasEditChanges}>
-                  {editBusy ? '保存中…' : '保存修改'}
+                  {editBusy ? t('members.saving') : t('members.saveEdit')}
                 </Button>
               </div>
             </DialogFooter>
@@ -764,12 +789,15 @@ export function MembersSharesView({
       >
         <DialogContent className="sm:max-w-130">
           <DialogHeader>
-            <DialogTitle>{linkModal?.member.display_name} 的专属链接</DialogTitle>
+            <DialogTitle>
+              {t('members.linkTitle', { name: linkModal?.member.display_name ?? '' })}
+            </DialogTitle>
           </DialogHeader>
           <DialogBody className="flex flex-col gap-4">
             <p className="text-sm leading-relaxed text-muted-foreground">
-              发给成员这 <strong className="text-foreground">1 个链接</strong>
-              即可。打开后自动免密进入看板，可在「我的设备」里自助绑定电脑设备。
+              {t('members.linkDescPre')}
+              <strong className="text-foreground">{t('members.linkAmount')}</strong>
+              {t('members.linkDescPost')}
             </p>
 
             {linkModal?.url ? (
@@ -779,17 +807,19 @@ export function MembersSharesView({
                 </code>
                 <CopyIconButton
                   text={linkModal.url}
-                  label="复制专属链接"
+                  label={t('members.linkCopyAria')}
                   variant="secondary"
                   size="icon-xs"
-                  onCopied={(ok) => notify(ok ? '已复制成员专属链接' : '复制失败，请手动选中复制')}
+                  onCopied={(ok) =>
+                    notify(ok ? t('members.linkCopiedToast') : t('members.copyFailedToast'))
+                  }
                 />
               </div>
             ) : (
               <div className="rounded-xl border border-border bg-muted/70 px-3.5 py-3 text-xs leading-relaxed text-muted-foreground">
                 {linkModal?.member.has_web_link
-                  ? '出于安全考虑，旧链接仅在生成当次完整显示。如需重新发送，请点击下方「重新生成链接」（旧链接将立即失效）。'
-                  : '当前未启用专属链接，点击下方按钮立即生成。'}
+                  ? t('members.linkHidden')
+                  : t('members.linkDisabled')}
               </div>
             )}
           </DialogBody>
@@ -802,7 +832,7 @@ export function MembersSharesView({
                 onClick={() => linkModal && handleRevokeLink(linkModal.member)}
                 disabled={linkBusy}
               >
-                作废链接
+                {t('members.revokeLink')}
               </Button>
             ) : (
               <span />
@@ -816,13 +846,13 @@ export function MembersSharesView({
                 disabled={linkBusy}
               >
                 {linkBusy
-                  ? '处理中…'
+                  ? t('members.processing')
                   : linkModal?.member.has_web_link
-                    ? '重新生成链接'
-                    : '生成链接'}
+                    ? t('members.regenerateLink')
+                    : t('members.generateLink')}
               </Button>
               <Button type="button" size="sm" onClick={() => setLinkModal(null)}>
-                完成
+                {t('members.done')}
               </Button>
             </div>
           </DialogFooter>
@@ -831,9 +861,9 @@ export function MembersSharesView({
 
       <ConfirmDialog
         open={Boolean(deletingMember)}
-        title={`移除成员「${deletingMember?.display_name ?? ''}」？`}
-        description="移除后其专属链接和设备权限将立即失效，本周期已用额度保留在全池总消耗中。"
-        confirmLabel="移除成员"
+        title={t('members.removeConfirmTitle', { name: deletingMember?.display_name ?? '' })}
+        description={t('members.removeConfirmDesc')}
+        confirmLabel={t('members.removeConfirmBtn')}
         danger
         busy={editBusy}
         onConfirm={confirmDeleteMember}

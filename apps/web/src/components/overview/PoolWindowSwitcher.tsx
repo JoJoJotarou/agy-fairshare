@@ -1,5 +1,6 @@
 import { CalendarDays, Clock } from 'lucide-react';
 import {
+  capSourceLabel,
   formatShareHeadline,
   stateBadge,
   toneBarClass,
@@ -8,9 +9,10 @@ import { InfoTip } from '@/components/shared/AppPrimitives';
 import { PoolBrandIcon } from '@/components/shared/BrandIcons';
 import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 import type { PoolId, PoolSnapshot, WindowSnapshot, WindowType } from '@/types';
-import { formatCapSource, formatCountdown, formatUsd } from '@/utils';
+import { formatCountdown, formatUsd } from '@/utils';
 
 export function PoolWindowSwitcher({
   pool,
@@ -29,47 +31,48 @@ export function PoolWindowSwitcher({
   activeSnap: WindowSnapshot;
   nowMs: number;
 }) {
+  const { locale, t } = useI18n();
   return (
     <>
       {/* Top Pool Switcher & Baseline Meta Row */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Tabs value={pool} onValueChange={(v) => onPoolChange(v as PoolId)}>
-          <TabsList tone={pool} aria-label="额度池">
+          <TabsList tone={pool} aria-label={t('overview.pool.aria')}>
             <TabsTrigger value="gemini" tone="gemini">
               <PoolBrandIcon poolId="gemini" className="size-3.5" />
-              <span>Gemini 池</span>
+              <span>{t('dashboard.pool.gemini')}</span>
             </TabsTrigger>
             <TabsTrigger value="3p" tone="3p">
               <PoolBrandIcon poolId="3p" className="size-3.5" />
-              <span>3P 池</span>
+              <span>{t('dashboard.pool.thirdParty')}</span>
             </TabsTrigger>
           </TabsList>
         </Tabs>
 
         <div className="tnum flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <span>
-            满池估算基准{' '}
+            {t('overview.pool.capBaseline')}{' '}
             <strong className="font-semibold text-foreground">
               ~{formatUsd(activeSnap.cap_usd)}
             </strong>
           </span>
-          <Badge variant="muted">{formatCapSource(activeSnap.cap_source)}</Badge>
+          <Badge variant="muted">{capSourceLabel(t, activeSnap.cap_source)}</Badge>
           <InfoTip
-            content="Google 官方仅公布全池剩余 %，不公布美元额度。满池基准始终是用于家庭公平分摊的估算尺子：初始按套餐经验预设；攒够 3 段干净官方快照后按「本地估算消耗 ÷ 官方降幅」取中位数自动校准（仍为估算）；管理员也可在组配置中手动设定。"
-            label="满池估算基准说明"
+            content={t('overview.pool.capTip')}
+            label={t('overview.pool.capTipLabel')}
             align="right"
           />
         </div>
       </div>
 
       {/* Dual-Window Overview Switcher Strip (5h / 7d) */}
-      <section aria-label="统计窗口切换">
+      <section aria-label={t('overview.pool.windowSwitchAria')}>
         <Tabs value={win} onValueChange={(v) => onWinChange(v as WindowType)}>
-          <TabsList variant="cards" aria-label="时间窗口">
+          <TabsList variant="cards" aria-label={t('overview.pool.windowAria')}>
             {(['5h', '7d'] as WindowType[]).map((wt) => {
               const s = wt === '5h' ? activePoolState.w5h : activePoolState.w7d;
-              const summary = formatShareHeadline(s);
-              const summaryTone = stateBadge(s.status, s.remaining_reason).tone;
+              const summary = formatShareHeadline(t, s);
+              const summaryTone = stateBadge(t, s.status, s.remaining_reason).tone;
               const barW =
                 summary.usedPct === null || summary.isPaused
                   ? 0
@@ -89,10 +92,12 @@ export function PoolWindowSwitcher({
                         )}
                         aria-hidden="true"
                       />
-                      <span>{wt === '5h' ? '5 小时周期' : '7 天周期'}</span>
+                      <span>
+                        {wt === '5h' ? t('overview.pool.window5h') : t('overview.pool.window7d')}
+                      </span>
                     </span>
                     <span className="tnum text-xs whitespace-nowrap text-muted-foreground">
-                      {formatCountdown(s.reset_at, nowMs)}
+                      {formatCountdown(s.reset_at, nowMs, locale)}
                     </span>
                   </div>
 
@@ -125,8 +130,10 @@ export function PoolWindowSwitcher({
                     </span>
                     <span className="text-muted-foreground">
                       {s.official_remaining_pct !== null
-                        ? `全池剩 ${s.official_remaining_pct.toFixed(1)}%`
-                        : '全池待刷新'}
+                        ? t('overview.pool.poolLeft', {
+                            pct: s.official_remaining_pct.toFixed(1),
+                          })
+                        : t('overview.pool.poolPending')}
                     </span>
                   </div>
                 </TabsTrigger>

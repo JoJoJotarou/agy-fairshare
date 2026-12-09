@@ -11,8 +11,8 @@ import {
 import { PoolBrandIcon } from '@/components/shared/BrandIcons';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { useI18n } from '@/i18n';
 import type { PoolId, WindowType } from '@/types';
-import { formatCapSource } from '@/utils';
 
 export function WindowCapsCard({
   section,
@@ -21,6 +21,7 @@ export function WindowCapsCard({
   onRefresh,
   notify,
 }: WindowCapsCardProps) {
+  const { t } = useI18n();
   const [capDrafts, setCapDrafts] = useState<Record<string, string>>({});
   const [capErrors, setCapErrors] = useState<Record<string, string>>({});
   const prevSavedCapsRef = useRef<Record<string, string>>({});
@@ -74,7 +75,7 @@ export function WindowCapsCard({
     const key = `${pool}:${win}`;
     const val = Number(capDrafts[key]);
     if (!Number.isFinite(val) || val <= 0) {
-      setCapErrors((prev) => ({ ...prev, [key]: '估算基准金额须大于 0' }));
+      setCapErrors((prev) => ({ ...prev, [key]: t('settings.caps.capInvalid') }));
       return;
     }
     setCapErrors((prev) => {
@@ -85,10 +86,16 @@ export function WindowCapsCard({
     setWinBusyKey(key);
     try {
       await hubApi.overrideWindowCap(groupId, pool, win, val);
-      notify(`已更新 ${pool === 'gemini' ? 'Gemini' : '3P'} ${win} 估算基准为 $${val}`);
+      notify(
+        t('settings.caps.capUpdatedToast', {
+          pool: pool === 'gemini' ? 'Gemini' : '3P',
+          window: win,
+          value: val,
+        }),
+      );
       await onRefresh();
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : '更新估算基准失败，请稍后重试');
+      notify(err instanceof ApiError ? err.message : t('settings.caps.capUpdateFailed'));
     } finally {
       setWinBusyKey(null);
     }
@@ -103,10 +110,10 @@ export function WindowCapsCard({
     try {
       if (action === 'reset') {
         await hubApi.resetWindow(groupId, pool, win);
-        notify(`已重置 ${label} 统计起点`);
+        notify(t('settings.caps.resetToast', { label }));
       } else {
         await hubApi.recalibrateWindow(groupId, pool, win);
-        notify(`已触发 ${label} 自动重新校准`);
+        notify(t('settings.caps.recalibrateToast', { label }));
       }
       setWinConfirm(null);
       await onRefresh();
@@ -115,8 +122,8 @@ export function WindowCapsCard({
         err instanceof ApiError
           ? err.message
           : action === 'reset'
-            ? '重置失败，请稍后重试'
-            : '触发校准失败，请稍后重试',
+            ? t('settings.caps.resetFailed')
+            : t('settings.caps.recalibrateFailed'),
       );
     } finally {
       setWinBusyKey(null);
@@ -127,6 +134,12 @@ export function WindowCapsCard({
     ? `${winConfirm.pool === 'gemini' ? 'Gemini' : '3P'} ${winConfirm.win}`
     : '';
 
+  function capSourceLabel(src: string): string {
+    if (src === 'auto_median') return t('settings.caps.sourceAutoMedian');
+    if (src === 'admin_override') return t('settings.caps.sourceManual');
+    return t('settings.caps.sourcePreset');
+  }
+
   if (section !== 'rules') return null;
 
   return (
@@ -135,34 +148,30 @@ export function WindowCapsCard({
       <div className="flex flex-col gap-4 rounded-2xl bg-card p-5">
         <div>
           <h3 className="inline-flex items-center gap-1.5 text-base font-semibold text-foreground">
-            <span>窗口估算基准与起算点</span>
-            <InfoTip
-              content="满池基准均为估算值：预设估算为项目经验初值；校准估算在采集 3 段干净官方快照后反推中位数并覆盖预设；手动保存后将锁定为手动基准，不再被自动校准改写。仅在官方异常提前清零时才需点击「重置窗口计数」。"
-              label="窗口估算基准与重置说明"
-            />
+            <span>{t('settings.caps.title')}</span>
+            <InfoTip content={t('settings.caps.tip')} label={t('settings.caps.tipLabel')} />
           </h3>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            调整各模型池的 5 小时 / 7 天估算满池基准（仅用于家庭分摊参考，非 Google
-            官方美元额度），或重置窗口计数与自动校准状态。
-          </p>
+          <p className="mt-0.5 text-xs text-muted-foreground">{t('settings.caps.desc')}</p>
         </div>
 
         <div className="overflow-x-auto rounded-xl border border-border bg-background">
           <table className="w-full min-w-155 border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-                <th className="px-4 py-2.5 font-medium">模型池 / 周期</th>
+                <th className="px-4 py-2.5 font-medium">{t('settings.caps.colPool')}</th>
                 <th className="px-4 py-2.5 font-medium">
                   <span className="inline-flex items-center gap-1">
-                    <span>基准来源</span>
+                    <span>{t('settings.caps.colSource')}</span>
                     <InfoTip
-                      content="预设估算、校准估算与手动基准均为分摊参考值，非 Google 官方公布的美元额度。"
-                      label="基准来源说明"
+                      content={t('settings.caps.sourceTip')}
+                      label={t('settings.caps.sourceTipLabel')}
                     />
                   </span>
                 </th>
-                <th className="px-4 py-2.5 font-medium">估算基准 (USD)</th>
-                <th className="px-4 py-2.5 text-right font-medium">操作</th>
+                <th className="px-4 py-2.5 font-medium">{t('settings.caps.colCap')}</th>
+                <th className="px-4 py-2.5 text-right font-medium">
+                  {t('settings.caps.colActions')}
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
@@ -188,7 +197,7 @@ export function WindowCapsCard({
                       </div>
                     </td>
                     <td className="px-4 py-3">
-                      <Badge variant="muted">{formatCapSource(w.cap_source)}</Badge>
+                      <Badge variant="muted">{capSourceLabel(w.cap_source)}</Badge>
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex flex-col gap-1">
@@ -213,7 +222,10 @@ export function WindowCapsCard({
                             prefix="$"
                             compact
                             className="w-28"
-                            ariaLabel={`${w.pool_id === 'gemini' ? 'Gemini' : '3P'} ${w.window_type} 估算基准`}
+                            ariaLabel={t('settings.caps.capAria', {
+                              pool: w.pool_id === 'gemini' ? 'Gemini' : '3P',
+                              window: w.window_type,
+                            })}
                             ariaInvalid={Boolean(capErr)}
                             ariaDescribedBy={capErr ? capErrId : undefined}
                           />
@@ -224,7 +236,7 @@ export function WindowCapsCard({
                             disabled={busy || !hasCapChanges}
                             onClick={() => void saveCap(w.pool_id, w.window_type)}
                           >
-                            保存
+                            {t('settings.caps.save')}
                           </Button>
                         </div>
                         {capErr && (
@@ -237,7 +249,7 @@ export function WindowCapsCard({
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center justify-end gap-1">
                         <ActionIconButton
-                          label="重置窗口计数"
+                          label={t('settings.caps.reset')}
                           disabled={busy}
                           onClick={() =>
                             setWinConfirm({
@@ -250,7 +262,7 @@ export function WindowCapsCard({
                           <RotateCcw className="size-3.5" />
                         </ActionIconButton>
                         <ActionIconButton
-                          label="重新校准基准"
+                          label={t('settings.caps.recalibrate')}
                           disabled={busy}
                           onClick={() =>
                             setWinConfirm({
@@ -275,13 +287,21 @@ export function WindowCapsCard({
       {/* Window Reset / Recalibrate Confirm */}
       <ConfirmDialog
         open={Boolean(winConfirm)}
-        title={winConfirm?.action === 'reset' ? '重置窗口统计起点' : '重新校准估算基准'}
+        title={
+          winConfirm?.action === 'reset'
+            ? t('settings.caps.confirmResetTitle')
+            : t('settings.caps.confirmRecalibrateTitle')
+        }
         description={
           winConfirm?.action === 'reset'
-            ? `将从当前时刻重新起算 ${winConfirmLabel} 的成员消耗，仅建议在官方配额异常提前清零时使用。`
-            : `将重置 ${winConfirmLabel} 的校准样本，并在采集满 3 段干净官方快照后重新推算满池基准。`
+            ? t('settings.caps.confirmResetDesc', { label: winConfirmLabel })
+            : t('settings.caps.confirmRecalibrateDesc', { label: winConfirmLabel })
         }
-        confirmLabel={winConfirm?.action === 'reset' ? '重置窗口' : '重新校准'}
+        confirmLabel={
+          winConfirm?.action === 'reset'
+            ? t('settings.caps.confirmResetBtn')
+            : t('settings.caps.confirmRecalibrateBtn')
+        }
         danger={winConfirm?.action === 'reset'}
         busy={Boolean(winConfirm && winBusyKey === `${winConfirm.pool}:${winConfirm.win}`)}
         onConfirm={executeWindowConfirm}

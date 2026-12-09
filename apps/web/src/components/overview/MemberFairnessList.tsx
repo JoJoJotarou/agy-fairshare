@@ -1,6 +1,10 @@
 import { ChevronDown } from 'lucide-react';
 import { useState } from 'react';
-import { rowStatusLabel, toneTextClass } from '@/components/overview/overviewHelpers';
+import {
+  memberStatusLabel,
+  rowStatusLabel,
+  toneTextClass,
+} from '@/components/overview/overviewHelpers';
 import { InfoTip, UserAvatar } from '@/components/shared/AppPrimitives';
 import {
   cacheHitPct,
@@ -10,9 +14,10 @@ import {
   ZERO_TOKENS,
 } from '@/components/shared/TokenStats';
 import { Button } from '@/components/ui/button';
+import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 import type { FamilyMemberPoolRow, WindowType } from '@/types';
-import { formatRelativeTime, formatTokens, formatUsd, MEMBER_STATUS_LABELS } from '@/utils';
+import { formatRelativeTime, formatTokens, formatUsd } from '@/utils';
 
 export function MemberFairnessList({
   rows,
@@ -32,18 +37,18 @@ export function MemberFairnessList({
   nowMs: number;
 }) {
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
+  const { locale, t } = useI18n();
 
   return (
     <section className="mt-2">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
-          <h2 className="text-base font-semibold tracking-tight text-foreground">成员公平配额</h2>
-          <InfoTip
-            content="「已用」按计额金额（参考单价估算 × 模型倍率，如 Gemini 4 Carbon 按 3× 计入）计入共享池；「剩余」按估算满池基准 × 份额 − 已用推算，美元仅为分摊估算，非官方账单。点击任意成员行可查看 API 估算与 4 类 Token 构成。"
-            label="计额说明"
-          />
+          <h2 className="text-base font-semibold tracking-tight text-foreground">
+            {t('overview.fairness.title')}
+          </h2>
+          <InfoTip content={t('overview.fairness.tip')} label={t('overview.fairness.tipLabel')} />
         </div>
-        <span className="text-xs text-muted-foreground">点击成员行展开本窗 4 类 Token 构成</span>
+        <span className="text-xs text-muted-foreground">{t('overview.fairness.expandHint')}</span>
       </div>
 
       <div className="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-background">
@@ -72,7 +77,7 @@ export function MemberFairnessList({
                   ? 'var(--warning)'
                   : 'var(--foreground)';
 
-          const st = rowStatusLabel(snap.status, snap.remaining_reason);
+          const st = rowStatusLabel(t, snap.status, snap.remaining_reason);
           const isRowPaused =
             snap.remaining_reason === 'paused_or_zero_weight' || snap.status === 'N_A';
           const tok = snap.tokens ?? ZERO_TOKENS;
@@ -101,15 +106,15 @@ export function MemberFairnessList({
                     <div className="flex min-w-0 items-center text-sm font-semibold text-foreground">
                       <span className="truncate">{row.display_name}</span>
                       {isMe && (
-                        <span className="shrink-0 text-xs font-normal text-muted-foreground">
-                          （我）
+                        <span className="shrink-0 whitespace-pre text-xs font-normal text-muted-foreground">
+                          {t('overview.fairness.me')}
                         </span>
                       )}
                     </div>
                     <span className="text-xs text-muted-foreground">
                       {row.member_status !== 'active'
-                        ? MEMBER_STATUS_LABELS[row.member_status]
-                        : formatRelativeTime(flushed, nowMs)}
+                        ? memberStatusLabel(t, row.member_status)
+                        : formatRelativeTime(flushed, nowMs, locale)}
                     </span>
                   </div>
                 </div>
@@ -125,20 +130,33 @@ export function MemberFairnessList({
                       <div
                         className="absolute -inset-y-1 w-0.5 -translate-x-1/2 rounded-full bg-foreground/55"
                         style={{ left: `${fairX}%` }}
-                        aria-label={`约定份额 ${snap.user_fair_share_pct.toFixed(1)}%`}
+                        aria-label={t('overview.fairness.fairLineAria', {
+                          pct: snap.user_fair_share_pct.toFixed(1),
+                        })}
                       />
                     )}
                   </div>
                   <div className="tnum mt-1.5 flex items-center justify-between gap-2 text-xs text-muted-foreground">
                     <span>
                       {isRowPaused
-                        ? `已暂停 · 占全池 ${snap.user_pool_pct.toFixed(1)}%`
+                        ? t('overview.hero.pausedPoolPct', {
+                            pct: snap.user_pool_pct.toFixed(1),
+                          })
                         : snap.user_share_progress_pct !== null
-                          ? `个人已用 ${Math.round(snap.user_share_progress_pct)}% · 占全池 ${snap.user_pool_pct.toFixed(1)}%`
-                          : `暂无数据 · 占全池 ${snap.user_pool_pct.toFixed(1)}%`}
+                          ? t('overview.hero.usedPoolPct', {
+                              used: Math.round(snap.user_share_progress_pct),
+                              pool: snap.user_pool_pct.toFixed(1),
+                            })
+                          : t('overview.fairness.noDataPoolPct', {
+                              pct: snap.user_pool_pct.toFixed(1),
+                            })}
                     </span>
                     <span>
-                      {isRowPaused ? '不参与分配' : `份额 ${snap.user_fair_share_pct.toFixed(0)}%`}
+                      {isRowPaused
+                        ? t('overview.fairness.notParticipating')
+                        : t('overview.fairness.sharePct', {
+                            pct: snap.user_fair_share_pct.toFixed(0),
+                          })}
                     </span>
                   </div>
                 </div>
@@ -147,19 +165,26 @@ export function MemberFairnessList({
                 <div className="tnum flex items-center justify-between gap-4 md:contents">
                   <div className="flex flex-col md:items-end">
                     <span className="text-sm font-medium text-foreground">
-                      已用 ~{formatUsd(snap.user_quota_usd)}
+                      {t('overview.fairness.usedUsd', { usd: formatUsd(snap.user_quota_usd) })}
                     </span>
                     <span className="text-xs text-muted-foreground">
                       {tokTotal > 0
-                        ? `${formatTokens(tokTotal)} tok${hit !== null ? ` · 缓存 ${Math.round(hit)}%` : ''}`
-                        : '本窗暂无消耗'}
+                        ? hit !== null
+                          ? t('overview.fairness.tokCache', {
+                              tokens: formatTokens(tokTotal),
+                              hit: Math.round(hit),
+                            })
+                          : t('overview.fairness.tokOnly', { tokens: formatTokens(tokTotal) })
+                        : t('overview.fairness.noUsage')}
                     </span>
                   </div>
 
                   <div className="flex items-center gap-3 md:contents">
                     <div className="flex flex-col items-end">
                       <span className="text-sm font-semibold text-foreground">
-                        剩 ~{formatUsd(snap.user_remaining_quota_usd)}
+                        {t('overview.fairness.leftUsd', {
+                          usd: formatUsd(snap.user_remaining_quota_usd),
+                        })}
                       </span>
                       <span
                         className={cn(
@@ -194,27 +219,27 @@ export function MemberFairnessList({
                   <div className="tnum flex flex-col gap-3 border-t border-border/60 bg-background/70 px-4 py-4 sm:px-5 dark:bg-background/40">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                       <span>
-                        本窗 4 类 Token 构成（共{' '}
+                        {t('overview.fairness.drawerTitle')}{' '}
                         <strong className="font-semibold text-foreground">
                           {formatTokens(tokTotal)}
                         </strong>
                         {hit !== null && (
                           <>
-                            {' '}
-                            · 缓存命中{' '}
+                            {' · '}
+                            {t('overview.fairness.cacheHitLabel')}{' '}
                             <strong className="font-semibold text-foreground">
                               {hit.toFixed(1)}%
                             </strong>
                           </>
                         )}
-                        ）
                       </span>
                       <span>
-                        API 估算{' '}
+                        {t('overview.fairness.apiEstimate')}{' '}
                         <strong className="font-semibold text-foreground">
                           ~{formatUsd(snap.user_api_usd)}
                         </strong>{' '}
-                        · 计额消耗{' '}
+                        {' · '}
+                        {t('overview.fairness.quotaSpent')}{' '}
                         <strong className="font-semibold text-foreground">
                           ~{formatUsd(snap.user_quota_usd)}
                         </strong>

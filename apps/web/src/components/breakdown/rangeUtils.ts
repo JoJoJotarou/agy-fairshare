@@ -1,28 +1,28 @@
-import type { Locale } from '@/i18n';
+import type { Locale, MessageKey } from '@/i18n';
 import type { BreakdownRange } from '@/types';
 
 export const BREAKDOWN_RANGE_OPTIONS: ReadonlyArray<{
   value: BreakdownRange;
-  label: string;
+  labelKey: MessageKey;
 }> = [
-  { value: '5h', label: '5h' },
-  { value: 'today', label: '今天' },
-  { value: '7d', label: '7天' },
-  { value: '30d', label: '30天' },
+  { value: '5h', labelKey: 'breakdown.rangeLabel.5h' },
+  { value: 'today', labelKey: 'breakdown.rangeLabel.today' },
+  { value: '7d', labelKey: 'breakdown.rangeLabel.7d' },
+  { value: '30d', labelKey: 'breakdown.rangeLabel.30d' },
 ];
 
-export const BREAKDOWN_RANGE_TITLES: Record<BreakdownRange, string> = {
-  '5h': '近 5 小时',
-  today: '今日',
-  '7d': '近 7 天',
-  '30d': '近 30 天',
+export const BREAKDOWN_RANGE_TITLE_KEYS: Record<BreakdownRange, MessageKey> = {
+  '5h': 'breakdown.rangeTitle.5h',
+  today: 'breakdown.rangeTitle.today',
+  '7d': 'breakdown.rangeTitle.7d',
+  '30d': 'breakdown.rangeTitle.30d',
 };
 
-export const BREAKDOWN_RANGE_KPI_PREFIX: Record<BreakdownRange, string> = {
-  '5h': '5 小时',
-  today: '今日',
-  '7d': '7 天',
-  '30d': '30 天',
+export const BREAKDOWN_RANGE_KPI_KEYS: Record<BreakdownRange, MessageKey> = {
+  '5h': 'breakdown.rangeKpi.5h',
+  today: 'breakdown.rangeKpi.today',
+  '7d': 'breakdown.rangeKpi.7d',
+  '30d': 'breakdown.rangeKpi.30d',
 };
 
 interface DateParts {

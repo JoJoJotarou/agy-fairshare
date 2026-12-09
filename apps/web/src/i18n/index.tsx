@@ -67,6 +67,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (typeof document !== 'undefined') {
       document.documentElement.lang = locale;
+      document.title = translate(locale, 'app.pageTitle');
     }
     try {
       if (typeof window !== 'undefined') {
