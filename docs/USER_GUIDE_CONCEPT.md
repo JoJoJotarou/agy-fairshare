@@ -10,17 +10,17 @@
 
 不同成员的使用习惯不同，只需先确认自己属于哪一类：
 
-| 你的情况 | 推荐做法 | 需要设环境变量吗？ | 需要装对话插件吗？ |
-| :--- | :--- | :--- | :--- |
-| **电脑里只登这 1 个家庭号**（单账号专用） | 正常安装并运行 `agy-fairshare enroll`，遇到 CLI / T3 实例询问时回答 `y` 即可 | **不需要（零配置）** | 可选（装了可在对话前看本地超额提示） |
+| 你的情况                                                  | 推荐做法                                                                                                  | 需要设环境变量吗？     | 需要装对话插件吗？                         |
+| :-------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- | :--------------------- | :----------------------------------------- |
+| **电脑里只登这 1 个家庭号**（单账号专用）                 | 正常安装并运行 `agy-fairshare enroll`，遇到 CLI / T3 实例询问时回答 `y` 即可                              | **不需要（零配置）**   | 可选（装了可在对话前看本地超额提示）       |
 | **同一台电脑既用家庭号，又用个人号/公司号**（多账号切换） | 为 CLI / T3 设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 并重登一次；同时执行 `agy-fairshare install-plugin` | **需要（防跨端顶号）** | **强烈建议安装**（防同一聊天窗口切号串账） |
-| **T3 Code 里建了多个实例**（如 `家庭` + `个人`） | 为各个 T3 实例分别设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`（或只对家庭专用实例在 `enroll` 时回答 `y`） | **多账号实例推荐设置** | T3 本身按实例物理隔离 |
+| **T3 Code 里建了多个实例**（如 `家庭` + `个人`）          | 为各个 T3 实例分别设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`（或只对家庭专用实例在 `enroll` 时回答 `y`）   | **多账号实例推荐设置** | T3 本身按实例物理隔离                      |
 
 ---
 
 ## 1. 安装与升级采集程序
 
-采集程序是一个零依赖的 Go 单文件二进制 `agy-fairshare`（不依赖 Node / Python）。
+采集程序是一个零 CGO 静态单文件 Go 二进制 `agy-fairshare`（不依赖 Node / Python 运行时）。
 
 ### macOS / Linux / Remote SSH
 
@@ -29,13 +29,14 @@
 curl -fsSL https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/install.sh | sh
 ```
 
-如果本地克隆了仓库并希望直接从源码编译（需要 Go 1.22+）：
+如果本地克隆了仓库并希望直接从源码编译（需要 Go 1.26+）：
 
 ```sh
 ./scripts/install.sh --from-source
 ```
 
 > **PATH 提示**：若终端提示 `agy-fairshare: command not found`，请确认 `~/.local/bin` 已加入 `~/.zshrc` 或 `~/.bashrc`：
+>
 > ```sh
 > export PATH="$HOME/.local/bin:$PATH"
 > ```
@@ -67,14 +68,12 @@ irm https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/ins
 agy-fairshare enroll --hub "https://your-family.workers.dev" --code "ENROLL_CODE_FROM_ADMIN"
 ```
 
-也可以一步顺便把插件和后台服务一起装好：
+注册完成后，再按下面的顺序执行两条独立命令（每一步都可单独排查，无需一次性合并）：
 
 ```sh
-agy-fairshare enroll \
-  --hub "https://your-family.workers.dev" \
-  --code "ENROLL_CODE_FROM_ADMIN" \
-  --install-plugin \
-  --install-service
+agy-fairshare install-plugin      # 可选但推荐：同窗口切号防串账 + 对话内本地超额提醒
+agy-fairshare service install     # 注册开机/登录自启并立即运行
+agy-fairshare doctor              # 8 项健康体检（分享截图可加 --redact 脱敏邮箱）
 ```
 
 ### 注册时会发生什么？
@@ -83,7 +82,7 @@ agy-fairshare enroll \
 2. **交互式单账号引导（无需手改 JSON）**：如果本机还没有生成 CLI 或 T3 实例的本地 OAuth token 文件，`enroll` 会自动探测到：
    - 本机 **T3 Code** 中的各 Antigravity 实例（直接显示你在 T3 界面里命名的友好名称，例如 `Antigravity` / `Ultra`）
    - 本机 **Antigravity CLI**（`~/.gemini/antigravity-cli/brain`）
-   并向你确认是否仅在这些端里使用当前家庭账号（`[y/N]`）。回答 `y` 后会自动写入 `t3_instances` 或 `trusted_clients: ["antigravity-cli"]`。
+     并向你确认是否仅在这些端里使用当前家庭账号（`[y/N]`）。回答 `y` 后会自动写入 `t3_instances` 或 `trusted_clients: ["antigravity-cli"]`。
 3. **非交互 / 脚本化注册**：CI 或脚本环境可加 `--non-interactive`，按需配合 `--trust-cli` 或 `--t3-instance <id>`。
 
 ### 注册后随时调整信任名单（`trust`）
@@ -118,11 +117,11 @@ agy-fairshare service uninstall    # 卸载自启服务（保留配置文件）
 
 各平台实现说明（**macOS 15.7.2 已实机验证；Linux 与 Windows 路径及服务管理器已完成跨平台编译与完整单元测试，待对应系统实机进一步验证**）：
 
-| 平台 | 服务机制 | 配置/单元位置 | 注意事项 |
-| :--- | :--- | :--- | :--- |
-| **macOS** | `launchd`（`com.agy-fairshare.collector`） | `~/Library/LaunchAgents/com.agy-fairshare.collector.plist` | 登录桌面自动启动，异常退出自动拉起 |
-| **Linux / Remote SSH** | `systemd --user`（`agy-fairshare.service`） | `~/.config/systemd/user/agy-fairshare.service` | **远程 SSH 必看**：若退出 SSH 后进程被系统回收，请执行一次 `sudo loginctl enable-linger $USER`（`service install` / `status` 会自动检测并提示） |
-| **Windows** | 任务计划程序（`agy-fairshare`）+ 隐藏窗口 VBS 启动器 | `~/.agy-fairshare/collector-launch.vbs` + `collector-run.cmd` | `ONLOGON` 登录静默后台启动，不弹黑框 |
+| 平台                   | 服务机制                                             | 配置/单元位置                                                 | 注意事项                                                                                                                                        |
+| :--------------------- | :--------------------------------------------------- | :------------------------------------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------- |
+| **macOS**              | `launchd`（`com.agy-fairshare.collector`）           | `~/Library/LaunchAgents/com.agy-fairshare.collector.plist`    | 登录桌面自动启动，异常退出自动拉起                                                                                                              |
+| **Linux / Remote SSH** | `systemd --user`（`agy-fairshare.service`）          | `~/.config/systemd/user/agy-fairshare.service`                | **远程 SSH 必看**：若退出 SSH 后进程被系统回收，请执行一次 `sudo loginctl enable-linger $USER`（`service install` / `status` 会自动检测并提示） |
+| **Windows**            | 任务计划程序（`agy-fairshare`）+ 隐藏窗口 VBS 启动器 | `~/.agy-fairshare/collector-launch.vbs` + `collector-run.cmd` | `ONLOGON` 登录静默后台启动，不弹黑框                                                                                                            |
 
 ---
 
@@ -131,24 +130,28 @@ agy-fairshare service uninstall    # 卸载自启服务（保留配置文件）
 > **为什么我们不抓取运行日志？**
 > 在 `v2.1` 确定性架构中，采集程序**完全不读取任何 CLI 或 ACP 文本运行日志**。所有客户端全部使用**结构化文件**或**显式单账号信任配置**来识别身份。
 
-### 4.1 实测版本基线
+### 4.1 4 端采集来源
 
-| 客户端 | 实测版本（macOS `15.7.2` Apple Silicon） | 对话记录路径 | 身份读取来源 |
-| :--- | :--- | :--- | :--- |
-| **Antigravity App** | `2.38.0` | `~/.gemini/antigravity/brain` | `app_storage.json` |
-| **Antigravity IDE** | `2.10.0` | 与 App 共用 `~/.gemini/antigravity/brain` | `state.vscdb`（`google.google-antigravity` + `-wal` 叠加） |
-| **Antigravity CLI (`agy`)** | `1.5.26` | `~/.gemini/antigravity-cli/brain` | `antigravity-oauth-token` 或 `trusted_clients`；配额快照来自 `agy usage --json` |
-| **T3 Code** | `0.1.14 (Beta)` | `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/` | `settings.json` + `~/.t3/caches/*.json` + 专属 `antigravity-oauth-token` 或 `t3_instances` |
+四个客户端各自只读取自己的结构化本地状态（零日志抓取）：
+
+- **Antigravity App**：`~/.gemini/antigravity/brain` + `app_storage.json`；
+- **Antigravity IDE**：与 App 共用 `~/.gemini/antigravity/brain`，身份读 `state.vscdb`（`google.google-antigravity` + `-wal` 叠加）；
+- **Antigravity CLI (`agy`)**：`~/.gemini/antigravity-cli/brain`，身份读 `antigravity-oauth-token` 或 `trusted_clients`，配额快照来自 `agy usage --json`；
+- **T3 Code**：`~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/`，身份读 `settings.json` + `~/.t3/caches/*.json` + 专属 `antigravity-oauth-token` 或 `t3_instances`。
+
+逐端识别原理与唯一一份实测版本基线见 [ACCOUNT_ATTRIBUTION.md](./ACCOUNT_ATTRIBUTION.md)。
 
 ### 4.2 为什么 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 对多账号很重要？
 
 在 **macOS（Keychain）**、**Windows（Credential Manager）** 和 **Linux 桌面版（GNOME Keyring / KWallet 等 Secret Service）** 下，`agy` 默认把 OAuth Token 存进**全局系统钥匙串**——这意味着：
+
 - `agy` CLI 和 T3 Code 会直接共享同一份系统钥匙串登录态，磁盘上**不会**出现 `antigravity-oauth-token` 文件；
 - 只有无头 Linux / Remote SSH / Docker 会自动退回文件存储。
 
 **如果你只在 CLI / T3 里用家庭号**：直接用 `enroll` 交互引导或 `agy-fairshare trust` 即可，**完全不用设任何环境变量**。
 
 **如果你需要在同一台电脑混用多个账号（强烈推荐以下隔离方式）**：
+
 1. **为 Antigravity CLI 开启独立文件凭证**：
    - macOS / Linux：将下面这行加到 `~/.zshrc`（或 `~/.bashrc`），新开终端后运行一次 `agy` 重新登录：
      ```sh
@@ -221,10 +224,12 @@ agy-fairshare backfill --rollback bf_xxxxxxxx
 
 ## 7. 一键体检（`doctor`）与常见问题排查
 
-遇到数据没上报、不确定某个端是否被正确识别时，先跑一次体检（输出中的邮箱会自动脱敏为 `al***@gmail.com`）：
+遇到数据没上报、不确定某个端是否被正确识别时，先跑一次体检（本地默认显示完整邮箱方便核对；需要截图或贴给他人排查时可加 `--redact` 脱敏为 `a***@gmail.com`）：
 
 ```sh
 agy-fairshare doctor
+# 截图或求助前脱敏邮箱：
+agy-fairshare doctor --redact
 # 如需机器可读 JSON：
 agy-fairshare doctor --json
 ```

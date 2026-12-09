@@ -4,10 +4,12 @@
 - **日期**: 2026-12-07
 
 ## 背景
+
 旧设计维护了 5 级告警状态机、降级迟滞、拥挤突变告警、突发流速告警、6 种通知渠道和独立的 `notification_log` 表，过于繁杂且容易误报。对 2~6 人家庭组，通知应该 **规则少、边界硬、绝不静默超额**。
 
 ## 决策
-1. **精简为 3 类明确通知**（结构见 [`notification-event.schema.json`](../../schema/json/notification-event.schema.json)）：
+
+1. **精简为 3 类明确通知**（结构见 [`packages/shared`](../../packages/shared/src/index.ts)）：
    - **个人份额严格提醒**（非尾期借用时段生效）：
      - `member_warn_80`：达个人份额 `80%` 提前预警；
      - `member_warn_95`：达个人份额 `95%` 临近红线提醒；

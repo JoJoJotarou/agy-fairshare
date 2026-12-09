@@ -36,7 +36,7 @@
    - 自动读取 `~/.t3/userdata/settings.json` 里已启用的 `antigravity` 实例，自动跳过代理和自带 API Key（BYOM）的实例；
    - 支持两种零弹窗归属方式：① 为该 T3 实例配置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`，读取其专属目录下的 `antigravity-oauth-token` 邮箱字段并与 `family_emails` 核对；② 单账号专用时通过 `enroll` 交互确认或 `agy-fairshare trust --t3 <id>` 将实例 ID 加入本地 `t3_instances` 白名单（连认证文件都不需要打开）。
 5. **插件逐轮书签表（`~/.agy-fairshare/turn-accounts.jsonl`）**：安装 `plugin/`（通过 `agy-fairshare install-plugin`）后，为区分同一聊天窗口内反复切号，插件会以 `0600` 权限在本地保存偏移量书签并自动压缩上限；**落盘内容仅包含文件路径与邮箱的不可逆 SHA-256 摘要及字节偏移量**，不含明文邮箱、原始路径或对话内容，且永远不上传。
-6. **本地诊断脱敏**：运行 `agy-fairshare doctor` 时，输出中的邮箱地址一律自动脱敏（如 `al***@gmail.com`），方便安全排查或截图求助。
+6. **本地诊断按需脱敏**：`agy-fairshare doctor` 仅在本机终端输出且从不上传；默认展示完整邮箱便于核对本地账号绑定，如需截图求助或分享诊断报告，可加上 `--redact` 将输出中的邮箱一键脱敏（如 `a***@gmail.com`）。
 
 ---
 

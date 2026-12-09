@@ -16,10 +16,12 @@ agy-fairshare install-plugin
 agy-fairshare uninstall-plugin
 ```
 
-你也可以在注册设备时直接带上 `--install-plugin` 一步完成：
+建议在完成设备绑定后安装本插件与后台服务：
 
 ```sh
-agy-fairshare enroll --hub "https://your-family.workers.dev" --code "ENROLL_CODE" --install-plugin
+agy-fairshare enroll --hub "https://your-family.workers.dev" --code "ENROLL_CODE"
+agy-fairshare install-plugin
+agy-fairshare service install
 ```
 
 ### 可选：手动安装方式

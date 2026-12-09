@@ -6,10 +6,9 @@
 
 1. **架构或算法变更，先更新文档与 ADR**：
    - 重大变更须先在 [`docs/adr/`](./docs/adr/README.md) 新增或更新 ADR，并同步更新 [`docs/DESIGN.md`](./docs/DESIGN.md) 与 [`docs/USER_GUIDE_CONCEPT.md`](./docs/USER_GUIDE_CONCEPT.md)。
-2. **字段、接口或表结构变更，先更新 `schema/`**：
-   - JSON 结构定义在 `schema/json/`，示例在 `schema/examples/`；
-   - Hub API 接口定义在 [`schema/openapi/hub-api.v1.yaml`](./schema/openapi/hub-api.v1.yaml)；
-   - Cloudflare D1 表结构与查询清单定义在 [`hub/migrations/0001_initial.sql`](./hub/migrations/0001_initial.sql) 与 [`schema/d1/queries.sql`](./schema/d1/queries.sql)。
+2. **字段、接口或表结构变更，先更新单一契约源**：
+   - 前后端与 API 校验契约统一定义在 [`packages/shared/src/schemas.ts`](./packages/shared/src/schemas.ts)；
+   - Cloudflare D1 表结构定义在 [`apps/server/migrations/0001_initial.sql`](./apps/server/migrations/0001_initial.sql)（8 张表、0 触发器、全部热查询须命中索引 `0 SCAN`）。
 3. **红线原则（PR 必拒项）**：
    - ❌ 引入付费 **AI Credits** 追踪、**借用区（Borrowing Zone）** 或跨周欠债；
    - ❌ 将成员人数写死为固定人数（必须支持 **2~6 人**与 `weight >= 0`）；
@@ -21,11 +20,10 @@
 
 ## PR 自检清单
 
-运行仓库校验脚本即可一键覆盖下列全项：
+运行根目录一键门禁即可覆盖全仓检查：
 ```bash
-python3 scripts/validate-contracts.py
+pnpm check && pnpm check:go
 ```
-1. **Schema 与数学**：8 份 Schema 与 6 份示例通过严格类型/范围/字段与数学自洽校对（`usage-event.schema.json` 保持 `"additionalProperties": false`）。
-2. **D1 触发器与索引校验**：`schema/d1/0001_initial.sql` 通过 `AFTER INSERT` 触发器防重测试，`schema/d1/queries.sql` 全 16 条热查询 `EXPLAIN QUERY PLAN` 命中 `SEARCH ... USING INDEX`（零 `SCAN`）。
-3. **SVG 规范**：`docs/assets/*.svg` 仅用 CSS `@keyframes`，含 `prefers-color-scheme: dark` 与 `prefers-reduced-motion: reduce`，禁止 `<script>`、SMIL `<animate>` 与外链。
-4. **YAML & Markdown**：OpenAPI / Issue 模板通过 `YAML.safe_load`，Markdown 相对路径无断链。
+1. **代码规范与类型**：`oxlint`、`oxfmt --check`、`tsc --noEmit`（全 workspace）与 `gofmt` / `go vet` / `golangci-lint` 全绿。
+2. **契约、数学与跨语言 E2E**：`packages/shared` Zod 严格校验、Vitest 648 组双窗公平性不变量、SQLite `0 SCAN` 索引测试与 Go CLI → HTTPS Server 跨语言 E2E 全部通过。
+3. **仓库卫生（`scripts/check-repo.mjs`）**：`plugin/plugin.json` 与 `hooks.json` 合规、`docs/assets/*.svg` 仅用 CSS `@keyframes`（含暗色与 `prefers-reduced-motion`、禁止 `<script>`/外链）、Markdown 相对链接无断链。

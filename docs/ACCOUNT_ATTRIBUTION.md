@@ -9,7 +9,9 @@
 ## 一、先建立 3 个基础常识
 
 ### 1. 本地对话记录像一本“不写名字的流水账”
+
 每当你向 AI 发消息、AI 回复完一轮，客户端都会在硬盘对应的对话记录文件末尾追加一条记录，写明：
+
 - 什么时候发生的
 - 用了哪个模型
 - 消耗了多少 Token
@@ -17,11 +19,14 @@
 但这些结构化记录本身**只写花了多少，不写“当时登录的是哪个 Google 账号”**。
 
 ### 2. 为什么会“串账”？
+
 如果这台电脑只用过一个家庭号，记账非常简单。但现实中常见两种混用场景：
+
 - **跨窗口切号**：上午用家庭号开了对话 1，下午切个人号开了对话 2；
 - **同窗口切号**：在**同一个聊天窗口**里，上午用家庭号聊了 3 轮，下午切个人号接着聊了 2 轮，晚上切回家庭号又聊了 2 轮。
 
 ### 3. 记账的本质是“按每一次回复算”，不是“按整个窗口算”
+
 AI 扣额度是在**每一次模型回复**的那一瞬间发生的，扣的是**那一刻登录着的账号的额度**。做到“每一轮各算各的”，不管怎么切号，家庭账本都不会被个人用量污染。
 
 ---
@@ -30,16 +35,20 @@ AI 扣额度是在**每一次模型回复**的那一瞬间发生的，扣的是*
 
 我们**不读取、不解析**任何 CLI 或 ACP 文本运行日志，而是全部基于各客户端的**结构化状态文件**或用户显式确认的**单账号信任配置**：
 
-| 客户端 | 实测版本基线 | 对话记录目录 | 结构化身份来源（只留本机内存比对） | 关键特性 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Antigravity App** | `2.38.0` | `~/.gemini/antigravity/brain` | 本地设置 `app_storage.json` 里的结构化邮箱与企业号标记 | 切号/重登立刻更新；遭遇半写撕裂自动退避重试；GCP 企业号自动跳过 |
-| **Antigravity IDE** | `2.10.0` | 与 App 共用 `~/.gemini/antigravity/brain` | 纯 Go 只读 SQLite `state.vscdb`（含 `-wal` 提交帧叠加）中的 `google.google-antigravity` 键 | 切号立刻更新；永不借用 App 凭证；半写撕裂自动重试 |
-| **Antigravity CLI (`agy`)** | `1.5.26` | `~/.gemini/antigravity-cli/brain` | ① 文件令牌：`antigravity-oauth-token`（设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 或无头 Linux/SSH 自动生成）<br>② 单账号专用：`enroll` 交互确认 / `trust --cli` 写入 `trusted_clients` | 零钥匙串弹窗、零日志抓取；支持独立配额文件或单账号零配置 |
-| **T3 Code** | `0.1.14 (Beta)` | `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/` | 自动发现 `settings.json` 实例并复用 `~/.t3/caches/*.json`：<br>① 实例配置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 读专属 `0600` `antigravity-oauth-token`<br>② 单账号专用：`enroll` 交互确认 / `trust --t3 <id>` 写入 `t3_instances` | 按实例物理分目录，天然不串账；自动跳过代理和自带 API Key（BYOM）实例 |
+| 客户端                      | 实测版本基线    | 对话记录目录                                                   | 结构化身份来源（只留本机内存比对）                                                                                                                                                                                                | 关键特性                                                             |
+| :-------------------------- | :-------------- | :------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------- |
+| **Antigravity App**         | `2.38.0`        | `~/.gemini/antigravity/brain`                                  | 本地设置 `app_storage.json` 里的结构化邮箱与企业号标记                                                                                                                                                                            | 切号/重登立刻更新；遭遇半写撕裂自动退避重试；GCP 企业号自动跳过      |
+| **Antigravity IDE**         | `2.10.0`        | 与 App 共用 `~/.gemini/antigravity/brain`                      | 纯 Go 只读 SQLite `state.vscdb`（含 `-wal` 提交帧叠加）中的 `google.google-antigravity` 键                                                                                                                                        | 切号立刻更新；永不借用 App 凭证；半写撕裂自动重试                    |
+| **Antigravity CLI (`agy`)** | `1.5.26`        | `~/.gemini/antigravity-cli/brain`                              | ① 文件令牌：`antigravity-oauth-token`（设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 或无头 Linux/SSH 自动生成）<br>② 单账号专用：`enroll` 交互确认 / `trust --cli` 写入 `trusted_clients`                                            | 零钥匙串弹窗、零日志抓取；支持独立配额文件或单账号零配置             |
+| **T3 Code**                 | `0.1.14 (Beta)` | `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/` | 自动发现 `settings.json` 实例并复用 `~/.t3/caches/*.json`：<br>① 实例配置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 读专属 `0600` `antigravity-oauth-token`<br>② 单账号专用：`enroll` 交互确认 / `trust --t3 <id>` 写入 `t3_instances` | 按实例物理分目录，天然不串账；自动跳过代理和自带 API Key（BYOM）实例 |
+
+> [!NOTE]
+> 上表是本文档**唯一**的实测版本基线（macOS `15.7.2` Apple Silicon，`launchd` 用户级常驻服务 `com.agy-fairshare.collector`）。**Windows 与 Linux 路径及服务管理（`schtasks` / `systemd --user`）均已完成跨平台编译与完整单元测试，待对应系统实机进一步验证**。
 
 ### 为什么 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 很关键？
 
 在 **macOS（Keychain）**、**Windows（Credential Manager）** 和 **Linux 桌面版（GNOME Keyring / KWallet 等 Secret Service）** 下，`agy` 底层默认把 OAuth 凭证存进**全局系统钥匙串**。这会导致两个现象：
+
 1. `agy` CLI 和 T3 Code 会与桌面 App / IDE **共享同一个系统钥匙串登录态**，且磁盘上**不会生成** `antigravity-oauth-token` 文件；
 2. 只有在无头 Linux / Remote SSH / Docker 环境下，`agy` 才会自动退回文件存储。
 
@@ -61,6 +70,7 @@ AI 扣额度是在**每一次模型回复**的那一瞬间发生的，扣的是*
 ## 三、核心防串机制：用原生插件在聊天文件里“夹书签”
 
 只看“此刻的账号状态”有两个盲区：
+
 1. **后台关机/休眠空窗**：采集程序停掉期间，你在同一个聊天窗口里来回切了好几次号；
 2. **事后补账重扫**：手动 `backfill` 重扫同一份聊天文件时，需要区分文件前半段和后半段分别是谁发的。
 
@@ -98,25 +108,11 @@ flowchart TD
 
 ## 五、常见场景速查表
 
-| 你遇到什么情况 | 实际怎么处理 | 会不会串账 / 丢账？ |
-| :--- | :--- | :--- |
-| **平时只用家庭号（App / IDE / CLI / T3）** | `enroll` 时按提示确认单账号信任即可，无需额外环境变量 | 正常记账，无串账 |
-| **同一台电脑混用家庭号与个人号（尤其 CLI / T3）** | 设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 并重登一次，配合 `install-plugin` | **CLI 与 T3 各自独立文件、零冲突** |
-| **同一个聊天窗口：家庭 ↔ 个人反复切号** | 安装插件后每次切号自动夹书签，实时同步与补账都按书签逐轮切分 | **不串账、不漏账** |
-| **刚装工具，想补安装前几天的记录** | 装前老记录没有书签，用 `agy-fairshare backfill --since ... --until ... --source ...` 分段补 | 补错随时 `backfill --rollback <id>` 精准撤回 |
-| **切号/写入瞬间刚好撞上轮询扫盘** | `app_storage.json` 与 IDE `state.vscdb`（含 `-wal`）遇到瞬态半写损坏时本轮跳过、不推游标，下轮重试 | **不丢账** |
-| **只安装了新版 IDE `2.10.0`（没装桌面 App）** | 共用的 `~/.gemini/antigravity/brain` 在找不到 `app_storage.json` 时自动回退读 IDE 的 `state.vscdb` | 正常识别并记账 |
-
----
-
-## 六、已验证的本地实测版本基线
-
-下表为当前版本实机验证基线；**Windows 与 Linux 路径及服务管理（`schtasks` / `systemd --user`）均已完成跨平台编译与完整单元测试，待对应系统实机进一步验证**：
-
-| 组件 | 已验证版本 | 采集器读取位置 |
-| :--- | :--- | :--- |
-| **操作系统** | macOS `15.7.2`（Apple Silicon） | `launchd` 用户级常驻服务（`com.agy-fairshare.collector`） |
-| **Antigravity App** | `2.38.0` | `app_storage.json` + `~/.gemini/antigravity/brain` |
-| **Antigravity IDE** | `2.10.0` | `state.vscdb`（`google.google-antigravity` 键 + `-wal` 叠加）；与 App 共用 `~/.gemini/antigravity/brain` |
-| **Antigravity CLI (`agy`)** | `1.5.26` | `agy usage --json` + `~/.gemini/antigravity-cli/brain`（及可选 `antigravity-oauth-token` / `trusted_clients`） |
-| **T3 Code** | `0.1.14 (Beta)` | `~/.t3/userdata/settings.json` + `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/` + `~/.t3/caches/*.json` |
+| 你遇到什么情况                                    | 实际怎么处理                                                                                       | 会不会串账 / 丢账？                          |
+| :------------------------------------------------ | :------------------------------------------------------------------------------------------------- | :------------------------------------------- |
+| **平时只用家庭号（App / IDE / CLI / T3）**        | `enroll` 时按提示确认单账号信任即可，无需额外环境变量                                              | 正常记账，无串账                             |
+| **同一台电脑混用家庭号与个人号（尤其 CLI / T3）** | 设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 并重登一次，配合 `install-plugin`                        | **CLI 与 T3 各自独立文件、零冲突**           |
+| **同一个聊天窗口：家庭 ↔ 个人反复切号**           | 安装插件后每次切号自动夹书签，实时同步与补账都按书签逐轮切分                                       | **不串账、不漏账**                           |
+| **刚装工具，想补安装前几天的记录**                | 装前老记录没有书签，用 `agy-fairshare backfill --since ... --until ... --source ...` 分段补        | 补错随时 `backfill --rollback <id>` 精准撤回 |
+| **切号/写入瞬间刚好撞上轮询扫盘**                 | `app_storage.json` 与 IDE `state.vscdb`（含 `-wal`）遇到瞬态半写损坏时本轮跳过、不推游标，下轮重试 | **不丢账**                                   |
+| **只安装了新版 IDE `2.10.0`（没装桌面 App）**     | 共用的 `~/.gemini/antigravity/brain` 在找不到 `app_storage.json` 时自动回退读 IDE 的 `state.vscdb` | 正常识别并记账                               |
