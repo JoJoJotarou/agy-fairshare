@@ -46,9 +46,8 @@ const DEFAULT_NAV: NavState = {
   breakdownSub: 'usage',
 };
 
-function readNavFromLocation(): NavState {
-  if (typeof window === 'undefined') return DEFAULT_NAV;
-  const params = new URLSearchParams(window.location.search);
+export function parseNavSearch(search: string): NavState {
+  const params = new URLSearchParams(search);
   const rawTab = params.get('tab');
   const rawSub = params.get('sub');
   const rawGroup = params.get('group')?.trim() || null;
@@ -67,8 +66,7 @@ function readNavFromLocation(): NavState {
   return { groupId: rawGroup, tab, settingsSub, breakdownSub };
 }
 
-function buildNavUrl(nav: NavState): string {
-  if (typeof window === 'undefined') return '/';
+export function serializeNavUrl(nav: NavState, pathname = '/'): string {
   const params = new URLSearchParams();
   if (nav.groupId) params.set('group', nav.groupId);
   if (nav.tab !== 'overview') params.set('tab', nav.tab);
@@ -78,7 +76,17 @@ function buildNavUrl(nav: NavState): string {
     params.set('sub', nav.breakdownSub);
   }
   const qs = params.toString();
-  return `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+  return `${pathname}${qs ? `?${qs}` : ''}`;
+}
+
+function readNavFromLocation(): NavState {
+  if (typeof window === 'undefined') return DEFAULT_NAV;
+  return parseNavSearch(window.location.search);
+}
+
+function buildNavUrl(nav: NavState): string {
+  if (typeof window === 'undefined') return '/';
+  return serializeNavUrl(nav, window.location.pathname);
 }
 
 function writeNavHistory(nav: NavState, replace = false): void {

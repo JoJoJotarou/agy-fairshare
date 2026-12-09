@@ -55,6 +55,63 @@ export function formatRateUsd(n: number | null | undefined): string {
   return `$${intPart}.${paddedFrac}`;
 }
 
+export function buildEqualMemberShares(
+  activeUserIds: readonly string[],
+  inactiveUserIds: readonly string[] = [],
+): Record<string, string> {
+  const n = activeUserIds.length;
+  const next: Record<string, string> = {};
+  if (n > 0) {
+    const base = Math.floor(1000 / n) / 10;
+    let rem = 100;
+    activeUserIds.forEach((uid, idx) => {
+      if (idx === n - 1) {
+        next[uid] = Math.max(0, Math.round(rem * 10) / 10).toFixed(1);
+      } else {
+        next[uid] = base.toFixed(1);
+        rem -= base;
+      }
+    });
+  }
+  for (const uid of inactiveUserIds) {
+    next[uid] = '0';
+  }
+  return next;
+}
+
+export function normalizeMemberSharesTo100(
+  activeUserIds: readonly string[],
+  draftPcts: Readonly<Record<string, string | number>>,
+  inactiveUserIds: readonly string[] = [],
+): Record<string, string> {
+  if (activeUserIds.length === 0) return buildEqualMemberShares([], inactiveUserIds);
+  let total = 0;
+  const vals = activeUserIds.map((uid) => {
+    const v = Math.max(0, Number(draftPcts[uid] ?? 0));
+    const clean = Number.isFinite(v) ? v : 0;
+    total += clean;
+    return { uid, val: clean };
+  });
+  if (total <= 0) {
+    return buildEqualMemberShares(activeUserIds, inactiveUserIds);
+  }
+  const next: Record<string, string> = {};
+  let rem = 100;
+  vals.forEach((item, idx) => {
+    if (idx === vals.length - 1) {
+      next[item.uid] = Math.max(0, Math.round(rem * 10) / 10).toFixed(1);
+    } else {
+      const pct = Math.round((item.val / total) * 100 * 10) / 10;
+      next[item.uid] = pct.toFixed(1);
+      rem -= pct;
+    }
+  });
+  for (const uid of inactiveUserIds) {
+    next[uid] = '0';
+  }
+  return next;
+}
+
 export function buildEnrollCommand(enrollCode: string): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://your-hub';
   return `agy-fairshare enroll --hub "${origin}" --code "${enrollCode}"`;

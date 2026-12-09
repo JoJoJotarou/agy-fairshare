@@ -1,0 +1,739 @@
+import { NotificationEventSchema } from '@agy-fairshare/shared';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runScheduledCleanup } from '../src/app.js';
+import { createDefaultGroupConfig, groupNotifierEnvPrefix, toUtcIso } from '../src/defaults.js';
+import {
+  buildAlertDedupeKey,
+  evaluateStrictAlertTransition,
+  hasEnabledNotifierChannel,
+  runInstantUserAlerts,
+  runPoolLowAlerts,
+} from '../src/notify.js';
+import type { NotificationEvent } from '../src/types.js';
+import {
+  ADMIN_TOKEN,
+  createServerTestHarness,
+  HOME_PREFIX,
+  makeEventId,
+  makeTestUsageEvent,
+  type ServerTestHarness,
+} from './test-helpers.js';
+
+describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
+  let h: ServerTestHarness;
+
+  beforeEach(() => {
+    h = createServerTestHarness({ nowIso: '2026-12-07T14:30:00Z' });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    h.close();
+  });
+
+  it('Cron stays strictly <= 40 D1 calls, cleans sessions & enroll codes first, and prunes archived groups', async () => {
+    await h.seedGroupWithMembers('home-ultra');
+    await h.seedGroupWithMembers('old-archived', 'pro_1x');
+
+    const archCfg = createDefaultGroupConfig('Archived', 'pro_1x', 'old-archived');
+    archCfg.retention_days = 7;
+    await h.req('/v1/admin/config?group_id=old-archived', {
+      method: 'PUT',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ group_config: archCfg }),
+    });
+    h.db.sqlite
+      .prepare(`UPDATE groups SET status = 'archived' WHERE group_id = 'old-archived'`)
+      .run();
+
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO web_sessions (session_hash, group_id, user_id, auth_method, credential_hash, expires_at)
+         VALUES ('exp_sess', 'home-ultra', 'alice', 'member_link', 'h', '2026-12-01T00:00:00Z')`,
+      )
+      .run();
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         VALUES ('home-ultra', 'enroll:deadbeef', '{"user_id":"alice","expires_at":"2026-12-01T00:00:00Z"}', '2026-12-01T00:00:00Z')`,
+      )
+      .run();
+
+    const insertEv = h.db.sqlite.prepare(
+      `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
+       VALUES (?, ?, 'alice', ?, 't3-code', 'gemini-4-neon', 'gemini', 100, 0, 0, 100, 0.01, 1.0, 0.01, 0, ?, ?)`,
+    );
+    insertEv.run(
+      'old-archived',
+      makeEventId(99000),
+      'old-archived-alice-mac',
+      '2026-11-27T00:00:00Z',
+      '2026-11-27T00:00:00Z',
+    );
+    h.db.sqlite.exec('BEGIN');
+    for (let i = 0; i < 2500; i++) {
+      insertEv.run(
+        'home-ultra',
+        makeEventId(10_000 + i),
+        'home-ultra-alice-mac',
+        '2026-10-01T00:00:00Z',
+        '2026-10-01T00:00:00Z',
+      );
+    }
+    h.db.sqlite.exec('COMMIT');
+
+    h.db.queryCount = 0;
+    const stats = await runScheduledCleanup(h.db, h.getNowMs());
+    expect(h.db.queryCount).toBeLessThanOrEqual(40);
+    expect(stats.d1_calls).toBeLessThanOrEqual(40);
+    expect(stats.pruned_sessions).toBe(1);
+    expect(stats.pruned_enroll_codes).toBe(1);
+    expect(stats.pruned_events).toBe(2501);
+
+    const archivedRemaining = h.db.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM usage_events WHERE group_id = 'old-archived'`)
+      .get() as { cnt: number };
+    expect(archivedRemaining.cnt).toBe(0);
+  });
+
+  it('Cron json_valid() guard survives corrupted enroll:* row and step-5 anti-starvation prunes short retention groups', async () => {
+    await h.seedGroupWithMembers('home-ultra');
+    await h.seedGroupWithMembers('short-ret', 'pro_1x');
+
+    const shortCfg = createDefaultGroupConfig('Short', 'pro_1x', 'short-ret');
+    shortCfg.retention_days = 7;
+    await h.req('/v1/admin/config?group_id=short-ret', {
+      method: 'PUT',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ group_config: shortCfg }),
+    });
+
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         VALUES ('home-ultra', 'enroll:corrupted_row', '{not-valid-json', '2026-12-01T00:00:00Z'),
+                ('home-ultra', 'enroll:valid_expired', '{"user_id":"alice","expires_at":"2026-12-01T00:00:00Z"}', '2026-12-01T00:00:00Z')`,
+      )
+      .run();
+
+    const insertEv = h.db.sqlite.prepare(
+      `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
+       VALUES (?, ?, 'alice', ?, 't3-code', 'gemini-4-neon', 'gemini', 10, 0, 0, 10, 0.01, 1.0, 0.01, 0, ?, ?)`,
+    );
+    h.db.sqlite.exec('BEGIN');
+    for (let i = 0; i < 20_000; i++) {
+      insertEv.run(
+        'home-ultra',
+        makeEventId(50_000 + i),
+        'home-ultra-alice-mac',
+        '2026-10-01T00:00:00Z',
+        '2026-10-01T00:00:00Z',
+      );
+    }
+    for (let i = 0; i < 10; i++) {
+      insertEv.run(
+        'short-ret',
+        makeEventId(90_000 + i),
+        'short-ret-alice-mac',
+        '2026-11-27T00:00:00Z',
+        '2026-11-27T00:00:00Z',
+      );
+    }
+    h.db.sqlite.exec('COMMIT');
+
+    h.db.queryCount = 0;
+    const cronStats = await runScheduledCleanup(h.db, h.getNowMs());
+    expect(cronStats.d1_calls).toBeLessThanOrEqual(40);
+    expect(h.db.queryCount).toBeLessThanOrEqual(40);
+    expect(cronStats.pruned_enroll_codes).toBe(1);
+
+    const shortRem = h.db.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM usage_events WHERE group_id = 'short-ret'`)
+      .get() as { cnt: number };
+    expect(shortRem.cnt).toBe(0);
+  });
+
+  it('hard-deleting a member cleans up alert:<uid>:* in config_kv', async () => {
+    await h.seedGroupWithMembers('home-ultra');
+    const nowMs = h.getNowMs();
+
+    await h.req('/v1/admin/members?group_id=home-ultra', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ user_id: 'carol', display_name: 'Carol', share_weight: 0.2 }),
+    });
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         VALUES ('home-ultra', 'alert:carol:gemini:5h', '{"window_key":"w","last_level":"WARN_80","last_pct":81,"last_notified_at":null,"rev":1}', ?)`,
+      )
+      .run(toUtcIso(nowMs));
+
+    const delCarol = await h.req('/v1/admin/members/carol?group_id=home-ultra', {
+      method: 'DELETE',
+      bearer: ADMIN_TOKEN,
+    });
+    expect(delCarol.status).toBe(200);
+    expect(((await delCarol.json()) as { deleted: boolean }).deleted).toBe(true);
+    expect(
+      h.db.sqlite
+        .prepare(
+          `SELECT key FROM config_kv WHERE group_id = 'home-ultra' AND key >= 'alert:carol:' AND key < 'alert:carol;'`,
+        )
+        .get(),
+    ).toBeUndefined();
+  });
+
+  it('5h anchor invalidates state_cache but preserves breakdown_cache; 7d anchor invalidates both', async () => {
+    const deviceToken = await h.createGroupAndDevice('home-ultra');
+
+    expect((await h.req('/v1/state?group_id=home-ultra', { bearer: ADMIN_TOKEN })).status).toBe(
+      200,
+    );
+    const bdWarm = await h.req('/v1/breakdown?group_id=home-ultra', { bearer: ADMIN_TOKEN });
+    expect(bdWarm.status).toBe(200);
+    const bdWarmJson = (await bdWarm.json()) as { computed_at: string };
+
+    expect(h.hasKv('home-ultra', 'state_cache')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(true);
+
+    let nowMs = h.advanceNowMs(10_000);
+    const a5h = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: deviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: toUtcIso(nowMs),
+        anchors: [
+          {
+            pool_id: 'gemini',
+            window_type: '5h',
+            remaining_pct: 70,
+            reset_at: toUtcIso(nowMs + 3 * 3600_000),
+            observed_at: toUtcIso(nowMs),
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(a5h.status).toBe(200);
+    expect(h.hasKv('home-ultra', 'state_cache')).toBe(false);
+    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(true);
+
+    const bdAfter5h = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra', { bearer: ADMIN_TOKEN })
+    ).json()) as { computed_at: string };
+    expect(bdAfter5h.computed_at).toBe(bdWarmJson.computed_at);
+
+    await h.req('/v1/state?group_id=home-ultra', { bearer: ADMIN_TOKEN });
+    nowMs = h.advanceNowMs(10_000);
+    await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: deviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: toUtcIso(nowMs),
+        anchors: [
+          {
+            pool_id: 'gemini',
+            window_type: '7d',
+            remaining_pct: 80,
+            reset_at: toUtcIso(nowMs + 5 * 86400_000),
+            observed_at: toUtcIso(nowMs),
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(false);
+
+    await h.req('/v1/breakdown?group_id=home-ultra', { bearer: ADMIN_TOKEN });
+    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(true);
+    nowMs = h.advanceNowMs(10_000);
+    const mixed = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: deviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: toUtcIso(nowMs),
+        anchors: [
+          {
+            pool_id: 'gemini',
+            window_type: '5h',
+            remaining_pct: 65,
+            reset_at: toUtcIso(nowMs + 3 * 3600_000),
+            observed_at: toUtcIso(nowMs),
+            source: 't3_cache',
+            account_verified: true,
+          },
+          {
+            pool_id: 'gemini',
+            window_type: '7d',
+            remaining_pct: 85,
+            reset_at: toUtcIso(nowMs + 5 * 86400_000),
+            observed_at: toUtcIso(nowMs - 60_000),
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(mixed.status).toBe(200);
+    const mixedJson = (await mixed.json()) as {
+      updated_windows: number;
+      ignored_out_of_order: number;
+    };
+    expect(mixedJson.updated_windows).toBe(1);
+    expect(mixedJson.ignored_out_of_order).toBe(1);
+    expect(h.hasKv('home-ultra', 'state_cache')).toBe(false);
+    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(true);
+  });
+
+  it('validates IANA group_timezone and emits canonical notification-event.schema.json payload with local-formatted time & UTC created_at', async () => {
+    await h.seedGroupWithMembers('home-ultra');
+
+    expect(
+      (
+        await h.req('/v1/admin/groups', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            group_id: 'bad-tz',
+            name: 'Bad TZ',
+            group_timezone: 'Mars/Olympus_Mons',
+          }),
+        })
+      ).status,
+    ).toBe(400);
+
+    const badTzCfg = createDefaultGroupConfig('Home', 'ultra_5x', 'home-ultra');
+    badTzCfg.group_timezone = 'Not/A_Timezone';
+    expect(
+      (
+        await h.req('/v1/admin/config?group_id=home-ultra', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ group_config: badTzCfg }),
+        })
+      ).status,
+    ).toBe(400);
+
+    const validCfg = createDefaultGroupConfig('Home', 'ultra_5x', 'home-ultra');
+    validCfg.group_timezone = 'Asia/Shanghai';
+    validCfg.notifiers.generic_webhook = {
+      enabled: true,
+      url_env: `${HOME_PREFIX}GENERIC_WEBHOOK_URL`,
+    };
+    expect(
+      (
+        await h.req('/v1/admin/config?group_id=home-ultra', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ group_config: validCfg }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const testRes = await h.req('/v1/admin/notify-test?group_id=home-ultra', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+    });
+    expect(testRes.status).toBe(200);
+    expect(h.webhooks).toHaveLength(1);
+
+    const payload = h.webhooks[0].body as NotificationEvent;
+    const parsed = NotificationEventSchema.safeParse(payload);
+    expect(parsed.success).toBe(true);
+    expect(Object.keys(payload).sort()).toEqual(Object.keys(NotificationEventSchema.shape).sort());
+    expect(payload.created_at).toBe('2026-12-07T14:30:00Z');
+    expect(payload.summary_markdown).toContain('2026-12-07 22:30:00 (Asia/Shanghai)');
+  });
+
+  it('stable anchorless cycle_id prevents duplicate WARN_80 spam; backfill sets last_notified_at; OVER_REPEAT requires new spend; CAS prevents double-send', async () => {
+    const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra');
+    const cfg = createDefaultGroupConfig('Home', 'ultra_5x', 'home-ultra');
+    cfg.notifiers.wecom_webhook = {
+      enabled: true,
+      webhook_url_env: `${HOME_PREFIX}WECOM_WEBHOOK_URL`,
+    };
+    expect(
+      (
+        await h.req('/v1/admin/config?group_id=home-ultra', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ group_config: cfg }),
+        })
+      ).status,
+    ).toBe(200);
+
+    let nowMs = h.getNowMs();
+    await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.0.0',
+        client_sent_at: toUtcIso(nowMs),
+        logs_flushed_until: toUtcIso(nowMs),
+        agent_version: '0.2.0',
+        is_backfill: false,
+        events: [makeTestUsageEvent(701, 'gemini-4-carbon', 1_000_000, toUtcIso(nowMs - 30_000))],
+      }),
+    });
+    expect(h.webhooks).toHaveLength(1);
+
+    nowMs = h.advanceNowMs(60_000);
+    await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.0.0',
+        client_sent_at: toUtcIso(nowMs),
+        logs_flushed_until: toUtcIso(nowMs),
+        agent_version: '0.2.0',
+        is_backfill: false,
+        events: [makeTestUsageEvent(702, 'gemini-4-neon', 66_667, toUtcIso(nowMs - 5_000))],
+      }),
+    });
+    expect(h.webhooks).toHaveLength(1);
+
+    const kvRow = h.db.sqlite
+      .prepare(
+        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'alert:alice:gemini:5h'`,
+      )
+      .get() as { value_json: string } | undefined;
+    expect(kvRow).toBeDefined();
+
+    const fairness = cfg.fairness;
+    const bfTrans = evaluateStrictAlertTransition({
+      progressPct: 105,
+      status: 'OVER_100',
+      tailBorrowOpen: false,
+      windowKey: 'win-1',
+      prevState: undefined,
+      fairness,
+      nowMs,
+      isBackfill: true,
+      acceptedDeltaQuotaUsd: 0,
+    });
+    expect(bfTrans.shouldNotify).toBe(false);
+    expect(bfTrans.nextState.last_pct).toBe(105);
+    expect(bfTrans.nextState.last_notified_at).toBe(toUtcIso(nowMs));
+
+    const noSpendRepeat = evaluateStrictAlertTransition({
+      progressPct: 105,
+      status: 'OVER_100',
+      tailBorrowOpen: false,
+      windowKey: 'win-1',
+      prevState: bfTrans.nextState,
+      fairness,
+      nowMs: nowMs + 20 * 60_000,
+      isBackfill: false,
+      acceptedDeltaQuotaUsd: 0,
+    });
+    expect(noSpendRepeat.shouldNotify).toBe(false);
+
+    h.webhooks.length = 0;
+    h.db.sqlite
+      .prepare(`DELETE FROM config_kv WHERE group_id = 'home-ultra' AND key LIKE 'alert:%'`)
+      .run();
+    const mockFetch: typeof fetch = async (input, init) => {
+      h.webhooks.push({
+        url: String(input),
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return new Response('ok', { status: 200 });
+    };
+    const [a1, a2] = await Promise.all([
+      runInstantUserAlerts(
+        h.db,
+        h.env,
+        'home-ultra',
+        'alice',
+        ['gemini'],
+        cfg,
+        nowMs,
+        false,
+        mockFetch,
+      ),
+      runInstantUserAlerts(
+        h.db,
+        h.env,
+        'home-ultra',
+        'alice',
+        ['gemini'],
+        cfg,
+        nowMs,
+        false,
+        mockFetch,
+      ),
+    ]);
+    expect(a1.length + a2.length).toBe(1);
+    expect(h.webhooks).toHaveLength(1);
+  });
+
+  it('all-channel failure rolls back alert baseline and emits stable dedupe_key without :r<rev>', async () => {
+    const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra');
+    const nowMs = h.getNowMs();
+
+    const alertCfg = createDefaultGroupConfig('Home', 'ultra_5x', 'home-ultra');
+    alertCfg.notifiers = {
+      generic_webhook: { enabled: true, url_env: `${HOME_PREFIX}GENERIC_WEBHOOK_URL` },
+    };
+    expect(
+      (
+        await h.req('/v1/admin/config?group_id=home-ultra', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ group_config: alertCfg }),
+        })
+      ).status,
+    ).toBe(200);
+
+    await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(nowMs),
+        logs_flushed_until: toUtcIso(nowMs),
+        agent_version: '2.1.0',
+        is_backfill: false,
+        events: [makeTestUsageEvent(9201, 'gemini-4-carbon', 1_000_000, toUtcIso(nowMs - 10_000))],
+      }),
+    });
+
+    h.db.sqlite
+      .prepare(`DELETE FROM config_kv WHERE group_id = 'home-ultra' AND key LIKE 'alert:%'`)
+      .run();
+    const failTriggered = await runInstantUserAlerts(
+      h.db,
+      h.env,
+      'home-ultra',
+      'alice',
+      ['gemini'],
+      alertCfg,
+      nowMs,
+      false,
+      async () => new Response('Bad Gateway', { status: 502 }),
+    );
+    expect(failTriggered).toHaveLength(0);
+    const rolledBackRow = h.db.sqlite
+      .prepare(
+        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'alert:alice:gemini:5h'`,
+      )
+      .get();
+    expect(rolledBackRow).toBeUndefined();
+
+    const deliveredPayloads: NotificationEvent[] = [];
+    const retryTriggered = await runInstantUserAlerts(
+      h.db,
+      h.env,
+      'home-ultra',
+      'alice',
+      ['gemini'],
+      alertCfg,
+      nowMs,
+      false,
+      async (_input, init) => {
+        deliveredPayloads.push(JSON.parse(String(init?.body)) as NotificationEvent);
+        return new Response('ok', { status: 200 });
+      },
+    );
+    expect(retryTriggered).toHaveLength(1);
+    expect(deliveredPayloads).toHaveLength(1);
+    expect(deliveredPayloads[0].dedupe_key).not.toMatch(/:r\d+$/);
+    expect(deliveredPayloads[0].dedupe_key).toContain(':WARN_80');
+    expect(
+      buildAlertDedupeKey('home-ultra', 'alice', 'gemini', '5h', 'win1', 'OVER_REPEAT', 2),
+    ).toBe('home-ultra:alice:gemini:5h:win1:OVER_REPEAT:step2');
+  });
+
+  it('hasEnabledNotifierChannel short-circuits runPoolLowAlerts and runInstantUserAlerts with 0 D1 queries and 0 KV writes', async () => {
+    const deviceToken = await h.createGroupAndDevice('home-ultra');
+    const cfg = createDefaultGroupConfig('Home', 'pro_1x', 'home-ultra');
+    cfg.fairness.pool_low_thresholds_pct = [50, 20];
+    const emptyEnv = { DB: h.db, ADMIN_TOKENS: ADMIN_TOKEN };
+
+    expect(hasEnabledNotifierChannel(cfg, emptyEnv)).toBe(false);
+
+    const missingSecretCfg = structuredClone(cfg);
+    missingSecretCfg.notifiers = {
+      generic_webhook: {
+        enabled: true,
+        url_env: `${groupNotifierEnvPrefix('home-ultra')}GENERIC_WEBHOOK_URL`,
+      },
+    };
+    expect(hasEnabledNotifierChannel(missingSecretCfg, emptyEnv)).toBe(false);
+    expect(hasEnabledNotifierChannel(missingSecretCfg, h.env)).toBe(true);
+
+    const nowMs = h.getNowMs();
+    await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: deviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: toUtcIso(nowMs),
+        anchors: [
+          {
+            pool_id: 'gemini',
+            window_type: '5h',
+            remaining_pct: 15,
+            reset_at: toUtcIso(nowMs + 3 * 3600_000),
+            observed_at: toUtcIso(nowMs),
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+
+    const alertRows = h.db.sqlite
+      .prepare(`SELECT key FROM config_kv WHERE group_id = 'home-ultra' AND key LIKE 'alert:%'`)
+      .all();
+    expect(alertRows).toHaveLength(0);
+
+    const prepareSpy = vi.spyOn(h.db, 'prepare');
+    const poolRes = await runPoolLowAlerts(h.db, emptyEnv, 'home-ultra', ['gemini'], cfg, nowMs);
+    const userRes = await runInstantUserAlerts(
+      h.db,
+      emptyEnv,
+      'home-ultra',
+      'alice',
+      ['gemini'],
+      cfg,
+      nowMs,
+      false,
+    );
+    expect(poolRes).toEqual([]);
+    expect(userRes).toEqual([]);
+    expect(prepareSpy).not.toHaveBeenCalled();
+
+    prepareSpy.mockRestore();
+    const laterRes = await runPoolLowAlerts(
+      h.db,
+      h.env,
+      'home-ultra',
+      ['gemini'],
+      missingSecretCfg,
+      nowMs,
+      async (input, init) => {
+        h.webhooks.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+        return new Response('ok', { status: 200 });
+      },
+    );
+    expect(laterRes).toHaveLength(1);
+    expect(h.webhooks).toHaveLength(1);
+  });
+
+  it('30s reset_at jitter and backward/cumulative drift do NOT double-fire pool_low or personal alerts; true rollover fires again', async () => {
+    const deviceToken = await h.createGroupAndDevice('home-drift');
+    const prefix = groupNotifierEnvPrefix('home-drift');
+    h.env[`${prefix}GENERIC_WEBHOOK_URL`] = 'https://home-drift.generic.test/hook';
+
+    const cfg = createDefaultGroupConfig('Drift', 'pro_1x', 'home-drift');
+    cfg.fairness.pool_low_thresholds_pct = [50];
+    cfg.fairness.pool_low_pct = 50;
+    cfg.notifiers = {
+      generic_webhook: { enabled: true, url_env: `${prefix}GENERIC_WEBHOOK_URL` },
+    };
+    expect(
+      (
+        await h.req('/v1/admin/config?group_id=home-drift', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ group_config: cfg }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const t0 = h.getNowMs() + 3 * 3600_000;
+    const postAnchor = async (remainingPct: number, resetAtMs: number) => {
+      const nowMs = h.getNowMs();
+      const r = await h.req('/v1/anchor', {
+        method: 'POST',
+        bearer: deviceToken,
+        body: JSON.stringify({
+          schema_version: '2.1.0',
+          logs_flushed_until: toUtcIso(nowMs),
+          anchors: [
+            {
+              pool_id: 'gemini',
+              window_type: '5h',
+              remaining_pct: remainingPct,
+              reset_at: toUtcIso(resetAtMs),
+              observed_at: toUtcIso(nowMs),
+              source: 't3_cache',
+              account_verified: true,
+            },
+          ],
+        }),
+      });
+      expect(r.status).toBe(200);
+    };
+    const postIngest = async (eventNum: number, outTok: number) => {
+      const nowMs = h.getNowMs();
+      const r = await h.req('/v1/ingest', {
+        method: 'POST',
+        bearer: deviceToken,
+        body: JSON.stringify({
+          schema_version: '2.1.0',
+          client_sent_at: toUtcIso(nowMs),
+          logs_flushed_until: toUtcIso(nowMs),
+          agent_version: '2.1.0',
+          is_backfill: false,
+          events: [
+            {
+              schema_version: '2.1.0',
+              event_id: makeEventId(eventNum),
+              os: 'macos',
+              client_app: 't3-code',
+              model: 'gemini-4-neon',
+              input_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              output_tokens: outTok,
+              event_ts: toUtcIso(nowMs - 2_000),
+            },
+          ],
+        }),
+      });
+      expect(r.status).toBe(200);
+    };
+
+    // Initial anchor at T + 30s -> pool_low fires (1); ingest 80% -> WARN_80 fires (2)
+    await postAnchor(45, t0 + 30_000);
+    expect(h.webhooks).toHaveLength(1);
+    await postIngest(100, 1_600_000);
+    expect(h.webhooks).toHaveLength(2);
+
+    // Backward jitter (+30s -> 0s -> -35s) MUST NOT re-fire pool_low or WARN_80
+    h.advanceNowMs(30_000);
+    await postAnchor(44, t0);
+    await postIngest(101, 20_000);
+    expect(h.webhooks).toHaveLength(2);
+
+    h.advanceNowMs(30_000);
+    await postAnchor(43, t0 - 35_000);
+    await postIngest(102, 20_000);
+    expect(h.webhooks).toHaveLength(2);
+
+    // Cumulative forward drift (0s -> +40s -> +80s), including skipped ingest at +40s, MUST NOT re-fire
+    h.advanceNowMs(30_000);
+    await postAnchor(42, t0);
+    h.advanceNowMs(30_000);
+    await postAnchor(41, t0 + 40_000);
+    h.advanceNowMs(30_000);
+    await postAnchor(40, t0 + 80_000);
+    await postIngest(103, 20_000);
+    expect(h.webhooks).toHaveLength(2);
+
+    // True rollover (T -> T + 5h) MUST fire both pool_low and personal alerts again
+    h.advanceNowMs(5 * 3600_000);
+    await postAnchor(45, t0 + 5 * 3600_000);
+    expect(h.webhooks).toHaveLength(3);
+    await postIngest(104, 1_600_000);
+    expect(h.webhooks).toHaveLength(4);
+  });
+});

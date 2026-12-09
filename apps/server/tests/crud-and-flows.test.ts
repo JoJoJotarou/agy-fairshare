@@ -49,7 +49,7 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
   it('supports operator login on empty DB, global model rates with 0 groups, auto group_id, edit, archive & delete', async () => {
     const { req } = makeHarness();
 
-    // 1. Operator logs in on empty DB (0 groups)
+    // 1. Operator logs in on empty DB (0 groups) and sees onboarding payload
     const loginRes = await req('/v1/auth/session', {
       method: 'POST',
       body: { token: ADMIN_TOKEN },
@@ -57,6 +57,19 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     });
     expect(loginRes.status).toBe(200);
     const cookie = extractSessionCookie(loginRes);
+
+    const emptyGroupsRes = await req('/v1/groups', { cookie });
+    expect(emptyGroupsRes.status).toBe(200);
+    expect(await emptyGroupsRes.json()).toMatchObject({ groups: [], is_operator: true });
+
+    // Legacy removed plan_tier='custom' is rejected with 400 on creation
+    const badTierCreate = await req('/v1/admin/groups', {
+      method: 'POST',
+      cookie,
+      sameOrigin: true,
+      body: { name: 'Bad Tier', plan_tier: 'custom' },
+    });
+    expect(badTierCreate.status).toBe(400);
 
     // 2. Global model rates work even with 0 groups
     const ratesGet = await req('/v1/admin/rates', { cookie });
@@ -100,6 +113,36 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     const dashBody = (await dashEmpty.json()) as { empty_members?: boolean; state: unknown };
     expect(dashBody.empty_members).toBe(true);
     expect(dashBody.state).toBeNull();
+
+    // 4b. Same operator session creates the first admin member: gets enroll_code and NO magic link
+    const firstAdminRes = await req(`/v1/admin/members?group_id=${group.group_id}`, {
+      method: 'POST',
+      cookie,
+      sameOrigin: true,
+      body: {
+        user_id: 'owner',
+        display_name: 'Owner',
+        role: 'admin',
+        issue_enroll_code: true,
+        rotate_web_token: true,
+      },
+    });
+    expect(firstAdminRes.status).toBe(200);
+    const firstAdminBody = (await firstAdminRes.json()) as {
+      enroll_code: string | null;
+      web_login_url: string | null;
+    };
+    expect(firstAdminBody.enroll_code).toMatch(/^agy_enr_/);
+    expect(firstAdminBody.web_login_url).toBeNull();
+
+    // Legacy removed plan_tier='custom' is rejected with 400 on update
+    const badTierPatch = await req(`/v1/admin/groups/${group.group_id}`, {
+      method: 'PATCH',
+      cookie,
+      sameOrigin: true,
+      body: { plan_tier: 'custom' },
+    });
+    expect(badTierPatch.status).toBe(400);
 
     // 5. Edit group name, plan_tier, timezone & archive
     const patchRes = await req(`/v1/admin/groups/${group.group_id}`, {

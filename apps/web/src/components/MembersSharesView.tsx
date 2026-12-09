@@ -26,7 +26,12 @@ import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
 import type { GroupConfig, MemberRecord, MemberStatus, ShareMode } from '@/types';
-import { EMAIL_RE, MEMBER_STATUS_LABELS } from '@/utils';
+import {
+  buildEqualMemberShares,
+  EMAIL_RE,
+  MEMBER_STATUS_LABELS,
+  normalizeMemberSharesTo100,
+} from '@/utils';
 
 interface MembersSharesViewProps {
   groupId: string;
@@ -134,53 +139,22 @@ export function MembersSharesView({
   );
 
   function applyEqualDraft() {
-    const n = activeMembers.length;
-    if (n === 0) return;
-    const base = Math.floor(1000 / n) / 10;
-    const next: Record<string, string> = {};
-    let rem = 100;
-    activeMembers.forEach((m, idx) => {
-      if (idx === n - 1) {
-        next[m.user_id] = Math.max(0, Math.round(rem * 10) / 10).toFixed(1);
-      } else {
-        next[m.user_id] = base.toFixed(1);
-        rem -= base;
-      }
-    });
-    for (const m of visibleMembers) {
-      if (m.status !== 'active') next[m.user_id] = '0';
-    }
+    if (activeMembers.length === 0) return;
+    const next = buildEqualMemberShares(
+      activeMembers.map((m) => m.user_id),
+      visibleMembers.filter((m) => m.status !== 'active').map((m) => m.user_id),
+    );
     setDraftPcts(next);
     setShareErr(null);
   }
 
   function normalizeDraftTo100() {
     if (activeMembers.length === 0) return;
-    let total = 0;
-    const vals = activeMembers.map((m) => {
-      const v = Math.max(0, Number(draftPcts[m.user_id] ?? 0));
-      const clean = Number.isFinite(v) ? v : 0;
-      total += clean;
-      return { uid: m.user_id, val: clean };
-    });
-    if (total <= 0) {
-      applyEqualDraft();
-      return;
-    }
-    const next: Record<string, string> = {};
-    let rem = 100;
-    vals.forEach((item, idx) => {
-      if (idx === vals.length - 1) {
-        next[item.uid] = Math.max(0, Math.round(rem * 10) / 10).toFixed(1);
-      } else {
-        const pct = Math.round((item.val / total) * 100 * 10) / 10;
-        next[item.uid] = pct.toFixed(1);
-        rem -= pct;
-      }
-    });
-    for (const m of visibleMembers) {
-      if (m.status !== 'active') next[m.user_id] = '0';
-    }
+    const next = normalizeMemberSharesTo100(
+      activeMembers.map((m) => m.user_id),
+      draftPcts,
+      visibleMembers.filter((m) => m.status !== 'active').map((m) => m.user_id),
+    );
     setDraftPcts(next);
     setShareErr(null);
   }
