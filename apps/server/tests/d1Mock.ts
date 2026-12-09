@@ -98,9 +98,7 @@ class MockD1PreparedStatement implements D1PreparedStatement {
 
   raw<T = unknown[]>(options: { columnNames: true }): Promise<[string[], ...T[]]>;
   raw<T = unknown[]>(options?: { columnNames?: false }): Promise<T[]>;
-  async raw<T = unknown[]>(
-    options?: { columnNames?: boolean },
-  ): Promise<T[] | [string[], ...T[]]> {
+  async raw<T = unknown[]>(options?: { columnNames?: boolean }): Promise<T[] | [string[], ...T[]]> {
     const { rows } = this.execQuery();
     if (rows.length === 0) {
       return options?.columnNames ? ([[]] as [string[], ...T[]]) : [];
@@ -137,8 +135,8 @@ export class SqliteD1Mock implements D1Database {
     // Serialize concurrent db.batch() transactions just like Cloudflare D1 SQLite
     let release!: () => void;
     const prev = this.txChain;
-    this.txChain = new Promise<void>((resolve) => {
-      release = resolve;
+    this.txChain = new Promise<void>((resolveTx) => {
+      release = resolveTx;
     });
     await prev;
 

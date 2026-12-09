@@ -1,17 +1,19 @@
 {
-  "name": "agy-fairshare-hub",
+  "name": "@agy-fairshare/server",
   "version": "2.1.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "pnpm --dir web install --frozen-lockfile && pnpm --dir web build",
+    "build": "pnpm --filter @agy-fairshare/web build",
     "dev": "wrangler dev",
-    "deploy": "pnpm run build && wrangler deploy",
+    "deploy": "pnpm --filter @agy-fairshare/web build && wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
-    "hono": "^4.7.4"
+    "@agy-fairshare/shared": "workspace:*",
+    "hono": "^4.7.4",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250310.0",

@@ -1,3 +1,9 @@
+import {
+  SQL_ENROLL_LOOKUP_BY_KEY,
+  SQL_Q5_AUTH_DEVICE,
+  SQL_Q6_AUTH_WEB_SESSION,
+  SQL_Q9_CONFIG_KV_GET,
+} from './db/queries.js';
 import type { AuthContext, DeviceOS, Env, MemberRole, MemberStatus } from './types.js';
 
 export const SESSION_COOKIE_NAME = 'agy_session';
@@ -31,12 +37,6 @@ export function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
     diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
   }
   return diff === 0;
-}
-
-export function constantTimeEqual(a: string, b: string): boolean {
-  const ab = new TextEncoder().encode(a);
-  const bb = new TextEncoder().encode(b);
-  return constantTimeEqualBytes(ab, bb);
 }
 
 export function parseAdminTokens(env: Env): string[] {
@@ -98,7 +98,11 @@ export function parseCookie(cookieHeader: string | null, name: string): string |
   return null;
 }
 
-export function buildSessionCookieHeader(token: string, maxAgeSeconds: number, secure = true): string {
+export function buildSessionCookieHeader(
+  token: string,
+  maxAgeSeconds: number,
+  secure = true,
+): string {
   const attrs = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'HttpOnly',
@@ -111,13 +115,7 @@ export function buildSessionCookieHeader(token: string, maxAgeSeconds: number, s
 }
 
 export function buildClearSessionCookieHeader(secure = true): string {
-  const attrs = [
-    `${SESSION_COOKIE_NAME}=`,
-    'HttpOnly',
-    'SameSite=Lax',
-    'Path=/',
-    'Max-Age=0',
-  ];
+  const attrs = [`${SESSION_COOKIE_NAME}=`, 'HttpOnly', 'SameSite=Lax', 'Path=/', 'Max-Age=0'];
   if (secure) attrs.push('Secure');
   return attrs.join('; ');
 }
@@ -162,27 +160,15 @@ export async function authenticateDevice(
   bearerToken: string,
 ): Promise<AuthContext | null> {
   const tokenHash = await sha256Hex(bearerToken);
-  const row = await db
-    .prepare(
-      `SELECT d.group_id, d.device_id, d.user_id, d.status AS device_status, m.status AS member_status, m.role, g.name AS group_name
-       FROM devices d
-       JOIN members m ON m.group_id = d.group_id AND m.user_id = d.user_id
-       JOIN groups g  ON g.group_id = d.group_id
-       WHERE d.token_hash = ?
-         AND d.status = 'active'
-         AND m.status != 'removed'
-         AND g.status = 'active'`,
-    )
-    .bind(tokenHash)
-    .first<{
-      group_id: string;
-      device_id: string;
-      user_id: string;
-      device_status: string;
-      member_status: MemberStatus;
-      role: MemberRole;
-      group_name: string;
-    }>();
+  const row = await db.prepare(SQL_Q5_AUTH_DEVICE).bind(tokenHash).first<{
+    group_id: string;
+    device_id: string;
+    user_id: string;
+    device_status: string;
+    member_status: MemberStatus;
+    role: MemberRole;
+    group_name: string;
+  }>();
 
   if (!row) return null;
   return {
@@ -207,28 +193,17 @@ export async function authenticateWebSession(
   env?: Env,
 ): Promise<AuthContext | null> {
   const sessionHash = await sha256Hex(sessionToken);
-  const row = await db
-    .prepare(
-      `SELECT s.group_id, s.user_id, s.auth_method, s.credential_hash, s.expires_at,
-              m.status AS member_status, m.role, m.web_token_hash, g.status AS group_status
-       FROM web_sessions s
-       LEFT JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id
-       LEFT JOIN groups g  ON g.group_id = s.group_id
-       WHERE s.session_hash = ?
-         AND s.expires_at > ?`,
-    )
-    .bind(sessionHash, nowIso)
-    .first<{
-      group_id: string | null;
-      user_id: string | null;
-      auth_method: 'admin_token' | 'member_link';
-      credential_hash: string;
-      expires_at: string;
-      member_status: MemberStatus | null;
-      role: MemberRole | null;
-      web_token_hash: string | null;
-      group_status: string | null;
-    }>();
+  const row = await db.prepare(SQL_Q6_AUTH_WEB_SESSION).bind(sessionHash, nowIso).first<{
+    group_id: string | null;
+    user_id: string | null;
+    auth_method: 'admin_token' | 'member_link';
+    credential_hash: string;
+    expires_at: string;
+    member_status: MemberStatus | null;
+    role: MemberRole | null;
+    web_token_hash: string | null;
+    group_status: string | null;
+  }>();
 
   if (!row) return null;
   if (row.auth_method === 'member_link') {
@@ -249,7 +224,11 @@ export async function authenticateWebSession(
       return null;
     }
     // If bound to a specific member, still require that member not be removed when non-null
-    if (row.group_id && row.user_id && (row.member_status === 'removed' || row.group_status === 'archived')) {
+    if (
+      row.group_id &&
+      row.user_id &&
+      (row.member_status === 'removed' || row.group_status === 'archived')
+    ) {
       return null;
     }
   }
@@ -337,11 +316,12 @@ export async function redeemEnrollCodeAtomic(
 
   const kvRow = params.requestedGroupId
     ? await db
-        .prepare(`SELECT group_id, value_json FROM config_kv WHERE group_id = ? AND key = ?`)
+        .prepare(SQL_Q9_CONFIG_KV_GET)
         .bind(params.requestedGroupId, enrollKey)
-        .first<{ group_id: string; value_json: string }>()
+        .first<{ value_json: string }>()
+        .then((r) => (r ? { group_id: params.requestedGroupId!, value_json: r.value_json } : null))
     : await db
-        .prepare(`SELECT group_id, value_json FROM config_kv WHERE key = ? LIMIT 1`)
+        .prepare(SQL_ENROLL_LOOKUP_BY_KEY)
         .bind(enrollKey)
         .first<{ group_id: string; value_json: string }>();
 
@@ -391,7 +371,7 @@ export async function redeemEnrollCodeAtomic(
            SELECT ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 0
            WHERE EXISTS (
              SELECT 1 FROM config_kv
-             WHERE group_id = ? AND key = ? AND json_extract(value_json, '$.expires_at') > ?
+             WHERE group_id = ? AND key = ? AND json_valid(value_json) = 1 AND json_extract(value_json, '$.expires_at') > ?
            )
            AND EXISTS (
              SELECT 1 FROM members

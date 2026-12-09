@@ -597,7 +597,9 @@ export function formatAdvisoryMarkdown(
           : '[配额充裕]';
 
   const pctStr =
-    top.win.user_share_progress_pct !== null ? `${top.win.user_share_progress_pct.toFixed(1)}%` : '0.0%';
+    top.win.user_share_progress_pct !== null
+      ? `${top.win.user_share_progress_pct.toFixed(1)}%`
+      : '0.0%';
   const remStr = `$${top.win.user_remaining_quota_usd.toFixed(1)}`;
   const resetStr = formatCountdown(top.win.reset_at, nowMs);
   const offStr =

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp, runScheduledCleanup } from '../src/app.js';
-import { createDefaultGroupConfig, toUtcIso } from '../src/defaults.js';
+import { createDefaultGroupConfig, groupNotifierEnvPrefix, toUtcIso } from '../src/defaults.js';
 import type { Env } from '../src/types.js';
 import { createTestD1, type SqliteD1Mock } from './d1Mock.js';
 
@@ -21,14 +21,16 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     db = createTestD1();
     nowMs = Date.parse('2026-12-07T14:30:00Z');
     webhooks = [];
+    const homePrefix = groupNotifierEnvPrefix('home-ultra');
     env = {
       DB: db,
       ADMIN_TOKENS: ADMIN_TOKEN,
-      GROUP_HOME_ULTRA_WECOM_WEBHOOK_URL: 'https://wecom.example.test/hook',
-      GROUP_HOME_ULTRA_GENERIC_WEBHOOK_URL: 'https://generic.example.test/hook',
+      [`${homePrefix}WECOM_WEBHOOK_URL`]: 'https://wecom.example.test/hook',
+      [`${homePrefix}GENERIC_WEBHOOK_URL`]: 'https://generic.example.test/hook',
     };
     const mockFetch: typeof fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const body = init?.body ? JSON.parse(String(init.body)) : null;
       webhooks.push({ url, body });
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -267,8 +269,12 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     expect(ingDave.status).toBe(200);
 
     // Dave cannot access home-ultra state or breakdown -> 403
-    expect((await req('/v1/state?group_id=home-ultra', { bearer: dDev.device_token })).status).toBe(403);
-    expect((await req('/v1/breakdown?group_id=home-ultra', { bearer: dDev.device_token })).status).toBe(403);
+    expect((await req('/v1/state?group_id=home-ultra', { bearer: dDev.device_token })).status).toBe(
+      403,
+    );
+    expect(
+      (await req('/v1/breakdown?group_id=home-ultra', { bearer: dDev.device_token })).status,
+    ).toBe(403);
 
     // Alice's state in home-ultra sees $0 spent (zero leakage from friends-pro!)
     const aStateRes = await req('/v1/state', { bearer: aDev.device_token });
@@ -297,10 +303,11 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     const { aliceEnroll } = await seedTwoGroups();
 
     // Enable WeCom webhook on home-ultra using strictly group-scoped env var
+    const homePrefix = groupNotifierEnvPrefix('home-ultra');
     const cfg = createDefaultGroupConfig('主家庭组', 'ultra_5x', 'home-ultra');
     cfg.notifiers.wecom_webhook = {
       enabled: true,
-      webhook_url_env: 'GROUP_HOME_ULTRA_WECOM_WEBHOOK_URL',
+      webhook_url_env: `${homePrefix}WECOM_WEBHOOK_URL`,
     };
     const cfgRes = await req('/v1/admin/config?group_id=home-ultra', {
       method: 'PUT',
@@ -321,7 +328,7 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
       })
     ).json()) as { device_token: string };
 
-    // >200 events -> 413
+    // >100 events -> 413
     const tooMany = await req('/v1/ingest', {
       method: 'POST',
       bearer: device_token,
@@ -331,7 +338,7 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
         logs_flushed_until: toUtcIso(nowMs),
         agent_version: '0.2.0',
         is_backfill: false,
-        events: Array.from({ length: 201 }, () => ({})),
+        events: Array.from({ length: 101 }, () => ({})),
       }),
     });
     expect(tooMany.status).toBe(413);
@@ -580,7 +587,9 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
       }),
     });
     expect(staleAnchor.status).toBe(200);
-    expect(((await staleAnchor.json()) as { ignored_out_of_order: number }).ignored_out_of_order).toBe(1);
+    expect(
+      ((await staleAnchor.json()) as { ignored_out_of_order: number }).ignored_out_of_order,
+    ).toBe(1);
 
     // Ingest an event for Alice so breakdown has items & daily trend
     await req('/v1/ingest', {
@@ -752,11 +761,18 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     });
     expect(recalWin.status).toBe(200);
 
-    const notifyTest = await req('/v1/admin/notify/test?group_id=home-ultra', {
+    const notifyTest = await req('/v1/admin/notify-test?group_id=home-ultra', {
       method: 'POST',
       bearer: ADMIN_TOKEN,
     });
     expect(notifyTest.status).toBe(200);
+
+    // Legacy alias /v1/admin/notify/test is removed -> 404
+    const oldNotifyAlias = await req('/v1/admin/notify/test?group_id=home-ultra', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+    });
+    expect(oldNotifyAlias.status).toBe(404);
   });
 
   it('Cron scheduled cleanup prunes old events (Q10), expired sessions (Q11), and expired enroll codes', async () => {
@@ -865,11 +881,24 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
       device_token: string;
     };
 
-    // DELETE /v1/admin/devices/:device_id revokes device immediately -> 401 on subsequent call
-    const delRes = await req(`/v1/admin/devices/${winnerBody.device_id}?group_id=home-ultra`, {
-      method: 'DELETE',
-      bearer: ADMIN_TOKEN,
-    });
+    // Legacy alias DELETE /v1/admin/devices/:device_id is removed -> 404
+    const oldDeleteAlias = await req(
+      `/v1/admin/devices/${winnerBody.device_id}?group_id=home-ultra`,
+      {
+        method: 'DELETE',
+        bearer: ADMIN_TOKEN,
+      },
+    );
+    expect(oldDeleteAlias.status).toBe(404);
+
+    // POST /v1/admin/devices/:device_id/revoke revokes device immediately -> 401 on subsequent call
+    const delRes = await req(
+      `/v1/admin/devices/${winnerBody.device_id}/revoke?group_id=home-ultra`,
+      {
+        method: 'POST',
+        bearer: ADMIN_TOKEN,
+      },
+    );
     expect(delRes.status).toBe(200);
     expect((await req('/v1/state', { bearer: winnerBody.device_token })).status).toBe(401);
 
@@ -906,25 +935,26 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     expect(ratesRes.status).toBe(200);
 
     // Enable all 4 webhook channels (group-scoped env vars + allowed Telegram chat_ids) and test via POST /v1/admin/notify-test
-    env.GROUP_HOME_ULTRA_FEISHU_WEBHOOK_URL = 'https://feishu.example.test/hook';
-    env.GROUP_HOME_ULTRA_FEISHU_SIGNING_SECRET = 'feishu-secret-key';
-    env.GROUP_HOME_ULTRA_TELEGRAM_BOT_TOKEN = '123456:TEST_BOT_TOKEN';
-    env.GROUP_HOME_ULTRA_TELEGRAM_CHAT_IDS = '-100999';
+    const homePrefix = groupNotifierEnvPrefix('home-ultra');
+    env[`${homePrefix}FEISHU_WEBHOOK_URL`] = 'https://feishu.example.test/hook';
+    env[`${homePrefix}FEISHU_SIGNING_SECRET`] = 'feishu-secret-key';
+    env[`${homePrefix}TELEGRAM_BOT_TOKEN`] = '123456:TEST_BOT_TOKEN';
+    env[`${homePrefix}TELEGRAM_CHAT_IDS`] = '-100999';
 
     const cfg = createDefaultGroupConfig('主家庭组', 'ultra_5x', 'home-ultra');
     cfg.notifiers = {
-      wecom_webhook: { enabled: true, webhook_url_env: 'GROUP_HOME_ULTRA_WECOM_WEBHOOK_URL' },
+      wecom_webhook: { enabled: true, webhook_url_env: `${homePrefix}WECOM_WEBHOOK_URL` },
       feishu_webhook: {
         enabled: true,
-        webhook_url_env: 'GROUP_HOME_ULTRA_FEISHU_WEBHOOK_URL',
-        signing_secret_env: 'GROUP_HOME_ULTRA_FEISHU_SIGNING_SECRET',
+        webhook_url_env: `${homePrefix}FEISHU_WEBHOOK_URL`,
+        signing_secret_env: `${homePrefix}FEISHU_SIGNING_SECRET`,
       },
       telegram_bot: {
         enabled: true,
-        bot_token_env: 'GROUP_HOME_ULTRA_TELEGRAM_BOT_TOKEN',
+        bot_token_env: `${homePrefix}TELEGRAM_BOT_TOKEN`,
         chat_id: '-100999',
       },
-      generic_webhook: { enabled: true, url_env: 'GROUP_HOME_ULTRA_GENERIC_WEBHOOK_URL' },
+      generic_webhook: { enabled: true, url_env: `${homePrefix}GENERIC_WEBHOOK_URL` },
     };
     expect(
       (
@@ -969,9 +999,10 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     const { aliceEnroll, bobEnroll } = await seedTwoGroups();
 
     // Enable webhook so we can verify alert baseline resets properly after rollback
+    const homePrefix = groupNotifierEnvPrefix('home-ultra');
     const cfg = createDefaultGroupConfig('主家庭组', 'ultra_5x', 'home-ultra');
     cfg.notifiers = {
-      generic_webhook: { enabled: true, url_env: 'GROUP_HOME_ULTRA_GENERIC_WEBHOOK_URL' },
+      generic_webhook: { enabled: true, url_env: `${homePrefix}GENERIC_WEBHOOK_URL` },
     };
     expect(
       (
@@ -1135,7 +1166,11 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
       }),
     });
     expect(bf1.status).toBe(200);
-    const bf1Body = (await bf1.json()) as { accepted_count: number; duplicate_count: number; backfill_id?: string };
+    const bf1Body = (await bf1.json()) as {
+      accepted_count: number;
+      duplicate_count: number;
+      backfill_id?: string;
+    };
     expect(bf1Body.accepted_count).toBe(1);
     expect(bf1Body.duplicate_count).toBe(1);
     expect(bf1Body.backfill_id).toBe(bfId);
@@ -1181,9 +1216,9 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     expect(aliceRbBody.deleted_count).toBe(2);
 
     // State cache MUST be busted immediately and drop back to live $15!
-    const stateAfterRb = (await (
-      await req('/v1/state', { bearer: aDev.device_token })
-    ).json()) as { pools: { gemini: { w5h: { user_quota_usd: number } } } };
+    const stateAfterRb = (await (await req('/v1/state', { bearer: aDev.device_token })).json()) as {
+      pools: { gemini: { w5h: { user_quota_usd: number } } };
+    };
     expect(stateAfterRb.pools.gemini.w5h.user_quota_usd).toBeCloseTo(15, 2);
 
     // Idempotent second rollback returns deleted_count=0

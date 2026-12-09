@@ -1,3 +1,11 @@
+import {
+  DEVICE_ACTIVE_GUARD_SQL,
+  DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL,
+  SQL_Q4_CALIBRATION_QUIET_AND_DELTA,
+  SQL_Q7_ACTIVE_DEVICES_HEALTH,
+  SQL_Q8_QUOTA_WINDOW_SINGLE,
+  SQL_Q9_CONFIG_KV_GET,
+} from './db/queries.js';
 import { parseUtcMs, toUtcIso, WINDOW_DURATION_SECONDS } from './defaults.js';
 import type {
   CalibrationAnchorPoint,
@@ -9,6 +17,9 @@ import type {
   QuotaWindowRecord,
   WindowType,
 } from './types.js';
+
+export const ROLLOVER_SHIFT_MS = 60_000;
+export const RECENT_DEVICE_WINDOW_MS = 24 * 3600 * 1000;
 
 export function calibrationKvKey(poolId: PoolId, windowType: WindowType): string {
   return `cal:${poolId}:${windowType}`;
@@ -35,8 +46,8 @@ export function computeMedian(values: number[]): number {
 }
 
 /**
- * ADR-0007 §1.2: Rollover occurs when reset_at becomes null, becomes non-null,
- * or shifts by strictly more than 120 seconds.
+ * Unified 60s threshold shared with isSameCyclePair (eliminates the (60s, 120s] dead zone).
+ * Rollover occurs when reset_at becomes null, becomes non-null, or shifts by strictly > 60s.
  */
 export function detectWindowRollover(
   existingResetAt: string | null,
@@ -44,7 +55,7 @@ export function detectWindowRollover(
 ): boolean {
   if (existingResetAt === null && incomingResetAt === null) return false;
   if (existingResetAt === null || incomingResetAt === null) return true;
-  return Math.abs(parseUtcMs(existingResetAt) - parseUtcMs(incomingResetAt)) > 120_000;
+  return Math.abs(parseUtcMs(existingResetAt) - parseUtcMs(incomingResetAt)) > ROLLOVER_SHIFT_MS;
 }
 
 export interface SampleApplicationResult {
@@ -57,7 +68,7 @@ export interface SampleApplicationResult {
 
 /**
  * Pure 3-sample auto-median lock & >25% same-direction 3-sample redrift engine.
- * NEVER alters cap when cap_source === 'admin_override'.
+ * NEVER alters cap when cap_source === 'admin_override' (and clears any residual samples).
  */
 export function applyCalibrationSample(
   currentCapUsd: number,
@@ -76,8 +87,11 @@ export function applyCalibrationSample(
     return { nextState, newCapUsd: null, newCapSource: null, locked: false, redrifted: false };
   }
 
-  // Admin override is strictly immune to auto-calibration
+  // Admin override is strictly immune to auto-calibration; clear stale samples if any
   if (currentCapSource === 'admin_override') {
+    nextState.samples = [];
+    nextState.redrift_samples = [];
+    nextState.redrift_direction = null;
     return { nextState, newCapUsd: null, newCapSource: null, locked: false, redrifted: false };
   }
 
@@ -156,8 +170,9 @@ interface Q4AndLogsSnapshot {
 
 /**
  * Q4 + active members + Q7 active devices in ONE consistent db.batch() snapshot.
- * Verifies every active member has >= 1 active device AND ALL active devices in the group
- * have logs_flushed_until >= t2 + quiet_margin_seconds (end of quiet2 margin!).
+ * Requires >= 1 recently active (last_seen_at within 24h) device of an active member,
+ * AND every recently active device of active members must have logs_flushed_until >= t2 + quiet_margin.
+ * Active members with 0 enrolled devices or devices offline > 24h never stall group calibration.
  */
 async function runQ4AndLogsSnapshot(
   db: D1Database,
@@ -166,6 +181,7 @@ async function runQ4AndLogsSnapshot(
   t1Ms: number,
   t2Ms: number,
   quietMarginMs: number,
+  nowMs: number,
 ): Promise<Q4AndLogsSnapshot> {
   const q1Start = toUtcIso(t1Ms - quietMarginMs);
   const q1End = toUtcIso(t1Ms + quietMarginMs);
@@ -176,14 +192,7 @@ async function runQ4AndLogsSnapshot(
 
   const [q4Res, activeMembersRes, devicesRes] = await db.batch([
     db
-      .prepare(
-        `SELECT COALESCE(SUM(CASE WHEN event_ts >= ? AND event_ts <= ? THEN 1 ELSE 0 END), 0) AS quiet1_events,
-                COALESCE(SUM(CASE WHEN event_ts >= ? AND event_ts <= ? THEN 1 ELSE 0 END), 0) AS quiet2_events,
-                COALESCE(SUM(CASE WHEN event_ts >  ? AND event_ts <= ? THEN quota_usd ELSE 0 END), 0.0) AS delta_quota_usd,
-                COALESCE(SUM(CASE WHEN event_ts >  ? AND event_ts <= ? THEN is_unpriced ELSE 0 END), 0) AS unpriced_count
-         FROM usage_events
-         WHERE group_id = ? AND pool_id = ? AND event_ts >= ? AND event_ts <= ?`,
-      )
+      .prepare(SQL_Q4_CALIBRATION_QUIET_AND_DELTA)
       .bind(
         q1Start,
         q1End,
@@ -198,16 +207,10 @@ async function runQ4AndLogsSnapshot(
         q1Start,
         q2End,
       ),
-    db.prepare(`SELECT user_id FROM members WHERE group_id = ? AND status = 'active'`).bind(groupId),
-    // Q7: covering index active_devices_health
     db
-      .prepare(
-        `SELECT user_id, last_seen_at, logs_flushed_until
-         FROM devices
-         WHERE group_id = ? AND status = 'active'
-         ORDER BY last_seen_at DESC`,
-      )
+      .prepare(`SELECT user_id FROM members WHERE group_id = ? AND status = 'active'`)
       .bind(groupId),
+    db.prepare(SQL_Q7_ACTIVE_DEVICES_HEALTH).bind(groupId),
   ]);
 
   const row = (q4Res?.results?.[0] as Q4Row | undefined) ?? undefined;
@@ -227,44 +230,42 @@ async function runQ4AndLogsSnapshot(
     logs_flushed_until: string;
   }>;
 
-  let logsComplete = activeMemberIds.length > 0;
-  if (logsComplete) {
-    const activeMemberSet = new Set(activeMemberIds);
-    const memberDeviceCount = new Map<string, number>();
+  const recentCutoffIso = toUtcIso(nowMs - RECENT_DEVICE_WINDOW_MS);
+  const activeMemberSet = new Set(activeMemberIds);
+  const recentActiveDevices = devices.filter(
+    (dev) => activeMemberSet.has(dev.user_id) && dev.last_seen_at >= recentCutoffIso,
+  );
 
-    for (const dev of devices) {
-      if (!activeMemberSet.has(dev.user_id)) {
-        // ADR-0007 §2.2: paused/removed members' offline devices must not stall active-member calibration
-        continue;
-      }
-      // Every active device of active members must have flushed past the end of quiet2 margin (t2 + quiet_margin)
-      if (dev.logs_flushed_until < q2End) {
-        logsComplete = false;
-        break;
-      }
-      memberDeviceCount.set(dev.user_id, (memberDeviceCount.get(dev.user_id) ?? 0) + 1);
-    }
-
-    if (logsComplete) {
-      for (const uid of activeMemberIds) {
-        if ((memberDeviceCount.get(uid) ?? 0) === 0) {
-          logsComplete = false;
-          break;
-        }
-      }
-    }
-  }
+  const logsComplete =
+    recentActiveDevices.length > 0 &&
+    recentActiveDevices.every((dev) => dev.logs_flushed_until >= q2End);
 
   return { q4, logsComplete };
 }
 
 function isSameCyclePair(a1: CalibrationAnchorPoint, a2: CalibrationAnchorPoint): boolean {
   if (!a1.reset_at || !a2.reset_at) return false;
-  return Math.abs(parseUtcMs(a1.reset_at) - parseUtcMs(a2.reset_at)) <= 60_000;
+  return Math.abs(parseUtcMs(a1.reset_at) - parseUtcMs(a2.reset_at)) <= ROLLOVER_SHIFT_MS;
 }
 
 function isValidDrop(dropPct: number, minDropPct: number): boolean {
   return dropPct >= minDropPct && dropPct <= 80.0;
+}
+
+/**
+ * Normalize anchor observed_at so a fast-clock device (positive clock_skew_ms or observed_at > serverNow)
+ * can never push quota_windows.observed_at into the future and freeze accurate-clock devices out.
+ */
+export function normalizeAnchorObservedAt(
+  observedAtIso: string,
+  nowMs: number,
+  clockSkewMs = 0,
+): { obsMs: number; obsIso: string } {
+  const rawMs = parseUtcMs(observedAtIso);
+  const positiveSkew =
+    Number.isFinite(clockSkewMs) && clockSkewMs > 0 ? Math.round(clockSkewMs) : 0;
+  const normalizedMs = Math.min(rawMs - positiveSkew, nowMs);
+  return { obsMs: normalizedMs, obsIso: toUtcIso(normalizedMs) };
 }
 
 export interface AnchorProcessResult {
@@ -279,6 +280,7 @@ export interface AnchorProcessResult {
 export interface DeviceAuthGuard {
   deviceId: string;
   tokenHash: string;
+  clockSkewMs?: number;
 }
 
 export async function processAnchorForWindow(
@@ -293,21 +295,17 @@ export async function processAnchorForWindow(
   const kvKey = calibrationKvKey(item.pool_id, item.window_type);
   const quietMarginMs = calConfig.quiet_margin_seconds * 1000;
   const minSpanMs = 2 * quietMarginMs; // 240s when quiet_margin_seconds=120
-  const obsMs = parseUtcMs(item.observed_at);
+  const { obsMs, obsIso } = normalizeAnchorObservedAt(
+    item.observed_at,
+    nowMs,
+    deviceAuth?.clockSkewMs ?? 0,
+  );
 
   for (let attempt = 0; attempt < 3; attempt++) {
     // Q8 + Q9 in one consistent read snapshot
     const [winBatchRes, kvBatchRes] = await db.batch([
-      db
-        .prepare(
-          `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
-           FROM quota_windows
-           WHERE group_id = ? AND pool_id = ? AND window_type = ?`,
-        )
-        .bind(groupId, item.pool_id, item.window_type),
-      db
-        .prepare(`SELECT value_json, updated_at FROM config_kv WHERE group_id = ? AND key = ?`)
-        .bind(groupId, kvKey),
+      db.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, item.pool_id, item.window_type),
+      db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, kvKey),
     ]);
 
     const winRow = (winBatchRes?.results?.[0] as QuotaWindowRecord | undefined) ?? null;
@@ -325,7 +323,7 @@ export async function processAnchorForWindow(
     }
 
     // Strictly monotonic observed_at guard (reject out-of-order and duplicate snapshots)
-    if (winRow.observed_at !== null && item.observed_at <= winRow.observed_at) {
+    if (winRow.observed_at !== null && obsIso <= winRow.observed_at) {
       return {
         updated: false,
         ignoredOutOfOrder: true,
@@ -344,7 +342,16 @@ export async function processAnchorForWindow(
         calState = emptyCalibrationState();
       }
     }
-    const prevCalVersion = calState.version ?? 0;
+    // Coerce numeric version strictly so a stringified version never causes "3"+1="31" CAS deadlock
+    const parsedVersion = Number(calState.version ?? 0);
+    const prevCalVersion = Number.isFinite(parsedVersion) ? Math.trunc(parsedVersion) : 0;
+
+    // Clear residual samples if window is under admin_override
+    if (winRow.cap_source === 'admin_override') {
+      calState.samples = [];
+      calState.redrift_samples = [];
+      calState.redrift_direction = null;
+    }
 
     const rolledOver = detectWindowRollover(winRow.reset_at, item.reset_at);
     const durationMs = WINDOW_DURATION_SECONDS[item.window_type] * 1000;
@@ -380,12 +387,14 @@ export async function processAnchorForWindow(
     }
 
     const incomingPoint: CalibrationAnchorPoint = {
-      observed_at: item.observed_at,
+      observed_at: obsIso,
       remaining_pct: item.remaining_pct,
       reset_at: item.reset_at,
     };
 
     let sampleRecorded = false;
+    let currentCapUsd = winRow.cap_usd;
+    let currentCapSource: CapSource = winRow.cap_source;
     let newCapUsd: number | null = null;
     let newCapSource: CapSource | null = null;
 
@@ -406,10 +415,12 @@ export async function processAnchorForWindow(
         t1Ms,
         t2Ms,
         quietMarginMs,
+        nowMs,
       );
       if (!logsComplete) {
         return 'waiting_logs';
       }
+      // S-P0-4: Reject polluted/noisy/unpriced intervals safely without locking future samples
       if (
         q4.quiet1_events > 0 ||
         q4.quiet2_events > 0 ||
@@ -419,17 +430,17 @@ export async function processAnchorForWindow(
         return 'rejected';
       }
       const cHat = q4.delta_quota_usd / (dropPct / 100.0);
-      const effectiveCapUsd = newCapUsd ?? winRow.cap_usd;
-      const effectiveCapSource = newCapSource ?? winRow.cap_source;
       const applied = applyCalibrationSample(
-        effectiveCapUsd,
-        effectiveCapSource,
+        currentCapUsd,
+        currentCapSource,
         calState,
         cHat,
         calConfig,
       );
       calState = applied.nextState;
       if (applied.newCapUsd !== null && applied.newCapSource !== null) {
+        currentCapUsd = applied.newCapUsd;
+        currentCapSource = applied.newCapSource;
         newCapUsd = applied.newCapUsd;
         newCapSource = applied.newCapSource;
       }
@@ -465,7 +476,7 @@ export async function processAnchorForWindow(
             calState.start_anchor = calState.pending_end;
             calState.pending_end = null;
           } else if (outcome === 'rejected') {
-            // Discard potentially noisy pending_end and start fresh from the new anchor
+            // Discard noisy/unpriced pending_end and advance start_anchor cleanly
             calState.start_anchor = item.reset_at ? incomingPoint : null;
             calState.pending_end = null;
           } else if (Math.max(nowMs, obsMs) - t2Ms > 30 * 60_000) {
@@ -501,9 +512,9 @@ export async function processAnchorForWindow(
           } else {
             calState.pending_end = incomingPoint;
           }
-        } else if (item.remaining_pct > calState.start_anchor.remaining_pct) {
-          // Watermark rebounded higher than start anchor; refresh start anchor
-          calState.start_anchor = incomingPoint;
+        } else if (item.remaining_pct > calState.start_anchor.remaining_pct || dropPct > 80.0) {
+          // Watermark rebounded higher or dropped >80% in one jump: reset start_anchor cleanly
+          calState.start_anchor = item.reset_at ? incomingPoint : null;
         }
       }
     }
@@ -513,16 +524,10 @@ export async function processAnchorForWindow(
 
     // Atomic CAS batch write: optional device auth check + quota_windows CAS + guarded cap update + calibration CAS
     const statements: D1PreparedStatement[] = [];
-    const deviceExistsSql = deviceAuth
-      ? ` AND EXISTS (
-            SELECT 1 FROM devices d
-            JOIN members m ON m.group_id = d.group_id AND m.user_id = d.user_id
-            JOIN groups g ON g.group_id = d.group_id
-            WHERE d.group_id = ? AND d.device_id = ? AND d.token_hash = ?
-              AND d.status = 'active' AND m.status != 'removed' AND g.status = 'active'
-          )`
-      : '';
-    const deviceExistsBinds = deviceAuth ? [groupId, deviceAuth.deviceId, deviceAuth.tokenHash] : [];
+    const deviceExistsSql = deviceAuth ? DEVICE_ACTIVE_GUARD_SQL : '';
+    const deviceExistsBinds = deviceAuth
+      ? [groupId, deviceAuth.deviceId, deviceAuth.tokenHash]
+      : [];
 
     const calGuardSql = hadKvRow
       ? ` AND EXISTS (
@@ -541,13 +546,7 @@ export async function processAnchorForWindow(
           .prepare(
             `UPDATE devices
              SET last_seen_at = CASE WHEN ? > last_seen_at THEN ? ELSE last_seen_at END
-             WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'
-               AND EXISTS (
-                 SELECT 1 FROM members m
-                 JOIN groups g ON g.group_id = m.group_id
-                 WHERE m.group_id = devices.group_id AND m.user_id = devices.user_id
-                   AND m.status != 'removed' AND g.status = 'active'
-               )`,
+             WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}`,
           )
           .bind(nowIso, nowIso, groupId, deviceAuth.deviceId, deviceAuth.tokenHash),
       );
@@ -567,12 +566,12 @@ export async function processAnchorForWindow(
           item.reset_at,
           nextAccountingStartedAt,
           item.source,
-          item.observed_at,
+          obsIso,
           nowIso,
           groupId,
           item.pool_id,
           item.window_type,
-          item.observed_at,
+          obsIso,
           ...calGuardBinds,
           ...deviceExistsBinds,
         ),
@@ -598,7 +597,7 @@ export async function processAnchorForWindow(
             groupId,
             item.pool_id,
             item.window_type,
-            item.observed_at,
+            obsIso,
             ...calGuardBinds,
             ...deviceExistsBinds,
           ),
@@ -627,7 +626,7 @@ export async function processAnchorForWindow(
             groupId,
             item.pool_id,
             item.window_type,
-            item.observed_at,
+            obsIso,
             ...deviceExistsBinds,
           ),
       );
@@ -652,7 +651,7 @@ export async function processAnchorForWindow(
             groupId,
             item.pool_id,
             item.window_type,
-            item.observed_at,
+            obsIso,
             ...deviceExistsBinds,
           ),
       );
@@ -679,7 +678,7 @@ export async function processAnchorForWindow(
         )
         .bind(groupId, item.pool_id, item.window_type)
         .first<{ observed_at: string | null }>();
-      if (latest && latest.observed_at !== null && item.observed_at <= latest.observed_at) {
+      if (latest && latest.observed_at !== null && obsIso <= latest.observed_at) {
         return {
           updated: false,
           ignoredOutOfOrder: true,

@@ -35,11 +35,14 @@ describe('pricing: dual-track USD, Carbon 3.0x, suffix stripping, BYOM ignore, f
   });
 
   it('strips effort suffixes without stripping -orchestrator and resolves longest alias first', () => {
-    expect(stripEffortSuffix('gemini-pro-orchestrator', DEFAULT_MODEL_RATES.effort_suffix_regex)).toBe(
-      'gemini-pro-orchestrator',
-    );
     expect(
-      stripEffortSuffix('gemini-pro-orchestrator-neon-thinking', DEFAULT_MODEL_RATES.effort_suffix_regex),
+      stripEffortSuffix('gemini-pro-orchestrator', DEFAULT_MODEL_RATES.effort_suffix_regex),
+    ).toBe('gemini-pro-orchestrator');
+    expect(
+      stripEffortSuffix(
+        'gemini-pro-orchestrator-neon-thinking',
+        DEFAULT_MODEL_RATES.effort_suffix_regex,
+      ),
     ).toBe('gemini-pro-orchestrator-neon');
 
     const neon = priceUsageEvent(
@@ -122,9 +125,15 @@ describe('pricing: dual-track USD, Carbon 3.0x, suffix stripping, BYOM ignore, f
     expect(
       validateModelRates({ ...DEFAULT_MODEL_RATES, aliases: { ghost: 'nonexistent-model' } }).ok,
     ).toBe(false);
-    expect(
-      validateModelRates({ ...DEFAULT_MODEL_RATES, effort_suffix_regex: '-(a+)+$' }).ok,
-    ).toBe(false);
+    // S-P0-1: Reject ReDoS patterns (nested quantifiers, quantified alternations, {n} repetitions, backreferences)
+    for (const badRe of ['-(a+)+$', '(a|a)*b', '(.*a){10}$', '-(a)\\1$']) {
+      expect(
+        validateModelRates({ ...DEFAULT_MODEL_RATES, effort_suffix_regex: badRe }).ok,
+        badRe,
+      ).toBe(false);
+    }
+    // Defensive fallback in stripEffortSuffix when given an unsafe regex
+    expect(stripEffortSuffix('gemini-4-neon-high', '(a|a)*b')).toBe('gemini-4-neon');
     expect(
       validateModelRates({ ...DEFAULT_MODEL_RATES, ignored_patterns: ['a*b*c*d*e*f'] }).ok,
     ).toBe(false);
@@ -206,11 +215,12 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
     expect(r.redrifted).toBe(false);
   });
 
-  it('detects reset_at rollover (>120s shift or null toggle)', () => {
+  it('detects reset_at rollover (unified >60s shift or null toggle, eliminating (60s,120s] dead zone)', () => {
     expect(detectWindowRollover(null, null)).toBe(false);
     expect(detectWindowRollover(null, '2026-12-07T17:00:00Z')).toBe(true);
-    expect(detectWindowRollover('2026-12-07T17:00:00Z', '2026-12-07T17:01:30Z')).toBe(false);
-    expect(detectWindowRollover('2026-12-07T17:00:00Z', '2026-12-07T17:02:01Z')).toBe(true);
+    expect(detectWindowRollover('2026-12-07T17:00:00Z', '2026-12-07T17:01:00Z')).toBe(false);
+    expect(detectWindowRollover('2026-12-07T17:00:00Z', '2026-12-07T17:01:01Z')).toBe(true);
+    expect(detectWindowRollover('2026-12-07T17:00:00Z', '2026-12-07T17:01:30Z')).toBe(true);
   });
 
   it('rejects noisy quiet-margin samples via Q4 and locks after 3 clean non-overlapping samples in D1', async () => {
@@ -359,7 +369,9 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
       expect(rLock.capUpdated).toBe(true);
 
       const win = await db
-        .prepare(`SELECT cap_usd, cap_source FROM quota_windows WHERE group_id = 'g1' AND pool_id = 'gemini' AND window_type = '5h'`)
+        .prepare(
+          `SELECT cap_usd, cap_source FROM quota_windows WHERE group_id = 'g1' AND pool_id = 'gemini' AND window_type = '5h'`,
+        )
         .first<{ cap_usd: number; cap_source: string }>();
       expect(win?.cap_source).toBe('auto_median');
       expect(win?.cap_usd).toBeCloseTo(200.0, 6);
@@ -399,24 +411,33 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
           )
           .bind(resetAt),
         db
-          .prepare(`INSERT INTO config_kv (group_id, key, value_json, updated_at) VALUES ('g1', 'cal:gemini:5h', ?, ?)`)
+          .prepare(
+            `INSERT INTO config_kv (group_id, key, value_json, updated_at) VALUES ('g1', 'cal:gemini:5h', ?, ?)`,
+          )
           .bind(
             JSON.stringify({
               version: 1,
-              start_anchor: { observed_at: '2026-12-07T10:00:00Z', remaining_pct: 100, reset_at: resetAt },
-              pending_end: { observed_at: '2026-12-07T10:10:00Z', remaining_pct: 90, reset_at: resetAt },
+              start_anchor: {
+                observed_at: '2026-12-07T10:00:00Z',
+                remaining_pct: 100,
+                reset_at: resetAt,
+              },
+              pending_end: {
+                observed_at: '2026-12-07T10:10:00Z',
+                remaining_pct: 90,
+                reset_at: resetAt,
+              },
               samples: [190, 210],
               redrift_samples: [],
               redrift_direction: null,
             }),
             toUtcIso(t0),
           ),
-        db
-          .prepare(
-            `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
+        db.prepare(
+          `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
              VALUES ('g1', 'e3', 'alice', 'mac1', 't3-code', 'gemini-4-neon', 'gemini', 1000, 0, 0, 100, 20.0, 1.0, 20.0, 0, '2026-12-07T10:05:00Z', '2026-12-07T10:05:00Z'),
                     ('g1', 'e4', 'alice', 'mac1', 't3-code', 'gemini-4-neon', 'gemini', 1000, 0, 0, 100, 30.0, 1.0, 30.0, 0, '2026-12-07T10:20:00Z', '2026-12-07T10:20:00Z')`,
-          ),
+        ),
       ]);
 
       const res = await processAnchorForWindow(
@@ -447,6 +468,179 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
       expect(cal.samples).toEqual([]);
       expect(cal.redrift_direction).toBe('up');
       expect(cal.redrift_samples).toEqual([300]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('S-P0-4 & P1 calibration deadlocks: unpriced events skip without locking, 0-device/offline>24h members do not stall logsComplete, fast-clock observed_at is normalized, string version coerces to number', async () => {
+    const db = createTestD1();
+    try {
+      const t0 = Date.parse('2026-12-07T10:00:00Z');
+      const resetAt = '2026-12-07T15:00:00Z';
+      await db.batch([
+        ...buildInitGroupStatements(db, 'g1', 'Test Group', 'ultra_5x', toUtcIso(t0)),
+        // Alice (1 recent device), Bob (active member with 0 devices!), Carol (active member with device offline >24h!)
+        db
+          .prepare(
+            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('g1', 'alice', 'Alice', 'admin', 'active', 0.4, ?, ?),
+                    ('g1', 'bob', 'Bob', 'member', 'active', 0.3, ?, ?),
+                    ('g1', 'carol', 'Carol', 'member', 'active', 0.3, ?, ?)`,
+          )
+          .bind(toUtcIso(t0), toUtcIso(t0), toUtcIso(t0), toUtcIso(t0), toUtcIso(t0), toUtcIso(t0)),
+        db
+          .prepare(
+            `INSERT INTO devices (group_id, device_id, user_id, token_hash, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms)
+             VALUES ('g1', 'alice-mac', 'alice', 'h1', 'active', 'macos', '2.1.0', ?, ?, '2026-12-07T14:00:00Z', 0),
+                    ('g1', 'carol-stale', 'carol', 'h3', 'active', 'linux', '2.1.0', '2026-12-01T00:00:00Z', '2026-12-05T00:00:00Z', '2026-12-05T00:00:00Z', 0)`,
+          )
+          .bind(toUtcIso(t0), toUtcIso(t0)),
+        // Seed a stringified version "3" in config_kv to prove Number() coercion prevents "31" CAS deadlock
+        db
+          .prepare(
+            `INSERT INTO config_kv (group_id, key, value_json, updated_at) VALUES ('g1', 'cal:gemini:5h', ?, ?)`,
+          )
+          .bind(
+            JSON.stringify({
+              version: '3',
+              start_anchor: null,
+              pending_end: null,
+              samples: [],
+              redrift_samples: [],
+              redrift_direction: null,
+            }),
+            toUtcIso(t0),
+          ),
+      ]);
+
+      const addEvent = async (
+        id: string,
+        tsIso: string,
+        quotaUsd: number,
+        isUnpriced: 0 | 1 = 0,
+      ) => {
+        await db
+          .prepare(
+            `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
+             VALUES ('g1', ?, 'alice', 'alice-mac', 't3-code', 'gemini-4-neon', 'gemini', 1000, 0, 0, 100, ?, 1.0, ?, ?, ?, ?)`,
+          )
+          .bind(id, quotaUsd, quotaUsd, isUnpriced, tsIso, tsIso)
+          .run();
+      };
+
+      // Fast-clock device reports observed_at = 10:03:00Z while serverNow = 10:00:00Z (+180s skew) -> normalized to 10:00:00Z!
+      const fastAnchor = await processAnchorForWindow(
+        db,
+        'g1',
+        {
+          pool_id: 'gemini',
+          window_type: '5h',
+          remaining_pct: 100.0,
+          reset_at: resetAt,
+          observed_at: '2026-12-07T10:03:00Z',
+          source: 't3_cache',
+          account_verified: true,
+        },
+        calConfig,
+        Date.parse('2026-12-07T10:00:00Z'),
+        { deviceId: 'alice-mac', tokenHash: 'h1', clockSkewMs: 180_000 },
+      );
+      expect(fastAnchor.updated).toBe(true);
+      const winAfterFast = await db
+        .prepare(
+          `SELECT observed_at FROM quota_windows WHERE group_id = 'g1' AND pool_id = 'gemini' AND window_type = '5h'`,
+        )
+        .first<{ observed_at: string }>();
+      expect(winAfterFast?.observed_at).toBe('2026-12-07T10:00:00Z');
+
+      // Verify string version "3" was coerced to integer 4 (NOT "31"!)
+      const calAfterFast = await db
+        .prepare(`SELECT value_json FROM config_kv WHERE group_id = 'g1' AND key = 'cal:gemini:5h'`)
+        .first<{ value_json: string }>();
+      expect(JSON.parse(calAfterFast!.value_json).version).toBe(4);
+
+      // Interval 0: contains an unpriced event -> rejected (no cap pollution), start_anchor advances to 10:15!
+      await addEvent('e_unpriced', '2026-12-07T10:08:00Z', 50.0, 1);
+      const unpricedRes = await processAnchorForWindow(
+        db,
+        'g1',
+        {
+          pool_id: 'gemini',
+          window_type: '5h',
+          remaining_pct: 90.0,
+          reset_at: resetAt,
+          observed_at: '2026-12-07T10:15:00Z',
+          source: 't3_cache',
+          account_verified: true,
+        },
+        calConfig,
+        Date.parse('2026-12-07T10:18:00Z'),
+      );
+      expect(unpricedRes.updated).toBe(true);
+      expect(unpricedRes.sampleRecorded).toBe(false);
+
+      // Next 3 clean intervals succeed despite Bob (0 devices) and Carol (offline >24h) -> locks auto_median=200!
+      await addEvent('e_clean1', '2026-12-07T10:25:00Z', 19.0, 0);
+      await processAnchorForWindow(
+        db,
+        'g1',
+        {
+          pool_id: 'gemini',
+          window_type: '5h',
+          remaining_pct: 80.0,
+          reset_at: resetAt,
+          observed_at: '2026-12-07T10:35:00Z',
+          source: 't3_cache',
+          account_verified: true,
+        },
+        calConfig,
+        Date.parse('2026-12-07T10:38:00Z'),
+      );
+
+      await addEvent('e_clean2', '2026-12-07T10:45:00Z', 21.0, 0);
+      await processAnchorForWindow(
+        db,
+        'g1',
+        {
+          pool_id: 'gemini',
+          window_type: '5h',
+          remaining_pct: 70.0,
+          reset_at: resetAt,
+          observed_at: '2026-12-07T10:55:00Z',
+          source: 't3_cache',
+          account_verified: true,
+        },
+        calConfig,
+        Date.parse('2026-12-07T10:58:00Z'),
+      );
+
+      await addEvent('e_clean3', '2026-12-07T11:05:00Z', 20.0, 0);
+      const lockRes = await processAnchorForWindow(
+        db,
+        'g1',
+        {
+          pool_id: 'gemini',
+          window_type: '5h',
+          remaining_pct: 60.0,
+          reset_at: resetAt,
+          observed_at: '2026-12-07T11:15:00Z',
+          source: 't3_cache',
+          account_verified: true,
+        },
+        calConfig,
+        Date.parse('2026-12-07T11:18:00Z'),
+      );
+      expect(lockRes.sampleRecorded).toBe(true);
+      expect(lockRes.capUpdated).toBe(true);
+
+      const finalWin = await db
+        .prepare(
+          `SELECT cap_usd, cap_source FROM quota_windows WHERE group_id = 'g1' AND pool_id = 'gemini' AND window_type = '5h'`,
+        )
+        .first<{ cap_usd: number; cap_source: string }>();
+      expect(finalWin?.cap_source).toBe('auto_median');
+      expect(finalWin?.cap_usd).toBeCloseTo(200.0, 6);
     } finally {
       db.close();
     }

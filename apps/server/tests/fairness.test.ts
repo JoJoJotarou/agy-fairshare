@@ -1,6 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   computeWindowEffectiveTiming,
@@ -10,11 +7,28 @@ import {
   waterFillRemaining,
 } from '../src/fairness.js';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const SAMPLE_STATE_PATH = resolve(
-  __dirname,
-  '../../schema/examples/local-state-cache.sample.json',
-);
+const LOCAL_STATE_CACHE_FIXTURE = {
+  pools: {
+    gemini: {
+      w5h: {
+        cap_usd: 150.0,
+        official_remaining_pct: 64.0,
+        unexplained_pct: 0.0,
+        user_quota_usd: 42.0,
+        user_remaining_quota_usd: 8.0,
+        status: 'WARN_80',
+      },
+      w7d: {
+        cap_usd: 600.0,
+        official_remaining_pct: 62.0,
+        unexplained_pct: 1.0,
+        user_quota_usd: 110.0,
+        user_remaining_quota_usd: 88.0,
+        status: 'OK',
+      },
+    },
+  },
+} as const;
 
 describe('fairness: ADR-0007 v2 dual-window math', () => {
   const eq3 = {
@@ -23,10 +37,9 @@ describe('fairness: ADR-0007 v2 dual-window math', () => {
     carol: { status: 'active' as const, weight: 1 / 3 },
   };
 
-  it('matches local-state-cache.sample.json to 1e-6', () => {
-    const sample = JSON.parse(readFileSync(SAMPLE_STATE_PATH, 'utf-8'));
-    const g5 = sample.pools.gemini.w5h;
-    const g7 = sample.pools.gemini.w7d;
+  it('matches canonical local-state-cache fixture to 1e-6', () => {
+    const g5 = LOCAL_STATE_CACHE_FIXTURE.pools.gemini.w5h;
+    const g7 = LOCAL_STATE_CACHE_FIXTURE.pools.gemini.w7d;
 
     const res = dualWindowAllocate({
       memberMeta: eq3,
@@ -281,6 +294,119 @@ describe('fairness: ADR-0007 v2 dual-window math', () => {
                   for (const other of ['b', 'c'] as const) {
                     expect(Math.abs(resNext.wRem[other] - res.wRem[other])).toBeLessThan(1e-6);
                     expect(Math.abs(resNext.aRem[other] - res.aRem[other])).toBeLessThan(1e-6);
+                  }
+                }
+
+                checked += 1;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    expect(checked).toBe(648);
+  });
+
+  it('handles null official remaining (ledger fallback) and pre-deduct rebound cleanly', () => {
+    const rNull = dualWindowAllocate({
+      memberMeta: eq3,
+      spent7d: { alice: 30.0, bob: 0.0, carol: 0.0 },
+      spent5h: { alice: 10.0, bob: 0.0, carol: 0.0 },
+      cap7d: 300.0,
+      cap5h: 90.0,
+      officialRem7dPct: null,
+      officialRem5hPct: null,
+    });
+    expect(rNull.unexp7).toBeNull();
+    expect(rNull.unexp5).toBeNull();
+    expect(rNull.wRem.alice).toBeCloseTo(70.0, 6);
+    expect(rNull.aRem.alice).toBeCloseTo(20.0, 6);
+
+    const r90 = dualWindowAllocate({
+      memberMeta: eq3,
+      spent7d: { alice: 30.0, bob: 0.0, carol: 0.0 },
+      spent5h: { alice: 15.0, bob: 0.0, carol: 0.0 },
+      cap7d: 300.0,
+      cap5h: 150.0,
+      officialRem7dPct: 90.0,
+      officialRem5hPct: 90.0,
+    });
+    const r92 = dualWindowAllocate({
+      memberMeta: eq3,
+      spent7d: { alice: 30.0, bob: 0.0, carol: 0.0 },
+      spent5h: { alice: 15.0, bob: 0.0, carol: 0.0 },
+      cap7d: 300.0,
+      cap5h: 150.0,
+      officialRem7dPct: 92.0,
+      officialRem5hPct: 92.0,
+    });
+    expect(r90.status7d.alice).toBe('OK');
+    expect(r92.status7d.alice).toBe('OK');
+    expect(r92.aRem.alice).toBeGreaterThanOrEqual(r90.aRem.alice - 1e-9);
+  });
+
+  it('passes all 648 grid cases under 7d tail-borrow mode with strict conservation', () => {
+    const metaSets = [
+      {
+        a: { status: 'active' as const, weight: 1 / 3 },
+        b: { status: 'active' as const, weight: 1 / 3 },
+        c: { status: 'active' as const, weight: 1 / 3 },
+      },
+      {
+        a: { status: 'active' as const, weight: 0.5 },
+        b: { status: 'active' as const, weight: 0.3 },
+        c: { status: 'active' as const, weight: 0.2 },
+      },
+      {
+        a: { status: 'active' as const, weight: 0.5 },
+        b: { status: 'active' as const, weight: 0.5 },
+        c: { status: 'paused' as const, weight: 0.5 },
+      },
+    ];
+
+    let checked = 0;
+    for (const meta of metaSets) {
+      for (const xa7 of [0.0, 40.0, 120.0, 240.0]) {
+        for (const xb7 of [0.0, 60.0, 180.0]) {
+          for (const xc7 of [0.0, 30.0]) {
+            const s7 = { a: xa7, b: xb7, c: xc7 };
+            const rem7Pct = Math.max(0.0, ((300.0 - (xa7 + xb7 + xc7)) / 300.0) * 100.0);
+            for (const xa5 of [0.0, 20.0, 65.0]) {
+              for (const xb5 of [0.0, 15.0, 50.0]) {
+                const s5 = { a: xa5, b: xb5, c: 0.0 };
+                const rem5Pct = Math.max(0.0, ((100.0 - (xa5 + xb5)) / 100.0) * 100.0);
+
+                const res = dualWindowAllocate({
+                  memberMeta: meta,
+                  spent7d: s7,
+                  spent5h: s5,
+                  cap7d: 300.0,
+                  cap5h: 100.0,
+                  officialRem7dPct: rem7Pct,
+                  officialRem5hPct: rem5Pct,
+                  tail7d: true,
+                  tail5h: false,
+                });
+
+                const b7Exp = Math.max(0.0, 300.0 - (xa7 + xb7 + xc7));
+                const b5Exp = Math.max(0.0, 100.0 - (xa5 + xb5));
+
+                const sumW = res.wRem.a + res.wRem.b + res.wRem.c;
+                const sumA = res.aRem.a + res.aRem.b + res.aRem.c;
+                expect(sumW).toBeLessThanOrEqual(b7Exp + 1e-9);
+                expect(sumA).toBeLessThanOrEqual(Math.min(b5Exp, b7Exp) + 1e-9);
+
+                for (const m of ['a', 'b', 'c'] as const) {
+                  expect(res.aRem[m]).toBeLessThanOrEqual(res.wRem[m] + 1e-9);
+                  if (meta[m].status !== 'active') {
+                    expect(res.wRem[m]).toBe(0);
+                    expect(res.aRem[m]).toBe(0);
+                    expect(res.status7d[m]).toBe('N_A');
+                    expect(res.reason7d[m]).toBe('paused_or_zero_weight');
+                  } else {
+                    expect(res.status7d[m]).toBe('OK');
+                    expect(res.reason7d[m]).toBe('tail_borrow');
                   }
                 }
 

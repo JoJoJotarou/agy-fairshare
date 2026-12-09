@@ -11,7 +11,7 @@ import { createTestD1 } from './d1Mock.js';
 
 const execFileAsync = promisify(execFile);
 
-const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
+const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..');
 const COLLECTOR_DIR = path.join(REPO_ROOT, 'collector');
 const PLUGIN_HOOK = path.join(REPO_ROOT, 'plugin', 'hooks', 'pre-invocation.sh');
 const ADMIN_TOKEN = 'admin_e2e_super_secret_token_2026';
@@ -116,36 +116,38 @@ describe('Real Cross-Language E2E: Compiled Go CLI -> HTTPS Hub -> Dashboard + P
   async function hubFetch(pathname: string, init?: RequestInit) {
     // Use Node https module via rejectUnauthorized:false only inside test harness
     const url = new URL(pathname, baseUrl);
-    return new Promise<{ status: number; json: any; headers: Record<string, string> }>((resolve, reject) => {
-      const req = https.request(
-        url,
-        {
-          method: init?.method ?? 'GET',
-          headers: init?.headers as Record<string, string> | undefined,
-          rejectUnauthorized: false,
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on('data', (c) => chunks.push(Buffer.from(c)));
-          res.on('end', () => {
-            const raw = Buffer.concat(chunks).toString('utf8');
-            const outHeaders: Record<string, string> = {};
-            for (const [k, v] of Object.entries(res.headers)) {
-              if (typeof v === 'string') outHeaders[k] = v;
-              else if (Array.isArray(v)) outHeaders[k] = v[0] ?? '';
-            }
-            resolve({
-              status: res.statusCode ?? 0,
-              json: raw ? JSON.parse(raw) : null,
-              headers: outHeaders,
+    return new Promise<{ status: number; json: any; headers: Record<string, string> }>(
+      (resolve, reject) => {
+        const req = https.request(
+          url,
+          {
+            method: init?.method ?? 'GET',
+            headers: init?.headers as Record<string, string> | undefined,
+            rejectUnauthorized: false,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c) => chunks.push(Buffer.from(c)));
+            res.on('end', () => {
+              const raw = Buffer.concat(chunks).toString('utf8');
+              const outHeaders: Record<string, string> = {};
+              for (const [k, v] of Object.entries(res.headers)) {
+                if (typeof v === 'string') outHeaders[k] = v;
+                else if (Array.isArray(v)) outHeaders[k] = v[0] ?? '';
+              }
+              resolve({
+                status: res.statusCode ?? 0,
+                json: raw ? JSON.parse(raw) : null,
+                headers: outHeaders,
+              });
             });
-          });
-        },
-      );
-      req.on('error', reject);
-      if (init?.body) req.write(init.body);
-      req.end();
-    });
+          },
+        );
+        req.on('error', reject);
+        if (init?.body) req.write(init.body);
+        req.end();
+      },
+    );
   }
 
   it('enrolls via Go CLI, ingests Carbon 3x usage + T3 15-decimal anchor, serves /v1/dashboard + /v1/breakdown, and triggers <50ms plugin hook', async () => {

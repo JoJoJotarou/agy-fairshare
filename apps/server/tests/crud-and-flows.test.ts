@@ -61,7 +61,9 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     // 2. Global model rates work even with 0 groups
     const ratesGet = await req('/v1/admin/rates', { cookie });
     expect(ratesGet.status).toBe(200);
-    const { model_rates } = (await ratesGet.json()) as { model_rates: Record<string, unknown> & { models: Record<string, unknown> } };
+    const { model_rates } = (await ratesGet.json()) as {
+      model_rates: Record<string, unknown> & { models: Record<string, unknown> };
+    };
     model_rates.models['gemini-custom-test'] = {
       pool_id: 'gemini',
       input_per_1m_usd: 1.5,
@@ -86,7 +88,9 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
       body: { name: '我家的 Ultra', plan_tier: 'ultra_20x', group_timezone: 'Asia/Shanghai' },
     });
     expect(createRes.status).toBe(201);
-    const { group } = (await createRes.json()) as { group: { group_id: string; group_name: string } };
+    const { group } = (await createRes.json()) as {
+      group: { group_id: string; group_name: string };
+    };
     expect(group.group_id).toMatch(/^grp_[0-9a-f]{10}$/);
     expect(group.group_name).toBe('我家的 Ultra');
 
@@ -102,18 +106,29 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
       method: 'PATCH',
       cookie,
       sameOrigin: true,
-      body: { name: '家庭组升级版', plan_tier: 'pro_1x', group_timezone: 'Asia/Tokyo', status: 'archived' },
+      body: {
+        name: '家庭组升级版',
+        plan_tier: 'pro_1x',
+        group_timezone: 'Asia/Tokyo',
+        status: 'archived',
+      },
     });
     expect(patchRes.status).toBe(200);
-    const patched = (await patchRes.json()) as { group: { group_name: string; plan_tier: string; status: string } };
+    const patched = (await patchRes.json()) as {
+      group: { group_name: string; plan_tier: string; status: string };
+    };
     expect(patched.group.group_name).toBe('家庭组升级版');
     expect(patched.group.plan_tier).toBe('pro_1x');
     expect(patched.group.status).toBe('archived');
 
     // Active list hides archived, include_archived=1 reveals it
-    const activeList = (await (await req('/v1/groups', { cookie })).json()) as { groups: unknown[] };
+    const activeList = (await (await req('/v1/groups', { cookie })).json()) as {
+      groups: unknown[];
+    };
     expect(activeList.groups).toHaveLength(0);
-    const allList = (await (await req('/v1/groups?include_archived=1', { cookie })).json()) as { groups: unknown[] };
+    const allList = (await (await req('/v1/groups?include_archived=1', { cookie })).json()) as {
+      groups: unknown[];
+    };
     expect(allList.groups).toHaveLength(1);
 
     // 6. Permanently delete group cleanly (no FK conflict!)
@@ -124,7 +139,9 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     });
     expect(delRes.status).toBe(204);
 
-    const afterDel = (await (await req('/v1/groups?include_archived=1', { cookie })).json()) as { groups: unknown[] };
+    const afterDel = (await (await req('/v1/groups?include_archived=1', { cookie })).json()) as {
+      groups: unknown[];
+    };
     expect(afterDel.groups).toHaveLength(0);
   });
 
@@ -150,7 +167,9 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
       },
     });
     expect(createRes.status).toBe(201);
-    const { group } = (await createRes.json()) as { group: { group_id: string; member_count: number } };
+    const { group } = (await createRes.json()) as {
+      group: { group_id: string; member_count: number };
+    };
     expect(group.member_count).toBe(1);
 
     // Add Bob (auto user_id + single web login URL)
@@ -184,7 +203,9 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     expect(dupRes.status).toBe(409);
 
     // Fetch admin overview -> normalized shares must sum to 100%, NEVER 125%
-    const ov1 = (await (await req(`/v1/admin/overview?group_id=${group.group_id}`, { cookie: adminCookie })).json()) as {
+    const ov1 = (await (
+      await req(`/v1/admin/overview?group_id=${group.group_id}`, { cookie: adminCookie })
+    ).json()) as {
       members: Array<{ user_id: string; display_name: string; effective_share_pct: number }>;
     };
     expect(ov1.members).toHaveLength(2);
@@ -251,7 +272,9 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     expect(bobGroups.me.google_email).toBe('bob@gmail.com');
 
     // Bob's dashboard advisory_markdown MUST contain zero emojis!
-    const bobDash = (await (await req(`/v1/dashboard?group_id=${group.group_id}`, { cookie: bobCookie })).json()) as {
+    const bobDash = (await (
+      await req(`/v1/dashboard?group_id=${group.group_id}`, { cookie: bobCookie })
+    ).json()) as {
       state: { advisory_markdown: string };
     };
     expect(bobDash.state.advisory_markdown).not.toMatch(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
@@ -338,11 +361,14 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     expect(stateRes.headers.get('x-fairshare-member-email')).toBe('bob@gmail.com');
 
     // Different user (Me) trying to claim Bob's device_id -> 409 showing human-readable group name!
-    const meAdminCode = await req(`/v1/admin/members/${meUserId}/enroll-code?group_id=${group.group_id}`, {
-      method: 'POST',
-      cookie: adminCookie,
-      sameOrigin: true,
-    });
+    const meAdminCode = await req(
+      `/v1/admin/members/${meUserId}/enroll-code?group_id=${group.group_id}`,
+      {
+        method: 'POST',
+        cookie: adminCookie,
+        sameOrigin: true,
+      },
+    );
     const meAdminCodeStr = ((await meAdminCode.json()) as { enroll_code: string }).enroll_code;
     const hijackRes = await req('/v1/enroll', {
       method: 'POST',
@@ -359,11 +385,14 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     expect(hijackJson.message).not.toContain(group.group_id);
 
     // Admin revokes Bob's web link -> Bob's cookie is immediately invalidated
-    const revokeLink = await req(`/v1/admin/members/${bobUserId}/web-link?group_id=${group.group_id}`, {
-      method: 'DELETE',
-      cookie: adminCookie,
-      sameOrigin: true,
-    });
+    const revokeLink = await req(
+      `/v1/admin/members/${bobUserId}/web-link?group_id=${group.group_id}`,
+      {
+        method: 'DELETE',
+        cookie: adminCookie,
+        sameOrigin: true,
+      },
+    );
     expect(revokeLink.status).toBe(204);
     const bobAfterRevoke = await req('/v1/groups', { cookie: bobCookie });
     expect(bobAfterRevoke.status).toBe(401);
@@ -441,7 +470,11 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
 
     // 1. Default OFF: neither 5h nor 7d opens surplus sharing
     const dashOff = (await (await call(`/v1/dashboard?group_id=${group.group_id}`)).json()) as {
-      state: { pools: { gemini: { w5h: { tail_borrow_open: boolean }; w7d: { tail_borrow_open: boolean } } } };
+      state: {
+        pools: {
+          gemini: { w5h: { tail_borrow_open: boolean }; w7d: { tail_borrow_open: boolean } };
+        };
+      };
     };
     expect(dashOff.state.pools.gemini.w5h.tail_borrow_open).toBe(false);
     expect(dashOff.state.pools.gemini.w7d.tail_borrow_open).toBe(false);
@@ -453,7 +486,11 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     });
     expect(patch8h.status).toBe(200);
     const dash8h = (await (await call(`/v1/dashboard?group_id=${group.group_id}`)).json()) as {
-      state: { pools: { gemini: { w5h: { tail_borrow_open: boolean }; w7d: { tail_borrow_open: boolean } } } };
+      state: {
+        pools: {
+          gemini: { w5h: { tail_borrow_open: boolean }; w7d: { tail_borrow_open: boolean } };
+        };
+      };
     };
     expect(dash8h.state.pools.gemini.w5h.tail_borrow_open).toBe(false);
     expect(dash8h.state.pools.gemini.w7d.tail_borrow_open).toBe(false);
@@ -465,7 +502,11 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     });
     expect(patch12h.status).toBe(200);
     const dash12h = (await (await call(`/v1/dashboard?group_id=${group.group_id}`)).json()) as {
-      state: { pools: { gemini: { w5h: { tail_borrow_open: boolean }; w7d: { tail_borrow_open: boolean } } } };
+      state: {
+        pools: {
+          gemini: { w5h: { tail_borrow_open: boolean }; w7d: { tail_borrow_open: boolean } };
+        };
+      };
     };
     expect(dash12h.state.pools.gemini.w5h.tail_borrow_open).toBe(false);
     expect(dash12h.state.pools.gemini.w7d.tail_borrow_open).toBe(true);
@@ -486,7 +527,10 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
       method: 'PATCH',
       body: {
         notifiers: {
-          wecom_webhook: { enabled: true, webhook_url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc' },
+          wecom_webhook: {
+            enabled: true,
+            webhook_url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc',
+          },
           feishu_webhook: {
             enabled: true,
             webhook_url: 'https://open.feishu.cn/open-apis/bot/v2/hook/xyz',
@@ -515,11 +559,13 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     };
     expect(notifyJson.results).toHaveLength(4);
     expect(notifyJson.results.every((r) => r.ok && r.error === null)).toBe(true);
-    expect(webhooks.map((w) => w.url)).toEqual([
-      'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc',
-      'https://open.feishu.cn/open-apis/bot/v2/hook/xyz',
-      'https://api.telegram.org/bot123456:DIRECT_TOKEN/sendMessage',
-      'https://hooks.example.org/fairshare',
-    ]);
+    expect(webhooks.map((w) => w.url).sort()).toEqual(
+      [
+        'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc',
+        'https://open.feishu.cn/open-apis/bot/v2/hook/xyz',
+        'https://api.telegram.org/bot123456:DIRECT_TOKEN/sendMessage',
+        'https://hooks.example.org/fairshare',
+      ].sort(),
+    );
   });
 });

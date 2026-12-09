@@ -1,6 +1,6 @@
 # Cloudflare Worker & D1 configuration template for agy-fairshare Hub.
 #
-# Quick start (run inside hub/):
+# Quick start (run inside apps/server/):
 #   1. Copy this template:
 #        cp wrangler.toml.example wrangler.toml
 #   2. Create the D1 database and paste its database_id below:
@@ -16,8 +16,16 @@ name = "agy-fairshare"
 main = "src/index.ts"
 compatibility_date = "2026-03-01"
 
+# Optional: bind a Cloudflare Custom Domain (zone must already be hosted on Cloudflare DNS).
+# Must stay at the top level (before the first [table] header).
+# Using a custom domain automatically enables HTTPS and avoids *.workers.dev access issues.
+# routes = [
+#   { pattern = "fairshare.example.com", custom_domain = true },
+# ]
+# workers_dev = false
+
 [assets]
-directory = "./web/dist"
+directory = "../web/dist"
 binding = "ASSETS"
 run_worker_first = ["/v1/*"]
 

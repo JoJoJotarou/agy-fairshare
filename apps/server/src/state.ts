@@ -1,7 +1,15 @@
 import {
+  SQL_Q1_POOL_DUAL_WINDOW_AGG,
+  SQL_Q2_POOL_7D_BREAKDOWN,
+  SQL_Q7_ACTIVE_DEVICES_HEALTH,
+  SQL_Q9_CONFIG_KV_GET,
+  SQL_Q12_POOL_7D_DAILY,
+} from './db/queries.js';
+import {
   createDefaultGroupConfig,
   DEFAULT_MODEL_RATES,
   formatUtcDateInTimezone,
+  normalizePlanTier,
   POOLS,
   round2,
   roundPositiveCapUsd,
@@ -60,7 +68,7 @@ export async function getConfigKv<T>(
   key: string,
 ): Promise<{ value: T; updated_at: string } | null> {
   const row = await db
-    .prepare(`SELECT value_json, updated_at FROM config_kv WHERE group_id = ? AND key = ?`)
+    .prepare(SQL_Q9_CONFIG_KV_GET)
     .bind(groupId, key)
     .first<{ value_json: string; updated_at: string }>();
   if (!row) return null;
@@ -74,29 +82,35 @@ export async function getConfigKv<T>(
 export async function getGroupConfig(
   db: D1Database,
   groupId: string,
-  groupRow?: Pick<GroupRow, 'name' | 'plan_tier'> | null,
+  groupRow?: { name: string; plan_tier: string } | null,
 ): Promise<GroupConfig> {
+  const normalizedGroupTier = normalizePlanTier(groupRow?.plan_tier);
   const defaults = createDefaultGroupConfig(
     groupRow?.name ?? groupId,
-    groupRow?.plan_tier ?? 'ultra_5x',
+    normalizedGroupTier,
     groupId,
   );
-  const kv = await getConfigKv<GroupConfig>(db, groupId, 'group_config');
+  const kv = await getConfigKv<Record<string, unknown>>(db, groupId, 'group_config');
   if (!kv) return defaults;
-  const rawFairness = kv.value.fairness as Partial<GroupConfig['fairness']> | undefined;
+
+  const raw = kv.value as Partial<GroupConfig> & { plan_tier?: unknown };
+  const rawFairness = raw.fairness as Partial<GroupConfig['fairness']> | undefined;
   return {
     ...defaults,
-    ...kv.value,
+    ...raw,
+    plan_tier: normalizePlanTier(raw.plan_tier ?? normalizedGroupTier),
     fairness: {
       tail_7d_enabled: Boolean(rawFairness?.tail_7d_enabled),
       tail_7d_hours:
         typeof rawFairness?.tail_7d_hours === 'number'
           ? rawFairness.tail_7d_hours
           : defaults.fairness.tail_7d_hours,
-      pool_low_pct:
-        typeof rawFairness?.pool_low_pct === 'number'
-          ? rawFairness.pool_low_pct
-          : defaults.fairness.pool_low_pct,
+      ...(Array.isArray(rawFairness?.pool_low_thresholds_pct)
+        ? { pool_low_thresholds_pct: rawFairness.pool_low_thresholds_pct }
+        : {}),
+      ...(typeof rawFairness?.pool_low_pct === 'number'
+        ? { pool_low_pct: rawFairness.pool_low_pct }
+        : {}),
       warn_pct:
         typeof rawFairness?.warn_pct === 'number'
           ? rawFairness.warn_pct
@@ -120,11 +134,11 @@ export async function getGroupConfig(
     },
     calibration: {
       ...defaults.calibration,
-      ...kv.value.calibration,
+      ...raw.calibration,
     },
     notifiers: {
       ...defaults.notifiers,
-      ...kv.value.notifiers,
+      ...raw.notifiers,
     },
   };
 }
@@ -206,13 +220,6 @@ export async function bumpStateVersion(
   const last = results[results.length - 1];
   const row = (last?.results?.[0] as { v?: number } | undefined) ?? undefined;
   return Number(row?.v ?? 1);
-}
-
-export async function invalidateStateCache(db: D1Database, groupId: string): Promise<void> {
-  await db
-    .prepare(`DELETE FROM config_kv WHERE group_id = ? AND key = 'state_cache'`)
-    .bind(groupId)
-    .run();
 }
 
 export function buildInitGroupStatements(
@@ -309,6 +316,8 @@ interface Q1Row {
 
 /**
  * Compute full group state across both pools (Q1 single-pass per pool) and cache in config_kv.
+ * If CAS publish loses twice under heavy contention, returns the freshly computed snapshot directly
+ * without caching so /v1/state NEVER falsely reports 404.
  */
 export async function getOrComputeGroupState(
   db: D1Database,
@@ -326,6 +335,8 @@ export async function getOrComputeGroupState(
     }
   }
 
+  let latestComputed: CachedGroupState | null = null;
+
   for (let attempt = 0; attempt < 2; attempt++) {
     // Read state_version strictly BEFORE data queries so CAS catches any concurrent mutation
     const [groupRow, stateVersion] = await Promise.all([
@@ -334,10 +345,12 @@ export async function getOrComputeGroupState(
           `SELECT group_id, name, plan_tier, status, created_at FROM groups WHERE group_id = ? AND status = 'active'`,
         )
         .bind(groupId)
-        .first<GroupRow>(),
+        .first<Omit<GroupRow, 'plan_tier'> & { plan_tier: string }>(),
       getStateVersion(db, groupId),
     ]);
     if (!groupRow) return null;
+
+    const normalizedTier = normalizePlanTier(groupRow.plan_tier);
 
     const [membersRes, devicesRes, windowsRes, groupConfig] = await Promise.all([
       db
@@ -351,12 +364,7 @@ export async function getOrComputeGroupState(
         .all<MemberDbRow>(),
       // Q7: covering index active_devices_health
       db
-        .prepare(
-          `SELECT user_id, last_seen_at, logs_flushed_until
-           FROM devices
-           WHERE group_id = ? AND status = 'active'
-           ORDER BY last_seen_at DESC`,
-        )
+        .prepare(SQL_Q7_ACTIVE_DEVICES_HEALTH)
         .bind(groupId)
         .all<{ user_id: string; last_seen_at: string; logs_flushed_until: string }>(),
       db
@@ -367,7 +375,7 @@ export async function getOrComputeGroupState(
         )
         .bind(groupId)
         .all<QuotaWindowRecord>(),
-      getGroupConfig(db, groupId, groupRow),
+      getGroupConfig(db, groupId, { name: groupRow.name, plan_tier: normalizedTier }),
     ]);
 
     const members = membersRes.results ?? [];
@@ -388,7 +396,8 @@ export async function getOrComputeGroupState(
         });
       } else {
         if (d.last_seen_at > cur.last_seen_at) cur.last_seen_at = d.last_seen_at;
-        if (d.logs_flushed_until > cur.logs_flushed_until) cur.logs_flushed_until = d.logs_flushed_until;
+        if (d.logs_flushed_until > cur.logs_flushed_until)
+          cur.logs_flushed_until = d.logs_flushed_until;
       }
     }
 
@@ -416,7 +425,7 @@ export async function getOrComputeGroupState(
       perUserPools[m.user_id] = {} as Record<PoolId, PoolSnapshot>;
     }
 
-    const preset = TIER_PRESETS[groupRow.plan_tier] ?? TIER_PRESETS.ultra_5x;
+    const preset = TIER_PRESETS[normalizedTier] ?? TIER_PRESETS.ultra_5x;
 
     for (const poolId of POOLS) {
       const w7: QuotaWindowRecord = winMap.get(`${poolId}:7d`) ?? {
@@ -448,10 +457,18 @@ export async function getOrComputeGroupState(
       const t7 = computeWindowEffectiveTiming(w7, '7d', nowMs, tail7dSeconds);
       const t5 = computeWindowEffectiveTiming(w5, '5h', nowMs, 0);
 
-      if (t7.nextBoundaryMs !== null && t7.nextBoundaryMs > nowMs && t7.nextBoundaryMs < validUntilMs) {
+      if (
+        t7.nextBoundaryMs !== null &&
+        t7.nextBoundaryMs > nowMs &&
+        t7.nextBoundaryMs < validUntilMs
+      ) {
         validUntilMs = t7.nextBoundaryMs;
       }
-      if (t5.nextBoundaryMs !== null && t5.nextBoundaryMs > nowMs && t5.nextBoundaryMs < validUntilMs) {
+      if (
+        t5.nextBoundaryMs !== null &&
+        t5.nextBoundaryMs > nowMs &&
+        t5.nextBoundaryMs < validUntilMs
+      ) {
         validUntilMs = t5.nextBoundaryMs;
       }
 
@@ -462,26 +479,7 @@ export async function getOrComputeGroupState(
 
       // Q1: Single-pass dual-window aggregation + post-snapshot spend + 4-bucket tokens
       const q1Res = await db
-        .prepare(
-          `SELECT user_id,
-                  SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_7d,
-                  SUM(CASE WHEN event_ts >= ? THEN api_usd ELSE 0 END)   AS api_usd_7d,
-                  SUM(CASE WHEN event_ts >  ? AND event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_after_7d_obs,
-                  SUM(CASE WHEN event_ts >= ? THEN input_tokens ELSE 0 END)          AS input_tokens_7d,
-                  SUM(CASE WHEN event_ts >= ? THEN cache_read_tokens ELSE 0 END)     AS cache_read_tokens_7d,
-                  SUM(CASE WHEN event_ts >= ? THEN cache_creation_tokens ELSE 0 END) AS cache_creation_tokens_7d,
-                  SUM(CASE WHEN event_ts >= ? THEN output_tokens ELSE 0 END)         AS output_tokens_7d,
-                  SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_5h,
-                  SUM(CASE WHEN event_ts >= ? THEN api_usd ELSE 0 END)   AS api_usd_5h,
-                  SUM(CASE WHEN event_ts >  ? AND event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_after_5h_obs,
-                  SUM(CASE WHEN event_ts >= ? THEN input_tokens ELSE 0 END)          AS input_tokens_5h,
-                  SUM(CASE WHEN event_ts >= ? THEN cache_read_tokens ELSE 0 END)     AS cache_read_tokens_5h,
-                  SUM(CASE WHEN event_ts >= ? THEN cache_creation_tokens ELSE 0 END) AS cache_creation_tokens_5h,
-                  SUM(CASE WHEN event_ts >= ? THEN output_tokens ELSE 0 END)         AS output_tokens_5h
-           FROM usage_events
-           WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
-           GROUP BY user_id`,
-        )
+        .prepare(SQL_Q1_POOL_DUAL_WINDOW_AGG)
         .bind(
           t7.effectiveStartIso,
           t7.effectiveStartIso,
@@ -645,7 +643,8 @@ export async function getOrComputeGroupState(
         perUserPools[uid][poolId] = {
           w5h: snap5h,
           w7d: snap7d,
-          member_7d_exhausted: !t7.tailBorrowOpen && alloc.wHat7d[uid] > 0 && (alloc.wRem[uid] ?? 0) <= 1e-9,
+          member_7d_exhausted:
+            !t7.tailBorrowOpen && alloc.wHat7d[uid] > 0 && (alloc.wRem[uid] ?? 0) <= 1e-9,
         };
       }
     }
@@ -688,6 +687,7 @@ export async function getOrComputeGroupState(
       member_emails: memberEmails,
       per_user: perUser,
     };
+    latestComputed = cachedState;
 
     // P1-4: Conditional CAS cache publish (only write if state_version still matches!)
     const casRes = await db
@@ -709,13 +709,13 @@ export async function getOrComputeGroupState(
       .bind(groupId, JSON.stringify(cachedState), nowIso, groupId, stateVersion, stateVersion)
       .run();
 
-    if ((casRes.meta?.changes ?? 0) > 0 || attempt === 1) {
+    if ((casRes.meta?.changes ?? 0) > 0) {
       return cachedState;
     }
-    // CAS lost to concurrent mutation: discard stale snapshot and recompute once
+    // CAS lost to concurrent mutation: recompute once; if 2nd attempt also loses, return fresh uncached snapshot below
   }
 
-  return null;
+  return latestComputed;
 }
 
 export function buildStateEtag(targetUserId: string, cached: CachedGroupState): string {
@@ -745,6 +745,8 @@ export function projectUserState(
 
 /**
  * Cached 7d breakdown + daily trend (Q2 + Q12) + public read-only model_rates for GET /v1/breakdown.
+ * If CAS publish loses twice under heavy contention, returns the freshly computed response directly
+ * without caching so /v1/breakdown NEVER falsely reports 404.
  */
 export async function getOrComputeBreakdown(
   db: D1Database,
@@ -761,6 +763,8 @@ export async function getOrComputeBreakdown(
     }
   }
 
+  let latestResponse: BreakdownResponse | null = null;
+
   for (let attempt = 0; attempt < 2; attempt++) {
     // Read state_version strictly BEFORE breakdown queries so CAS catches concurrent mutations
     const [groupRow, stateVersion] = await Promise.all([
@@ -769,13 +773,15 @@ export async function getOrComputeBreakdown(
           `SELECT group_id, name, plan_tier, status, created_at FROM groups WHERE group_id = ? AND status = 'active'`,
         )
         .bind(groupId)
-        .first<GroupRow>(),
+        .first<Omit<GroupRow, 'plan_tier'> & { plan_tier: string }>(),
       getStateVersion(db, groupId),
     ]);
     if (!groupRow) return null;
 
+    const normalizedTier = normalizePlanTier(groupRow.plan_tier);
+
     const [groupConfig, modelRates, windowsRes] = await Promise.all([
-      getGroupConfig(db, groupId, groupRow),
+      getGroupConfig(db, groupId, { name: groupRow.name, plan_tier: normalizedTier }),
       getModelRates(db, groupId),
       db
         .prepare(
@@ -814,17 +820,7 @@ export async function getOrComputeBreakdown(
 
       // Q2: pool_7d_breakdown
       const q2Res = await db
-        .prepare(
-          `SELECT user_id, client_app, model, COUNT(*) AS step_count,
-                  SUM(input_tokens) AS input_tokens,
-                  SUM(cache_read_tokens) AS cache_read_tokens,
-                  SUM(cache_creation_tokens) AS cache_creation_tokens,
-                  SUM(output_tokens) AS output_tokens,
-                  SUM(api_usd) AS api_usd, SUM(quota_usd) AS quota_usd, SUM(is_unpriced) AS unpriced_count
-           FROM usage_events
-           WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
-           GROUP BY user_id, client_app, model`,
-        )
+        .prepare(SQL_Q2_POOL_7D_BREAKDOWN)
         .bind(groupId, poolId, startIso)
         .all<Omit<BreakdownItem, 'pool_id'>>();
 
@@ -847,24 +843,14 @@ export async function getOrComputeBreakdown(
 
       // Q12: pool_7d_daily (15m UTC buckets on covering index -> group_timezone local date!)
       const q12Res = await db
-        .prepare(
-          `SELECT substr(event_ts, 1, 14) || CASE
-                    WHEN CAST(substr(event_ts, 15, 2) AS INTEGER) < 15 THEN '00'
-                    WHEN CAST(substr(event_ts, 15, 2) AS INTEGER) < 30 THEN '15'
-                    WHEN CAST(substr(event_ts, 15, 2) AS INTEGER) < 45 THEN '30'
-                    ELSE '45'
-                  END || ':00Z' AS bucket_utc,
-                  SUM(api_usd) AS api_usd,
-                  SUM(quota_usd) AS quota_usd,
-                  SUM(input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens) AS total_tokens
-           FROM usage_events
-           WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
-           GROUP BY bucket_utc`,
-        )
+        .prepare(SQL_Q12_POOL_7D_DAILY)
         .bind(groupId, poolId, startIso)
         .all<{ bucket_utc: string; api_usd: number; quota_usd: number; total_tokens: number }>();
 
-      const localDayMap = new Map<string, { api_usd: number; quota_usd: number; total_tokens: number }>();
+      const localDayMap = new Map<
+        string,
+        { api_usd: number; quota_usd: number; total_tokens: number }
+      >();
       for (const row of q12Res.results ?? []) {
         const localDay = formatUtcDateInTimezone(row.bucket_utc, groupConfig.group_timezone);
         const cur = localDayMap.get(localDay) ?? { api_usd: 0, quota_usd: 0, total_tokens: 0 };
@@ -885,7 +871,9 @@ export async function getOrComputeBreakdown(
       }
     }
 
-    daily.sort((a, b) => (a.day === b.day ? a.pool_id.localeCompare(b.pool_id) : a.day.localeCompare(b.day)));
+    daily.sort((a, b) =>
+      a.day === b.day ? a.pool_id.localeCompare(b.pool_id) : a.day.localeCompare(b.day),
+    );
 
     if (validUntilMs <= nowMs) {
       validUntilMs = nowMs + 1000;
@@ -898,6 +886,7 @@ export async function getOrComputeBreakdown(
       daily,
       model_rates: modelRates,
     };
+    latestResponse = response;
 
     // P1-4: Conditional CAS publish for breakdown_cache
     const casRes = await db
@@ -919,10 +908,10 @@ export async function getOrComputeBreakdown(
       .bind(groupId, JSON.stringify(response), nowIso, groupId, stateVersion, stateVersion)
       .run();
 
-    if ((casRes.meta?.changes ?? 0) > 0 || attempt === 1) {
+    if ((casRes.meta?.changes ?? 0) > 0) {
       return response;
     }
   }
 
-  return null;
+  return latestResponse;
 }
