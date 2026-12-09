@@ -52,6 +52,37 @@ function Resolve-CollectorDir {
     throw "Could not locate .\collector\go.mod from the current directory or script parent."
 }
 
+function Resolve-LatestReleaseTag {
+    param([string]$RepoSlug)
+
+    $latestUrl = "https://github.com/$RepoSlug/releases/latest"
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri $latestUrl
+        $effectiveUri = $null
+        if ($resp.BaseResponse -and $resp.BaseResponse.ResponseUri) {
+            $effectiveUri = $resp.BaseResponse.ResponseUri.AbsoluteUri
+        } elseif ($resp.BaseResponse -and $resp.BaseResponse.RequestMessage -and $resp.BaseResponse.RequestMessage.RequestUri) {
+            $effectiveUri = $resp.BaseResponse.RequestMessage.RequestUri.AbsoluteUri
+        }
+        if ($effectiveUri -and $effectiveUri -match '/releases/tag/([^/?#]+)') {
+            return $Matches[1]
+        }
+    } catch {
+        # Fall back to GitHub Releases API below.
+    }
+
+    try {
+        $apiResp = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$RepoSlug/releases/latest"
+        if ($apiResp -and -not [string]::IsNullOrWhiteSpace($apiResp.tag_name)) {
+            return $apiResp.tag_name.Trim()
+        }
+    } catch {
+        throw "Could not resolve latest release tag for ${RepoSlug}: $_"
+    }
+
+    throw "Could not resolve latest release tag for $RepoSlug"
+}
+
 $arch = Get-CollectorArch
 $assetName = "agy-fairshare-windows-$arch.exe"
 
@@ -60,7 +91,7 @@ if (-not (Test-Path -LiteralPath $InstallDir)) {
 }
 $InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
 $targetExe = Join-Path $InstallDir "agy-fairshare.exe"
-$stagedExe = Join-Path $InstallDir ".agy-fairshare.exe.tmp.$PID"
+$stagedExe = Join-Path $InstallDir (".agy-fairshare.exe.tmp." + [System.Guid]::NewGuid().ToString("N"))
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-fairshare-install-" + [System.Guid]::NewGuid().ToString("N"))
 
 try {
@@ -103,7 +134,8 @@ try {
         }
     } else {
         if ($Version -eq "latest") {
-            $baseUrl = "https://github.com/$Repo/releases/latest/download"
+            $resolvedTag = Resolve-LatestReleaseTag -RepoSlug $Repo
+            $baseUrl = "https://github.com/$Repo/releases/download/$resolvedTag"
         } else {
             $baseUrl = "https://github.com/$Repo/releases/download/$Version"
         }
@@ -159,12 +191,25 @@ try {
             # Ignore status probe errors on older or broken binaries.
         }
 
+        $activeProcs = @(Get-Process -Name "agy-fairshare" -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.Equals($targetExe, [System.StringComparison]::OrdinalIgnoreCase) })
+        if ($activeProcs.Count -gt 0) {
+            $wasRunning = $true
+        }
+
         if ($wasRunning -or $wasInstalled) {
             Write-Host "Stopping existing agy-fairshare service..."
             try {
                 & $targetExe service stop | Out-Null
             } catch {
                 # Continue even if task was already stopped.
+            }
+            $remainingProcs = @(Get-Process -Name "agy-fairshare" -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.Equals($targetExe, [System.StringComparison]::OrdinalIgnoreCase) })
+            foreach ($proc in $remainingProcs) {
+                try {
+                    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                } catch {
+                    # Best-effort fallback if older binary left process running.
+                }
             }
             Start-Sleep -Milliseconds 500
         }
@@ -207,28 +252,42 @@ try {
         }
     }
 
-    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $normalizedInstallDir = $InstallDir.TrimEnd("\")
-    $existingEntries = @()
-    if (-not [string]::IsNullOrEmpty($userPath)) {
-        $existingEntries = $userPath.Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    if (-not $envKey) {
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
     }
-    $alreadyInUserPath = $false
-    foreach ($entry in $existingEntries) {
-        if ($entry.Trim().TrimEnd("\").Equals($normalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $alreadyInUserPath = $true
-            break
+    try {
+        $rawUserPath = $envKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $rawUserPath) {
+            $rawUserPath = ""
         }
-    }
+        $existingEntries = @()
+        if (-not [string]::IsNullOrEmpty([string]$rawUserPath)) {
+            $existingEntries = ([string]$rawUserPath).Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        }
+        $alreadyInUserPath = $false
+        foreach ($entry in $existingEntries) {
+            $expandedEntry = [Environment]::ExpandEnvironmentVariables($entry.Trim()).TrimEnd("\")
+            if ($expandedEntry.Equals($normalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $alreadyInUserPath = $true
+                break
+            }
+        }
 
-    if (-not $alreadyInUserPath) {
-        $newUserPath = if ($existingEntries.Count -gt 0) {
-            ($existingEntries -join ";") + ";" + $InstallDir
-        } else {
-            $InstallDir
+        if (-not $alreadyInUserPath) {
+            $newUserPath = if ($existingEntries.Count -gt 0) {
+                ($existingEntries -join ";") + ";" + $InstallDir
+            } else {
+                $InstallDir
+            }
+            $envKey.SetValue("Path", $newUserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            Write-Host "Added $InstallDir to User PATH (REG_EXPAND_SZ preserved)."
         }
-        [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
-        Write-Host "Added $InstallDir to User PATH."
+    } finally {
+        if ($envKey) {
+            $envKey.Dispose()
+        }
     }
 
     $procEntries = @()
@@ -251,7 +310,9 @@ try {
     if ($wasRunning) {
         Write-Host "  agy-fairshare doctor"
     } else {
-        Write-Host "  agy-fairshare enroll --hub <HUB_URL> --code <ENROLL_CODE> --install-plugin --install-service"
+        Write-Host "  agy-fairshare enroll --hub <HUB_URL> --code <ENROLL_CODE>"
+        Write-Host "  agy-fairshare install-plugin"
+        Write-Host "  agy-fairshare service install"
         Write-Host "  agy-fairshare doctor"
     }
 } finally {

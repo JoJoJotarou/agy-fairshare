@@ -2,64 +2,66 @@ package parser
 
 import (
 	"bytes"
-	"encoding/binary"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 var sqliteMagic = []byte("SQLite format 3\x00")
 
 const (
-	sqliteWALMagicLE = 0x377f0682
-	sqliteWALMagicBE = 0x377f0683
+	vscdbMaxRetries = 3
+	vscdbRetryBase  = 25 * time.Millisecond
 )
 
-// ReadIDEVSCDBHint reads Antigravity IDE's state.vscdb (SQLite3 ItemTable, with optional -wal
-// committed-frame overlay) or JSON purely in Go with zero CGO to extract the logged-in Google
-// account email and GCP ToS flag.
-// Returns ErrMalformedAccountFile on torn/truncated SQLite headers, malformed JSON, or mid-write
-// WAL states so callers treat it as transient rather than "not logged in".
+// ReadIDEVSCDBHint reads Antigravity IDE's state.vscdb (SQLite3 ItemTable, including any sibling
+// -wal/-shm files via an isolated temporary snapshot copy) or plain JSON fallback purely in Go
+// with zero CGO to extract the logged-in Google account email and GCP ToS flag.
+// Returns ErrMalformedAccountFile on torn/truncated SQLite headers, corrupted databases, or
+// malformed JSON so callers treat it as transient rather than "not logged in".
 func ReadIDEVSCDBHint(path string) (LocalAccountHint, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return LocalAccountHint{}, err
+	}
+	if info.Size() == 0 {
+		return LocalAccountHint{}, nil
+	}
+
+	// Sniff the header to distinguish SQLite3 binary from plain JSON fallback.
+	head, err := readFilePrefix(path, len(sqliteMagic))
+	if err != nil {
+		return LocalAccountHint{}, err
+	}
+	if len(bytes.TrimSpace(head)) == 0 && info.Size() <= int64(len(sqliteMagic)) {
+		return LocalAccountHint{}, nil
+	}
+
+	if isSQLiteHeaderPrefix(head) {
+		if len(head) < len(sqliteMagic) || info.Size() < 100 {
+			return LocalAccountHint{}, fmt.Errorf("%w: truncated sqlite3 header", ErrMalformedAccountFile)
+		}
+		return readSQLiteVSCDBWithRetry(path)
+	}
+
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return LocalAccountHint{}, err
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return LocalAccountHint{}, nil
-	}
-
-	// If SQLite binary has a sibling -wal file, overlay any committed WAL frames purely in memory.
-	walActivePending := false
-	if len(raw) >= 16 && bytes.Equal(raw[:16], sqliteMagic) {
-		walRaw, walErr := os.ReadFile(path + "-wal")
-		if walErr != nil && !errors.Is(walErr, os.ErrNotExist) {
-			return LocalAccountHint{}, walErr
-		}
-		if walErr == nil && len(walRaw) > 0 {
-			merged, pending, ok := applySQLiteWAL(raw, walRaw)
-			if !ok {
-				return LocalAccountHint{}, fmt.Errorf("%w: unreadable or torn sqlite wal", ErrMalformedAccountFile)
-			}
-			raw = merged
-			walActivePending = pending
-		}
-	}
-
-	hint, err := parseIDEVSCDBHintBytesStrict(raw)
-	if err != nil {
-		return LocalAccountHint{}, err
-	}
-	if walActivePending && hint.Email == "" && !hint.IsGcpTos {
-		return LocalAccountHint{}, fmt.Errorf("%w: sqlite wal transaction in progress", ErrMalformedAccountFile)
-	}
-	return hint, nil
+	return parseIDEVSCDBHintBytesStrict(raw)
 }
 
-// ParseIDEVSCDBHintBytes parses state.vscdb (SQLite3 binary) or JSON bytes strictly in memory.
+// ParseIDEVSCDBHintBytes parses state.vscdb (SQLite3 binary) or JSON bytes strictly in memory
+// (using a short-lived temp file when decoding SQLite3 binary bytes).
 func ParseIDEVSCDBHintBytes(raw []byte) LocalAccountHint {
 	hint, err := parseIDEVSCDBHintBytesStrict(raw)
 	if err != nil {
@@ -74,8 +76,21 @@ func parseIDEVSCDBHintBytesStrict(raw []byte) (LocalAccountHint, error) {
 	}
 
 	// 1. SQLite3 binary format (VS Code / Antigravity IDE state.vscdb ItemTable).
-	if bytes.HasPrefix(raw, sqliteMagic) || (len(raw) < len(sqliteMagic) && bytes.HasPrefix(sqliteMagic, raw)) {
-		items, err := extractSQLiteKeyValuesStrict(raw)
+	if isSQLiteHeaderPrefix(raw) {
+		if len(raw) < 100 || !bytes.HasPrefix(raw, sqliteMagic) {
+			return LocalAccountHint{}, fmt.Errorf("%w: truncated sqlite3 header", ErrMalformedAccountFile)
+		}
+		tmpDir, err := os.MkdirTemp("", "agy-vscdb-bytes-*")
+		if err != nil {
+			return LocalAccountHint{}, fmt.Errorf("create temp dir for vscdb: %w", err)
+		}
+		defer os.RemoveAll(tmpDir)
+
+		tmpDB := filepath.Join(tmpDir, "state.vscdb")
+		if err := os.WriteFile(tmpDB, raw, 0o600); err != nil {
+			return LocalAccountHint{}, fmt.Errorf("write temp vscdb: %w", err)
+		}
+		items, err := queryVSCDBItems(tmpDB)
 		if err != nil {
 			return LocalAccountHint{}, err
 		}
@@ -109,93 +124,169 @@ func parseIDEVSCDBHintBytesStrict(raw []byte) (LocalAccountHint, error) {
 	return LocalAccountHint{}, fmt.Errorf("%w: unrecognized state.vscdb format", ErrMalformedAccountFile)
 }
 
-// applySQLiteWAL overlays committed frames from a SQLite WAL buffer onto a copy of raw.
-// Returns (mergedBytes, hasUncommittedPendingFrames, headerValid).
-func applySQLiteWAL(raw, wal []byte) ([]byte, bool, bool) {
-	if len(raw) < 100 || !bytes.Equal(raw[:16], sqliteMagic) {
-		return raw, false, false
+func isSQLiteHeaderPrefix(b []byte) bool {
+	if len(b) == 0 {
+		return false
 	}
-	if len(wal) < 32 {
-		// Partially created WAL header mid-write.
-		return raw, true, true
+	if len(b) >= len(sqliteMagic) {
+		return bytes.Equal(b[:len(sqliteMagic)], sqliteMagic)
 	}
-	magic := binary.BigEndian.Uint32(wal[0:4])
-	if magic != sqliteWALMagicLE && magic != sqliteWALMagicBE {
-		return raw, false, false
-	}
-	walPageSize := int(binary.BigEndian.Uint32(wal[8:12]))
-	dbPageSize := int(binary.BigEndian.Uint16(raw[16:18]))
-	if dbPageSize == 1 {
-		dbPageSize = 65536
-	}
-	if walPageSize != dbPageSize || walPageSize < 512 || (walPageSize&(walPageSize-1)) != 0 {
-		return raw, false, false
-	}
-	salt1 := binary.BigEndian.Uint32(wal[16:20])
-	salt2 := binary.BigEndian.Uint32(wal[20:24])
+	return bytes.HasPrefix(sqliteMagic, b)
+}
 
-	frameSize := 24 + walPageSize
-	committed := make(map[int][]byte)
-	pending := make(map[int][]byte)
-	committedDBSize := 0
+func readFilePrefix(path string, n int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	readN, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	return buf[:readN], nil
+}
 
-	off := 32
-	for off+frameSize <= len(wal) {
-		hdr := wal[off : off+24]
-		pageNum := int(binary.BigEndian.Uint32(hdr[0:4]))
-		dbSize := int(binary.BigEndian.Uint32(hdr[4:8]))
-		fSalt1 := binary.BigEndian.Uint32(hdr[8:12])
-		fSalt2 := binary.BigEndian.Uint32(hdr[12:16])
-		if fSalt1 != salt1 || fSalt2 != salt2 {
+// readSQLiteVSCDBWithRetry snapshots state.vscdb (plus sibling -wal/-shm if present) into a
+// controlled temporary directory and queries it via modernc.org/sqlite, retrying briefly on
+// transient SQLITE_BUSY or mid-write snapshot inconsistencies.
+func readSQLiteVSCDBWithRetry(path string) (LocalAccountHint, error) {
+	var lastErr error
+	for attempt := 0; attempt < vscdbMaxRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(vscdbRetryBase * time.Duration(attempt))
+		}
+		items, err := snapshotAndQueryVSCDB(path)
+		if err == nil {
+			return extractHintFromVSCDBItems(items), nil
+		}
+		lastErr = err
+		if !isRetryableVSCDBErr(err) {
 			break
 		}
-		if pageNum <= 0 || pageNum > 1<<20 {
-			return raw, false, false
+	}
+	return LocalAccountHint{}, lastErr
+}
+
+func isRetryableVSCDBErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrMalformedAccountFile) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "busy") ||
+		strings.Contains(msg, "locked") ||
+		strings.Contains(msg, "malformed") ||
+		strings.Contains(msg, "corrupt")
+}
+
+func snapshotAndQueryVSCDB(path string) (map[string]string, error) {
+	tmpDir, err := os.MkdirTemp("", "agy-vscdb-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp dir for vscdb snapshot: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	dstDB := filepath.Join(tmpDir, "state.vscdb")
+	if err := copyFileTo(path, dstDB); err != nil {
+		return nil, err
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		srcSidecar := path + suffix
+		if err := copyFileTo(srcSidecar, dstDB+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
-		pageData := wal[off+24 : off+frameSize]
-		pending[pageNum] = pageData
-		if dbSize > 0 {
-			for pNum, pBytes := range pending {
-				committed[pNum] = pBytes
+	}
+
+	return queryVSCDBItems(dstDB)
+}
+
+func copyFileTo(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
+
+func queryVSCDBItems(dbPath string) (map[string]string, error) {
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: open sqlite vscdb: %v", ErrMalformedAccountFile, err)
+	}
+	defer db.Close()
+
+	// Limit to a single connection so SQLite cleans up WAL/SHM cleanly on db.Close() before RemoveAll.
+	db.SetMaxOpenConns(1)
+
+	const query = `
+SELECT key, value FROM ItemTable
+WHERE lower(key) IN (
+    'antigravityauthstatus',
+    'antigravity.authstatus',
+    'antigravity.userstatus',
+    'google.google-antigravity',
+    'lastloginemail',
+    'lastloginisgcptos'
+)
+   OR lower(key) LIKE '%antigravity%'
+   OR lower(key) LIKE '%jetski%'
+   OR lower(key) LIKE '%google%'
+   OR lower(key) LIKE '%gemini%'
+   OR lower(key) LIKE '%cloudcode%'`
+
+	rows, err := db.Query(query)
+	if err != nil {
+		// If ItemTable does not exist in an otherwise valid SQLite DB, treat as empty/logged-out.
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			var schemaCount int
+			if checkErr := db.QueryRow(`SELECT count(*) FROM sqlite_master`).Scan(&schemaCount); checkErr == nil {
+				return map[string]string{}, nil
 			}
-			committedDBSize = dbSize
-			pending = make(map[int][]byte)
 		}
-		off += frameSize
+		return nil, fmt.Errorf("%w: query sqlite ItemTable: %v", ErrMalformedAccountFile, err)
 	}
+	defer rows.Close()
 
-	hasPending := len(pending) > 0 || (len(wal)-off) > 0
-	if len(committed) == 0 {
-		return raw, hasPending, true
-	}
-
-	numPages := len(raw) / walPageSize
-	if committedDBSize > 0 {
-		numPages = committedDBSize
-	}
-	for pNum := range committed {
-		if pNum > numPages {
-			numPages = pNum
+	items := make(map[string]string)
+	for rows.Next() {
+		var k string
+		var rawVal any
+		if err := rows.Scan(&k, &rawVal); err != nil {
+			return nil, fmt.Errorf("%w: scan sqlite ItemTable row: %v", ErrMalformedAccountFile, err)
 		}
-	}
-	// Guard against absurdly large DB allocation from malformed WAL metadata.
-	if numPages <= 0 || numPages*walPageSize > 256<<20 {
-		return raw, false, false
-	}
-
-	merged := make([]byte, numPages*walPageSize)
-	copyLen := len(raw)
-	if copyLen > len(merged) {
-		copyLen = len(merged)
-	}
-	copy(merged[:copyLen], raw[:copyLen])
-	for pNum, pBytes := range committed {
-		if pNum >= 1 && pNum <= numPages {
-			dstOff := (pNum - 1) * walPageSize
-			copy(merged[dstOff:dstOff+walPageSize], pBytes)
+		if k == "" {
+			continue
+		}
+		switch v := rawVal.(type) {
+		case string:
+			items[k] = v
+		case []byte:
+			items[k] = string(v)
+		case nil:
+			items[k] = ""
+		default:
+			items[k] = fmt.Sprint(v)
 		}
 	}
-	return merged, hasPending, true
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: iterate sqlite ItemTable: %v", ErrMalformedAccountFile, err)
+	}
+	return items, nil
 }
 
 func extractHintFromVSCDBItems(items map[string]string) LocalAccountHint {
@@ -223,20 +314,33 @@ func extractHintFromVSCDBItems(items map[string]string) LocalAccountHint {
 		return candidates[i].key < candidates[j].key
 	})
 
-	var hint LocalAccountHint
+	var fallbackGcpTos bool
 	for _, c := range candidates {
 		h := extractHintFromVSCDBValue(c.key, c.val)
-		if hint.Email == "" && h.Email != "" {
-			hint.Email = h.Email
+		if h.Email != "" {
+			// For the flat pair (lastLoginEmail, lastLoginIsGcpTos), check only its exact sibling key.
+			if strings.EqualFold(strings.TrimSpace(c.key), "lastloginemail") && !h.IsGcpTos {
+				for k, v := range items {
+					if strings.EqualFold(strings.TrimSpace(k), "lastloginisgcptos") {
+						if extractHintFromVSCDBValue(k, v).IsGcpTos {
+							h.IsGcpTos = true
+						}
+						break
+					}
+				}
+			}
+			// Stop immediately once a higher-priority active key yields a non-empty Email,
+			// so lower-priority historical residue can NEVER pollute IsGcpTos=true.
+			return h
 		}
 		if h.IsGcpTos {
-			hint.IsGcpTos = true
-		}
-		if hint.Email != "" && hint.IsGcpTos {
-			break
+			fallbackGcpTos = true
 		}
 	}
-	return hint
+	if fallbackGcpTos {
+		return LocalAccountHint{IsGcpTos: true}
+	}
+	return LocalAccountHint{}
 }
 
 func scoreVSCDBAuthKey(key string) int {
@@ -254,14 +358,14 @@ func scoreVSCDBAuthKey(key string) int {
 		return 90
 	case strings.Contains(lk, "jetski") && (strings.Contains(lk, "auth") || strings.Contains(lk, "account") || strings.Contains(lk, "login") || strings.Contains(lk, "user")):
 		return 85
+	case lk == "lastloginemail" || lk == "lastloginisgcptos":
+		return 80
 	case strings.Contains(lk, "google") && (strings.Contains(lk, "auth") || strings.Contains(lk, "account") || strings.Contains(lk, "login")):
 		return 70
 	case strings.Contains(lk, "gemini") && (strings.Contains(lk, "auth") || strings.Contains(lk, "account") || strings.Contains(lk, "login")):
 		return 65
 	case strings.Contains(lk, "cloudcode") && (strings.Contains(lk, "auth") || strings.Contains(lk, "account") || strings.Contains(lk, "login")):
 		return 60
-	case lk == "lastloginemail" || lk == "lastloginisgcptos":
-		return 80
 	default:
 		return 0
 	}
@@ -385,214 +489,4 @@ func extractHintRecursive(v any, depth int, strictOnboardingOnly bool) LocalAcco
 		}
 	}
 	return hint
-}
-
-// extractSQLiteKeyValues walks all table B-tree leaf pages (type 0x0d) in a SQLite3
-// database binary and extracts 2-column (TEXT/BLOB key, TEXT/BLOB value) rows such as
-// VS Code's ItemTable(key, value), with full overflow page support and zero CGO.
-func extractSQLiteKeyValues(raw []byte) map[string]string {
-	items, err := extractSQLiteKeyValuesStrict(raw)
-	if err != nil {
-		return nil
-	}
-	return items
-}
-
-func extractSQLiteKeyValuesStrict(raw []byte) (map[string]string, error) {
-	if len(raw) < 100 || !bytes.Equal(raw[:16], sqliteMagic) {
-		return nil, fmt.Errorf("%w: truncated sqlite3 header", ErrMalformedAccountFile)
-	}
-
-	pageSize := int(binary.BigEndian.Uint16(raw[16:18]))
-	if pageSize == 1 {
-		pageSize = 65536
-	}
-	if pageSize < 512 || (pageSize&(pageSize-1)) != 0 {
-		return nil, fmt.Errorf("%w: invalid sqlite3 page size %d", ErrMalformedAccountFile, pageSize)
-	}
-	reserved := int(raw[20])
-	usableSize := pageSize - reserved
-	if usableSize < 480 {
-		return nil, fmt.Errorf("%w: invalid sqlite3 usable size %d", ErrMalformedAccountFile, usableSize)
-	}
-
-	if len(raw) < pageSize || len(raw)%pageSize != 0 {
-		return nil, fmt.Errorf("%w: truncated sqlite3 file (%d bytes, pageSize %d)", ErrMalformedAccountFile, len(raw), pageSize)
-	}
-	numPages := len(raw) / pageSize
-	declaredPages := int(binary.BigEndian.Uint32(raw[28:32]))
-	if declaredPages > 0 && numPages < declaredPages {
-		return nil, fmt.Errorf("%w: sqlite3 file shorter than header page count (%d < %d)", ErrMalformedAccountFile, numPages, declaredPages)
-	}
-
-	items := make(map[string]string)
-
-	for pageNum := 1; pageNum <= numPages; pageNum++ {
-		pageStart := (pageNum - 1) * pageSize
-		page := raw[pageStart : pageStart+pageSize]
-
-		hdrOff := 0
-		if pageNum == 1 {
-			hdrOff = 100
-		}
-		if hdrOff+8 > len(page) {
-			continue
-		}
-		// 0x0d = table B-tree leaf page.
-		if page[hdrOff] != 0x0d {
-			continue
-		}
-
-		cellCount := int(binary.BigEndian.Uint16(page[hdrOff+3 : hdrOff+5]))
-		cellPtrStart := hdrOff + 8
-		if cellPtrStart+cellCount*2 > usableSize {
-			continue
-		}
-
-		for i := 0; i < cellCount; i++ {
-			cellOff := int(binary.BigEndian.Uint16(page[cellPtrStart+i*2 : cellPtrStart+i*2+2]))
-			if cellOff < hdrOff+8 || cellOff >= usableSize {
-				continue
-			}
-
-			payloadSizeU64, n1 := readSQLiteVarint(page[cellOff:usableSize])
-			if n1 <= 0 || payloadSizeU64 == 0 || payloadSizeU64 > 16<<20 {
-				continue
-			}
-			_, n2 := readSQLiteVarint(page[cellOff+n1 : usableSize])
-			if n2 <= 0 {
-				continue
-			}
-
-			payloadStart := cellOff + n1 + n2
-			payloadSize := int(payloadSizeU64)
-			payload := readSQLiteTablePayload(raw, page, payloadStart, payloadSize, pageSize, usableSize, numPages)
-			if len(payload) == 0 {
-				continue
-			}
-
-			k, v, ok := decodeSQLiteKeyValueRecord(payload)
-			if ok && k != "" {
-				items[k] = v
-			}
-		}
-	}
-
-	return items, nil
-}
-
-func readSQLiteTablePayload(raw, page []byte, localStart, payloadSize, pageSize, usableSize, numPages int) []byte {
-	x := usableSize - 35
-	if payloadSize <= x {
-		if localStart+payloadSize > usableSize {
-			return nil
-		}
-		return page[localStart : localStart+payloadSize]
-	}
-
-	m := ((usableSize - 12) * 32 / 255) - 23
-	k := m + ((payloadSize - m) % (usableSize - 4))
-	localSize := m
-	if k <= x {
-		localSize = k
-	}
-	if localSize < 0 || localStart+localSize+4 > usableSize {
-		return nil
-	}
-
-	out := make([]byte, 0, payloadSize)
-	out = append(out, page[localStart:localStart+localSize]...)
-	nextPage := int(binary.BigEndian.Uint32(page[localStart+localSize : localStart+localSize+4]))
-
-	visited := make(map[int]struct{})
-	for len(out) < payloadSize && nextPage >= 1 && nextPage <= numPages {
-		if _, seen := visited[nextPage]; seen {
-			return nil // guard against cyclic overflow pointers
-		}
-		visited[nextPage] = struct{}{}
-
-		opStart := (nextPage - 1) * pageSize
-		op := raw[opStart : opStart+usableSize]
-		if len(op) < 4 {
-			return nil
-		}
-		nextPage = int(binary.BigEndian.Uint32(op[0:4]))
-		chunk := usableSize - 4
-		rem := payloadSize - len(out)
-		if chunk > rem {
-			chunk = rem
-		}
-		out = append(out, op[4:4+chunk]...)
-	}
-
-	if len(out) != payloadSize {
-		return nil
-	}
-	return out
-}
-
-func decodeSQLiteKeyValueRecord(payload []byte) (string, string, bool) {
-	hdrSizeU64, n := readSQLiteVarint(payload)
-	if n <= 0 {
-		return "", "", false
-	}
-	hdrSize := int(hdrSizeU64)
-	if hdrSize < n || hdrSize > len(payload) {
-		return "", "", false
-	}
-
-	var serialTypes []uint64
-	pos := n
-	for pos < hdrSize {
-		st, sn := readSQLiteVarint(payload[pos:hdrSize])
-		if sn <= 0 {
-			return "", "", false
-		}
-		serialTypes = append(serialTypes, st)
-		pos += sn
-	}
-	if len(serialTypes) != 2 {
-		return "", "", false
-	}
-
-	bodyPos := hdrSize
-	cols := make([][]byte, 2)
-	for i, st := range serialTypes {
-		colLen, isTextOrBlob := sqliteSerialTypeLen(st)
-		if !isTextOrBlob {
-			return "", "", false
-		}
-		if bodyPos+colLen > len(payload) {
-			return "", "", false
-		}
-		cols[i] = payload[bodyPos : bodyPos+colLen]
-		bodyPos += colLen
-	}
-	return string(cols[0]), string(cols[1]), true
-}
-
-func sqliteSerialTypeLen(st uint64) (int, bool) {
-	if st >= 12 {
-		if st%2 == 0 {
-			return int((st - 12) / 2), true // BLOB
-		}
-		return int((st - 13) / 2), true // TEXT
-	}
-	return 0, false
-}
-
-func readSQLiteVarint(b []byte) (uint64, int) {
-	var v uint64
-	for i := 0; i < 9 && i < len(b); i++ {
-		c := b[i]
-		if i == 8 {
-			v = (v << 8) | uint64(c)
-			return v, 9
-		}
-		v = (v << 7) | uint64(c&0x7f)
-		if c&0x80 == 0 {
-			return v, i + 1
-		}
-	}
-	return 0, 0
 }

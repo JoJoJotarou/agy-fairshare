@@ -103,6 +103,47 @@ download_file() {
   fi
 }
 
+resolve_latest_tag() {
+  latest_url="https://github.com/${REPO}/releases/latest"
+  resolved_url=""
+  if command -v curl >/dev/null 2>&1; then
+    resolved_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)"
+  elif command -v wget >/dev/null 2>&1; then
+    resolved_url="$(wget -qO /dev/null -S "$latest_url" 2>&1 | awk '/^[[:space:]]*[Ll]ocation:/ {loc=$2} END {gsub(/\r/, "", loc); print loc}' || true)"
+  else
+    printf 'error: neither curl nor wget is installed\n' >&2
+    exit 1
+  fi
+
+  case "$resolved_url" in
+    */releases/tag/*)
+      tag="${resolved_url##*/releases/tag/}"
+      tag="${tag%%\?*}"
+      tag="${tag%%/*}"
+      if [ -n "$tag" ]; then
+        printf '%s' "$tag"
+        return 0
+      fi
+      ;;
+  esac
+
+  api_url="https://api.github.com/repos/${REPO}/releases/latest"
+  api_json=""
+  if command -v curl >/dev/null 2>&1; then
+    api_json="$(curl -fsSL "$api_url" 2>/dev/null || true)"
+  elif command -v wget >/dev/null 2>&1; then
+    api_json="$(wget -qO - "$api_url" 2>/dev/null || true)"
+  fi
+  tag="$(printf '%s' "$api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  if [ -n "$tag" ]; then
+    printf '%s' "$tag"
+    return 0
+  fi
+
+  printf 'error: could not resolve latest release tag for %s\n' "$REPO" >&2
+  exit 1
+}
+
 resolve_collector_dir() {
   if [ -f "./collector/go.mod" ]; then
     printf '%s' "./collector"
@@ -135,7 +176,7 @@ INSTALL_DIR="$(CDPATH= cd -- "$INSTALL_DIR" && pwd)"
 TARGET_BIN="${INSTALL_DIR}/agy-fairshare"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agy-fairshare-install.XXXXXX")"
-STAGED_BIN="${INSTALL_DIR}/.agy-fairshare.tmp.$$"
+STAGED_BIN="$(mktemp "${INSTALL_DIR}/.agy-fairshare.tmp.XXXXXX")"
 
 cleanup() {
   rm -rf "$TMP_DIR"
@@ -167,7 +208,8 @@ if [ "$FROM_SOURCE" -eq 1 ]; then
   )
 else
   if [ "$VERSION" = "latest" ]; then
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+    RESOLVED_TAG="$(resolve_latest_tag)"
+    BASE_URL="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}"
   else
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
   fi
@@ -213,7 +255,7 @@ if [ -x "$TARGET_BIN" ]; then
   if "$TARGET_BIN" service status 2>/dev/null | grep -q 'Running:[[:space:]]*true'; then
     WAS_RUNNING=1
     printf 'Stopping running agy-fairshare background service...\n'
-    "$TARGET_BIN" service stop
+    "$TARGET_BIN" service stop || true
   fi
 fi
 
@@ -248,6 +290,8 @@ printf '\nNext steps:\n'
 if [ "$WAS_RUNNING" -eq 1 ]; then
   printf '  agy-fairshare doctor\n'
 else
-  printf '  agy-fairshare enroll --hub <HUB_URL> --code <ENROLL_CODE> --install-plugin --install-service\n'
+  printf '  agy-fairshare enroll --hub <HUB_URL> --code <ENROLL_CODE>\n'
+  printf '  agy-fairshare install-plugin\n'
+  printf '  agy-fairshare service install\n'
   printf '  agy-fairshare doctor\n'
 fi

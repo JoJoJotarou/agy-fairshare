@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -22,6 +22,14 @@ import (
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/syncer"
 )
+
+func runCLI(args []string, stdout, stderr io.Writer) int {
+	return Run(args, stdout, stderr)
+}
+
+func runCLIWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return RunWithStdin(args, stdin, stdout, stderr)
+}
 
 func withTestTLSClient(t *testing.T, srv *httptest.Server) {
 	t.Helper()
@@ -724,7 +732,7 @@ func TestCLI_HookPreInvocation_MarkersAdvisoriesAndFailOpen(t *testing.T) {
 		t.Fatalf("expected second WARN_95 in same cycle to return {}, got code=%d out=%q", code, out.String())
 	}
 
-	// 5. Switch to personal account -> appends second marker, emits {} (personal does not receive family advisory!).
+	// 5. Switch to personal account -> appends "none" cutoff marker, emits {} (personal does not receive family advisory!).
 	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"personal@gmail.com"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -742,9 +750,8 @@ func TestCLI_HookPreInvocation_MarkersAdvisoriesAndFailOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines3 := strings.Split(strings.TrimSpace(string(rawMarkers3)), "\n")
-	personalHash := model.HashAccountEmail("personal@gmail.com")
-	if len(lines3) != 2 || !strings.Contains(lines3[1], personalHash) {
-		t.Fatalf("expected 2nd hashed marker appended for personal (%s), got: %s", personalHash, string(rawMarkers3))
+	if len(lines3) != 2 || !strings.Contains(lines3[1], `"account_hash":"none"`) {
+		t.Fatalf("expected 2nd cutoff marker (\"none\") appended for non-family account, got: %s", string(rawMarkers3))
 	}
 
 	// 6. Switch back to alice & OVER_100 -> emits 🔴 on EVERY turn (not deduplicated)!
@@ -813,12 +820,13 @@ func TestCLI_HookPreInvocation_MarkersAdvisoriesAndFailOpen(t *testing.T) {
 		t.Fatalf("expected empty stdin + AGY_FAIRSHARE_STATE to emit advisory, got code=%d out=%q", code, out.String())
 	}
 
-	// 9. P1-1: Unrecognized/empty app_storage.json ({}) MUST NOT write an empty-account marker.
+	// 9. Empty/logged-out app_storage.json ({}) MUST record explicit "none" cutoff marker so subsequent turns never stick to prior family account.
 	t.Setenv("AGY_FAIRSHARE_STATE", "")
 	if err := os.WriteFile(appStoragePath, []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rawBeforeEmpty, _ := os.ReadFile(turnPath)
+	linesBeforeEmpty := strings.Split(strings.TrimSpace(string(rawBeforeEmpty)), "\n")
 	out.Reset()
 	code = runCLIWithStdin(
 		[]string{"hook", "pre-invocation", "--config", cfgPath},
@@ -829,28 +837,65 @@ func TestCLI_HookPreInvocation_MarkersAdvisoriesAndFailOpen(t *testing.T) {
 		t.Fatalf("expected {} on empty app_storage, got code=%d out=%q", code, out.String())
 	}
 	rawAfterEmpty, _ := os.ReadFile(turnPath)
-	if string(rawAfterEmpty) != string(rawBeforeEmpty) {
-		t.Fatalf("empty-account state MUST NOT append a marker to turn-accounts.jsonl")
+	linesAfterEmpty := strings.Split(strings.TrimSpace(string(rawAfterEmpty)), "\n")
+	if len(linesAfterEmpty) != len(linesBeforeEmpty)+1 || !strings.Contains(linesAfterEmpty[len(linesAfterEmpty)-1], `"account_hash":"none"`) {
+		t.Fatalf("empty-account state MUST append explicit \"none\" cutoff marker, got:\n%s", string(rawAfterEmpty))
 	}
 
-	// 10. P1-2: IDE session (VSCODE_IPC_HOOK set) on shared /antigravity/ path MUST NEVER borrow App credentials!
+	// 10. P1-2: IDE session (VSCODE_IPC_HOOK set) on shared /antigravity/ path MUST NEVER borrow App credentials,
+	// and MUST record a "none" cutoff marker when untrusted/missing ide_vscdb_path!
 	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"alice@gmail.com"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("VSCODE_IPC_HOOK", "/tmp/fake-vscode.sock")
-	rawBeforeIDE, _ := os.ReadFile(turnPath)
+	ideTx := filepath.Join(dir, ".gemini", "antigravity", "brain", "conv-ide", "transcript.jsonl")
 	out.Reset()
 	code = runCLIWithStdin(
 		[]string{"hook", "pre-invocation", "--config", cfgPath},
-		strings.NewReader(fmt.Sprintf(`{"conversationId":"conv-ide","transcriptPath":%q,"initialNumSteps":1,"hookEventName":"PreInvocation"}`, filepath.Join(dir, ".gemini", "antigravity", "brain", "conv-ide", "transcript.jsonl"))),
+		strings.NewReader(fmt.Sprintf(`{"conversationId":"conv-ide","transcriptPath":%q,"initialNumSteps":1,"hookEventName":"PreInvocation"}`, ideTx)),
 		&out, &errOut,
 	)
 	if code != 0 || strings.TrimSpace(out.String()) != "{}" {
 		t.Fatalf("expected {} when IDE has no ide_vscdb_path (must not borrow App account), got code=%d out=%q", code, out.String())
 	}
 	rawAfterIDE, _ := os.ReadFile(turnPath)
-	if string(rawAfterIDE) != string(rawBeforeIDE) {
-		t.Fatalf("IDE session MUST NOT borrow App credentials to write a turn marker")
+	if strings.Contains(string(rawAfterIDE), spool.HashMarkerPath(ideTx)+`"`+`,`+`"offset":0`+`,"step":1,"account_hash":"`+aliceHash) {
+		t.Fatalf("IDE session MUST NOT borrow App credentials to write alice hash")
+	}
+	if !strings.Contains(string(rawAfterIDE), spool.HashMarkerPath(ideTx)) || !strings.Contains(string(rawAfterIDE), `"account_hash":"none"`) {
+		t.Fatalf("IDE session without ide_vscdb_path should record \"none\" cutoff marker, got:\n%s", string(rawAfterIDE))
+	}
+
+	// 11. Corrupt/unreadable app_storage.json (transientErr) MUST also record "none" cutoff marker when prior marker was family account.
+	t.Setenv("VSCODE_IPC_HOOK", "")
+	if err := os.WriteFile(appStoragePath, []byte(`{corrupt`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// First switch conv-1 back to alice cleanly so we test family -> corrupt transition.
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"alice@gmail.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = runCLIWithStdin(
+		[]string{"hook", "pre-invocation", "--config", cfgPath},
+		strings.NewReader(fmt.Sprintf(`{"conversationId":"conv-1","transcriptPath":%q,"initialNumSteps":7,"hookEventName":"PreInvocation"}`, txPath)),
+		&out, &errOut,
+	)
+	if err := os.WriteFile(appStoragePath, []byte(`{corrupt`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	code = runCLIWithStdin(
+		[]string{"hook", "pre-invocation", "--config", cfgPath},
+		strings.NewReader(fmt.Sprintf(`{"conversationId":"conv-1","transcriptPath":%q,"initialNumSteps":8,"hookEventName":"PreInvocation"}`, txPath)),
+		&out, &errOut,
+	)
+	if code != 0 || strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected fail-open {} on corrupt app_storage, got code=%d out=%q", code, out.String())
+	}
+	rawAfterCorrupt, _ := os.ReadFile(turnPath)
+	linesAfterCorrupt := strings.Split(strings.TrimSpace(string(rawAfterCorrupt)), "\n")
+	if !strings.Contains(linesAfterCorrupt[len(linesAfterCorrupt)-1], `"account_hash":"none"`) {
+		t.Fatalf("expected \"none\" cutoff marker on corrupt app_storage, got:\n%s", string(rawAfterCorrupt))
 	}
 }
 
@@ -1095,14 +1140,20 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 		t.Fatalf("unexpected service logs (%d): out=%q err=%s", code, out.String(), errOut.String())
 	}
 
-	// 4. doctor --json (verifies redacted email, no token leak, healthy hub & service & plugin)
+	// 4. doctor --json (default shows plaintext email, zero token leak, healthy hub & service & plugin)
 	out.Reset()
 	errOut.Reset()
 	if code := runCLI([]string{"doctor", "--config", cfgPath, "--json"}, &out, &errOut); code != 0 {
 		t.Fatalf("doctor --json failed (%d): out=%s err=%s", code, out.String(), errOut.String())
 	}
-	if strings.Contains(out.String(), "alice@gmail.com") || strings.Contains(out.String(), "agy_dev_secret_token_999") {
-		t.Fatalf("doctor --json leaked plaintext email or token:\n%s", out.String())
+	if strings.Contains(out.String(), "agy_dev_secret_token_999") {
+		t.Fatalf("doctor --json leaked device token:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "alice@gmail.com") {
+		t.Fatalf("expected plaintext email in default doctor --json output:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "a***@gmail.com") {
+		t.Fatalf("did not expect redacted email in default doctor --json output:\n%s", out.String())
 	}
 	var report lifecycle.DoctorReport
 	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
@@ -1110,6 +1161,19 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 	}
 	if report.OverallStatus != "ok" {
 		t.Fatalf("expected doctor OverallStatus=ok, got %q (%+v)", report.OverallStatus, report.Checks)
+	}
+
+	// 4b. doctor --redact --json (masks email, zero plaintext email & zero token leak)
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"doctor", "--config", cfgPath, "--redact", "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("doctor --redact --json failed (%d): out=%s err=%s", code, out.String(), errOut.String())
+	}
+	if strings.Contains(out.String(), "alice@gmail.com") || strings.Contains(out.String(), "agy_dev_secret_token_999") {
+		t.Fatalf("doctor --redact --json leaked plaintext email or token:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "a***@gmail.com") {
+		t.Fatalf("expected redacted email a***@gmail.com in doctor --redact --json output:\n%s", out.String())
 	}
 
 	// 5. uninstall-plugin sets PluginHooksInstalled=false
@@ -1196,8 +1260,8 @@ func TestCLI_EnrollInteractivePromptsAndNonTTYNeverBlocks(t *testing.T) {
 	defer srv.Close()
 	withTestTLSClient(t, srv)
 
-	// Part A: Non-TTY stdin MUST NEVER read or block on stdin, and --install-service MUST run after lock release.
-	t.Run("non_tty_never_blocks_and_releases_lock_before_service_install", func(t *testing.T) {
+	// Part A: Non-TTY stdin MUST NEVER read or block on stdin, releases lock cleanly, and rejects removed enroll flags.
+	t.Run("non_tty_never_blocks_and_removed_flags_rejected", func(t *testing.T) {
 		homeDir := t.TempDir()
 		t.Setenv("HOME", homeDir)
 		cfgPath := filepath.Join(homeDir, ".agy-fairshare", "device-config.json")
@@ -1208,40 +1272,52 @@ func TestCLI_EnrollInteractivePromptsAndNonTTYNeverBlocks(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(userdataDir, "settings.json"), []byte(`{"providerInstances":{"t3-inst":{"driver":"antigravity","enabled":true,"displayName":"T3 Inst"}}}`), 0o600)
 		_ = os.MkdirAll(filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain"), 0o755)
 
-		lockFreeDuringInstall := false
-		withMockServiceDeps(t, homeDir, func(_ context.Context, name string, args ...string) (string, error) {
-			// Verify data dir exclusive lock was released before starting service!
-			if l, err := fsutil.TryAcquireLock(fsutil.DataDirLockPath(filepath.Dir(cfgPath))); err == nil {
-				lockFreeDuringInstall = true
-				_ = l.Release()
-			}
-			return "", nil
-		})
-
 		var out, errOut bytes.Buffer
+		// Removed flags --install-plugin / --install-service MUST fail flag parsing cleanly.
+		for _, badFlag := range []string{"--install-plugin", "--install-service"} {
+			out.Reset()
+			errOut.Reset()
+			if badCode := runCLIWithStdin([]string{
+				"enroll",
+				"--hub", srv.URL,
+				"--code", "code-1",
+				badFlag,
+				"--config", cfgPath,
+			}, blockingReader{}, &out, &errOut); badCode != 2 {
+				t.Fatalf("expected exit 2 when passing removed flag %s to enroll, got %d", badFlag, badCode)
+			}
+		}
+
+		out.Reset()
+		errOut.Reset()
 		code := runCLIWithStdin([]string{
 			"enroll",
 			"--hub", srv.URL,
 			"--code", "code-1",
-			"--install-plugin",
-			"--install-service",
 			"--config", cfgPath,
 		}, blockingReader{}, &out, &errOut)
 		if code != 0 {
 			t.Fatalf("non-TTY enroll failed (%d): %s", code, errOut.String())
 		}
-		if !lockFreeDuringInstall {
-			t.Fatalf("expected data dir lock to be released before Service.Install runs")
+		// Verify data dir lock was released by enroll.
+		l, lockErr := fsutil.TryAcquireLock(fsutil.DataDirLockPath(filepath.Dir(cfgPath)))
+		if lockErr != nil {
+			t.Fatalf("expected data dir lock to be released after enroll: %v", lockErr)
 		}
+		_ = l.Release()
+
 		cfg, err := config.LoadConfig(cfgPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !cfg.PluginHooksInstalled {
-			t.Fatalf("expected PluginHooksInstalled=true with --install-plugin")
+		if cfg.PluginHooksInstalled {
+			t.Fatalf("expected PluginHooksInstalled=false after pure enroll")
 		}
 		if len(cfg.Groups[0].AccountFilter.T3Instances) != 0 || len(cfg.Groups[0].AccountFilter.TrustedClients) != 0 {
 			t.Fatalf("non-TTY enroll should not auto-trust without prompt/flag, got %+v", cfg.Groups[0].AccountFilter)
+		}
+		if !strings.Contains(out.String(), "agy-fairshare install-plugin") || !strings.Contains(out.String(), "agy-fairshare service install") {
+			t.Fatalf("expected two-step next-step hints in enroll output, got:\n%s", out.String())
 		}
 	})
 
@@ -1286,4 +1362,185 @@ func TestCLI_EnrollInteractivePromptsAndNonTTYNeverBlocks(t *testing.T) {
 			t.Fatalf("expected Next steps in enroll output, got:\n%s", out.String())
 		}
 	})
+}
+
+func TestCLI_WarnUnmatchedBindings_RedactsLocalEmails(t *testing.T) {
+	dir := t.TempDir()
+	appStoragePath := filepath.Join(dir, "app_storage.json")
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"secret.personal@company.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.DeviceConfig{
+		Groups: []config.GroupBinding{{
+			GroupID: "home-ultra",
+			AccountFilter: config.AccountFilter{
+				Enabled:        true,
+				FamilyEmails:   []string{"family.member@gmail.com"},
+				AppStoragePath: &appStoragePath,
+			},
+		}},
+	}
+
+	var errOut bytes.Buffer
+	warnUnmatchedBindings(cfg, &errOut)
+	got := errOut.String()
+	if got == "" {
+		t.Fatalf("expected unmatched binding warning on stderr")
+	}
+	if strings.Contains(got, "secret.personal@company.com") || strings.Contains(got, "family.member@gmail.com") {
+		t.Fatalf("warnUnmatchedBindings leaked plaintext email:\n%s", got)
+	}
+	if !strings.Contains(got, "se***@company.com") || !strings.Contains(got, "fa***@gmail.com") {
+		t.Fatalf("expected redacted emails in warnUnmatchedBindings output, got:\n%s", got)
+	}
+}
+
+func TestCLI_RunOnce_ConfiguresRotatingLogFile(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/enroll":
+			_ = json.NewEncoder(w).Encode(model.EnrollResponse{
+				GroupID:     "home-ultra",
+				UserID:      "alice",
+				DeviceID:    "alice-mbp",
+				DeviceToken: "tok-log-1",
+				EnrolledAt:  "2026-12-08T01:00:00Z",
+			})
+		case "/v1/state":
+			w.WriteHeader(http.StatusNotModified)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	withTestTLSClient(t, srv)
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "device-config.json")
+	var out, errOut bytes.Buffer
+	if code := runCLI([]string{"enroll", "--hub", srv.URL, "--code", "c1", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("enroll failed: %s", errOut.String())
+	}
+
+	// Enqueue an invalid/revoked event or trigger a sync error so daemon.logger writes a line to logs/collector.log.
+	sp, err := spool.NewSpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.Enqueue(config.BindingKey(srv.URL, "home-ultra"), []model.UsageEvent{{
+		SchemaVersion: model.SchemaVersion,
+		EventID:       fmt.Sprintf("%064x", 42),
+		OS:            "macos",
+		ClientApp:     "antigravity-app",
+		Model:         "gemini-4-neon",
+		InputTokens:   10,
+		OutputTokens:  5,
+		EventTS:       "2026-12-08T01:00:00Z",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	// /v1/ingest returns 404 -> daemon logs upload error to RotatingLogWriter at <dir>/logs/collector.log.
+	code := runCLI([]string{"run", "--once", "--config", cfgPath}, &out, &errOut)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when ingest returns 404")
+	}
+
+	logPath := filepath.Join(dir, "logs", "collector.log")
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil || len(rawLog) == 0 {
+		t.Fatalf("expected rotating log file %q to be created with daemon logs, err=%v len=%d", logPath, err, len(rawLog))
+	}
+}
+
+func TestCLI_HelpUsageOmitsRemovedEnrollFlags(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := runCLI([]string{"--help"}, &out, &errOut); code != 0 {
+		t.Fatalf("--help exited %d: %s", code, errOut.String())
+	}
+	usage := out.String()
+	if strings.Contains(usage, "[--install-plugin]") || strings.Contains(usage, "[--install-service]") {
+		t.Fatalf("usage still advertises removed enroll flags:\n%s", usage)
+	}
+	if !strings.Contains(usage, "install-plugin") || !strings.Contains(usage, "service") {
+		t.Fatalf("usage missing install-plugin or service subcommands:\n%s", usage)
+	}
+	if !strings.Contains(usage, "doctor           [--config <path>] [--redact] [--verbose|-v] [--json]") {
+		t.Fatalf("usage missing updated doctor [--redact] line:\n%s", usage)
+	}
+}
+
+func TestCLI_HookPreInvocation_NeverCompactsTurnAccounts(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "device-config.json")
+	appStoragePath := filepath.Join(dir, "app_storage.json")
+	txPath := filepath.Join(dir, ".gemini", "antigravity", "brain", "conv-nocompact", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(txPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(txPath, []byte(`{"step_index":0}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"alice@gmail.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("VSCODE_IPC_HOOK", "")
+	t.Setenv("VSCODE_PID", "")
+	t.Setenv("TERM_PROGRAM", "")
+	t.Setenv("AGY_FAIRSHARE_STATE", "")
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         "https://hub.example.com",
+			UserID:         "alice",
+			DeviceID:       "alice-mac",
+			EnrolledAt:     "2026-12-08T01:00:00Z",
+			StateCachePath: filepath.Join(dir, "state.json"),
+			AccountFilter: config.AccountFilter{
+				Enabled:              true,
+				FamilyEmails:         []string{"alice@gmail.com"},
+				IgnoreGcpTosAccounts: true,
+				AppStoragePath:       &appStoragePath,
+			},
+		}},
+	}
+	if err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate turn-accounts.jsonl above 2 MiB compaction threshold with old paths.
+	turnPath := filepath.Join(dir, "turn-accounts.jsonl")
+	var seed bytes.Buffer
+	line := fmt.Sprintf(`{"path_hash":%q,"offset":0,"step":1,"account_hash":%q,"ts":"2026-12-08T00:00:00Z"}`+"\n",
+		strings.Repeat("a", 64), strings.Repeat("b", 64))
+	for seed.Len() < (2<<20)+4096 {
+		seed.WriteString(line)
+	}
+	if err := os.WriteFile(turnPath, seed.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	initialSize := seed.Len()
+
+	var out, errOut bytes.Buffer
+	code := runCLIWithStdin(
+		[]string{"hook", "pre-invocation", "--config", cfgPath},
+		strings.NewReader(fmt.Sprintf(`{"conversationId":"conv-nocompact","transcriptPath":%q,"initialNumSteps":1,"hookEventName":"PreInvocation"}`, txPath)),
+		&out, &errOut,
+	)
+	if code != 0 || strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected {} exit 0, got code=%d out=%q", code, out.String())
+	}
+	st, err := os.Stat(turnPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(st.Size()) <= initialSize {
+		t.Fatalf("hook MUST be O(1) append-only and NEVER compact turn-accounts.jsonl (initial=%d, after=%d)", initialSize, st.Size())
+	}
 }

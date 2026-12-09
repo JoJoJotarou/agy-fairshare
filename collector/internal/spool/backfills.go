@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	maxBackfillRecords       = 100
-	backfillsLockFilename    = "backfills.lock"
+	maxBackfillRecords    = 100
+	backfillsLockFilename = "backfills.lock"
 )
 
 // BackfillRecord stores local metadata for a completed manual backfill run so the user

@@ -42,20 +42,20 @@ type UploadConfig struct {
 
 // QuotaProbeConfig configures anchor polling intervals.
 type QuotaProbeConfig struct {
-	NormalPollMinutes          int `json:"normal_poll_minutes"`
-	LowPoolPollMinutes         int `json:"low_pool_poll_minutes"`
-	T3CacheMinIntervalSeconds  int `json:"t3_cache_min_interval_seconds"`
-	GroupSkipMinutes           int `json:"group_skip_minutes"`
+	NormalPollMinutes         int `json:"normal_poll_minutes"`
+	LowPoolPollMinutes        int `json:"low_pool_poll_minutes"`
+	T3CacheMinIntervalSeconds int `json:"t3_cache_min_interval_seconds"`
+	GroupSkipMinutes          int `json:"group_skip_minutes"`
 }
 
 // T3AutoDiscoveryConfig configures automatic discovery of T3 Code Antigravity instances and caches.
 type T3AutoDiscoveryConfig struct {
-	Enabled                      bool   `json:"enabled"`
-	UserdataDir                  string `json:"userdata_dir"`
-	CachesDir                    string `json:"caches_dir"`
-	SkipProxyAndAPIKeyInstances  bool   `json:"skip_proxy_and_api_key_instances"`
-	ReadT3LimitsCache            bool   `json:"read_t3_limits_cache"`
-	EnableUsageHomeProbe         bool   `json:"enable_usage_home_probe"`
+	Enabled                     bool   `json:"enabled"`
+	UserdataDir                 string `json:"userdata_dir"`
+	CachesDir                   string `json:"caches_dir"`
+	SkipProxyAndAPIKeyInstances bool   `json:"skip_proxy_and_api_key_instances"`
+	ReadT3LimitsCache           bool   `json:"read_t3_limits_cache"`
+	EnableUsageHomeProbe        bool   `json:"enable_usage_home_probe"`
 }
 
 // WatchRoot represents a local Antigravity brain log directory.

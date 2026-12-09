@@ -508,3 +508,115 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+func TestParseUsageLine_FirstInt64ZeroFallbackAndThoughtsTokens(t *testing.T) {
+	// 1. Top-level input_tokens=0 MUST NOT short-circuit nested usage.input_tokens=1500.
+	lineZeroTop := `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":0,"output_tokens":0,"usage":{"input_tokens":1500,"output_tokens":320},"event_ts":"2026-12-08T01:00:00Z"}`
+	ev1, ok := ParseUsageLine([]byte(lineZeroTop), "antigravity-app", "macos", "agy_app", "conv-1", 0, nil)
+	if !ok || ev1.InputTokens != 1500 || ev1.OutputTokens != 320 {
+		t.Fatalf("expected nested non-zero tokens after top-level 0, got ok=%v ev=%+v", ok, ev1)
+	}
+
+	// 2. Outer > 0 still wins over nested value.
+	lineOuterPos := `{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":400,"usage":{"input_tokens":1500,"output_tokens":100},"event_ts":"2026-12-08T01:00:00Z"}`
+	ev2, ok := ParseUsageLine([]byte(lineOuterPos), "antigravity-app", "macos", "agy_app", "conv-1", 0, nil)
+	if !ok || ev2.InputTokens != 400 || ev2.OutputTokens != 100 {
+		t.Fatalf("expected outer positive input_tokens=400 to win, got ok=%v ev=%+v", ok, ev2)
+	}
+
+	// 3. Gemini usageMetadata: thoughtsTokenCount added to candidatesTokenCount (even with cachedContentTokenCount).
+	lineGeminiThoughts := `{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":2000,"cachedContentTokenCount":1200,"candidatesTokenCount":300,"thoughtsTokenCount":750,"totalTokenCount":3050},"event_ts":"2026-12-08T01:00:00Z"}`
+	ev3, ok := ParseUsageLine([]byte(lineGeminiThoughts), "antigravity-app", "macos", "agy_app", "conv-1", 0, nil)
+	if !ok || ev3.InputTokens != 2000 || ev3.CacheReadTokens != 1200 || ev3.OutputTokens != 1050 {
+		t.Fatalf("expected thoughtsTokenCount (750) added to candidatesTokenCount (300) = 1050, got ok=%v ev=%+v", ok, ev3)
+	}
+
+	// 4. If output_tokens ALREADY includes thoughtsTokenCount (verified via total_tokens), do NOT double-count.
+	lineAlreadyIncluded := `{"step_index":4,"source":"MODEL","status":"DONE","model":"gemini-2.5-pro","usage":{"input_tokens":1000,"output_tokens":900,"thoughtsTokenCount":600,"total_tokens":1900},"event_ts":"2026-12-08T01:00:00Z"}`
+	ev4, ok := ParseUsageLine([]byte(lineAlreadyIncluded), "antigravity-app", "macos", "agy_app", "conv-1", 0, nil)
+	if !ok || ev4.OutputTokens != 900 {
+		t.Fatalf("expected thoughtsTokenCount NOT double-counted when already included in output_tokens, got ok=%v ev=%+v", ok, ev4)
+	}
+}
+
+func TestParseUsageLine_MicroNanoTimestampsAndLargeStepIDPrecision(t *testing.T) {
+	// Target time: 2026-12-08T10:20:30Z -> unix sec = 1796725230
+	wantTime := time.Date(2026, 12, 8, 10, 20, 30, 0, time.UTC)
+	sec := wantTime.Unix()
+	ms := sec * 1_000
+	us := sec * 1_000_000
+	ns := sec * 1_000_000_000
+
+	for name, tsVal := range map[string]int64{
+		"seconds":      sec,
+		"milliseconds": ms,
+		"microseconds": us,
+		"nanoseconds":  ns,
+	} {
+		line := `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":10,"timestamp":` + mustJSON(t, tsVal) + `}`
+		ev, ok := ParseUsageLine([]byte(line), "antigravity-app", "macos", "agy_app", "conv-ts", 0, nil)
+		if !ok || ev.EventTS != "2026-12-08T10:20:30Z" {
+			t.Fatalf("%s timestamp (%d): expected 2026-12-08T10:20:30Z, got ok=%v ev=%+v", name, tsVal, ok, ev)
+		}
+	}
+
+	// Large 64-bit integer step_id (> 2^53) MUST NOT collapse via float64 rounding!
+	lineA := `{"step_id":9007199254740992,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":10,"event_ts":"2026-12-08T10:20:30Z"}`
+	lineB := `{"step_id":9007199254740993,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":10,"event_ts":"2026-12-08T10:20:30Z"}`
+	evA, okA := ParseUsageLine([]byte(lineA), "antigravity-app", "macos", "agy_app", "conv-big", 0, nil)
+	evB, okB := ParseUsageLine([]byte(lineB), "antigravity-app", "macos", "agy_app", "conv-big", 0, nil)
+	if !okA || !okB {
+		t.Fatalf("expected both large step_id lines to parse, got okA=%v okB=%v", okA, okB)
+	}
+	if evA.EventID == evB.EventID {
+		t.Fatalf("large 64-bit step_ids collided due to float64 rounding: %s", evA.EventID)
+	}
+	if wantB := ComputeEventID("agy_app", "conv-big", "9007199254740993", "model"); evB.EventID != wantB {
+		t.Fatalf("step_id precision lost: got %s want %s", evB.EventID, wantB)
+	}
+}
+
+func TestParseUsageFileDetailed_SkipsOversizedLineWithoutOOM(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "conv-huge", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	line1 := `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":10,"output_tokens":1,"event_ts":"2026-12-08T01:00:00Z"}` + "\n"
+	oversizedLine := `{"step_index":2,"blob":"` + strings.Repeat("a", int(maxUsageLineBytes)+1024) + `"}` + "\n"
+	line3 := `{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":30,"output_tokens":3,"event_ts":"2026-12-08T01:02:00Z"}` + "\n"
+
+	f, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{line1, oversizedLine, line3} {
+		if _, err := f.WriteString(part); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ParseUsageFileDetailed(logPath, ParseUsageOptions{
+		ClientApp: "antigravity-app",
+		OS:        "macos",
+		RootID:    "agy_app",
+	})
+	if err != nil {
+		t.Fatalf("ParseUsageFileDetailed failed on oversized line: %v", err)
+	}
+	if len(res.Events) != 2 || res.Events[0].InputTokens != 10 || res.Events[1].InputTokens != 30 {
+		t.Fatalf("expected oversized line skipped and surrounding events parsed, got %+v", res.Events)
+	}
+	wantOff1 := int64(len(line1) + len(oversizedLine))
+	if res.EventOffsets[1] != wantOff1 {
+		t.Fatalf("expected accurate offset after oversized line (%d), got %d", wantOff1, res.EventOffsets[1])
+	}
+	if res.NextOffset != int64(len(line1)+len(oversizedLine)+len(line3)) {
+		t.Fatalf("unexpected NextOffset: got %d", res.NextOffset)
+	}
+}

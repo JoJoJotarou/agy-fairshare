@@ -465,3 +465,93 @@ func TestDiscoverT3Instances_DisplayNameAndEnvironmentFormats(t *testing.T) {
 		t.Fatalf("unexpected map-zero metadata (should default DisplayName to id): %+v", got)
 	}
 }
+
+func TestDiscoverT3Instances_SkipsEnvAPIKeyAndBaseURL(t *testing.T) {
+	dir := t.TempDir()
+	userdata := filepath.Join(dir, "userdata")
+	caches := filepath.Join(dir, "caches")
+	if err := os.MkdirAll(userdata, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	settings := `{
+	  "providerInstances": {
+	    "good-oauth": {
+	      "driver": "antigravity",
+	      "enabled": true,
+	      "environment": [
+	        {"name": "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "value": "1"}
+	      ]
+	    },
+	    "env-list-apikey": {
+	      "driver": "antigravity",
+	      "enabled": true,
+	      "environment": [
+	        {"name": "GEMINI_API_KEY", "value": "AIza-secret"}
+	      ]
+	    },
+	    "env-list-baseurl": {
+	      "driver": "antigravity",
+	      "enabled": true,
+	      "environment": [
+	        {"name": "GOOGLE_GEMINI_BASE_URL", "value": "https://proxy.example.com"}
+	      ]
+	    },
+	    "env-map-apikey": {
+	      "driver": "antigravity",
+	      "enabled": true,
+	      "environment": {
+	        "ANTHROPIC_API_KEY": "sk-ant-123"
+	      }
+	    },
+	    "env-map-baseurl": {
+	      "driver": "antigravity",
+	      "enabled": true,
+	      "environment": {
+	        "OPENAI_BASE_URL": "https://relay.example.com/v1"
+	      }
+	    }
+	  }
+	}`
+	if err := os.WriteFile(filepath.Join(userdata, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	instances, err := DiscoverT3Instances(userdata, caches, true)
+	if err != nil {
+		t.Fatalf("DiscoverT3Instances failed: %v", err)
+	}
+	if len(instances) != 1 || instances[0].InstanceID != "good-oauth" {
+		t.Fatalf("expected ONLY good-oauth after skipping env *_API_KEY and *_BASE_URL instances, got %+v", instances)
+	}
+}
+
+func TestParseT3Cache_InnerOlderUpdatedAtDoesNotOverwriteTopFetchedAt(t *testing.T) {
+	raw := `{
+	  "instanceId": "china0001-20x",
+	  "email": "alice@gmail.com",
+	  "fetchedAt": "2026-12-08T15:00:00Z",
+	  "data": {
+	    "updatedAt": "2026-12-08T09:00:00Z",
+	    "pools": {
+	      "gemini": {
+	        "5h": {
+	          "usedPercent": 12.5,
+	          "resetAt": "2026-12-08T18:00:00Z"
+	        }
+	      }
+	    }
+	  }
+	}`
+
+	snap, err := ParseT3CacheBytes([]byte(raw), "china0001-20x", time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ParseT3CacheBytes failed: %v", err)
+	}
+	if got := snap.ObservedAt.Format("2006-01-02T15:04:05Z"); got != "2026-12-08T15:00:00Z" {
+		t.Fatalf("inner older updatedAt overwrote top-level fetchedAt: got %s, want 2026-12-08T15:00:00Z", got)
+	}
+	if len(snap.Anchors) != 1 || snap.Anchors[0].ObservedAt != "2026-12-08T15:00:00Z" {
+		t.Fatalf("expected anchor ObservedAt 2026-12-08T15:00:00Z, got %+v", snap.Anchors)
+	}
+}

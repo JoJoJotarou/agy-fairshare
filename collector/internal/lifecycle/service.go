@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
 )
@@ -189,6 +191,7 @@ func (m *ServiceManager) Start(ctx context.Context) error {
 		}
 		return nil
 	case "windows":
+		_ = os.Remove(m.windowsStopMarkerPath())
 		out, err := m.deps.RunCmd(ctx, "schtasks", "/Run", "/TN", WindowsTaskName)
 		if err != nil {
 			return fmt.Errorf("schtasks /Run failed: %w (%s)", err, strings.TrimSpace(out))
@@ -220,11 +223,7 @@ func (m *ServiceManager) Stop(ctx context.Context) error {
 		}
 		return nil
 	case "windows":
-		out, err := m.deps.RunCmd(ctx, "schtasks", "/End", "/TN", WindowsTaskName)
-		if err != nil {
-			return fmt.Errorf("schtasks /End failed: %w (%s)", err, strings.TrimSpace(out))
-		}
-		return nil
+		return m.stopWindows(ctx)
 	default:
 		out, err := m.deps.RunCmd(ctx, "systemctl", "--user", "stop", SystemdServiceName)
 		if err != nil {
@@ -249,14 +248,14 @@ func (m *ServiceManager) Restart(ctx context.Context) error {
 		if _, err := m.deps.RunCmd(ctx, "launchctl", "kickstart", "-k", target); err == nil {
 			return nil
 		}
-		_, _ = m.deps.RunCmd(ctx, "launchctl", "bootout", target)
-		out, err := m.deps.RunCmd(ctx, "launchctl", "bootstrap", m.darwinDomain(), plistPath)
-		if err != nil {
-			return fmt.Errorf("launchctl restart failed: %w (%s)", err, strings.TrimSpace(out))
+		_, bootoutErr := m.deps.RunCmd(ctx, "launchctl", "bootout", target)
+		if err := m.bootstrapDarwinWithRetry(ctx, plistPath, bootoutErr == nil); err != nil {
+			return fmt.Errorf("launchctl restart failed: %w", err)
 		}
 		return nil
 	case "windows":
-		_, _ = m.deps.RunCmd(ctx, "schtasks", "/End", "/TN", WindowsTaskName)
+		_ = m.stopWindows(ctx)
+		_ = os.Remove(m.windowsStopMarkerPath())
 		out, err := m.deps.RunCmd(ctx, "schtasks", "/Run", "/TN", WindowsTaskName)
 		if err != nil {
 			return fmt.Errorf("schtasks /Run failed: %w (%s)", err, strings.TrimSpace(out))
@@ -357,10 +356,9 @@ func (m *ServiceManager) installDarwin(ctx context.Context) (ServiceInstallResul
 	}
 
 	// Ignore not-loaded error before bootstrapping fresh definition.
-	_, _ = m.deps.RunCmd(ctx, "launchctl", "bootout", m.darwinTarget())
-	out, err := m.deps.RunCmd(ctx, "launchctl", "bootstrap", m.darwinDomain(), plistPath)
-	if err != nil {
-		return ServiceInstallResult{}, fmt.Errorf("launchctl bootstrap failed: %w (%s)", err, strings.TrimSpace(out))
+	_, bootoutErr := m.deps.RunCmd(ctx, "launchctl", "bootout", m.darwinTarget())
+	if err := m.bootstrapDarwinWithRetry(ctx, plistPath, bootoutErr == nil); err != nil {
+		return ServiceInstallResult{}, err
 	}
 
 	return ServiceInstallResult{
@@ -370,6 +368,50 @@ func (m *ServiceManager) installDarwin(ctx context.Context) (ServiceInstallResul
 		LogPath:     logPath,
 		Started:     true,
 	}, nil
+}
+
+func (m *ServiceManager) bootstrapDarwinWithRetry(ctx context.Context, plistPath string, wasBootedOut bool) error {
+	if wasBootedOut {
+		// launchctl bootout tears down asynchronously; wait briefly to avoid Bootstrap failed: 5.
+		if err := sleepWithContext(ctx, 150*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	retryDelays := []time.Duration{
+		150 * time.Millisecond,
+		300 * time.Millisecond,
+		500 * time.Millisecond,
+		800 * time.Millisecond,
+	}
+	var lastOut string
+	var lastErr error
+	for attempt := 0; attempt <= len(retryDelays); attempt++ {
+		lastOut, lastErr = m.deps.RunCmd(ctx, "launchctl", "bootstrap", m.darwinDomain(), plistPath)
+		if lastErr == nil {
+			return nil
+		}
+		if attempt == len(retryDelays) {
+			break
+		}
+		if err := sleepWithContext(ctx, retryDelays[attempt]); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("launchctl bootstrap failed: %w (%s)", lastErr, strings.TrimSpace(lastOut))
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func (m *ServiceManager) uninstallDarwin(ctx context.Context) error {
@@ -496,6 +538,10 @@ func (m *ServiceManager) installLinux(ctx context.Context) (ServiceInstallResult
 	if out, err := m.deps.RunCmd(ctx, "systemctl", "--user", "enable", "--now", SystemdServiceName); err != nil {
 		return ServiceInstallResult{}, fmt.Errorf("systemctl --user enable --now failed: %w (%s)", err, strings.TrimSpace(out))
 	}
+	// Always restart so an already-enabled/running unit immediately picks up the updated unit file or binary.
+	if out, err := m.deps.RunCmd(ctx, "systemctl", "--user", "restart", SystemdServiceName); err != nil {
+		return ServiceInstallResult{}, fmt.Errorf("systemctl --user restart failed: %w (%s)", err, strings.TrimSpace(out))
+	}
 
 	return ServiceInstallResult{
 		OS:          "linux",
@@ -591,9 +637,15 @@ WantedBy=default.target
 `,
 		quoteSystemdArg(m.deps.BinaryPath),
 		quoteSystemdArg(m.deps.ConfigPath),
-		quoteSystemdArg(logPath),
-		quoteSystemdArg(logPath),
+		escapeSystemdPath(logPath),
+		escapeSystemdPath(logPath),
 	)
+}
+
+func escapeSystemdPath(s string) string {
+	cleaned := strings.ReplaceAll(s, "\r", "")
+	cleaned = strings.ReplaceAll(cleaned, "\n", "")
+	return strings.ReplaceAll(cleaned, "%", "%%")
 }
 
 func quoteSystemdArg(s string) string {
@@ -609,37 +661,53 @@ func (m *ServiceManager) windowsCmdPath() string {
 	return filepath.Join(m.deps.DataDir, "collector-run.cmd")
 }
 
+func (m *ServiceManager) windowsPIDPath() string {
+	return filepath.Join(m.deps.DataDir, "collector.pid")
+}
+
+func (m *ServiceManager) windowsStopMarkerPath() string {
+	return filepath.Join(m.deps.DataDir, "collector.stop")
+}
+
 func (m *ServiceManager) installWindows(ctx context.Context) (ServiceInstallResult, error) {
 	vbsPath := m.UnitPath()
 	cmdPath := m.windowsCmdPath()
+	stopPath := m.windowsStopMarkerPath()
 	logPath := m.LogPath()
 
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return ServiceInstallResult{}, fmt.Errorf("create log dir: %w", err)
 	}
 
+	// Stop any previously running collector instance before updating launcher scripts.
+	_ = m.stopWindows(ctx)
+
 	cmdWinPath := toWindowsScriptPath(cmdPath)
 	vbsWinPath := toWindowsScriptPath(vbsPath)
+	stopWinPath := toWindowsScriptPath(stopPath)
 	logWinPath := toWindowsScriptPath(logPath)
 	binWinPath := toWindowsScriptPath(m.deps.BinaryPath)
 	cfgWinPath := toWindowsScriptPath(m.deps.ConfigPath)
 
-	cmdContent := fmt.Sprintf("@echo off\r\n\"%s\" run --config \"%s\" >> \"%s\" 2>&1\r\n",
+	cmdContent := fmt.Sprintf("@echo off\r\nsetlocal\r\n:loop\r\nif exist \"%s\" goto :eof\r\n\"%s\" run --config \"%s\" >> \"%s\" 2>&1\r\nif exist \"%s\" goto :eof\r\ntimeout /t 5 /nobreak >nul 2>&1\r\nif errorlevel 1 ping -n 6 127.0.0.1 >nul\r\ngoto :loop\r\n",
+		escapeBatchPath(stopWinPath),
 		escapeBatchPath(binWinPath),
 		escapeBatchPath(cfgWinPath),
 		escapeBatchPath(logWinPath),
+		escapeBatchPath(stopWinPath),
 	)
 	if err := fsutil.WriteFileAtomic(cmdPath, []byte(cmdContent), 0o755); err != nil {
 		return ServiceInstallResult{}, fmt.Errorf("write %q: %w", cmdPath, err)
 	}
 
-	vbsContent := fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"\"\"%s\"\"\", 0, False\r\n",
+	vbsContent := fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"\"\"%s\"\"\", 0, True\r\n",
 		strings.ReplaceAll(cmdWinPath, `"`, `""`),
 	)
 	if err := fsutil.WriteFileAtomic(vbsPath, []byte(vbsContent), 0o644); err != nil {
 		return ServiceInstallResult{}, fmt.Errorf("write %q: %w", vbsPath, err)
 	}
 
+	_ = os.Remove(stopPath)
 	trArg := `wscript.exe "` + strings.ReplaceAll(vbsWinPath, `"`, "") + `"`
 	if out, err := m.deps.RunCmd(ctx, "schtasks", "/Create", "/TN", WindowsTaskName, "/SC", "ONLOGON", "/RL", "LIMITED", "/F", "/TR", trArg); err != nil {
 		return ServiceInstallResult{}, fmt.Errorf("schtasks /Create failed: %w (%s)", err, strings.TrimSpace(out))
@@ -657,10 +725,23 @@ func (m *ServiceManager) installWindows(ctx context.Context) (ServiceInstallResu
 	}, nil
 }
 
+func (m *ServiceManager) stopWindows(ctx context.Context) error {
+	if st, err := os.Stat(m.deps.DataDir); err == nil && st.IsDir() {
+		_ = fsutil.WriteFileAtomic(m.windowsStopMarkerPath(), []byte("stop\n"), 0o600)
+	}
+	endOut, endErr := m.deps.RunCmd(ctx, "schtasks", "/End", "/TN", WindowsTaskName)
+	killed := m.killWindowsCollectorProcesses(ctx)
+	_ = os.Remove(m.windowsPIDPath())
+	if endErr != nil && killed == 0 {
+		return fmt.Errorf("schtasks /End failed: %w (%s)", endErr, strings.TrimSpace(endOut))
+	}
+	return nil
+}
+
 func (m *ServiceManager) uninstallWindows(ctx context.Context) error {
-	_, _ = m.deps.RunCmd(ctx, "schtasks", "/End", "/TN", WindowsTaskName)
+	_ = m.stopWindows(ctx)
 	_, _ = m.deps.RunCmd(ctx, "schtasks", "/Delete", "/TN", WindowsTaskName, "/F")
-	for _, p := range []string{m.UnitPath(), m.windowsCmdPath()} {
+	for _, p := range []string{m.UnitPath(), m.windowsCmdPath(), m.windowsPIDPath(), m.windowsStopMarkerPath()} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove %q: %w", p, err)
 		}
@@ -689,6 +770,13 @@ func (m *ServiceManager) statusWindows(ctx context.Context) ServiceStatus {
 	}
 
 	st.Installed = true
+	pids := m.findWindowsCollectorPIDs(ctx)
+	if len(pids) > 0 {
+		st.Running = true
+		st.PID = pids[0]
+		st.Detail = fmt.Sprintf("running (pid=%d)", st.PID)
+	}
+
 	for _, line := range strings.Split(out, "\n") {
 		trimmed := strings.TrimSpace(line)
 		lower := strings.ToLower(trimmed)
@@ -697,7 +785,9 @@ func (m *ServiceManager) statusWindows(ctx context.Context) ServiceStatus {
 			if strings.EqualFold(val, "running") {
 				st.Running = true
 			}
-			st.Detail = "schtasks status: " + val
+			if st.Detail == "" {
+				st.Detail = "schtasks status: " + val
+			}
 			break
 		}
 	}
@@ -705,6 +795,91 @@ func (m *ServiceManager) statusWindows(ctx context.Context) ServiceStatus {
 		st.Detail = "scheduled task registered"
 	}
 	return st
+}
+
+func (m *ServiceManager) windowsExeName() string {
+	base := strings.TrimSpace(filepath.Base(m.deps.BinaryPath))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return "agy-fairshare.exe"
+	}
+	if !strings.HasSuffix(strings.ToLower(base), ".exe") {
+		return base + ".exe"
+	}
+	return base
+}
+
+func (m *ServiceManager) findWindowsCollectorPIDs(ctx context.Context) []int {
+	selfPID := os.Getpid()
+	exeName := m.windowsExeName()
+	var pids []int
+	seen := make(map[int]struct{})
+	addPID := func(pid int) {
+		if pid <= 0 || pid == selfPID {
+			return
+		}
+		if _, ok := seen[pid]; !ok {
+			seen[pid] = struct{}{}
+			pids = append(pids, pid)
+		}
+	}
+
+	// 1. Check collector.pid and verify liveness via locale-independent `tasklist /FO CSV /NH`.
+	if raw, err := os.ReadFile(m.windowsPIDPath()); err == nil {
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && pid > 0 && pid != selfPID {
+			out, tlErr := m.deps.RunCmd(ctx, "tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH")
+			if tlErr == nil {
+				for _, row := range parseTasklistCSVPIDs(out, exeName) {
+					if row == pid {
+						addPID(row)
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Fallback: query active processes by executable name (locale-independent CSV output).
+	if len(pids) == 0 {
+		if out, err := m.deps.RunCmd(ctx, "tasklist", "/FI", "IMAGENAME eq "+exeName, "/FO", "CSV", "/NH"); err == nil {
+			for _, pid := range parseTasklistCSVPIDs(out, exeName) {
+				addPID(pid)
+			}
+		}
+	}
+	return pids
+}
+
+func (m *ServiceManager) killWindowsCollectorProcesses(ctx context.Context) int {
+	pids := m.findWindowsCollectorPIDs(ctx)
+	killed := 0
+	for _, pid := range pids {
+		if _, err := m.deps.RunCmd(ctx, "taskkill", "/F", "/T", "/PID", strconv.Itoa(pid)); err == nil {
+			killed++
+		}
+	}
+	return killed
+}
+
+func parseTasklistCSVPIDs(out, exeName string) []int {
+	r := csv.NewReader(strings.NewReader(out))
+	r.FieldsPerRecord = -1
+	rows, err := r.ReadAll()
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, fields := range rows {
+		if len(fields) < 2 {
+			continue
+		}
+		img := strings.TrimSpace(fields[0])
+		if !strings.EqualFold(img, exeName) && !strings.Contains(strings.ToLower(img), "agy-fairshare") {
+			continue
+		}
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(fields[1])); convErr == nil && pid > 0 {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
 }
 
 func toWindowsScriptPath(p string) string {

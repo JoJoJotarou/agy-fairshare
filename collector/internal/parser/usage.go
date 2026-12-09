@@ -23,7 +23,10 @@ import (
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/model"
 )
 
-const tailFingerprintWindowBytes int64 = 256
+const (
+	tailFingerprintWindowBytes int64 = 256
+	maxUsageLineBytes          int64 = 16 << 20 // 16 MiB cap per JSONL line to prevent OOM
+)
 
 var validModelSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,127}$`)
 
@@ -328,18 +331,20 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 
 	for {
 		lineStart := curOffset
-		lineBytes, err := reader.ReadBytes('\n')
-		if len(lineBytes) > 0 {
+		lineBytes, nRead, complete, oversized, err := readLineBounded(reader, maxUsageLineBytes)
+		if nRead > 0 {
 			// Only consume complete newline-terminated lines to avoid skipping half-written JSONL lines.
-			if lineBytes[len(lineBytes)-1] != '\n' {
+			if !complete {
 				break
 			}
-			curOffset += int64(len(lineBytes))
-			trimmed := bytes.TrimSpace(lineBytes)
-			if len(trimmed) > 0 {
-				if ev, ok := ParseUsageLineInRange(trimmed, opts.ClientApp, normOS, rootID, fallbackConvID, lineStart, opts.Since, opts.Until); ok {
-					events = append(events, ev)
-					eventOffsets = append(eventOffsets, lineStart)
+			curOffset += nRead
+			if !oversized {
+				trimmed := bytes.TrimSpace(lineBytes)
+				if len(trimmed) > 0 {
+					if ev, ok := ParseUsageLineInRange(trimmed, opts.ClientApp, normOS, rootID, fallbackConvID, lineStart, opts.Since, opts.Until); ok {
+						events = append(events, ev)
+						eventOffsets = append(eventOffsets, lineStart)
+					}
 				}
 			}
 		}
@@ -384,6 +389,38 @@ func ParseUsageFileDetailed(path string, opts ParseUsageOptions) (ParseUsageResu
 	}, nil
 }
 
+// readLineBounded reads up to a '\n' terminator while capping buffered memory at maxBytes.
+// If a line exceeds maxBytes, it continues draining until '\n' (or EOF) without buffering more bytes,
+// returning oversized=true so callers can safely skip it while advancing byte offsets accurately.
+func readLineBounded(r *bufio.Reader, maxBytes int64) (line []byte, bytesRead int64, complete bool, oversized bool, err error) {
+	var buf bytes.Buffer
+	for {
+		frag, readErr := r.ReadSlice('\n')
+		bytesRead += int64(len(frag))
+		if !oversized {
+			if int64(buf.Len())+int64(len(frag)) > maxBytes {
+				oversized = true
+				buf.Reset()
+			} else if len(frag) > 0 {
+				buf.Write(frag)
+			}
+		}
+		if readErr == nil {
+			if oversized {
+				return nil, bytesRead, true, true, nil
+			}
+			return buf.Bytes(), bytesRead, true, false, nil
+		}
+		if readErr == bufio.ErrBufferFull {
+			continue
+		}
+		if oversized {
+			return nil, bytesRead, false, true, readErr
+		}
+		return buf.Bytes(), bytesRead, false, false, readErr
+	}
+}
+
 // ParseUsageLine parses a single finalized JSONL record into a strictly anonymized UsageEvent.
 // Returns (event, true) only for finalized MODEL/DONE entries with tokens > 0, valid model slug,
 // and non-BYOM models with event_ts >= since (when since != nil).
@@ -395,7 +432,9 @@ func ParseUsageLine(line []byte, clientApp, normOS, rootID, fallbackConversation
 // filtering event_ts into the half-open interval [since, until) when bounds are non-nil.
 func ParseUsageLineInRange(line []byte, clientApp, normOS, rootID, fallbackConversationID string, lineByteOffset int64, since, until *time.Time) (model.UsageEvent, bool) {
 	var raw map[string]any
-	if err := json.Unmarshal(line, &raw); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	if err := dec.Decode(&raw); err != nil || raw == nil {
 		return model.UsageEvent{}, false
 	}
 
@@ -566,6 +605,18 @@ func isFinalizedStatus(rec map[string]any) bool {
 	}
 
 	switch v := val.(type) {
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return isFinalizedStatusCode(int(n))
+		}
+		if f, err := v.Float64(); err == nil {
+			n := int(f)
+			if float64(n) != f {
+				return false
+			}
+			return isFinalizedStatusCode(n)
+		}
+		return false
 	case float64:
 		n := int(v)
 		if float64(n) != v {
@@ -628,7 +679,24 @@ func extractTokens(rec map[string]any) (inTok, cacheReadTok, cacheCreateTok, out
 	inTok = firstInt64(containers, "input_tokens", "inputTokens", "prompt_tokens", "promptTokenCount", "input")
 	cacheReadTok = firstInt64(containers, "cache_read_tokens", "cacheReadTokens", "cache_read_input_tokens", "cacheReadInputTokens", "cached_content_token_count", "cachedContentTokenCount", "cache_read")
 	cacheCreateTok = firstInt64(containers, "cache_creation_tokens", "cacheCreationTokens", "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_tokens", "cacheWriteTokens", "cache_creation")
-	outTok = firstInt64(containers, "output_tokens", "outputTokens", "completion_tokens", "candidates_token_count", "candidatesTokenCount", "output")
+	outTok, outKey := firstInt64WithKey(containers, "output_tokens", "outputTokens", "completion_tokens", "candidates_token_count", "candidatesTokenCount", "output")
+
+	// Extract Gemini thinking model thoughtsTokenCount when not already included in output tokens.
+	thoughtsTok := firstInt64(containers, "thoughtsTokenCount", "thoughts_token_count")
+	if thoughtsTok < 0 {
+		return inTok, cacheReadTok, cacheCreateTok, thoughtsTok
+	}
+	if thoughtsTok > 0 {
+		if outKey == "candidatesTokenCount" || outKey == "candidates_token_count" || outTok == 0 {
+			outTok += thoughtsTok
+		} else {
+			totalTok := firstInt64(containers, "totalTokenCount", "total_token_count", "total_tokens", "totalTokens")
+			alreadyIncluded := totalTok > 0 && (inTok+outTok == totalTok || inTok+cacheReadTok+cacheCreateTok+outTok == totalTok)
+			if !alreadyIncluded {
+				outTok += thoughtsTok
+			}
+		}
+	}
 	return inTok, cacheReadTok, cacheCreateTok, outTok
 }
 
@@ -661,6 +729,11 @@ func extractStepID(rec map[string]any, lineByteOffset int64) string {
 				if s != "" {
 					return s
 				}
+			case json.Number:
+				s := strings.TrimSpace(t.String())
+				if s != "" {
+					return s
+				}
 			case float64:
 				return strconv.FormatInt(int64(t), 10)
 			case int64:
@@ -690,6 +763,20 @@ func parseFlexibleTime(v any) (time.Time, bool) {
 			return unixTimestampToTime(num), true
 		}
 		return time.Time{}, false
+	case json.Number:
+		if n, err := t.Int64(); err == nil {
+			if n <= 0 {
+				return time.Time{}, false
+			}
+			return unixTimestampToTime(n), true
+		}
+		if f, err := t.Float64(); err == nil {
+			if f <= 0 {
+				return time.Time{}, false
+			}
+			return unixTimestampToTime(int64(f)), true
+		}
+		return time.Time{}, false
 	case float64:
 		if t <= 0 {
 			return time.Time{}, false
@@ -706,14 +793,25 @@ func parseFlexibleTime(v any) (time.Time, bool) {
 }
 
 func unixTimestampToTime(v int64) time.Time {
-	// Heuristic: values >= 1e12 are Unix milliseconds; smaller values are Unix seconds.
-	if v >= 1_000_000_000_000 {
+	switch {
+	case v >= 1_000_000_000_000_000_000: // >= 1e18: Unix nanoseconds
+		return time.Unix(0, v).UTC()
+	case v >= 1_000_000_000_000_000: // >= 1e15: Unix microseconds
+		return time.UnixMicro(v).UTC()
+	case v >= 1_000_000_000_000: // >= 1e12: Unix milliseconds
 		return time.UnixMilli(v).UTC()
+	default:
+		return time.Unix(v, 0).UTC()
 	}
-	return time.Unix(v, 0).UTC()
 }
 
 func firstInt64(containers []map[string]any, keys ...string) int64 {
+	v, _ := firstInt64WithKey(containers, keys...)
+	return v
+}
+
+func firstInt64WithKey(containers []map[string]any, keys ...string) (int64, string) {
+	var zeroKey string
 	for _, m := range containers {
 		for _, k := range keys {
 			v, exists := m[k]
@@ -721,11 +819,19 @@ func firstInt64(containers []map[string]any, keys ...string) int64 {
 				continue
 			}
 			if n, ok := toInt64(v); ok {
-				return n
+				// Only short-circuit immediately on non-zero values (positive counts or negative
+				// values that must still be rejected by caller); keep searching nested containers
+				// when an outer field holds a default/placeholder 0.
+				if n != 0 {
+					return n, k
+				}
+				if zeroKey == "" {
+					zeroKey = k
+				}
 			}
 		}
 	}
-	return 0
+	return 0, zeroKey
 }
 
 func toInt64(v any) (int64, bool) {
@@ -737,8 +843,13 @@ func toInt64(v any) (int64, bool) {
 	case int:
 		return int64(t), true
 	case json.Number:
-		n, err := t.Int64()
-		return n, err == nil
+		if n, err := t.Int64(); err == nil {
+			return n, true
+		}
+		if f, err := t.Float64(); err == nil && float64(int64(f)) == f {
+			return int64(f), true
+		}
+		return 0, false
 	case string:
 		n, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
 		return n, err == nil

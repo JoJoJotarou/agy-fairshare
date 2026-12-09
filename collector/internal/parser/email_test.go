@@ -1,12 +1,15 @@
 package parser
 
 import (
+	"database/sql"
 	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
 )
 
 func TestParseAppStorageHintBytes(t *testing.T) {
@@ -45,89 +48,40 @@ func TestParseOAuthTokenEmailAndGcpTosBytes(t *testing.T) {
 	}
 }
 
-// buildMinimalSQLiteItemTable constructs a valid zero-CGO SQLite3 database binary
-// containing a single table B-tree leaf page (page 1) with ItemTable (key, value) rows.
-func buildMinimalSQLiteItemTable(t *testing.T, rows [][2]string) []byte {
+// buildSQLiteItemTable constructs a real SQLite3 database with VS Code's ItemTable schema
+// and returns its serialized bytes.
+func buildSQLiteItemTable(t *testing.T, rows [][2]string) []byte {
 	t.Helper()
-	const pageSize = 4096
-	page := make([]byte, pageSize)
-
-	// 100-byte SQLite3 database header.
-	copy(page[0:16], []byte("SQLite format 3\x00"))
-	binary.BigEndian.PutUint16(page[16:18], pageSize)
-	page[18] = 1 // write version
-	page[19] = 1 // read version
-	page[20] = 0 // reserved space per page
-	page[21] = 64
-	page[22] = 32
-	page[23] = 32
-	binary.BigEndian.PutUint32(page[28:32], 1) // 1 page
-
-	// Page 1 B-tree leaf header starts at offset 100.
-	const hdrOff = 100
-	page[hdrOff] = 0x0d // table leaf page
-	binary.BigEndian.PutUint16(page[hdrOff+3:hdrOff+5], uint16(len(rows)))
-
-	cellPtrOff := hdrOff + 8
-	contentTop := pageSize
-
-	for i, kv := range rows {
-		rec := encodeSQLiteKVRecord(kv[0], kv[1])
-		cell := append(encodeSQLiteVarint(uint64(len(rec))), encodeSQLiteVarint(uint64(i+1))...)
-		cell = append(cell, rec...)
-
-		contentTop -= len(cell)
-		if contentTop < cellPtrOff+len(rows)*2 {
-			t.Fatalf("rows overflow single SQLite page in test helper")
+	dbPath := filepath.Join(t.TempDir(), "state.vscdb")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("create ItemTable: %v", err)
+	}
+	for _, kv := range rows {
+		if _, err := db.Exec(`INSERT INTO ItemTable (key, value) VALUES (?, ?)`, kv[0], []byte(kv[1])); err != nil {
+			_ = db.Close()
+			t.Fatalf("insert row %q: %v", kv[0], err)
 		}
-		copy(page[contentTop:contentTop+len(cell)], cell)
-		binary.BigEndian.PutUint16(page[cellPtrOff+i*2:cellPtrOff+i*2+2], uint16(contentTop))
 	}
-	binary.BigEndian.PutUint16(page[hdrOff+5:hdrOff+7], uint16(contentTop))
-	return page
-}
-
-func encodeSQLiteKVRecord(k, v string) []byte {
-	stKey := encodeSQLiteVarint(uint64(len(k)*2 + 13))
-	stVal := encodeSQLiteVarint(uint64(len(v)*2 + 13))
-	hdrBody := append(stKey, stVal...)
-	hdrSize := encodeSQLiteVarint(uint64(1 + len(hdrBody)))
-	if len(hdrSize) != 1 {
-		hdrSize = encodeSQLiteVarint(uint64(len(hdrSize) + len(hdrBody)))
+	if err := db.Close(); err != nil {
+		t.Fatalf("close sqlite: %v", err)
 	}
-	rec := append(hdrSize, hdrBody...)
-	rec = append(rec, []byte(k)...)
-	rec = append(rec, []byte(v)...)
-	return rec
-}
-
-func encodeSQLiteVarint(v uint64) []byte {
-	if v < 0x80 {
-		return []byte{byte(v)}
+	raw, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("read sqlite bytes: %v", err)
 	}
-	var buf [9]byte
-	n := 0
-	for v > 0 {
-		buf[n] = byte(v & 0x7f)
-		v >>= 7
-		n++
-	}
-	out := make([]byte, n)
-	for i := 0; i < n; i++ {
-		b := buf[n-1-i]
-		if i < n-1 {
-			b |= 0x80
-		}
-		out[i] = b
-	}
-	return out
+	return raw
 }
 
 func TestReadIDEVSCDBHint_PureGoSQLite3AndJSON(t *testing.T) {
 	dir := t.TempDir()
 
 	// 1. Real SQLite3 binary with Antigravity IDE auth row + unrelated VS Code noise.
-	sqliteBytes := buildMinimalSQLiteItemTable(t, [][2]string{
+	sqliteBytes := buildSQLiteItemTable(t, [][2]string{
 		{"workbench.activity.pinnedViewlets2", `["ignored@example.com"]`},
 		{"antigravityAuthStatus", `{"email":"Personal-IDE@Gmail.com","lastLoginIsGcpTos":true}`},
 	})
@@ -145,7 +99,7 @@ func TestReadIDEVSCDBHint_PureGoSQLite3AndJSON(t *testing.T) {
 	}
 
 	// 2. SQLite3 DB with NO auth rows returns empty (never leaks unrelated keys).
-	emptyDB := buildMinimalSQLiteItemTable(t, [][2]string{
+	emptyDB := buildSQLiteItemTable(t, [][2]string{
 		{"workbench.panel.location", `"bottom"`},
 	})
 	if h := ParseIDEVSCDBHintBytes(emptyDB); h.Email != "" || h.IsGcpTos {
@@ -176,7 +130,7 @@ func TestReadIDEVSCDBHint_IDE210GoogleAntigravityKey(t *testing.T) {
 	dir := t.TempDir()
 
 	// Real Antigravity IDE 2.10 state.vscdb stores google.google-antigravity with nested antigravity-storage.
-	sqliteBytes := buildMinimalSQLiteItemTable(t, [][2]string{
+	sqliteBytes := buildSQLiteItemTable(t, [][2]string{
 		{"workbench.activity.pinnedViewlets2", `["ignored@example.com"]`},
 		{"google.google-antigravity", `{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"Ide210User@gmail.com","agy.onboarding.lastLoginIsGcpTos":"false"}}`},
 	})
@@ -193,7 +147,7 @@ func TestReadIDEVSCDBHint_IDE210GoogleAntigravityKey(t *testing.T) {
 	}
 
 	// Verify string "true" for agy.onboarding.lastLoginIsGcpTos sets IsGcpTos=true.
-	sqliteTrue := buildMinimalSQLiteItemTable(t, [][2]string{
+	sqliteTrue := buildSQLiteItemTable(t, [][2]string{
 		{"google.google-antigravity", `{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"Corp@Company.com","agy.onboarding.lastLoginIsGcpTos":"true"}}`},
 	})
 	h2 := ParseIDEVSCDBHintBytes(sqliteTrue)
@@ -206,7 +160,7 @@ func TestReadIDEVSCDBHint_IDE210GoogleAntigravityKey(t *testing.T) {
 	if s := scoreVSCDBAuthKey("google.google-antigravity"); s != 95 {
 		t.Fatalf("expected score 95 for google.google-antigravity, got %d", s)
 	}
-	sqlitePri := buildMinimalSQLiteItemTable(t, [][2]string{
+	sqlitePri := buildSQLiteItemTable(t, [][2]string{
 		{"antigravity.auth.custom", `{"email":"lower90@gmail.com"}`},
 		{"google.google-antigravity", `{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"ide210@gmail.com","agy.onboarding.lastLoginIsGcpTos":"false"}}`},
 	})
@@ -266,7 +220,7 @@ func TestReadIDEVSCDBHint_MalformedWALAndStrictGoogleKey(t *testing.T) {
 	}
 
 	// 3. google.google-antigravity MUST ignore unrelated telemetry/support email fields.
-	noLoginDB := buildMinimalSQLiteItemTable(t, [][2]string{
+	noLoginDB := buildSQLiteItemTable(t, [][2]string{
 		{"google.google-antigravity", `{"telemetry":{"email":"support@antigravity.dev"},"other":{"userEmail":"noreply@google.com"}}`},
 	})
 	noLoginPath := filepath.Join(dir, "nologin.vscdb")
@@ -278,37 +232,156 @@ func TestReadIDEVSCDBHint_MalformedWALAndStrictGoogleKey(t *testing.T) {
 		t.Fatalf("expected empty email for non-onboarding email inside google.google-antigravity, got h=%+v err=%v", hNoLogin, err)
 	}
 
-	// 4. SQLite WAL committed frame overrides stale page 1 in main state.vscdb!
-	oldPage := buildMinimalSQLiteItemTable(t, [][2]string{
-		{"google.google-antigravity", `{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"old@gmail.com","agy.onboarding.lastLoginIsGcpTos":"0"}}`},
-	})
-	newPage := buildMinimalSQLiteItemTable(t, [][2]string{
-		{"google.google-antigravity", `{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"new-wal@gmail.com","agy.onboarding.lastLoginIsGcpTos":"1"}}`},
-	})
+	// 4. Real SQLite WAL mode: uncheckpointed committed WAL update MUST override stale main DB!
 	walDBPath := filepath.Join(dir, "wal.vscdb")
-	if err := os.WriteFile(walDBPath, oldPage, 0o600); err != nil {
+	db, err := sql.Open("sqlite", walDBPath)
+	if err != nil {
 		t.Fatal(err)
 	}
-	// Construct a valid 32-byte WAL header + 1 committed frame for page 1.
-	const pageSize = 4096
-	wal := make([]byte, 32+24+pageSize)
-	binary.BigEndian.PutUint32(wal[0:4], sqliteWALMagicLE)
-	binary.BigEndian.PutUint32(wal[4:8], 3007000)
-	binary.BigEndian.PutUint32(wal[8:12], pageSize)
-	binary.BigEndian.PutUint32(wal[16:20], 0x11223344) // salt1
-	binary.BigEndian.PutUint32(wal[20:24], 0x55667788) // salt2
-	// Frame 1 header: pageNum=1, dbSize=1 (commit), matching salt1/salt2.
-	binary.BigEndian.PutUint32(wal[32:36], 1)
-	binary.BigEndian.PutUint32(wal[36:40], 1)
-	binary.BigEndian.PutUint32(wal[40:44], 0x11223344)
-	binary.BigEndian.PutUint32(wal[44:48], 0x55667788)
-	copy(wal[32+24:], newPage)
-	if err := os.WriteFile(walDBPath+"-wal", wal, 0o600); err != nil {
+	defer db.Close()
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ItemTable (key, value) VALUES (?, ?)`,
+		"google.google-antigravity",
+		`{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"old@gmail.com","agy.onboarding.lastLoginIsGcpTos":"0"}}`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA wal_checkpoint(FULL);`); err != nil {
+		t.Fatal(err)
+	}
+	// Update in WAL without checkpointing while connection stays open (like live Antigravity IDE).
+	if _, err := db.Exec(`INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)`,
+		"google.google-antigravity",
+		`{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"new-wal@gmail.com","agy.onboarding.lastLoginIsGcpTos":"1"}}`,
+	); err != nil {
 		t.Fatal(err)
 	}
 
 	hWAL, err := ReadIDEVSCDBHint(walDBPath)
 	if err != nil || hWAL.Email != "new-wal@gmail.com" || !hWAL.IsGcpTos {
 		t.Fatalf("expected WAL committed account new-wal@gmail.com + IsGcpTos=true (via string \"1\"), got h=%+v err=%v", hWAL, err)
+	}
+}
+
+func TestReadIDEVSCDBHint_FreelistDeletedAccountDoesNotOverrideActive(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "freelist.vscdb")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA auto_vacuum=NONE; CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	// Populate enough rows to span multiple leaf pages, including a high-priority auth key,
+	// then delete the old auth row and insert padding + new active account so deleted pages move to freelist.
+	padding := strings.Repeat("x", 3000)
+	for i := 0; i < 10; i++ {
+		if _, err := db.Exec(`INSERT INTO ItemTable (key, value) VALUES (?, ?)`, "pad."+string(rune('a'+i)), padding); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO ItemTable (key, value) VALUES (?, ?)`,
+		"antigravityAuthStatus",
+		`{"email":"deleted-old-corp@company.com","isGcpTos":true}`,
+	); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	// Delete old high-priority row and filler rows so SQLite moves pages to freelist without zeroing bytes.
+	if _, err := db.Exec(`DELETE FROM ItemTable WHERE key = 'antigravityAuthStatus' OR key LIKE 'pad.%'`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ItemTable (key, value) VALUES (?, ?)`,
+		"google.google-antigravity",
+		`{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"active-family@gmail.com","agy.onboarding.lastLoginIsGcpTos":"false"}}`,
+	); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := ReadIDEVSCDBHint(dbPath)
+	if err != nil {
+		t.Fatalf("ReadIDEVSCDBHint failed: %v", err)
+	}
+	if h.Email != "active-family@gmail.com" || h.IsGcpTos {
+		t.Fatalf("freelist deleted row leaked or overrode active account: got %+v", h)
+	}
+}
+
+func TestReadIDEVSCDBHint_WALCheckpointEmptyLogoutNotMalformed(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "logout-wal.vscdb")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ItemTable (key, value) VALUES (?, ?)`,
+		"antigravityAuthStatus",
+		`{"email":"alice@gmail.com","isGcpTos":false}`,
+	); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	// Simulate logout: delete auth key and checkpoint WAL (leaving 0-byte or truncated WAL).
+	if _, err := db.Exec(`DELETE FROM ItemTable WHERE key = 'antigravityAuthStatus'`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	h, err := ReadIDEVSCDBHint(dbPath)
+	if err != nil {
+		t.Fatalf("expected nil error for checkpointed logged-out WAL DB, got %v", err)
+	}
+	if h.Email != "" || h.IsGcpTos {
+		t.Fatalf("expected empty hint after logout, got %+v", h)
+	}
+}
+
+func TestReadIDEVSCDBHint_LowerPriorityKeyDoesNotPolluteIsGcpTos(t *testing.T) {
+	// High-priority active key says non-GCP-ToS family email; lower-priority historical keys
+	// still hold stale isGcpTos=true from an earlier enterprise login.
+	sqliteBytes := buildSQLiteItemTable(t, [][2]string{
+		{"antigravityAuthStatus", `{"email":"family@gmail.com","isGcpTos":false}`},
+		{"google.google-antigravity", `{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"old-corp@company.com","agy.onboarding.lastLoginIsGcpTos":"true"}}`},
+		{"antigravity.auth.legacy", `{"email":"old-corp@company.com","isGcpTos":true}`},
+		{"lastLoginIsGcpTos", `true`},
+	})
+
+	h := ParseIDEVSCDBHintBytes(sqliteBytes)
+	if h.Email != "family@gmail.com" || h.IsGcpTos {
+		t.Fatalf("lower-priority stale key polluted IsGcpTos: got %+v, want {Email:family@gmail.com IsGcpTos:false}", h)
+	}
+
+	// Same check when google.google-antigravity (95) is the highest active key and lastLoginIsGcpTos (80) is stale true.
+	sqliteBytes2 := buildSQLiteItemTable(t, [][2]string{
+		{"google.google-antigravity", `{"antigravity-storage":{"agy.onboarding.lastLoginUsername":"family2@gmail.com","agy.onboarding.lastLoginIsGcpTos":"false"}}`},
+		{"lastLoginIsGcpTos", `true`},
+	})
+	h2 := ParseIDEVSCDBHintBytes(sqliteBytes2)
+	if h2.Email != "family2@gmail.com" || h2.IsGcpTos {
+		t.Fatalf("stale lastLoginIsGcpTos polluted google.google-antigravity hint: got %+v", h2)
 	}
 }

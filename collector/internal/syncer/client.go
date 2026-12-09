@@ -23,6 +23,8 @@ import (
 const (
 	MaxIngestBatchEvents = 200
 	MaxIngestBatchBytes  = 256 * 1024
+
+	maxErrorBodyBytes = 512
 )
 
 var (
@@ -81,10 +83,12 @@ type Client struct {
 	AgentVersion          string
 	NowFunc               func() time.Time
 	AllowInsecureLoopback bool // Strictly for unit tests against local httptest.Server.
+	caCertErr             error
 }
 
 // NewClient creates a Hub HTTP client with sensible timeouts and strict same-origin redirect policy.
-// If AGY_FAIRSHARE_CA_CERT is set to a PEM file path, that CA bundle is appended to the system root pool.
+// If AGY_FAIRSHARE_CA_CERT is set to a PEM file path, that CA bundle is appended to the system root pool;
+// read or parse failures are recorded (accessible via CACertError and surfaced on requests) and logged.
 func NewClient(agentVersion string) *Client {
 	if agentVersion == "" {
 		agentVersion = model.DefaultAgentVersion
@@ -96,20 +100,21 @@ func NewClient(agentVersion string) *Client {
 		tr = &http.Transport{}
 	}
 	tr.Proxy = DefaultProxyFunc()
+
+	var caCertErr error
 	if caPath := strings.TrimSpace(os.Getenv("AGY_FAIRSHARE_CA_CERT")); caPath != "" {
-		if pemBytes, err := os.ReadFile(caPath); err == nil {
-			pool, err := x509.SystemCertPool()
-			if err != nil || pool == nil {
-				pool = x509.NewCertPool()
-			}
-			if pool.AppendCertsFromPEM(pemBytes) {
-				tr.TLSClientConfig = &tls.Config{
-					MinVersion: tls.VersionTLS12,
-					RootCAs:    pool,
-				}
+		pool, err := loadCustomCACertPool(caPath)
+		if err != nil {
+			caCertErr = err
+			fmt.Fprintf(os.Stderr, "[agy-fairshare] ERROR: %v\n", err)
+		} else {
+			tr.TLSClientConfig = &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    pool,
 			}
 		}
 	}
+
 	httpClient := &http.Client{
 		Timeout:       30 * time.Second,
 		Transport:     tr,
@@ -119,7 +124,31 @@ func NewClient(agentVersion string) *Client {
 		HTTPClient:   httpClient,
 		AgentVersion: agentVersion,
 		NowFunc:      func() time.Time { return time.Now().UTC() },
+		caCertErr:    caCertErr,
 	}
+}
+
+// CACertError returns any error encountered while reading or parsing AGY_FAIRSHARE_CA_CERT.
+func (c *Client) CACertError() error {
+	if c == nil {
+		return nil
+	}
+	return c.caCertErr
+}
+
+func loadCustomCACertPool(caPath string) (*x509.CertPool, error) {
+	pemBytes, err := os.ReadFile(caPath)
+	if err != nil {
+		return nil, fmt.Errorf("read AGY_FAIRSHARE_CA_CERT %q: %w", caPath, err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("parse AGY_FAIRSHARE_CA_CERT %q: no valid PEM certificates found", caPath)
+	}
+	return pool, nil
 }
 
 // ValidateHubURL validates that rawURL uses https:// (or http:// on loopback ONLY when
@@ -263,26 +292,66 @@ func (c *Client) allowInsecureLoopback() bool {
 	return c != nil && c.AllowInsecureLoopback
 }
 
-// Enroll exchanges a single-use enroll code for a scoped device bearer token via POST /v1/enroll.
-func (c *Client) Enroll(ctx context.Context, hubURL string, req model.EnrollRequest) (*model.EnrollResponse, error) {
-	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
+type jsonRequestOpts struct {
+	Method       string
+	HubURL       string
+	Path         string
+	Token        string
+	Headers      map[string]string
+	BodyBytes    []byte
+	MaxRespBytes int64
+	Allow304     bool
+	Handle413    bool
+	DecodeLabel  string
+	Out          any
+}
+
+type jsonResponse struct {
+	StatusCode int
+	Header     http.Header
+	RawBody    []byte
+}
+
+func truncateErrorBody(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) <= maxErrorBodyBytes {
+		return s
+	}
+	return s[:maxErrorBodyBytes] + "...(truncated)"
+}
+
+// doJSON executes an authenticated/unauthenticated Hub JSON HTTP request with uniform URL
+// validation, headers, response size limits, 401/413/non-200 error mapping (bodies truncated
+// to at most 512 bytes), and optional JSON decoding.
+func (c *Client) doJSON(ctx context.Context, opts jsonRequestOpts) (*jsonResponse, error) {
+	if c != nil && c.caCertErr != nil {
+		return nil, c.caCertErr
+	}
+	if _, err := ValidateHubURL(opts.HubURL, c.allowInsecureLoopback()); err != nil {
 		return nil, err
-	}
-	if req.AgentVersion == "" {
-		req.AgentVersion = c.agentVersion()
-	}
-	body, err := json.Marshal(req)
-	if err != nil {
-		return nil, fmt.Errorf("marshal enroll request: %w", err)
 	}
 
-	endpoint := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/v1/enroll"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	endpoint := strings.TrimRight(strings.TrimSpace(opts.HubURL), "/") + opts.Path
+	var bodyReader io.Reader
+	if opts.BodyBytes != nil {
+		bodyReader = bytes.NewReader(opts.BodyBytes)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, opts.Method, endpoint, bodyReader)
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	if opts.BodyBytes != nil {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
+	if opts.Token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+opts.Token)
+	}
 	httpReq.Header.Set("User-Agent", "agy-fairshare/"+c.agentVersion())
+	for k, v := range opts.Headers {
+		if v != "" {
+			httpReq.Header.Set(k, v)
+		}
+	}
 
 	resp, err := c.httpClient().Do(httpReq)
 	if err != nil {
@@ -290,20 +359,67 @@ func (c *Client) Enroll(ctx context.Context, hubURL string, req model.EnrollRequ
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if opts.Allow304 && resp.StatusCode == http.StatusNotModified {
+		return &jsonResponse{
+			StatusCode: resp.StatusCode,
+			Header:     resp.Header.Clone(),
+		}, nil
+	}
+
+	maxResp := opts.MaxRespBytes
+	if maxResp <= 0 {
+		maxResp = 1 << 20
+	}
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResp))
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
+
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, truncateErrorBody(respBytes))
+	case opts.Handle413 && resp.StatusCode == http.StatusRequestEntityTooLarge:
+		return nil, ErrPayloadTooLarge
+	case resp.StatusCode != http.StatusOK:
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: truncateErrorBody(respBytes)}
 	}
 
+	if opts.Out != nil {
+		if err := json.Unmarshal(respBytes, opts.Out); err != nil {
+			label := opts.DecodeLabel
+			if label == "" {
+				label = "hub response"
+			}
+			return nil, fmt.Errorf("decode %s: %w", label, err)
+		}
+	}
+
+	return &jsonResponse{
+		StatusCode: resp.StatusCode,
+		Header:     resp.Header.Clone(),
+		RawBody:    respBytes,
+	}, nil
+}
+
+// Enroll exchanges a single-use enroll code for a scoped device bearer token via POST /v1/enroll.
+func (c *Client) Enroll(ctx context.Context, hubURL string, req model.EnrollRequest) (*model.EnrollResponse, error) {
+	if req.AgentVersion == "" {
+		req.AgentVersion = c.agentVersion()
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal enroll request: %w", err)
+	}
 	var out model.EnrollResponse
-	if err := json.Unmarshal(respBytes, &out); err != nil {
-		return nil, fmt.Errorf("decode enroll response: %w", err)
+	if _, err := c.doJSON(ctx, jsonRequestOpts{
+		Method:      http.MethodPost,
+		HubURL:      hubURL,
+		Path:        "/v1/enroll",
+		BodyBytes:   body,
+		DecodeLabel: "enroll response",
+		Out:         &out,
+	}); err != nil {
+		return nil, err
 	}
 	return &out, nil
 }
@@ -356,10 +472,10 @@ func ChunkEvents(events []model.UsageEvent, template model.IngestBatch) ([][]mod
 
 // IngestBatch sends a single POST /v1/ingest request and strictly validates HTTP 200 accounting.
 func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch model.IngestBatch) (*model.IngestBatchResponse, error) {
-	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
-		return nil, err
-	}
 	if len(batch.Events) == 0 {
+		if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
+			return nil, err
+		}
 		return &model.IngestBatchResponse{}, nil
 	}
 	if batch.SchemaVersion == "" {
@@ -383,43 +499,23 @@ func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch mo
 		return nil, ErrPayloadTooLarge
 	}
 
-	endpoint := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/v1/ingest"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
+	var out model.IngestBatchResponse
+	if _, err := c.doJSON(ctx, jsonRequestOpts{
+		Method:      http.MethodPost,
+		HubURL:      hubURL,
+		Path:        "/v1/ingest",
+		Token:       token,
+		BodyBytes:   body,
+		Handle413:   true,
+		DecodeLabel: "ingest response",
+		Out:         &out,
+	}); err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", "agy-fairshare/"+c.agentVersion())
-
-	resp, err := c.httpClient().Do(httpReq)
-	if err != nil {
+	if err := ValidateIngestBatchResponse(&out, len(batch.Events)); err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-		var out model.IngestBatchResponse
-		if err := json.Unmarshal(respBytes, &out); err != nil {
-			return nil, fmt.Errorf("decode ingest response: %w", err)
-		}
-		if err := ValidateIngestBatchResponse(&out, len(batch.Events)); err != nil {
-			return nil, err
-		}
-		return &out, nil
-	case http.StatusUnauthorized:
-		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
-	case http.StatusRequestEntityTooLarge:
-		return nil, ErrPayloadTooLarge
-	default:
-		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
-	}
+	return &out, nil
 }
 
 // IngestEvents chunks events at <=200 items and <=256KB per request and uploads all chunks.
@@ -505,52 +601,26 @@ func (c *Client) IngestEventsWithBackfillID(ctx context.Context, hubURL, token s
 
 // RollbackBackfill deletes usage_events newly inserted by backfillID for this device via DELETE /v1/backfill/:id.
 func (c *Client) RollbackBackfill(ctx context.Context, hubURL, token, backfillID string) (*model.BackfillRollbackResponse, error) {
-	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
-		return nil, err
-	}
 	cleanID := strings.TrimSpace(backfillID)
 	if cleanID == "" {
 		return nil, errors.New("backfill_id is required")
 	}
-
-	endpoint := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/v1/backfill/" + url.PathEscape(cleanID)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
-	if err != nil {
+	var out model.BackfillRollbackResponse
+	if _, err := c.doJSON(ctx, jsonRequestOpts{
+		Method:      http.MethodDelete,
+		HubURL:      hubURL,
+		Path:        "/v1/backfill/" + url.PathEscape(cleanID),
+		Token:       token,
+		DecodeLabel: "rollback response",
+		Out:         &out,
+	}); err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", "agy-fairshare/"+c.agentVersion())
-
-	resp, err := c.httpClient().Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-		var out model.BackfillRollbackResponse
-		if err := json.Unmarshal(respBytes, &out); err != nil {
-			return nil, fmt.Errorf("decode rollback response: %w", err)
-		}
-		return &out, nil
-	case http.StatusUnauthorized:
-		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
-	default:
-		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
-	}
+	return &out, nil
 }
 
 // Anchor submits account-verified official quota window snapshots to POST /v1/anchor.
 func (c *Client) Anchor(ctx context.Context, hubURL, token string, batch model.QuotaAnchorBatch) (*model.AnchorResponse, error) {
-	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
-		return nil, err
-	}
 	if len(batch.Anchors) < 1 || len(batch.Anchors) > 4 {
 		return nil, fmt.Errorf("anchor batch must have 1..4 items, got %d", len(batch.Anchors))
 	}
@@ -573,67 +643,46 @@ func (c *Client) Anchor(ctx context.Context, hubURL, token string, batch model.Q
 	if err != nil {
 		return nil, fmt.Errorf("marshal anchor batch: %w", err)
 	}
-
-	endpoint := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/v1/anchor"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
+	var out model.AnchorResponse
+	if _, err := c.doJSON(ctx, jsonRequestOpts{
+		Method:      http.MethodPost,
+		HubURL:      hubURL,
+		Path:        "/v1/anchor",
+		Token:       token,
+		BodyBytes:   body,
+		DecodeLabel: "anchor response",
+		Out:         &out,
+	}); err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", "agy-fairshare/"+c.agentVersion())
-
-	resp, err := c.httpClient().Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-
-	switch resp.StatusCode {
-	case http.StatusOK:
-		var out model.AnchorResponse
-		if err := json.Unmarshal(respBytes, &out); err != nil {
-			return nil, fmt.Errorf("decode anchor response: %w", err)
-		}
-		return &out, nil
-	case http.StatusUnauthorized:
-		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
-	default:
-		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
-	}
+	return &out, nil
 }
 
 // FetchState polls GET /v1/state with optional If-None-Match ETag caching.
 func (c *Client) FetchState(ctx context.Context, hubURL, token, etag string) (*StateFetchResult, error) {
-	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
-		return nil, err
-	}
-	endpoint := strings.TrimRight(strings.TrimSpace(hubURL), "/") + "/v1/state"
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", "agy-fairshare/"+c.agentVersion())
+	var headers map[string]string
 	if etag != "" {
-		httpReq.Header.Set("If-None-Match", etag)
+		headers = map[string]string{"If-None-Match": etag}
 	}
-
-	resp, err := c.httpClient().Do(httpReq)
+	var parsed model.LocalStateCache
+	res, err := c.doJSON(ctx, jsonRequestOpts{
+		Method:       http.MethodGet,
+		HubURL:       hubURL,
+		Path:         "/v1/state",
+		Token:        token,
+		Headers:      headers,
+		MaxRespBytes: 2 << 20,
+		Allow304:     true,
+		DecodeLabel:  "local state cache",
+		Out:          &parsed,
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
 
-	memberEmail := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Fairshare-Member-Email")))
-
-	if resp.StatusCode == http.StatusNotModified {
-		newETag := resp.Header.Get("ETag")
+	memberEmail := strings.ToLower(strings.TrimSpace(res.Header.Get("X-Fairshare-Member-Email")))
+	if res.StatusCode == http.StatusNotModified {
+		newETag := res.Header.Get("ETag")
 		if newETag == "" {
 			newETag = etag
 		}
@@ -643,27 +692,11 @@ func (c *Client) FetchState(ctx context.Context, hubURL, token, etag string) (*S
 			MemberEmail: memberEmail,
 		}, nil
 	}
-
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, strings.TrimSpace(string(respBytes)))
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBytes))}
-	}
-
-	var parsed model.LocalStateCache
-	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return nil, fmt.Errorf("decode local state cache: %w", err)
-	}
 	return &StateFetchResult{
 		NotModified: false,
-		ETag:        resp.Header.Get("ETag"),
+		ETag:        res.Header.Get("ETag"),
 		MemberEmail: memberEmail,
-		RawJSON:     respBytes,
+		RawJSON:     res.RawBody,
 		State:       &parsed,
 	}, nil
 }

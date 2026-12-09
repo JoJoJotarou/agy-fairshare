@@ -1,11 +1,13 @@
 package syncer
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -239,10 +242,14 @@ func TestResolveProxyForURL_PrecedenceAndSystemFallback(t *testing.T) {
 	}
 	t.Setenv("NO_PROXY", "")
 
-	// 6. When HTTP_PROXY is set alone, https URL stays direct (strict env precedence)
+	// 6. When HTTP_PROXY is set alone (HTTPS_PROXY/ALL_PROXY unset), https URL MUST fall back to OS system proxy!
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:7777")
-	if p, src, err := ResolveProxyForURL(hubURL); err != nil || p != nil || src != "direct" {
-		t.Fatalf("HTTP_PROXY only for https should be direct, got (%v, %q, %v)", p, src, err)
+	if p, src, err := ResolveProxyForURL(hubURL); err != nil || src != "system" || p == nil || p.String() != "http://127.0.0.1:17892" {
+		t.Fatalf("HTTP_PROXY only for https should fall back to system proxy, got (%v, %q, %v)", p, src, err)
+	}
+	httpEnvURL, _ := url.Parse("http://example.com/test")
+	if p, src, err := ResolveProxyForURL(httpEnvURL); err != nil || src != "env" || p == nil || p.String() != "http://127.0.0.1:7777" {
+		t.Fatalf("HTTP_PROXY for http should use env proxy, got (%v, %q, %v)", p, src, err)
 	}
 	t.Setenv("HTTP_PROXY", "")
 
@@ -448,4 +455,83 @@ func writeSelfSignedTestCertPEM(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestResolveProxyForURL_NoProxyWithPort(t *testing.T) {
+	resetProxyTestHooks(t)
+	loadSystemProxyFunc = func() systemProxyConfig { return systemProxyConfig{} }
+
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+	t.Setenv("NO_PROXY", "hub.workers.dev:8443")
+
+	u8443, _ := url.Parse("https://hub.workers.dev:8443/v1/health")
+	if p, src, err := ResolveProxyForURL(u8443); err != nil || p != nil || src != "direct" {
+		t.Fatalf("expected NO_PROXY host:8443 to bypass :8443, got (%v, %q, %v)", p, src, err)
+	}
+
+	u443, _ := url.Parse("https://hub.workers.dev/v1/health")
+	if p, src, err := ResolveProxyForURL(u443); err != nil || src != "env" || p == nil || p.String() != "http://127.0.0.1:8888" {
+		t.Fatalf("expected NO_PROXY host:8443 NOT to bypass default :443, got (%v, %q, %v)", p, src, err)
+	}
+
+	t.Setenv("NO_PROXY", "hub.workers.dev:443")
+	if p, src, err := ResolveProxyForURL(u443); err != nil || p != nil || src != "direct" {
+		t.Fatalf("expected NO_PROXY host:443 to bypass implicit https :443, got (%v, %q, %v)", p, src, err)
+	}
+}
+
+func TestClient_CACertErrorsAndErrorBodyTruncation(t *testing.T) {
+	resetProxyTestHooks(t)
+
+	// 1. Missing AGY_FAIRSHARE_CA_CERT file -> explicit error recorded and returned.
+	t.Setenv("AGY_FAIRSHARE_CA_CERT", filepath.Join(t.TempDir(), "missing-ca.pem"))
+	cMissing := NewClient("0.1.0")
+	if cMissing.CACertError() == nil {
+		t.Fatalf("expected non-nil CACertError for missing CA cert file")
+	}
+	if _, err := cMissing.FetchState(context.Background(), "https://hub.example.com", "tok", ""); err == nil || !strings.Contains(err.Error(), "AGY_FAIRSHARE_CA_CERT") {
+		t.Fatalf("expected FetchState to surface AGY_FAIRSHARE_CA_CERT error, got %v", err)
+	}
+
+	// 2. Invalid PEM content in AGY_FAIRSHARE_CA_CERT -> explicit parse error.
+	badPEM := filepath.Join(t.TempDir(), "bad-ca.pem")
+	if err := os.WriteFile(badPEM, []byte("not a pem cert"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGY_FAIRSHARE_CA_CERT", badPEM)
+	cBadPEM := NewClient("0.1.0")
+	if cBadPEM.CACertError() == nil || !strings.Contains(cBadPEM.CACertError().Error(), "no valid PEM") {
+		t.Fatalf("expected PEM parse error in CACertError, got %v", cBadPEM.CACertError())
+	}
+	t.Setenv("AGY_FAIRSHARE_CA_CERT", "")
+
+	// 3. HTTP error response bodies > 512 bytes are truncated to at most 512 bytes + suffix.
+	hugeBody := strings.Repeat("E", 4096)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer bad" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(hugeBody))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(hugeBody))
+	}))
+	defer srv.Close()
+
+	c := NewClient("0.1.0")
+	c.AllowInsecureLoopback = true
+
+	_, err := c.FetchState(context.Background(), srv.URL, "ok", "")
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("expected *HTTPStatusError, got %v", err)
+	}
+	if len(statusErr.Body) > maxErrorBodyBytes+32 || !strings.HasSuffix(statusErr.Body, "...(truncated)") {
+		t.Fatalf("expected HTTP 500 body truncated to <=512 bytes + suffix, got len=%d", len(statusErr.Body))
+	}
+
+	_, err = c.FetchState(context.Background(), srv.URL, "bad", "")
+	if !errors.Is(err, ErrUnauthorized) || len(err.Error()) > maxErrorBodyBytes+128 {
+		t.Fatalf("expected truncated ErrUnauthorized, got len=%d err=%v", len(err.Error()), err)
+	}
 }

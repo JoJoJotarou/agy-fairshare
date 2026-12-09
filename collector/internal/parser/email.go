@@ -96,6 +96,7 @@ func parseAppStorageHintBytes(raw []byte) (LocalAccountHint, error) {
 	}
 	return hint, nil
 }
+
 // ReadOAuthTokenHint reads Antigravity CLI / T3 OAuth token files
 // (antigravity-oauth-token, jetski-standalone-oauth-token) purely in memory to extract
 // both the account email hint and GCP ToS enterprise flag when present.

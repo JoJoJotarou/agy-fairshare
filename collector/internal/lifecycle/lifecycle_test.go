@@ -101,11 +101,11 @@ func TestPlugin_InstallInspectExecAndUninstall(t *testing.T) {
 		t.Fatalf("second UninstallPlugin expected (false, nil), got (%v, %v)", removed2, err)
 	}
 
-	// Windows install generates hooks/pre-invocation.cmd.
+	// Windows install generates hooks/pre-invocation.cmd without parentheses blocks (safe for Program Files (x86)).
 	winDir := filepath.Join(t.TempDir(), "win-plugin")
 	winRes, err := InstallPlugin(PluginOptions{
 		PluginDir:  winDir,
-		BinaryPath: `C:\Program Files\agy-fairshare\agy-fairshare.exe`,
+		BinaryPath: `C:\Program Files (x86)\agy-fairshare\agy-fairshare.exe`,
 		Version:    "0.2.0",
 		GOOS:       "windows",
 	})
@@ -120,8 +120,18 @@ func TestPlugin_InstallInspectExecAndUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(cmdRaw), "@echo off") || !strings.Contains(string(cmdRaw), "where agy-fairshare.exe") || !strings.Contains(string(cmdRaw), "hook pre-invocation 2>nul") {
-		t.Fatalf("unexpected windows hook script:\n%s", string(cmdRaw))
+	cmdStr := string(cmdRaw)
+	if !strings.Contains(cmdStr, "@echo off") ||
+		!strings.Contains(cmdStr, "where agy-fairshare.exe") ||
+		!strings.Contains(cmdStr, `%LOCALAPPDATA%\agy-fairshare\bin\agy-fairshare.exe`) ||
+		!strings.Contains(cmdStr, `%USERPROFILE%\.local\bin\agy-fairshare.exe`) ||
+		!strings.Contains(cmdStr, `C:\Program Files (x86)\agy-fairshare\agy-fairshare.exe`) ||
+		!strings.Contains(cmdStr, "hook pre-invocation 2>nul") {
+		t.Fatalf("unexpected windows hook script:\n%s", cmdStr)
+	}
+	if strings.Contains(cmdStr, "if exist \"C:\\Program Files (x86)\\agy-fairshare\\agy-fairshare.exe\" (") ||
+		strings.Contains(cmdStr, "if defined BIN if exist \"%BIN%\" (") {
+		t.Fatalf("windows hook script must avoid if (...) blocks that crash on paths containing ')':\n%s", cmdStr)
 	}
 }
 
@@ -200,6 +210,37 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 		}
 	})
 
+	// 1b. macOS transient Bootstrap failed: 5 retry after bootout
+	t.Run("darwin_bootstrap_retry", func(t *testing.T) {
+		home := t.TempDir()
+		dataDir := filepath.Join(home, ".agy-fairshare")
+		bootstrapAttempts := 0
+		mgr := NewServiceManager(ServiceDeps{
+			GOOS:       "darwin",
+			HomeDir:    home,
+			DataDir:    dataDir,
+			ConfigPath: filepath.Join(dataDir, "device-config.json"),
+			BinaryPath: filepath.Join(home, "bin", "agy-fairshare"),
+			UID:        501,
+			RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
+				if name == "launchctl" && len(args) >= 1 && args[0] == "bootstrap" {
+					bootstrapAttempts++
+					if bootstrapAttempts == 1 {
+						return "Bootstrap failed: 5: Input/output error", errors.New("exit 5")
+					}
+				}
+				return "", nil
+			},
+		})
+		res, err := mgr.Install(ctx)
+		if err != nil {
+			t.Fatalf("expected darwin Install to recover from transient bootstrap error 5, got: %v", err)
+		}
+		if !res.Started || bootstrapAttempts != 2 {
+			t.Fatalf("expected 2 bootstrap attempts and Started=true, got attempts=%d res=%+v", bootstrapAttempts, res)
+		}
+	})
+
 	// 2. Linux (systemd --user + Linger hint)
 	t.Run("linux", func(t *testing.T) {
 		home := t.TempDir()
@@ -207,6 +248,7 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 		cfgPath := filepath.Join(dataDir, "device-config.json")
 		binPath := "/usr/local/bin/agy fairshare"
 
+		var linuxCmds []string
 		mgr := NewServiceManager(ServiceDeps{
 			GOOS:       "linux",
 			HomeDir:    home,
@@ -215,6 +257,7 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 			BinaryPath: binPath,
 			Username:   "alice",
 			RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
+				linuxCmds = append(linuxCmds, name+" "+strings.Join(args, " "))
 				if name == "loginctl" {
 					return "Linger=no\n", nil
 				}
@@ -243,8 +286,17 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 		if !strings.Contains(unitStr, `ExecStart="/usr/local/bin/agy fairshare" run --config `) ||
 			!strings.Contains(unitStr, "Restart=always") ||
 			!strings.Contains(unitStr, "RestartSec=5") ||
-			!strings.Contains(unitStr, "StandardOutput=append:") {
+			!strings.Contains(unitStr, "StandardOutput=append:"+res.LogPath) ||
+			!strings.Contains(unitStr, "StandardError=append:"+res.LogPath) ||
+			strings.Contains(unitStr, `StandardOutput=append:"`) ||
+			strings.Contains(unitStr, `StandardError=append:"`) {
 			t.Fatalf("unexpected systemd unit content:\n%s", unitStr)
+		}
+		joinedLinux := strings.Join(linuxCmds, "\n")
+		if !strings.Contains(joinedLinux, "systemctl --user daemon-reload") ||
+			!strings.Contains(joinedLinux, "systemctl --user enable --now "+SystemdServiceName) ||
+			!strings.Contains(joinedLinux, "systemctl --user restart "+SystemdServiceName) {
+			t.Fatalf("expected daemon-reload + enable --now + restart in linux Install, got:\n%s", joinedLinux)
 		}
 
 		st := mgr.Status(ctx)
@@ -300,15 +352,19 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(vbsRaw), "WScript.Shell") || !strings.Contains(string(vbsRaw), ", 0, False") {
-			t.Fatalf("unexpected VBS launcher:\n%s", string(vbsRaw))
+		if !strings.Contains(string(vbsRaw), "WScript.Shell") || !strings.Contains(string(vbsRaw), ", 0, True") {
+			t.Fatalf("unexpected VBS launcher (must wait synchronously with True):\n%s", string(vbsRaw))
 		}
 		cmdRaw, err := os.ReadFile(filepath.Join(dataDir, "collector-run.cmd"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(cmdRaw), `logs\collector.log`) {
-			t.Fatalf("expected collector-run.cmd to redirect to logs\\collector.log:\n%s", string(cmdRaw))
+		cmdStr := string(cmdRaw)
+		if !strings.Contains(cmdStr, `logs\collector.log`) ||
+			!strings.Contains(cmdStr, ":loop") ||
+			!strings.Contains(cmdStr, "collector.stop") ||
+			!strings.Contains(cmdStr, "goto :loop") {
+			t.Fatalf("expected collector-run.cmd restart loop, stop marker check, and log redirect:\n%s", cmdStr)
 		}
 		joined := strings.Join(cmds, "\n")
 		if !strings.Contains(joined, "schtasks /Create /TN agy-fairshare /SC ONLOGON /RL LIMITED /F /TR") ||
@@ -326,6 +382,74 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 		}
 		if _, err := os.Stat(res.UnitPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected VBS removed on uninstall")
+		}
+	})
+
+	// 3b. Windows non-English schtasks + PID file + tasklist/taskkill
+	t.Run("windows_non_english_pid_and_stop", func(t *testing.T) {
+		home := t.TempDir()
+		dataDir := filepath.Join(home, ".agy-fairshare")
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pidPath := filepath.Join(dataDir, "collector.pid")
+		if err := os.WriteFile(pidPath, []byte("5432\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		processAlive := true
+		var cmds []string
+		mgr := NewServiceManager(ServiceDeps{
+			GOOS:       "windows",
+			HomeDir:    home,
+			DataDir:    dataDir,
+			ConfigPath: filepath.Join(dataDir, "device-config.json"),
+			BinaryPath: `C:\Users\alice\AppData\Local\agy-fairshare\bin\agy-fairshare.exe`,
+			RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
+				cmds = append(cmds, name+" "+strings.Join(args, " "))
+				switch name {
+				case "schtasks":
+					if len(args) > 0 && args[0] == "/Query" {
+						// Localized Chinese Windows schtasks output without English "Status: Running".
+						return "任务名: \\agy-fairshare\n状态: 正在运行\n", nil
+					}
+					return "", nil
+				case "tasklist":
+					if processAlive {
+						return "\"agy-fairshare.exe\",\"5432\",\"Console\",\"1\",\"14,200 K\"\r\n", nil
+					}
+					return "信息: 没有运行的任务匹配指定标准。\r\n", nil
+				case "taskkill":
+					processAlive = false
+					return "SUCCESS: The process with PID 5432 has been terminated.\r\n", nil
+				default:
+					return "", nil
+				}
+			},
+		})
+
+		st := mgr.Status(ctx)
+		if !st.Installed || !st.Running || st.PID != 5432 {
+			t.Fatalf("expected non-English Windows status to detect running pid=5432, got %+v", st)
+		}
+
+		if err := mgr.Stop(ctx); err != nil {
+			t.Fatalf("windows Stop failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dataDir, "collector.stop")); err != nil {
+			t.Fatalf("expected collector.stop marker created on Stop: %v", err)
+		}
+		if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected collector.pid removed on Stop, got %v", err)
+		}
+		joined := strings.Join(cmds, "\n")
+		if !strings.Contains(joined, "taskkill /F /T /PID 5432") {
+			t.Fatalf("expected Stop to terminate process tree via taskkill, got:\n%s", joined)
+		}
+
+		stStopped := mgr.Status(ctx)
+		if !stStopped.Installed || stStopped.Running || stStopped.PID != 0 {
+			t.Fatalf("expected Running=false after process stopped, got %+v", stStopped)
 		}
 	})
 
@@ -508,15 +632,15 @@ func TestDoctor_RedactEmailAndFullDiagnostics(t *testing.T) {
 	report.RenderText(&buf)
 	rendered := buf.String()
 
-	// Privacy invariants: NEVER output plaintext email or token.
-	if strings.Contains(rendered, "alice@gmail.com") {
-		t.Fatalf("doctor output leaked plaintext email:\n%s", rendered)
+	// Default behavior (RedactEmails: false): shows plaintext email, still NEVER leaks device token.
+	if !strings.Contains(rendered, "alice@gmail.com") {
+		t.Fatalf("expected plaintext email alice@gmail.com in default doctor output:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "a***@gmail.com") {
+		t.Fatalf("did not expect redacted email in default doctor output:\n%s", rendered)
 	}
 	if strings.Contains(rendered, "agy_dev_supersecret_token") {
 		t.Fatalf("doctor output leaked device token:\n%s", rendered)
-	}
-	if !strings.Contains(rendered, "a***@gmail.com") {
-		t.Fatalf("expected redacted email a***@gmail.com in doctor output:\n%s", rendered)
 	}
 	// Concise default output hides internal check IDs and raw filesystem paths.
 	if strings.Contains(rendered, "client_ide") || strings.Contains(rendered, "client_t3") || strings.Contains(rendered, appStoragePath) {
@@ -526,15 +650,76 @@ func TestDoctor_RedactEmailAndFullDiagnostics(t *testing.T) {
 		t.Fatalf("default doctor output missing friendly labels or action section:\n%s", rendered)
 	}
 
-	// Verbose output includes config path and raw detail lines, while preserving privacy invariants.
+	// Verbose output includes config path and raw detail lines, showing plaintext email and zero token leak.
 	var verboseBuf bytes.Buffer
 	report.RenderTextVerbose(&verboseBuf, true)
 	verboseRendered := verboseBuf.String()
-	if strings.Contains(verboseRendered, "alice@gmail.com") || strings.Contains(verboseRendered, "agy_dev_supersecret_token") {
-		t.Fatalf("verbose doctor output leaked sensitive data:\n%s", verboseRendered)
+	if strings.Contains(verboseRendered, "agy_dev_supersecret_token") {
+		t.Fatalf("verbose doctor output leaked device token:\n%s", verboseRendered)
+	}
+	if !strings.Contains(verboseRendered, "alice@gmail.com") {
+		t.Fatalf("expected plaintext email in default verbose doctor output:\n%s", verboseRendered)
 	}
 	if !strings.Contains(verboseRendered, cfgPath) || !strings.Contains(verboseRendered, appStoragePath) || !strings.Contains(verboseRendered, "HasFileTokenStorageEnv=false") {
 		t.Fatalf("verbose doctor output missing expected diagnostic details:\n%s", verboseRendered)
+	}
+	jsonBytes, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal default doctor report: %v", err)
+	}
+	jsonRendered := string(jsonBytes)
+	if !strings.Contains(jsonRendered, "alice@gmail.com") || strings.Contains(jsonRendered, "agy_dev_supersecret_token") {
+		t.Fatalf("unexpected default doctor JSON output:\n%s", jsonRendered)
+	}
+
+	// Redacted mode (RedactEmails: true): masks emails across text, verbose text, and JSON output, and never leaks tokens.
+	redactedReport := RunDoctor(context.Background(), DoctorOptions{
+		ConfigPath:   cfgPath,
+		DataDir:      dataDir,
+		HomeDir:      homeDir,
+		GOOS:         "darwin",
+		PluginDir:    pluginDir,
+		HTTPClient:   srv.Client(),
+		RedactEmails: true,
+		ServiceDeps: ServiceDeps{
+			GOOS:       "darwin",
+			HomeDir:    homeDir,
+			DataDir:    dataDir,
+			ConfigPath: cfgPath,
+			UID:        501,
+			RunCmd: func(_ context.Context, name string, args ...string) (string, error) {
+				return "", errors.New("not loaded")
+			},
+		},
+	})
+	var redactedBuf bytes.Buffer
+	redactedReport.RenderText(&redactedBuf)
+	redactedText := redactedBuf.String()
+	if strings.Contains(redactedText, "alice@gmail.com") || strings.Contains(redactedText, "agy_dev_supersecret_token") {
+		t.Fatalf("redacted doctor text output leaked plaintext email or token:\n%s", redactedText)
+	}
+	if !strings.Contains(redactedText, "a***@gmail.com") {
+		t.Fatalf("expected redacted email a***@gmail.com in redacted doctor text output:\n%s", redactedText)
+	}
+	var redactedVerboseBuf bytes.Buffer
+	redactedReport.RenderTextVerbose(&redactedVerboseBuf, true)
+	redactedVerbose := redactedVerboseBuf.String()
+	if strings.Contains(redactedVerbose, "alice@gmail.com") || strings.Contains(redactedVerbose, "agy_dev_supersecret_token") {
+		t.Fatalf("redacted verbose doctor output leaked plaintext email or token:\n%s", redactedVerbose)
+	}
+	if !strings.Contains(redactedVerbose, "a***@gmail.com") {
+		t.Fatalf("expected redacted email in redacted verbose doctor output:\n%s", redactedVerbose)
+	}
+	redactedJSONBytes, err := json.Marshal(redactedReport)
+	if err != nil {
+		t.Fatalf("marshal redacted doctor report: %v", err)
+	}
+	redactedJSON := string(redactedJSONBytes)
+	if strings.Contains(redactedJSON, "alice@gmail.com") || strings.Contains(redactedJSON, "agy_dev_supersecret_token") {
+		t.Fatalf("redacted doctor JSON output leaked plaintext email or token:\n%s", redactedJSON)
+	}
+	if !strings.Contains(redactedJSON, "a***@gmail.com") {
+		t.Fatalf("expected redacted email in redacted doctor JSON output:\n%s", redactedJSON)
 	}
 
 	checkMap := make(map[string]DoctorCheck)

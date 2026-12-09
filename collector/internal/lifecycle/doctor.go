@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/identity"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/parser"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/router"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/spool"
@@ -22,13 +23,14 @@ import (
 
 // DoctorOptions configures diagnostic checks performed by RunDoctor.
 type DoctorOptions struct {
-	ConfigPath  string
-	DataDir     string
-	HomeDir     string
-	GOOS        string
-	PluginDir   string
-	ServiceDeps ServiceDeps
-	HTTPClient  *http.Client
+	ConfigPath   string
+	DataDir      string
+	HomeDir      string
+	GOOS         string
+	PluginDir    string
+	ServiceDeps  ServiceDeps
+	HTTPClient   *http.Client
+	RedactEmails bool
 }
 
 // DoctorCheck represents a single diagnostic check item.
@@ -282,6 +284,14 @@ func padDisplayWidth(s string, targetCols int) string {
 	return s + strings.Repeat(" ", targetCols-w)
 }
 
+// formatDoctorEmail formats an email address for diagnostic display, masking it only when redact is true.
+func formatDoctorEmail(email string, redact bool) string {
+	if redact {
+		return RedactEmail(email)
+	}
+	return strings.TrimSpace(email)
+}
+
 func formatAccountMatchCN(email string, matched *config.GroupBinding, isGcpTos bool) string {
 	if matched != nil {
 		return fmt.Sprintf("计费中 (%s)", matched.GroupID)
@@ -295,13 +305,13 @@ func formatAccountMatchCN(email string, matched *config.GroupBinding, isGcpTos b
 	return "不计费（非家庭组账号）"
 }
 
-func formatAccountSummaryCN(email string, matched *config.GroupBinding, isGcpTos bool) string {
-	redacted := RedactEmail(email)
+func formatAccountSummaryCN(email string, matched *config.GroupBinding, isGcpTos, redact bool) string {
+	formatted := formatDoctorEmail(email, redact)
 	matchCN := formatAccountMatchCN(email, matched, isGcpTos)
-	if redacted == "" {
+	if formatted == "" {
 		return matchCN
 	}
-	return fmt.Sprintf("%s → %s", redacted, matchCN)
+	return fmt.Sprintf("%s → %s", formatted, matchCN)
 }
 
 // RunDoctor runs all local configuration, client identity, plugin, service, and Hub health checks.
@@ -334,7 +344,7 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 	}
 
 	// 1. Config & tokens & revocations
-	cfg, tokens, cfgCheck := checkConfigAndTokens(cfgPath, dataDir)
+	cfg, tokens, cfgCheck := checkConfigAndTokens(cfgPath, dataDir, opts.RedactEmails)
 	report.Checks = append(report.Checks, cfgCheck)
 
 	var groups []config.GroupBinding
@@ -342,24 +352,15 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 		groups = cfg.Groups
 	}
 	rt := router.New(groups)
-
+	resolver := identity.NewResolver()
 	pluginStatus := InspectPlugin(pluginDir, goos)
 
-	// 2. Antigravity App
-	appCheck, appExists := checkAppClient(homeDir, goos, groups, rt)
+	// 2-5. Diagnose 4 clients via shared identity resolver & evaluation skeleton
+	appCheck, appExists := checkAppClient(resolver, homeDir, goos, groups, rt, opts.RedactEmails)
 	report.Checks = append(report.Checks, appCheck)
-
-	// 3. Antigravity IDE
-	ideCheck := checkIDEClient(homeDir, goos, groups, rt, appExists, pluginStatus.Installed)
-	report.Checks = append(report.Checks, ideCheck)
-
-	// 4. Antigravity CLI
-	cliCheck := checkCLIClient(homeDir, goos, cfg, groups, rt)
-	report.Checks = append(report.Checks, cliCheck)
-
-	// 5. T3 Code instances
-	t3Check := checkT3Clients(homeDir, goos, cfg, groups, rt)
-	report.Checks = append(report.Checks, t3Check)
+	report.Checks = append(report.Checks, checkIDEClient(resolver, homeDir, goos, groups, rt, appExists, pluginStatus.Installed, opts.RedactEmails))
+	report.Checks = append(report.Checks, checkCLIClient(resolver, homeDir, goos, cfg, groups, rt, opts.RedactEmails))
+	report.Checks = append(report.Checks, checkT3Clients(resolver, homeDir, cfg, groups, rt, opts.RedactEmails))
 
 	// 6. Native plugin
 	pluginCheck := checkPluginStatus(pluginStatus, dataDir)
@@ -400,7 +401,7 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 	return report
 }
 
-func checkConfigAndTokens(cfgPath, dataDir string) (*config.DeviceConfig, *config.TokenStore, DoctorCheck) {
+func checkConfigAndTokens(cfgPath, dataDir string, redactEmails bool) (*config.DeviceConfig, *config.TokenStore, DoctorCheck) {
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -467,14 +468,14 @@ func checkConfigAndTokens(cfgPath, dataDir string) (*config.DeviceConfig, *confi
 				revokedGroups = append(revokedGroups, g.GroupID)
 			}
 		}
-		redacted := make([]string, 0, len(g.AccountFilter.FamilyEmails))
+		formattedEmails := make([]string, 0, len(g.AccountFilter.FamilyEmails))
 		for _, em := range g.AccountFilter.FamilyEmails {
-			if r := RedactEmail(em); r != "" {
-				redacted = append(redacted, r)
+			if formatted := formatDoctorEmail(em, redactEmails); formatted != "" {
+				formattedEmails = append(formattedEmails, formatted)
 			}
 		}
 		groupSummaries = append(groupSummaries, fmt.Sprintf("%s (emails=%d %v, t3=%d, trusted=%v)",
-			g.GroupID, len(redacted), redacted, len(g.AccountFilter.T3Instances), g.AccountFilter.TrustedClients))
+			g.GroupID, len(formattedEmails), formattedEmails, len(g.AccountFilter.T3Instances), g.AccountFilter.TrustedClients))
 	}
 
 	if len(revokedGroups) > 0 {
@@ -509,46 +510,68 @@ func checkConfigAndTokens(cfgPath, dataDir string) (*config.DeviceConfig, *confi
 	}
 }
 
-func checkAppClient(homeDir, goos string, groups []config.GroupBinding, rt *router.Router) (DoctorCheck, bool) {
-	paths := collectAppStoragePaths(homeDir, goos, groups)
+type clientAccountEval struct {
+	Status         string
+	DisplayEmail   string
+	MatchLabel     string
+	Matched        *config.GroupBinding
+	DisplaySummary string
+}
+
+func evaluateClientAccount(clientApp, email, t3InstanceID string, isGcpTos bool, rt *router.Router, gcpLabel string, redactEmails bool) clientAccountEval {
+	displayEmail := formatDoctorEmail(email, redactEmails)
+	if displayEmail == "" {
+		displayEmail = "none"
+	}
+	matched, _ := rt.RouteVerified(clientApp, email, t3InstanceID, isGcpTos)
+	matchLabel := "unmatched"
+	status := "info"
+	if matched != nil {
+		matchLabel = "group=" + matched.GroupID
+		status = "ok"
+	} else if isGcpTos {
+		matchLabel = "ignored (" + gcpLabel + ")"
+	}
+	return clientAccountEval{
+		Status:         status,
+		DisplayEmail:   displayEmail,
+		MatchLabel:     matchLabel,
+		Matched:        matched,
+		DisplaySummary: formatAccountSummaryCN(email, matched, isGcpTos, redactEmails),
+	}
+}
+
+func findFirstExistingHint(paths []string, readFn func(string) (parser.LocalAccountHint, error)) (string, parser.LocalAccountHint, bool, error) {
 	for _, p := range paths {
-		if _, err := os.Stat(p); err == nil {
-			hint, readErr := parser.ReadAppStorageHint(p)
-			if readErr != nil {
-				return DoctorCheck{
-					Name:           "client_app",
-					Status:         "warn",
-					Summary:        fmt.Sprintf("app_storage.json found but unreadable (%v)", readErr),
-					Detail:         "path: " + p,
-					displaySummary: "检测到客户端，但账号文件无法读取",
-					displayAction:  "运行 `agy-fairshare doctor --verbose` 查看账号文件读取错误",
-				}, true
-			}
-			redacted := RedactEmail(hint.Email)
-			if redacted == "" {
-				redacted = "none"
-			}
-			matched, _ := rt.RouteVerified("antigravity-app", hint.Email, "", hint.IsGcpTos)
-			matchLabel := "unmatched"
-			if matched != nil {
-				matchLabel = "group=" + matched.GroupID
-			} else if hint.IsGcpTos {
-				matchLabel = "ignored (GCP ToS enterprise account)"
-			}
-			status := "ok"
-			if hint.Email == "" {
-				status = "info"
-			} else if matched == nil {
-				status = "info"
-			}
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			hint, readErr := readFn(p)
+			return p, hint, true, readErr
+		}
+	}
+	return "", parser.LocalAccountHint{}, false, nil
+}
+
+func checkAppClient(resolver *identity.Resolver, homeDir, goos string, groups []config.GroupBinding, rt *router.Router, redactEmails bool) (DoctorCheck, bool) {
+	paths := collectAppStoragePaths(homeDir, goos, groups)
+	if p, hint, found, readErr := findFirstExistingHint(paths, resolver.ReadAppStorageHint); found {
+		if readErr != nil {
 			return DoctorCheck{
 				Name:           "client_app",
-				Status:         status,
-				Summary:        fmt.Sprintf("email=%s gcp_tos=%v (%s)", redacted, hint.IsGcpTos, matchLabel),
+				Status:         "warn",
+				Summary:        fmt.Sprintf("app_storage.json found but unreadable (%v)", readErr),
 				Detail:         "path: " + p,
-				displaySummary: formatAccountSummaryCN(hint.Email, matched, hint.IsGcpTos),
+				displaySummary: "检测到客户端，但账号文件无法读取",
+				displayAction:  "运行 `agy-fairshare doctor --verbose` 查看账号文件读取错误",
 			}, true
 		}
+		ev := evaluateClientAccount("antigravity-app", hint.Email, "", hint.IsGcpTos, rt, "GCP ToS enterprise account", redactEmails)
+		return DoctorCheck{
+			Name:           "client_app",
+			Status:         ev.Status,
+			Summary:        fmt.Sprintf("email=%s gcp_tos=%v (%s)", ev.DisplayEmail, hint.IsGcpTos, ev.MatchLabel),
+			Detail:         "path: " + p,
+			displaySummary: ev.DisplaySummary,
+		}, true
 	}
 
 	brainDir := filepath.Join(homeDir, ".gemini", "antigravity", "brain")
@@ -571,96 +594,66 @@ func checkAppClient(homeDir, goos string, groups []config.GroupBinding, rt *rout
 	}, false
 }
 
-func checkIDEClient(homeDir, goos string, groups []config.GroupBinding, rt *router.Router, appExists, pluginInstalled bool) DoctorCheck {
+func checkIDEClient(resolver *identity.Resolver, homeDir, goos string, groups []config.GroupBinding, rt *router.Router, appExists, pluginInstalled, redactEmails bool) DoctorCheck {
 	paths := collectIDEVSCDBPaths(homeDir, goos, groups)
-	for _, p := range paths {
-		if _, err := os.Stat(p); err == nil {
-			hint, readErr := parser.ReadIDEVSCDBHint(p)
-			redacted := RedactEmail(hint.Email)
-			if redacted == "" {
-				redacted = "none"
-			}
-			matched, _ := rt.RouteVerified("antigravity-ide", hint.Email, "", hint.IsGcpTos)
-			matchLabel := "unmatched"
-			if matched != nil {
-				matchLabel = "group=" + matched.GroupID
-			} else if hint.IsGcpTos {
-				matchLabel = "ignored (GCP ToS enterprise account)"
-			}
-
-			if appExists && !pluginInstalled {
-				detail := fmt.Sprintf("path: %s; both Antigravity App and IDE are present without native PreInvocation plugin", p)
-				if readErr != nil {
-					detail = fmt.Sprintf("%s (vscdb read note: %v)", detail, readErr)
-				}
-				return DoctorCheck{
-					Name:           "client_ide",
-					Status:         "warn",
-					Summary:        fmt.Sprintf("email=%s gcp_tos=%v (%s); App+IDE both present without plugin", redacted, hint.IsGcpTos, matchLabel),
-					Detail:         detail,
-					FixHint:        "Run `agy-fairshare install-plugin` so per-turn account markers disambiguate App vs IDE",
-					displaySummary: fmt.Sprintf("%s（与 App 共存但未装防串账插件）", formatAccountSummaryCN(hint.Email, matched, hint.IsGcpTos)),
-					displayAction:  "运行 `agy-fairshare install-plugin`，防止 App 与 IDE 切换账号时混算",
-				}
-			}
-
-			if readErr != nil {
-				return DoctorCheck{
-					Name:           "client_ide",
-					Status:         "warn",
-					Summary:        fmt.Sprintf("state.vscdb found but unreadable (%v)", readErr),
-					Detail:         "path: " + p,
-					displaySummary: "检测到 IDE，但登录状态文件无法读取",
-					displayAction:  "运行 `agy-fairshare doctor --verbose` 查看 state.vscdb 读取错误",
-				}
-			}
-			status := "ok"
-			if hint.Email == "" || matched == nil {
-				status = "info"
-			}
-			return DoctorCheck{
-				Name:           "client_ide",
-				Status:         status,
-				Summary:        fmt.Sprintf("email=%s gcp_tos=%v (%s)", redacted, hint.IsGcpTos, matchLabel),
-				Detail:         "path: " + p,
-				displaySummary: formatAccountSummaryCN(hint.Email, matched, hint.IsGcpTos),
-			}
+	p, hint, found, readErr := findFirstExistingHint(paths, resolver.ReadIDEVSCDBHint)
+	if !found {
+		return DoctorCheck{
+			Name:           "client_ide",
+			Status:         "info",
+			Summary:        "Antigravity IDE not detected",
+			displaySummary: "未检测到安装",
 		}
 	}
 
+	ev := evaluateClientAccount("antigravity-ide", hint.Email, "", hint.IsGcpTos, rt, "GCP ToS enterprise account", redactEmails)
+	if appExists && !pluginInstalled {
+		detail := fmt.Sprintf("path: %s; both Antigravity App and IDE are present without native PreInvocation plugin", p)
+		if readErr != nil {
+			detail = fmt.Sprintf("%s (vscdb read note: %v)", detail, readErr)
+		}
+		return DoctorCheck{
+			Name:           "client_ide",
+			Status:         "warn",
+			Summary:        fmt.Sprintf("email=%s gcp_tos=%v (%s); App+IDE both present without plugin", ev.DisplayEmail, hint.IsGcpTos, ev.MatchLabel),
+			Detail:         detail,
+			FixHint:        "Run `agy-fairshare install-plugin` so per-turn account markers disambiguate App vs IDE",
+			displaySummary: fmt.Sprintf("%s（与 App 共存但未装防串账插件）", ev.DisplaySummary),
+			displayAction:  "运行 `agy-fairshare install-plugin`，防止 App 与 IDE 切换账号时混算",
+		}
+	}
+
+	if readErr != nil {
+		return DoctorCheck{
+			Name:           "client_ide",
+			Status:         "warn",
+			Summary:        fmt.Sprintf("state.vscdb found but unreadable (%v)", readErr),
+			Detail:         "path: " + p,
+			displaySummary: "检测到 IDE，但登录状态文件无法读取",
+			displayAction:  "运行 `agy-fairshare doctor --verbose` 查看 state.vscdb 读取错误",
+		}
+	}
 	return DoctorCheck{
 		Name:           "client_ide",
-		Status:         "info",
-		Summary:        "Antigravity IDE not detected",
-		displaySummary: "未检测到安装",
+		Status:         ev.Status,
+		Summary:        fmt.Sprintf("email=%s gcp_tos=%v (%s)", ev.DisplayEmail, hint.IsGcpTos, ev.MatchLabel),
+		Detail:         "path: " + p,
+		displaySummary: ev.DisplaySummary,
 	}
 }
 
-func checkCLIClient(homeDir, goos string, cfg *config.DeviceConfig, groups []config.GroupBinding, rt *router.Router) DoctorCheck {
+func checkCLIClient(resolver *identity.Resolver, homeDir, goos string, cfg *config.DeviceConfig, groups []config.GroupBinding, rt *router.Router, redactEmails bool) DoctorCheck {
 	tokenPaths := collectCLITokenPaths(homeDir, goos, groups)
 	for _, p := range tokenPaths {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			hint, _ := parser.ReadOAuthTokenHint(p)
-			if hint.Email != "" || hint.IsGcpTos {
-				redacted := RedactEmail(hint.Email)
-				if redacted == "" {
-					redacted = "none"
-				}
-				matched, _ := rt.RouteVerified("antigravity-cli", hint.Email, "", hint.IsGcpTos)
-				matchLabel := "unmatched"
-				status := "info"
-				if matched != nil {
-					matchLabel = "group=" + matched.GroupID
-					status = "ok"
-				} else if hint.IsGcpTos {
-					matchLabel = "ignored (GCP ToS enterprise account)"
-				}
+			if hint, readErr := resolver.ReadOAuthTokenHint(p); readErr == nil && (hint.Email != "" || hint.IsGcpTos) {
+				ev := evaluateClientAccount("antigravity-cli", hint.Email, "", hint.IsGcpTos, rt, "GCP ToS enterprise account", redactEmails)
 				return DoctorCheck{
 					Name:           "client_cli",
-					Status:         status,
-					Summary:        fmt.Sprintf("OAuth token found: email=%s gcp_tos=%v (%s)", redacted, hint.IsGcpTos, matchLabel),
+					Status:         ev.Status,
+					Summary:        fmt.Sprintf("OAuth token found: email=%s gcp_tos=%v (%s)", ev.DisplayEmail, hint.IsGcpTos, ev.MatchLabel),
 					Detail:         "token file: " + p,
-					displaySummary: fmt.Sprintf("%s（隔离凭证文件）", formatAccountSummaryCN(hint.Email, matched, hint.IsGcpTos)),
+					displaySummary: fmt.Sprintf("%s（隔离凭证文件）", ev.DisplaySummary),
 				}
 			}
 		}
@@ -722,7 +715,7 @@ func checkCLIClient(homeDir, goos string, cfg *config.DeviceConfig, groups []con
 	}
 }
 
-func checkT3Clients(homeDir, goos string, cfg *config.DeviceConfig, groups []config.GroupBinding, rt *router.Router) DoctorCheck {
+func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.DeviceConfig, groups []config.GroupBinding, rt *router.Router, redactEmails bool) DoctorCheck {
 	userdataDir := filepath.Join(homeDir, ".t3", "userdata")
 	cachesDir := filepath.Join(homeDir, ".t3", "caches")
 	skipProxy := true
@@ -736,7 +729,7 @@ func checkT3Clients(homeDir, goos string, cfg *config.DeviceConfig, groups []con
 		skipProxy = cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances
 	}
 
-	instances, err := parser.DiscoverT3Instances(userdataDir, cachesDir, skipProxy)
+	instances, err := resolver.DiscoverT3Instances(userdataDir, cachesDir, skipProxy)
 	if err != nil {
 		return DoctorCheck{
 			Name:           "client_t3",
@@ -764,59 +757,38 @@ func checkT3Clients(homeDir, goos string, cfg *config.DeviceConfig, groups []con
 		}
 	}
 
-	var lines []string
-	var subLines []string
-	var fixHints []string
-	var cnActions []string
-	warnCount := 0
-	okCount := 0
+	resolveCfg := cfg
+	if resolveCfg == nil {
+		resolveCfg = &config.DeviceConfig{Groups: groups}
+	}
+
+	var lines, subLines, fixHints, cnActions []string
+	warnCount, okCount := 0, 0
 
 	for _, inst := range instances {
-		email := inst.AccountEmail
-		isGcpTos := inst.IsGcpTos
 		hasTokenFile := false
 		if inst.OAuthTokenPath != "" {
 			if st, statErr := os.Stat(inst.OAuthTokenPath); statErr == nil && !st.IsDir() {
 				hasTokenFile = true
-				if tokHint, err := parser.ReadOAuthTokenHint(inst.OAuthTokenPath); err == nil {
-					if tokHint.Email != "" {
-						email = tokHint.Email
-					}
-					if tokHint.IsGcpTos {
-						isGcpTos = true
-					}
-				}
 			}
 		}
+		hint, _ := resolver.Resolve(resolveCfg, identity.Source{
+			ClientApp:      "t3-code",
+			T3InstanceID:   inst.InstanceID,
+			OAuthTokenPath: inst.OAuthTokenPath,
+			AccountEmail:   inst.AccountEmail,
+			IsGcpTos:       inst.IsGcpTos,
+		})
 
 		label := fmt.Sprintf("%s (%s)", inst.DisplayName, inst.InstanceID)
-		if hasTokenFile && (email != "" || isGcpTos) {
-			redacted := RedactEmail(email)
-			if redacted == "" {
-				redacted = "none"
+		if hint.AccountEmail != "" || (hasTokenFile && hint.IsGcpTos) {
+			ev := evaluateClientAccount("t3-code", hint.AccountEmail, inst.InstanceID, hint.IsGcpTos, rt, "GCP ToS", redactEmails)
+			if hasTokenFile {
+				lines = append(lines, fmt.Sprintf("%s: ok (token file, email=%s, gcp_tos=%v, %s)", label, ev.DisplayEmail, hint.IsGcpTos, ev.MatchLabel))
+			} else {
+				lines = append(lines, fmt.Sprintf("%s: ok (email=%s, %s)", label, ev.DisplayEmail, ev.MatchLabel))
 			}
-			matched, _ := rt.RouteVerified("t3-code", email, inst.InstanceID, isGcpTos)
-			matchLabel := "unmatched"
-			if matched != nil {
-				matchLabel = "group=" + matched.GroupID
-			} else if isGcpTos {
-				matchLabel = "ignored (GCP ToS)"
-			}
-			lines = append(lines, fmt.Sprintf("%s: ok (token file, email=%s, gcp_tos=%v, %s)", label, redacted, isGcpTos, matchLabel))
-			subLines = append(subLines, fmt.Sprintf("%s: %s", label, formatAccountSummaryCN(email, matched, isGcpTos)))
-			okCount++
-			continue
-		}
-
-		if email != "" {
-			redacted := RedactEmail(email)
-			matched, _ := rt.RouteVerified("t3-code", email, inst.InstanceID, isGcpTos)
-			matchLabel := "unmatched"
-			if matched != nil {
-				matchLabel = "group=" + matched.GroupID
-			}
-			lines = append(lines, fmt.Sprintf("%s: ok (email=%s, %s)", label, redacted, matchLabel))
-			subLines = append(subLines, fmt.Sprintf("%s: %s", label, formatAccountSummaryCN(email, matched, isGcpTos)))
+			subLines = append(subLines, fmt.Sprintf("%s: %s", label, ev.DisplaySummary))
 			okCount++
 			continue
 		}
@@ -1097,77 +1069,48 @@ func formatHubProxyLabel(hubURL string) string {
 	return fmt.Sprintf("proxy=%s:%s", source, redacted)
 }
 
-func collectAppStoragePaths(homeDir, goos string, groups []config.GroupBinding) []string {
+func collectFilterPaths(homeDir, goos string, groups []config.GroupBinding, extract func(config.AccountFilter) []string) []string {
 	var paths []string
 	seen := make(map[string]struct{})
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
-		}
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
-			paths = append(paths, p)
+	add := func(items []string) {
+		for _, p := range items {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				paths = append(paths, p)
+			}
 		}
 	}
 	for _, g := range groups {
-		if g.AccountFilter.AppStoragePath != nil {
-			add(*g.AccountFilter.AppStoragePath)
-		}
+		add(extract(g.AccountFilter))
 	}
-	def := config.DefaultAccountFilter(homeDir, goos, nil, nil)
-	if def.AppStoragePath != nil {
-		add(*def.AppStoragePath)
-	}
+	add(extract(config.DefaultAccountFilter(homeDir, goos, nil, nil)))
 	return paths
+}
+
+func collectAppStoragePaths(homeDir, goos string, groups []config.GroupBinding) []string {
+	return collectFilterPaths(homeDir, goos, groups, func(f config.AccountFilter) []string {
+		if f.AppStoragePath == nil {
+			return nil
+		}
+		return []string{*f.AppStoragePath}
+	})
 }
 
 func collectIDEVSCDBPaths(homeDir, goos string, groups []config.GroupBinding) []string {
-	var paths []string
-	seen := make(map[string]struct{})
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
+	return collectFilterPaths(homeDir, goos, groups, func(f config.AccountFilter) []string {
+		if f.IDEVSCDBPath == nil {
+			return nil
 		}
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
-			paths = append(paths, p)
-		}
-	}
-	for _, g := range groups {
-		if g.AccountFilter.IDEVSCDBPath != nil {
-			add(*g.AccountFilter.IDEVSCDBPath)
-		}
-	}
-	def := config.DefaultAccountFilter(homeDir, goos, nil, nil)
-	if def.IDEVSCDBPath != nil {
-		add(*def.IDEVSCDBPath)
-	}
-	return paths
+		return []string{*f.IDEVSCDBPath}
+	})
 }
 
 func collectCLITokenPaths(homeDir, goos string, groups []config.GroupBinding) []string {
-	var paths []string
-	seen := make(map[string]struct{})
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
-		}
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
-			paths = append(paths, p)
-		}
-	}
-	for _, g := range groups {
-		for _, p := range g.AccountFilter.CLIOAuthTokenPaths {
-			add(p)
-		}
-	}
-	def := config.DefaultAccountFilter(homeDir, goos, nil, nil)
-	for _, p := range def.CLIOAuthTokenPaths {
-		add(p)
-	}
-	return paths
+	return collectFilterPaths(homeDir, goos, groups, func(f config.AccountFilter) []string {
+		return f.CLIOAuthTokenPaths
+	})
 }

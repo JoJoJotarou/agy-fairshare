@@ -62,8 +62,12 @@ func ParseT3CacheBytes(data []byte, fallbackInstanceID string, fallbackObservedA
 	}
 
 	// Extract metadata from top-level or nested wrapper.
-	containers := unwrapAnchorContainers(root)
-	for _, m := range containers {
+	namedContainers := unwrapAnchorContainersNamed(root)
+	containers := make([]map[string]any, 0, len(namedContainers))
+	observedPrio := 0
+	for _, nc := range namedContainers {
+		m := nc.m
+		containers = append(containers, m)
 		if snap.InstanceID == "" || snap.InstanceID == fallbackInstanceID {
 			for _, k := range []string{"instanceId", "instance_id", "providerInstanceId", "provider_instance_id"} {
 				if s, ok := asNonEmptyString(m[k]); ok {
@@ -89,7 +93,11 @@ func ParseT3CacheBytes(data []byte, fallbackInstanceID string, fallbackObservedA
 				if !ok {
 					return nil, fmt.Errorf("malformed %s timestamp in t3 cache: %v", k, v)
 				}
-				snap.ObservedAt = ts.UTC()
+				prio := anchorTimestampPriority(nc.name, k)
+				if prio > observedPrio || (prio == observedPrio && ts.UTC().After(snap.ObservedAt)) {
+					snap.ObservedAt = ts.UTC()
+					observedPrio = prio
+				}
 				break
 			}
 		}
@@ -124,8 +132,12 @@ func ParseAgyUsageJSON(data []byte, observedAt time.Time) (*ParsedQuotaSnapshot,
 		Source:     "agy_cli",
 	}
 
-	containers := unwrapAnchorContainers(root)
-	for _, m := range containers {
+	namedContainers := unwrapAnchorContainersNamed(root)
+	containers := make([]map[string]any, 0, len(namedContainers))
+	observedPrio := 0
+	for _, nc := range namedContainers {
+		m := nc.m
+		containers = append(containers, m)
 		if snap.AccountEmail == "" {
 			for _, k := range []string{"email", "accountEmail", "account_email", "user_email", "userEmail"} {
 				if s, ok := asNonEmptyString(m[k]); ok {
@@ -143,7 +155,11 @@ func ParseAgyUsageJSON(data []byte, observedAt time.Time) (*ParsedQuotaSnapshot,
 				if !ok {
 					return nil, fmt.Errorf("malformed %s timestamp in agy usage json: %v", k, v)
 				}
-				snap.ObservedAt = ts.UTC()
+				prio := anchorTimestampPriority(nc.name, k)
+				if prio > observedPrio || (prio == observedPrio && ts.UTC().After(snap.ObservedAt)) {
+					snap.ObservedAt = ts.UTC()
+					observedPrio = prio
+				}
 				break
 			}
 		}
@@ -367,22 +383,85 @@ func isProxyOrAPIKeyInstance(cfg map[string]any) bool {
 			return true
 		}
 	}
+	if hasProxyOrAPIKeyEnv(cfg["environment"]) {
+		return true
+	}
 	return false
 }
 
-func unwrapAnchorContainers(root map[string]any) []map[string]any {
-	out := []map[string]any{root}
+func hasProxyOrAPIKeyEnv(envRaw any) bool {
+	isMatch := func(name string, val any) bool {
+		upper := strings.ToUpper(strings.TrimSpace(name))
+		if upper == "" {
+			return false
+		}
+		if !(upper == "API_KEY" || strings.HasSuffix(upper, "_API_KEY") || upper == "BASE_URL" || strings.HasSuffix(upper, "_BASE_URL")) {
+			return false
+		}
+		s, ok := asNonEmptyString(val)
+		return ok && s != ""
+	}
+	switch env := envRaw.(type) {
+	case []any:
+		for _, elem := range env {
+			item, ok := asMap(elem)
+			if !ok {
+				continue
+			}
+			name, ok := asNonEmptyString(item["name"])
+			if !ok {
+				continue
+			}
+			if isMatch(name, item["value"]) {
+				return true
+			}
+		}
+	case map[string]any:
+		for name, val := range env {
+			if isMatch(name, val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type namedAnchorContainer struct {
+	name string
+	m    map[string]any
+}
+
+func unwrapAnchorContainersNamed(root map[string]any) []namedAnchorContainer {
+	out := []namedAnchorContainer{{name: "", m: root}}
 	for _, key := range []string{"data", "payload", "usage", "usageLimits", "usage_limits", "result", "quota", "quotas", "limits", "rateLimits", "rate_limits", "command"} {
 		if m, ok := asMap(root[key]); ok {
-			out = append(out, m)
+			out = append(out, namedAnchorContainer{name: key, m: m})
 			if key == "command" {
 				if dm, ok := asMap(m["data"]); ok {
-					out = append(out, dm)
+					out = append(out, namedAnchorContainer{name: "command.data", m: dm})
 				}
 			}
 		}
 	}
 	return out
+}
+
+func anchorTimestampPriority(containerName, key string) int {
+	switch key {
+	case "observedAt", "observed_at", "fetchedAt", "fetched_at":
+		if containerName == "" {
+			return 4
+		}
+		return 3
+	case "checkedAt", "checked_at":
+		if containerName == "usageLimits" || containerName == "usage_limits" {
+			return 3
+		}
+		return 2
+	default:
+		// updatedAt / updated_at / timestamp / cachedAt / cached_at
+		return 1
+	}
 }
 
 func extractAnchorItems(containers []map[string]any, source, defaultObservedAt string) ([]model.QuotaAnchorItem, error) {

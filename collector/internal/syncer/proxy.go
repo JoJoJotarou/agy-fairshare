@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/http/httpproxy"
 )
 
 const systemProxyCacheTTL = 5 * time.Second
@@ -50,10 +52,7 @@ func DefaultProxyFunc() func(*http.Request) (*url.URL, error) {
 // RedactProxyURL formats a proxy URL as scheme://host, stripping userinfo, path, and query.
 // Returns "" for nil URLs.
 func RedactProxyURL(u *url.URL) string {
-	if u == nil {
-		return ""
-	}
-	if u.Scheme == "" && u.Host == "" {
+	if u == nil || (u.Scheme == "" && u.Host == "") {
 		return ""
 	}
 	return (&url.URL{
@@ -66,18 +65,16 @@ func RedactProxyURL(u *url.URL) string {
 // for target URL u using the precedence:
 //  1. nil/empty host -> direct
 //  2. loopback host -> always direct
-//  3. NO_PROXY / no_proxy match -> direct
-//  4. explicit proxy env vars (HTTPS_PROXY/HTTP_PROXY/ALL_PROXY) -> env (or direct if unset for scheme)
+//  3. NO_PROXY / no_proxy match (supports host:port, CIDR, domains, wildcards) -> direct
+//  4. explicit proxy env vars for u.Scheme (HTTPS_PROXY/HTTP_PROXY/ALL_PROXY) -> env
+//     (if only HTTP_PROXY is set and u is https://, falls back to OS system proxy!)
 //  5. OS system proxy settings (5s TTL cache, subject to Bypass rules) -> system (or direct)
 func ResolveProxyForURL(u *url.URL) (proxyURL *url.URL, source string, err error) {
 	if u == nil || strings.TrimSpace(u.Host) == "" {
 		return nil, "direct", nil
 	}
 	host := strings.TrimSpace(u.Hostname())
-	if host == "" {
-		return nil, "direct", nil
-	}
-	if isLoopbackHost(host) {
+	if host == "" || isLoopbackHost(host) {
 		return nil, "direct", nil
 	}
 
@@ -93,7 +90,7 @@ func ResolveProxyForURL(u *url.URL) (proxyURL *url.URL, source string, err error
 	}
 
 	cfg := getCachedSystemProxy()
-	if matchesBypassRule(host, cfg.Bypass) {
+	if matchesBypassRuleURL(u, cfg.Bypass) {
 		return nil, "direct", nil
 	}
 
@@ -132,40 +129,31 @@ func ResolveProxyForURL(u *url.URL) (proxyURL *url.URL, source string, err error
 }
 
 func envProxyForURL(u *url.URL) (proxyURL *url.URL, decided bool, err error) {
-	if noProxy := firstNonEmptyEnv("NO_PROXY", "no_proxy"); noProxy != "" {
-		if matchesBypassRule(u.Hostname(), splitBypassCSV(noProxy)) {
-			return nil, true, nil
-		}
+	noProxy := firstNonEmptyEnv("NO_PROXY", "no_proxy")
+	if noProxy != "" && matchesBypassRuleURL(u, splitBypassCSV(noProxy)) {
+		return nil, true, nil
 	}
 
-	httpsProxy := firstNonEmptyEnv("HTTPS_PROXY", "https_proxy")
-	httpProxy := firstNonEmptyEnv("HTTP_PROXY", "http_proxy")
-	allProxy := firstNonEmptyEnv("ALL_PROXY", "all_proxy")
-	if httpsProxy == "" && httpProxy == "" && allProxy == "" {
-		return nil, false, nil
-	}
-
+	envCfg := httpproxy.FromEnvironment()
+	// Check scheme-specific proxy via httpproxy first; only mark decided when a proxy actually
+	// applies to u.Scheme so setting HTTP_PROXY alone never short-circuits HTTPS system fallback.
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	var raw string
-	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+	switch scheme {
 	case "https":
-		if httpsProxy != "" {
-			raw = httpsProxy
-		} else if allProxy != "" {
-			raw = allProxy
+		if strings.TrimSpace(envCfg.HTTPSProxy) != "" {
+			raw = envCfg.HTTPSProxy
 		}
 	case "http":
-		if httpProxy != "" {
-			raw = httpProxy
-		} else if allProxy != "" {
-			raw = allProxy
-		}
-	default:
-		if allProxy != "" {
-			raw = allProxy
+		if strings.TrimSpace(envCfg.HTTPProxy) != "" {
+			raw = envCfg.HTTPProxy
 		}
 	}
 	if raw == "" {
-		return nil, true, nil
+		raw = firstNonEmptyEnv("ALL_PROXY", "all_proxy")
+	}
+	if raw == "" {
+		return nil, false, nil
 	}
 
 	parsed, err := parseProxyURL(raw, "http")
@@ -372,24 +360,34 @@ func parseWindowsInternetSettings(proxyEnable uint32, proxyServer, proxyOverride
 	return cfg
 }
 
-// matchesBypassRule reports whether host matches any proxy bypass/NO_PROXY rule.
+// matchesBypassRule reports whether a host (or host:port) matches any proxy bypass/NO_PROXY rule.
 func matchesBypassRule(host string, rules []string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if splitHost, _, err := net.SplitHostPort(h); err == nil {
-		h = splitHost
-	}
-	h = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	h := strings.TrimSpace(host)
 	if h == "" {
 		return false
 	}
-
-	ipHost := h
-	if zoneIdx := strings.IndexByte(ipHost, '%'); zoneIdx >= 0 {
-		ipHost = ipHost[:zoneIdx]
+	// Wrap IPv6 literals without brackets so url.URL.Host parses cleanly.
+	if ip := net.ParseIP(h); ip != nil && ip.To4() == nil {
+		h = "[" + h + "]"
 	}
-	hostIP := net.ParseIP(ipHost)
-	isIPv6 := (hostIP != nil && hostIP.To4() == nil) || strings.Contains(h, ":")
+	return matchesBypassRuleURL(&url.URL{Scheme: "https", Host: h}, rules)
+}
 
+// matchesBypassRuleURL delegates standard NO_PROXY / CIDR / host:port / domain matching to
+// golang.org/x/net/http/httpproxy while handling OS-specific "<local>", glob wildcards
+// (e.g. "*.local", "192.168.*"), and macOS shorthand IPv4 CIDRs (e.g. "169.254/16").
+func matchesBypassRuleURL(u *url.URL, rules []string) bool {
+	if u == nil || len(rules) == 0 {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return false
+	}
+	hostIP := net.ParseIP(host)
+	isIPv6 := (hostIP != nil && hostIP.To4() == nil) || strings.Contains(host, ":")
+
+	var stdRules []string
 	for _, rawRule := range rules {
 		rule := strings.ToLower(strings.TrimSpace(rawRule))
 		if rule == "" {
@@ -399,87 +397,65 @@ func matchesBypassRule(host string, rules []string) bool {
 			return true
 		}
 		if rule == "<local>" {
-			if !strings.Contains(h, ".") && !isIPv6 {
+			if !strings.Contains(host, ".") && !isIPv6 {
 				return true
 			}
 			continue
 		}
-
-		if strings.Contains(rule, "/") {
-			if _, ipNet, err := net.ParseCIDR(rule); err == nil {
-				if hostIP != nil && ipNet.Contains(hostIP) {
-					return true
-				}
-				continue
-			}
-			if ipNet := parseShorthandIPv4CIDR(rule); ipNet != nil {
-				if hostIP != nil && ipNet.Contains(hostIP) {
-					return true
-				}
-				continue
-			}
-		}
-
-		cleanRule := strings.TrimSuffix(strings.TrimPrefix(rule, "["), "]")
-		if ruleIP := net.ParseIP(cleanRule); ruleIP != nil {
-			if hostIP != nil && ruleIP.Equal(hostIP) {
-				return true
-			}
-			continue
-		}
-
-		if strings.HasPrefix(rule, ".") {
-			bare := strings.TrimPrefix(rule, ".")
-			if bare != "" && (h == bare || strings.HasSuffix(h, rule)) {
-				return true
-			}
-			continue
-		}
-
+		// OS-style glob patterns (e.g., "*.local", "192.168.*") are not supported directly by httpproxy.
 		if strings.Contains(rule, "*") {
-			if wildcardMatch(rule, h) {
+			if wildcardMatch(rule, host) {
 				return true
 			}
 			continue
 		}
-
-		if h == cleanRule || (hostIP == nil && strings.HasSuffix(h, "."+cleanRule)) {
-			return true
+		// Expand macOS shorthand IPv4 CIDRs like "169.254/16" or "10/8" into full CIDR for httpproxy.
+		if expanded, ok := expandShorthandIPv4CIDR(rule); ok {
+			stdRules = append(stdRules, expanded)
+			continue
 		}
+		// Normalize leading-dot domain rules (".example.com" -> "example.com") so httpproxy
+		// matches both bare "example.com" and subdomains "api.example.com" (and optional :port).
+		if strings.HasPrefix(rule, ".") && len(rule) > 1 {
+			rule = strings.TrimPrefix(rule, ".")
+		}
+		stdRules = append(stdRules, rule)
 	}
-	return false
+
+	if len(stdRules) == 0 {
+		return false
+	}
+	probe := &httpproxy.Config{
+		HTTPProxy:  "http://127.0.0.1:1",
+		HTTPSProxy: "http://127.0.0.1:1",
+		NoProxy:    strings.Join(stdRules, ","),
+	}
+	p, err := probe.ProxyFunc()(u)
+	return err == nil && p == nil
 }
 
-func parseShorthandIPv4CIDR(rule string) *net.IPNet {
+func expandShorthandIPv4CIDR(rule string) (string, bool) {
 	addrPart, maskPart, ok := strings.Cut(rule, "/")
-	if !ok || addrPart == "" || maskPart == "" {
-		return nil
+	if !ok || addrPart == "" || maskPart == "" || strings.Contains(addrPart, ":") {
+		return "", false
 	}
 	prefixLen, err := strconv.Atoi(maskPart)
 	if err != nil || prefixLen < 0 || prefixLen > 32 {
-		return nil
+		return "", false
 	}
 	parts := strings.Split(addrPart, ".")
-	if len(parts) < 1 || len(parts) > 4 {
-		return nil
+	if len(parts) < 1 || len(parts) >= 4 {
+		return "", false
 	}
 	var octets [4]byte
 	for i, p := range parts {
-		if p == "" {
-			return nil
-		}
 		v, err := strconv.Atoi(p)
 		if err != nil || v < 0 || v > 255 {
-			return nil
+			return "", false
 		}
 		octets[i] = byte(v)
 	}
-	ip := net.IPv4(octets[0], octets[1], octets[2], octets[3])
-	mask := net.CIDRMask(prefixLen, 32)
-	return &net.IPNet{
-		IP:   ip.Mask(mask),
-		Mask: mask,
-	}
+	return fmt.Sprintf("%d.%d.%d.%d/%d", octets[0], octets[1], octets[2], octets[3], prefixLen), true
 }
 
 func wildcardMatch(pattern, s string) bool {

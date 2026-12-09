@@ -651,8 +651,11 @@ func TestDaemon_FirstInstallEOFInit_AndConversationOwnerConflictSuppression(t *t
 		t.Fatalf("expected 1 enqueued event after completing partial line, got %d", n)
 	}
 	owner, hasOwner := d.ConversationOwner("agy_app", "conv-hist")
-	if !hasOwner || owner.Email != "alice@gmail.com" || owner.GroupID != "home-ultra" {
-		t.Fatalf("expected owner alice@gmail.com persisted, got hasOwner=%v owner=%+v", hasOwner, owner)
+	if !hasOwner || !owner.MatchesEmail("alice@gmail.com") || owner.Email != "" || owner.GroupID != "home-ultra" {
+		t.Fatalf("expected hashed owner alice@gmail.com persisted, got hasOwner=%v owner=%+v", hasOwner, owner)
+	}
+	if rawOwners, err := os.ReadFile(filepath.Join(dataDir, "conversation_owners.json")); err != nil || strings.Contains(strings.ToLower(string(rawOwners)), "alice@gmail.com") {
+		t.Fatalf("conversation_owners.json must not contain plaintext email: err=%v raw=%s", err, string(rawOwners))
 	}
 
 	// 3. Switch signed-in account to bob@gmail.com (different owner in same family group!) ->
@@ -1433,7 +1436,7 @@ func TestDaemon_AgyUsageFallbackProbeSchedulingAndVerification(t *testing.T) {
 	var anchorCalls atomic.Int32
 	var probeCalls atomic.Int32
 	var sawDeadline atomic.Bool
-	var remainingPctToReturn float64 = 80.0
+	remainingPctToReturn := 80.0
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/anchor" {

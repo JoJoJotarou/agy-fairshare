@@ -106,9 +106,18 @@ func canonicalHubOrigin(rawURL string) string {
 	return fmt.Sprintf("%s://%s", scheme, host)
 }
 
+const (
+	// MaxSpoolEventsPerGroup bounds durable offline queue growth per group (oldest dropped first).
+	MaxSpoolEventsPerGroup = 10000
+	// MaxQuarantineLines bounds per-group quarantine JSONL growth (oldest dropped first).
+	MaxQuarantineLines = 2000
+	// MaxCheckpointEntries bounds checkpoints.json map size (missing files & oldest mtime pruned).
+	MaxCheckpointEntries = 5000
+)
+
 func cleanGroupID(groupID string) (string, error) {
 	cleanID := strings.TrimSpace(groupID)
-	if cleanID == "" || strings.ContainsAny(cleanID, `/\..`) {
+	if cleanID == "" || cleanID == "." || strings.Contains(cleanID, "..") || strings.ContainsAny(cleanID, `/\`) {
 		return "", fmt.Errorf("invalid group_id %q", groupID)
 	}
 	return cleanID, nil
@@ -282,6 +291,9 @@ func (s *Spool) Enqueue(groupID string, events []model.UsageEvent) error {
 	if added == 0 {
 		return readErr
 	}
+	if len(existing) > MaxSpoolEventsPerGroup {
+		existing = existing[len(existing)-MaxSpoolEventsPerGroup:]
+	}
 	if err := writeEventsAtomicLocked(path, existing); err != nil {
 		return err
 	}
@@ -414,11 +426,15 @@ func (s *Spool) QuarantineEvents(groupID string, items []QuarantinedEvent) error
 		return err
 	}
 
-	var buf bytes.Buffer
+	var lines [][]byte
 	if existing, err := os.ReadFile(qPath); err == nil {
-		buf.Write(existing)
-		if len(existing) > 0 && existing[len(existing)-1] != '\n' {
-			buf.WriteByte('\n')
+		for _, line := range bytes.Split(existing, []byte{'\n'}) {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				cp := make([]byte, len(trimmed))
+				copy(cp, trimmed)
+				lines = append(lines, cp)
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read quarantine file %q: %w", qPath, err)
@@ -429,7 +445,15 @@ func (s *Spool) QuarantineEvents(groupID string, items []QuarantinedEvent) error
 		if err != nil {
 			return fmt.Errorf("marshal quarantined event: %w", err)
 		}
-		buf.Write(b)
+		lines = append(lines, b)
+	}
+	if len(lines) > MaxQuarantineLines {
+		lines = lines[len(lines)-MaxQuarantineLines:]
+	}
+
+	var buf bytes.Buffer
+	for _, l := range lines {
+		buf.Write(l)
 		buf.WriteByte('\n')
 	}
 	return fsutil.WriteFileAtomic(qPath, buf.Bytes(), 0o600)
@@ -675,10 +699,13 @@ func (c *CheckpointStore) MarkRootInitialized(rootKey string, at time.Time) {
 	c.initializedRoots[rootKey] = at.UTC().Format("2006-01-02T15:04:05Z")
 }
 
-// Save atomically persists all checkpoints to disk with 0600 permissions.
+// Save atomically persists all checkpoints to disk with 0600 permissions,
+// pruning entries beyond MaxCheckpointEntries (removed files first, then oldest mtime).
 func (c *CheckpointStore) Save() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	c.pruneLocked(MaxCheckpointEntries)
 
 	payload := struct {
 		Files            map[string]FileCheckpoint `json:"files"`
@@ -693,4 +720,41 @@ func (c *CheckpointStore) Save() error {
 	}
 	data = append(data, '\n')
 	return fsutil.WriteFileAtomic(c.path, data, 0o600)
+}
+
+func (c *CheckpointStore) pruneLocked(maxEntries int) {
+	if maxEntries <= 0 || len(c.files) <= maxEntries {
+		return
+	}
+	// 1. Drop entries whose transcript file no longer exists on disk.
+	for p := range c.files {
+		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+			delete(c.files, p)
+			if len(c.files) <= maxEntries {
+				return
+			}
+		}
+	}
+	if len(c.files) <= maxEntries {
+		return
+	}
+	// 2. Evict oldest entries by ModTimeUnix (tie-break lexicographically by path).
+	type entry struct {
+		path  string
+		mtime int64
+	}
+	all := make([]entry, 0, len(c.files))
+	for p, cp := range c.files {
+		all = append(all, entry{path: p, mtime: cp.ModTimeUnix})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].mtime != all[j].mtime {
+			return all[i].mtime < all[j].mtime
+		}
+		return all[i].path < all[j].path
+	})
+	excess := len(all) - maxEntries
+	for i := 0; i < excess; i++ {
+		delete(c.files, all[i].path)
+	}
 }

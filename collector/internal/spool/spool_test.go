@@ -296,8 +296,15 @@ func TestCheckpointOwnerRevokedWatermarkStores_PersistenceAnd0600(t *testing.T) 
 		t.Fatal(err)
 	}
 	own, ok := os2.Get("agy_app|conv-1")
-	if !ok || own.Email != "alice@gmail.com" || own.GroupID != "home-ultra" {
+	if !ok || !own.MatchesEmail("alice@gmail.com") || own.Email != "" || own.GroupID != "home-ultra" {
 		t.Fatalf("unexpected reloaded owner: ok=%v own=%+v", ok, own)
+	}
+	rawOwners, err := os.ReadFile(os1.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ToLower(string(rawOwners)), "alice@gmail.com") {
+		t.Fatalf("conversation_owners.json leaked plaintext email:\n%s", string(rawOwners))
 	}
 
 	// 3. RevocationStore
@@ -525,5 +532,142 @@ func TestTurnAccountStore_RecordDedupeReloadTruncationAndLookup(t *testing.T) {
 	}
 	if st1.HasMarkers(txPath) {
 		t.Fatalf("expected empty store after file removal")
+	}
+}
+
+func TestSpool_DottedGroupIDAllowedAndTraversalRejected(t *testing.T) {
+	dir := t.TempDir()
+	sp, err := NewSpool(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Legitimate dotted group_id MUST succeed.
+	if err := sp.Enqueue("team.alpha.v2", []model.UsageEvent{sampleEvent(1)}); err != nil {
+		t.Fatalf("expected dotted group_id to succeed, got: %v", err)
+	}
+	n, err := sp.Len("team.alpha.v2")
+	if err != nil || n != 1 {
+		t.Fatalf("expected 1 event in dotted group spool, got n=%d err=%v", n, err)
+	}
+
+	// Path traversal and invalid IDs MUST still be rejected.
+	for _, bad := range []string{"", "   ", ".", "..", "../evil", "a..b", "a/b", `a\b`} {
+		if _, err := sp.FilePath(bad); err == nil {
+			t.Fatalf("expected invalid group_id %q to be rejected", bad)
+		}
+	}
+}
+
+func TestConversationOwnerStore_LegacyPlaintextUpgradeAndPruneCap(t *testing.T) {
+	dir := t.TempDir()
+	// Write a legacy plaintext conversation_owners.json file.
+	legacyJSON := `{"conversations":{"agy_app|conv-legacy":{"email":"LegacyUser@Gmail.com","group_id":"g1","verified_at":"2026-12-01T00:00:00Z"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "conversation_owners.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := NewConversationOwnerStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, ok := st.Get("agy_app|conv-legacy")
+	if !ok || !o.MatchesEmail("legacyuser@gmail.com") || o.Email != "" || o.EmailHash != model.HashAccountEmail("legacyuser@gmail.com") {
+		t.Fatalf("legacy plaintext owner did not normalize to hash: ok=%v o=%+v", ok, o)
+	}
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ToLower(string(raw)), "legacyuser@gmail.com") {
+		t.Fatalf("Save wrote plaintext email back to disk:\n%s", string(raw))
+	}
+
+	// Verify pruneLocked evicts oldest entries cleanly.
+	st.Set("k1", ConversationOwner{Email: "a@example.com", GroupID: "g1", VerifiedAt: "2026-12-01T00:00:00Z"})
+	st.Set("k2", ConversationOwner{Email: "b@example.com", GroupID: "g1", VerifiedAt: "2026-12-03T00:00:00Z"})
+	st.Set("k3", ConversationOwner{Email: "c@example.com", GroupID: "g1", VerifiedAt: "2026-12-02T00:00:00Z"})
+	st.mu.Lock()
+	st.pruneLocked(2)
+	st.mu.Unlock()
+	if _, ok := st.Get("k2"); !ok {
+		t.Fatalf("expected newest entry k2 preserved after prune")
+	}
+	if _, ok := st.Get("k3"); !ok {
+		t.Fatalf("expected second-newest entry k3 preserved after prune")
+	}
+	if _, ok := st.Get("k1"); ok {
+		t.Fatalf("expected older entry k1 evicted by prune")
+	}
+}
+
+func TestTurnAccountStore_RecordNone_SwitchDetection_AndDeferredCompact(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewTurnAccountStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txPath := filepath.Join(dir, "brain", "conv-none", ".system_generated", "logs", "transcript.jsonl")
+
+	// Family turn at offset 0 -> explicit "none" cutoff at offset 200 -> "untrusted" at offset 400.
+	if wrote, err := st.RecordIfChanged(TurnAccountMarker{Path: txPath, Offset: 0, Step: 1, Account: "alice@gmail.com", TS: "2026-12-08T01:00:00Z"}); err != nil || !wrote {
+		t.Fatalf("record family failed: wrote=%v err=%v", wrote, err)
+	}
+	if st.HasAccountSwitch(txPath) {
+		t.Fatalf("expected HasAccountSwitch=false with single marker")
+	}
+	if wrote, err := st.RecordNone(txPath, 200, 2, "2026-12-08T01:05:00Z"); err != nil || !wrote {
+		t.Fatalf("RecordNone failed: wrote=%v err=%v", wrote, err)
+	}
+	if !st.HasAccountSwitch(txPath) {
+		t.Fatalf("expected HasAccountSwitch=true after switching to none")
+	}
+	// Repeated RecordNone at higher offset deduplicates cleanly.
+	if wrote, err := st.RecordNone(txPath, 300, 3, "2026-12-08T01:06:00Z"); err != nil || wrote {
+		t.Fatalf("duplicate RecordNone should skip write: wrote=%v err=%v", wrote, err)
+	}
+
+	m0, ok := st.Lookup(txPath, 50)
+	if !ok || m0.AccountHash != model.HashAccountEmail("alice@gmail.com") {
+		t.Fatalf("offset 50 expected alice hash, got ok=%v m=%+v", ok, m0)
+	}
+	m1, ok := st.Lookup(txPath, 250)
+	if !ok || !IsNoneAccountMarker(m1.AccountHash) || m1.AccountHash != TurnAccountNone {
+		t.Fatalf("offset 250 expected explicit 'none' cutoff marker, got ok=%v m=%+v", ok, m1)
+	}
+	firstM, ok := st.FirstMarker(txPath)
+	if !ok || firstM.Offset != 0 || firstM.AccountHash != model.HashAccountEmail("alice@gmail.com") {
+		t.Fatalf("unexpected FirstMarker: ok=%v m=%+v", ok, firstM)
+	}
+
+	// CompactIfNeeded below threshold is a no-op.
+	if compacted, err := st.CompactIfNeeded(); err != nil || compacted {
+		t.Fatalf("expected CompactIfNeeded=false under threshold, got compacted=%v err=%v", compacted, err)
+	}
+}
+
+func TestCheckpointStore_PruneCap(t *testing.T) {
+	dir := t.TempDir()
+	cs, err := NewCheckpointStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing := filepath.Join(dir, "exists.jsonl")
+	if err := os.WriteFile(existing, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs.Set(filepath.Join(dir, "missing.jsonl"), FileCheckpoint{ModTimeUnix: 999999})
+	cs.Set(existing, FileCheckpoint{ModTimeUnix: 100})
+	cs.mu.Lock()
+	cs.pruneLocked(1)
+	cs.mu.Unlock()
+	if _, ok := cs.Get(existing); !ok {
+		t.Fatalf("expected existing file checkpoint preserved when missing file can be pruned first")
+	}
+	if _, ok := cs.Get(filepath.Join(dir, "missing.jsonl")); ok {
+		t.Fatalf("expected missing file checkpoint pruned first")
 	}
 }

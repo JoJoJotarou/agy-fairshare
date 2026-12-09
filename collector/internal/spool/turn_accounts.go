@@ -27,7 +27,18 @@ const (
 	maxTurnAccountsBytes     = 2 << 20 // 2 MiB compaction trigger
 	maxTurnAccountsPaths     = 2000    // keep at most 2000 most-recent transcript paths on compaction
 	maxTurnAccountsTotal     = 10000   // compaction trigger by total line count
+
+	// TurnAccountNone and TurnAccountUntrusted are explicit cutoff markers recorded when
+	// no verified/family account is active so subsequent turns never stick to a prior family account.
+	TurnAccountNone      = "none"
+	TurnAccountUntrusted = "untrusted"
 )
+
+// IsNoneAccountMarker reports whether accountHash is an explicit cutoff sentinel ("none" or "untrusted").
+func IsNoneAccountMarker(accountHash string) bool {
+	norm := strings.ToLower(strings.TrimSpace(accountHash))
+	return norm == TurnAccountNone || norm == TurnAccountUntrusted
+}
 
 // TurnAccountMarker records the local active account at a transcript byte offset
 // captured by the PreInvocation hook right before a model turn executes.
@@ -171,18 +182,38 @@ func appendGenerationMarker(byPath map[string][]TurnAccountMarker, m TurnAccount
 	byPath[m.PathHash] = append(existing, m)
 }
 
+// RecordNone appends an explicit "none" cutoff marker at offset for transcriptPath when the
+// current state differs from "none" (or offset wrapped backwards), preventing subsequent turns
+// from sticking to a preceding family account marker.
+func (s *TurnAccountStore) RecordNone(transcriptPath string, offset int64, step int, ts string) (bool, error) {
+	return s.RecordIfChanged(TurnAccountMarker{
+		Path:        transcriptPath,
+		Offset:      offset,
+		Step:        step,
+		AccountHash: TurnAccountNone,
+		TS:          ts,
+	})
+}
+
 // RecordIfChanged reloads the latest disk state under a short cross-process lock and appends a
-// hashed marker only when the account/gcp_tos state changed or the transcript offset wrapped
-// backwards (truncation). Empty-account markers (no Account/AccountHash and !IsGcpTos) are ignored.
+// hashed marker (or explicit "none"/"untrusted" cutoff sentinel) only when the account/gcp_tos
+// state changed or the transcript offset wrapped backwards (truncation).
+// Empty-account markers (no Account/AccountHash and !IsGcpTos) are ignored.
+// Compaction is intentionally deferred to CompactIfNeeded() so synchronous hook paths stay O(1) append-only.
 func (s *TurnAccountStore) RecordIfChanged(m TurnAccountMarker) (bool, error) {
 	if strings.TrimSpace(m.PathHash) == "" {
 		m.PathHash = HashMarkerPath(m.Path)
 	} else {
 		m.PathHash = strings.ToLower(strings.TrimSpace(m.PathHash))
 	}
-	if strings.TrimSpace(m.AccountHash) == "" {
+	switch {
+	case IsNoneAccountMarker(m.Account):
+		m.AccountHash = strings.ToLower(strings.TrimSpace(m.Account))
+	case IsNoneAccountMarker(m.AccountHash):
+		m.AccountHash = strings.ToLower(strings.TrimSpace(m.AccountHash))
+	case strings.TrimSpace(m.AccountHash) == "":
 		m.AccountHash = model.HashAccountEmail(m.Account)
-	} else {
+	default:
 		m.AccountHash = model.HashAccountEmail(m.AccountHash)
 	}
 	m.Path = ""
@@ -243,9 +274,49 @@ func (s *TurnAccountStore) RecordIfChanged(m TurnAccountMarker) (bool, error) {
 		s.lastSize = st.Size()
 		s.lastModTime = st.ModTime()
 		s.hasStat = true
-		if st.Size() > maxTurnAccountsBytes || s.lineCount > maxTurnAccountsTotal {
-			_ = s.compactLocked()
+	}
+	return true, nil
+}
+
+// CompactIfNeeded checks whether turn-accounts.jsonl exceeds size or line bounds and, if so,
+// acquires the cross-process lock, reloads the latest state, and atomically compacts the file.
+// Intended for periodic daemon maintenance rather than the synchronous PreInvocation hook path.
+func (s *TurnAccountStore) CompactIfNeeded() (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	st, err := os.Stat(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
 		}
+		return false, fmt.Errorf("stat turn accounts %q: %w", s.path, err)
+	}
+	if st.Size() <= maxTurnAccountsBytes && s.lineCount <= maxTurnAccountsTotal {
+		return false, nil
+	}
+
+	lock, err := fsutil.AcquireLock(s.lockPath)
+	if err != nil {
+		return false, fmt.Errorf("acquire turn accounts lock for compaction: %w", err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	if err := s.reloadLocked(); err != nil {
+		return false, err
+	}
+	st, err = os.Stat(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if st.Size() <= maxTurnAccountsBytes && s.lineCount <= maxTurnAccountsTotal {
+		return false, nil
+	}
+	if err := s.compactLocked(); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -321,6 +392,43 @@ func (s *TurnAccountStore) HasMarkers(transcriptPath string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.markers[ph]) > 0
+}
+
+// FirstMarker returns the earliest marker in the active generation for transcriptPath.
+func (s *TurnAccountStore) FirstMarker(transcriptPath string) (TurnAccountMarker, bool) {
+	ph := HashMarkerPath(transcriptPath)
+	if ph == "" {
+		return TurnAccountMarker{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ms := s.markers[ph]
+	if len(ms) == 0 {
+		return TurnAccountMarker{}, false
+	}
+	return ms[0], true
+}
+
+// HasAccountSwitch reports whether the active generation for transcriptPath contains markers
+// belonging to more than one distinct (AccountHash, IsGcpTos) identity.
+func (s *TurnAccountStore) HasAccountSwitch(transcriptPath string) bool {
+	ph := HashMarkerPath(transcriptPath)
+	if ph == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ms := s.markers[ph]
+	if len(ms) < 2 {
+		return false
+	}
+	first := ms[0]
+	for _, m := range ms[1:] {
+		if m.AccountHash != first.AccountHash || m.IsGcpTos != first.IsGcpTos {
+			return true
+		}
+	}
+	return false
 }
 
 // Lookup binary-searches the latest transcript generation (non-decreasing Offset)
