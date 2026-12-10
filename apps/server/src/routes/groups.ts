@@ -203,8 +203,12 @@ export function createGroupRoutes(deps: RouteDeps) {
     const planTier: PlanTier = body.plan_tier ?? 'ultra_20x';
     const groupTimezone = body.group_timezone ?? 'Asia/Shanghai';
 
-    let initMember: { user_id: string; display_name: string; google_email: string | null } | null =
-      null;
+    let initMember: {
+      user_id: string;
+      display_name: string;
+      google_email: string | null;
+      role: MemberRole;
+    } | null = null;
     if (body.initial_member) {
       const im = body.initial_member;
       const emailCheck = normalizeGoogleEmail(im.google_email);
@@ -216,6 +220,7 @@ export function createGroupRoutes(deps: RouteDeps) {
         user_id: uid,
         display_name: im.display_name,
         google_email: emailCheck.value,
+        role: im.role ?? 'admin',
       };
     }
 
@@ -251,7 +256,7 @@ export function createGroupRoutes(deps: RouteDeps) {
           `INSERT INTO members (
              group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
            )
-           SELECT ?, ?, ?, ?, 'member', 'active', 1.0, NULL, ?, ?
+           SELECT ?, ?, ?, ?, ?, 'active', 1.0, NULL, ?, ?
            FROM (SELECT 1)
            WHERE 1 = 1${sessionGuard.sql}`,
         ).bind(
@@ -259,6 +264,7 @@ export function createGroupRoutes(deps: RouteDeps) {
           initMember.user_id,
           initMember.display_name,
           initMember.google_email,
+          initMember.role,
           nowIso,
           nowIso,
           ...sessionGuard.binds,

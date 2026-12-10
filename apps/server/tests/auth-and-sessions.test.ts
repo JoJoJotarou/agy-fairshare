@@ -506,7 +506,31 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     ).toBeDefined();
   });
 
-  it('single-admin identity: initial_member has NULL web_token_hash, auto-demotes others, clears/blocks magic links, and projects admin in /v1/dashboard', async () => {
+  it('single-admin identity: initial_member defaults to admin with NULL web_token_hash, auto-demotes others, clears/blocks magic links, and projects admin in /v1/dashboard', async () => {
+    // Default initial_member ("同时将我加入为本组成员") MUST be role='admin' with NULL web_token_hash
+    const gDefault = await h.req('/v1/admin/groups', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        group_id: 'group-default-admin',
+        name: 'Group Default Admin',
+        plan_tier: 'pro_1x',
+        initial_member: {
+          user_id: 'me',
+          display_name: 'Me',
+          google_email: 'me@gmail.com',
+        },
+      }),
+    });
+    expect(gDefault.status).toBe(201);
+    const meRow = h.db.sqlite
+      .prepare(
+        `SELECT role, web_token_hash FROM members WHERE group_id = 'group-default-admin' AND user_id = 'me'`,
+      )
+      .get() as { role: string; web_token_hash: string | null };
+    expect(meRow.role).toBe('admin');
+    expect(meRow.web_token_hash).toBeNull();
+
     const gA = await h.req('/v1/admin/groups', {
       method: 'POST',
       bearer: ADMIN_TOKEN,
@@ -518,6 +542,7 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
           user_id: 'alice',
           display_name: 'Alice',
           google_email: 'alice@gmail.com',
+          role: 'member',
         },
       }),
     });

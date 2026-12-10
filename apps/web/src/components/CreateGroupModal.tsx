@@ -88,7 +88,11 @@ export function CreateGroupModal({
         plan_tier: planTier,
         group_timezone: detectDefaultTimezone(),
         initial_member: addSelf
-          ? { display_name: selfName.trim(), google_email: selfEmail.trim().toLowerCase() }
+          ? {
+              display_name: selfName.trim(),
+              google_email: selfEmail.trim().toLowerCase(),
+              role: 'admin',
+            }
           : null,
       });
       notify(t('modals.create.createdToast', { name: res.group.group_name }));

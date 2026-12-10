@@ -491,6 +491,7 @@ export const InitialMemberInputSchema = z.object({
   user_id: z.union([z.literal(''), z.string().trim().regex(USER_ID_RE)]).nullish(),
   display_name: z.string().trim().min(1).max(32),
   google_email: OptionalGoogleEmailSchema,
+  role: MemberRoleSchema.optional(),
 });
 
 export const CreateGroupInputSchema = z
