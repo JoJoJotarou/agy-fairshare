@@ -16,6 +16,7 @@ import { buildBumpStateVersionStatements } from '../src/state.js';
 import {
   ADMIN_TOKEN,
   createServerTestHarness,
+  insertTestSegment,
   makeEventId,
   makeTestUsageEvent,
   SAME_ORIGIN_HEADERS,
@@ -49,7 +50,8 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
     eventId: string;
     userId: string;
     deviceId: string;
-    clientApp?: string;
+    os?: 'macos' | 'windows' | 'linux';
+    clientApp?: 'antigravity-app' | 'antigravity-ide' | 'antigravity-cli' | 't3-code' | 'acp-other';
     model: string;
     poolId: 'gemini' | '3p';
     inputTokens?: number;
@@ -61,32 +63,29 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
     quotaUsd: number;
     eventTs: string;
   }) {
-    h.db.sqlite
-      .prepare(
-        `INSERT INTO usage_events (
-           group_id, event_id, user_id, device_id, client_app, model, pool_id,
-           input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
-           api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-      )
-      .run(
-        opts.groupId ?? 'home-ultra',
-        opts.eventId,
-        opts.userId,
-        opts.deviceId,
-        opts.clientApp ?? 't3-code',
-        opts.model,
-        opts.poolId,
-        opts.inputTokens ?? 1000,
-        opts.cacheReadTokens ?? 0,
-        opts.cacheCreationTokens ?? 0,
-        opts.outputTokens ?? 500,
-        opts.apiUsd,
-        opts.quotaMultiplier,
-        opts.quotaUsd,
-        opts.eventTs,
-        toUtcIso(h.getNowMs()),
-      );
+    insertTestSegment(h.db, {
+      groupId: opts.groupId ?? 'home-ultra',
+      userId: opts.userId,
+      deviceId: opts.deviceId,
+      os: opts.os ?? 'macos',
+      ingestedAt: toUtcIso(h.getNowMs()),
+      events: [
+        {
+          eventId: opts.eventId,
+          eventTs: opts.eventTs,
+          clientApp: opts.clientApp ?? 't3-code',
+          model: opts.model,
+          poolId: opts.poolId,
+          inputTokens: opts.inputTokens ?? 1000,
+          cacheReadTokens: opts.cacheReadTokens ?? 0,
+          cacheCreationTokens: opts.cacheCreationTokens ?? 0,
+          outputTokens: opts.outputTokens ?? 500,
+          apiUsd: opts.apiUsd,
+          quotaMultiplier: opts.quotaMultiplier,
+          quotaUsd: opts.quotaUsd,
+        },
+      ],
+    });
   }
 
   it('supports 5h, today, 7d, and 30d breakdown ranges with Asia/Shanghai timezone boundaries, 400 validation, and per-range cache invalidation', async () => {
@@ -374,6 +373,7 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
         eventId,
         userId: isBob ? 'bob' : 'alice',
         deviceId: isBob ? 'home-ultra-bob-linux' : aliceDeviceId,
+        os: isBob ? 'linux' : 'macos',
         poolId: is3p ? '3p' : 'gemini',
         model,
         apiUsd,

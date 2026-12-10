@@ -169,11 +169,31 @@ export function useGroups(enabled: boolean, config?: SWRConfiguration<GroupsList
   );
 }
 
+export const DASHBOARD_POLL_MS = 120_000;
+export const BREAKDOWN_POLL_MS = 180_000;
+
+export function resolveHubPollingIntervals(opts: {
+  tab: TopTab;
+  breakdownSub: BreakdownSubTab;
+  breakdownRange: BreakdownRange;
+}): {
+  pollMs: number;
+  breakdownPollMs: number;
+} {
+  // Pause auto-polling on settings tab so unsaved form drafts are never wiped mid-edit
+  const pollMs = opts.tab === 'settings' ? 0 : DASHBOARD_POLL_MS;
+  const breakdownPollMs =
+    opts.tab === 'breakdown' && opts.breakdownSub === 'usage' && opts.breakdownRange !== '30d'
+      ? BREAKDOWN_POLL_MS
+      : 0;
+  return { pollMs, breakdownPollMs };
+}
+
 export function useDashboard(groupId: string | null, config?: SWRConfiguration<DashboardResponse>) {
   return useSWR<DashboardResponse>(
     groupId ? (['dashboard', groupId] as const) : null,
     ([, gid]: readonly ['dashboard', string]) => hubApi.getDashboard(gid),
-    config,
+    { ...config, refreshWhenHidden: false },
   );
 }
 
@@ -185,7 +205,7 @@ export function useBreakdown(
   return useSWR<BreakdownResponse>(
     groupId ? (['breakdown', groupId, range] as const) : null,
     ([, gid, r]: readonly ['breakdown', string, BreakdownRange]) => hubApi.getBreakdown(gid, r),
-    config,
+    { ...config, refreshWhenHidden: false },
   );
 }
 
@@ -193,7 +213,7 @@ export function useAdminOverview(groupId: string | null, config?: SWRConfigurati
   return useSWR<AdminOverview>(
     groupId ? (['admin-overview', groupId] as const) : null,
     ([, gid]: readonly ['admin-overview', string]) => hubApi.getAdminOverview(gid),
-    config,
+    { ...config, refreshWhenHidden: false },
   );
 }
 
@@ -204,7 +224,7 @@ export function useMyDevices(
   return useSWR<{ devices: DeviceRecord[]; google_email: string | null }>(
     enabled ? (['my-devices'] as const) : null,
     () => hubApi.getMyDevices(),
-    config,
+    { ...config, refreshWhenHidden: false },
   );
 }
 
@@ -341,8 +361,6 @@ export function useHubWorkspace({
     }
   }, [authed, canManageGroup, isOperator, activeGroups, nav.tab, nav.groupId, navigate]);
 
-  // Pause 60s auto-polling on settings tab so unsaved form drafts are never wiped mid-edit
-  const pollMs = tab === 'settings' ? 0 : 60_000;
   const gid = authed ? activeGroupId : null;
   const needDashboard = Boolean(gid);
   const needBreakdown = Boolean(gid && (tab === 'breakdown' || prefetchedBreakdownGroupId === gid));
@@ -352,10 +370,15 @@ export function useHubWorkspace({
   const needMyDevices = Boolean(gid && !isOperator && (tab === 'overview' || tab === 'my-devices'));
 
   const activeBreakdownRange: BreakdownRange = tab === 'breakdown' ? breakdownRange : '7d';
+  const { pollMs, breakdownPollMs } = resolveHubPollingIntervals({
+    tab,
+    breakdownSub,
+    breakdownRange: activeBreakdownRange,
+  });
 
   const dashboardQ = useDashboard(needDashboard ? gid : null, { refreshInterval: pollMs });
   const breakdownQ = useBreakdown(needBreakdown ? gid : null, activeBreakdownRange, {
-    refreshInterval: tab === 'breakdown' && breakdownSub === 'usage' ? pollMs : 0,
+    refreshInterval: breakdownPollMs,
     shouldRetryOnError: (err) =>
       tab === 'breakdown' && !(err instanceof ApiError && err.status === 401),
     errorRetryCount: 2,

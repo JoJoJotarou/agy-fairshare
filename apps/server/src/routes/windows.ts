@@ -9,11 +9,7 @@ import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { authenticateAny } from '../auth.js';
 import { calibrationKvKey } from '../calibration.js';
-import {
-  selectRecentEventsSql,
-  SQL_GROUP_DEVICE_OS,
-  SQL_GROUP_MEMBER_DISPLAY_NAMES,
-} from '../db/queries.js';
+import { SQL_GROUP_MEMBER_DISPLAY_NAMES } from '../db/queries.js';
 import { normalizePlanTier, resolveBreakdownWindow, TIER_PRESETS, toUtcIso } from '../defaults.js';
 import {
   buildAdminSessionGuardClause,
@@ -35,6 +31,12 @@ import {
   getOrComputeGroupState,
   projectUserState,
 } from '../state.js';
+import {
+  floorUtcHour,
+  NANO_PER_USD,
+  queryRecentEvents,
+  RecentEventsBudgetError,
+} from '../storage/usageStore.js';
 import type {
   AuthContext,
   BreakdownRange,
@@ -48,11 +50,15 @@ import type {
 } from '../types.js';
 
 const EventsCursorSchema = z.strictObject({
-  event_ts: UtcIsoSchema,
-  event_id: z.string().min(1).max(128),
+  group_id: z.string().min(1).max(64),
+  range: BreakdownRangeSchema,
+  user_id: z.string().nullable(),
+  pool_id: PoolIdSchema.nullable(),
   window_start: UtcIsoSchema,
   window_end: UtcIsoSchema,
-  range: BreakdownRangeSchema,
+  bucket_hour: UtcIsoSchema,
+  event_ts: UtcIsoSchema,
+  event_id: z.string().max(128),
 });
 
 type EventsCursor = z.infer<typeof EventsCursorSchema>;
@@ -80,6 +86,13 @@ function decodeEventsCursor(raw: string): EventsCursor | null {
     const parsed = EventsCursorSchema.safeParse(JSON.parse(json));
     if (!parsed.success) return null;
     if (parsed.data.window_start > parsed.data.window_end) return null;
+    if (floorUtcHour(parsed.data.event_ts) !== parsed.data.bucket_hour) return null;
+    if (
+      parsed.data.event_ts < parsed.data.window_start ||
+      parsed.data.event_ts > parsed.data.window_end
+    ) {
+      return null;
+    }
     return parsed.data;
   } catch {
     return null;
@@ -476,8 +489,13 @@ export function createWindowRoutes(deps: RouteDeps) {
       if (!cursor) {
         return jsonError(c, 400, 'bad_request', 'Malformed cursor');
       }
-      if (cursor.range !== range) {
-        return jsonError(c, 400, 'bad_request', 'Cursor range does not match requested range');
+      if (
+        cursor.group_id !== groupId ||
+        cursor.range !== range ||
+        cursor.user_id !== filterUserId ||
+        cursor.pool_id !== poolId
+      ) {
+        return jsonError(c, 400, 'bad_request', 'Cursor filters do not match requested parameters');
       }
     }
 
@@ -505,68 +523,55 @@ export function createWindowRoutes(deps: RouteDeps) {
     const effectiveEndIso =
       cursor && cursor.event_ts < windowEndIso ? cursor.event_ts : windowEndIso;
 
-    const sql = selectRecentEventsSql({
-      hasUser: filterUserId !== null,
-      hasPool: poolId !== null,
-      hasCursor: cursor !== null,
-    });
-    const binds: unknown[] = [groupId];
-    if (filterUserId !== null) binds.push(filterUserId);
-    if (poolId !== null) binds.push(poolId);
-    binds.push(windowStartIso, effectiveEndIso);
-    if (cursor !== null) {
-      binds.push(cursor.event_ts, cursor.event_ts, cursor.event_id);
+    let recentRes: Awaited<ReturnType<typeof queryRecentEvents>>;
+    let membersRes: D1Result<{ user_id: string; display_name: string }>;
+    try {
+      [recentRes, membersRes] = await Promise.all([
+        queryRecentEvents(c.env.DB, {
+          groupId,
+          windowStartIso,
+          effectiveEndIso,
+          userId: filterUserId,
+          poolId,
+          limit,
+          cursor: cursor
+            ? {
+                bucket_hour: cursor.bucket_hour,
+                event_ts: cursor.event_ts,
+                event_id: cursor.event_id,
+              }
+            : null,
+        }),
+        c.env.DB.prepare(SQL_GROUP_MEMBER_DISPLAY_NAMES)
+          .bind(groupId)
+          .all<{ user_id: string; display_name: string }>(),
+      ]);
+    } catch (err) {
+      if (err instanceof RecentEventsBudgetError) {
+        return jsonError(c, 503, 'service_unavailable', err.message);
+      }
+      throw err;
     }
-    binds.push(limit + 1);
-
-    interface EventRow {
-      event_id: string;
-      event_ts: string;
-      user_id: string;
-      device_id: string;
-      model: string;
-      pool_id: PoolId;
-      client_app: string;
-      input_tokens: number;
-      cache_read_tokens: number;
-      cache_creation_tokens: number;
-      output_tokens: number;
-      api_usd: number;
-      quota_usd: number;
-      quota_multiplier: number;
-    }
-
-    const [eventsRes, membersRes, devicesRes] = await Promise.all([
-      c.env.DB.prepare(sql)
-        .bind(...binds)
-        .all<EventRow>(),
-      c.env.DB.prepare(SQL_GROUP_MEMBER_DISPLAY_NAMES)
-        .bind(groupId)
-        .all<{ user_id: string; display_name: string }>(),
-      c.env.DB.prepare(SQL_GROUP_DEVICE_OS).bind(groupId).all<{ device_id: string; os: string }>(),
-    ]);
 
     const memberDisplayMap = new Map<string, string>();
     for (const m of membersRes.results ?? []) {
       memberDisplayMap.set(m.user_id, m.display_name);
     }
-    const deviceOsMap = new Map<string, string>();
-    for (const d of devicesRes.results ?? []) {
-      deviceOsMap.set(d.device_id, d.os);
-    }
 
-    const rows = eventsRes.results ?? [];
-    const hasMore = rows.length > limit;
-    const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const lastRow = pageRows[pageRows.length - 1];
+    const pageRows = recentRes.events;
+    const hasMore = recentRes.hasMore;
     const nextCursor =
-      hasMore && lastRow
+      hasMore && recentRes.nextCursor
         ? encodeEventsCursor({
-            event_ts: lastRow.event_ts,
-            event_id: lastRow.event_id,
+            group_id: groupId,
+            range,
+            user_id: filterUserId,
+            pool_id: poolId,
             window_start: windowStartIso,
             window_end: windowEndIso,
-            range,
+            bucket_hour: recentRes.nextCursor.bucket_hour,
+            event_ts: recentRes.nextCursor.event_ts,
+            event_id: recentRes.nextCursor.event_id,
           })
         : null;
 
@@ -578,14 +583,14 @@ export function createWindowRoutes(deps: RouteDeps) {
       model: r.model,
       pool_id: r.pool_id,
       client_app: r.client_app,
-      os: deviceOsMap.get(r.device_id) ?? 'unknown',
-      input_tokens: Number(r.input_tokens),
-      cache_read_tokens: Number(r.cache_read_tokens),
-      cache_creation_tokens: Number(r.cache_creation_tokens),
-      output_tokens: Number(r.output_tokens),
-      api_usd: roundUsd6(Number(r.api_usd)),
-      quota_usd: roundUsd6(Number(r.quota_usd)),
-      quota_multiplier: Number(r.quota_multiplier ?? 1),
+      os: r.os,
+      input_tokens: r.input_tokens,
+      cache_read_tokens: r.cache_read_tokens,
+      cache_creation_tokens: r.cache_creation_tokens,
+      output_tokens: r.output_tokens,
+      api_usd: roundUsd6(r.api_nano_usd / NANO_PER_USD),
+      quota_usd: roundUsd6(r.quota_nano_usd / NANO_PER_USD),
+      quota_multiplier: r.quota_multiplier,
     }));
 
     const resp: RecentEventsResponse = {

@@ -1,11 +1,7 @@
 import { randomTokenHex } from './auth.js';
 import { detectWindowRollover } from './calibration.js';
-import {
-  SQL_ALERT_KV_USER_RANGE,
-  SQL_POOL_DUAL_WINDOW_QUOTA_SUM,
-  SQL_Q3_USER_POOL_DUAL_WINDOW_SUM,
-  SQL_Q9_CONFIG_KV_GET,
-} from './db/queries.js';
+import { SQL_ALERT_KV_USER_RANGE, SQL_Q9_CONFIG_KV_GET } from './db/queries.js';
+import { queryPoolDualWindowSum, queryUserDualWindowSum } from './storage/usageStore.js';
 import {
   formatUtcInTimezone,
   groupNotifierEnvPrefix,
@@ -1654,14 +1650,15 @@ export async function runInstantUserAlerts(
     const t7 = computeWindowEffectiveTiming(w7, '7d', nowMs, tail7dSeconds);
     const t5 = computeWindowEffectiveTiming(w5, '5h', nowMs, 0);
 
-    const minStartIso =
-      t7.effectiveStartIso <= t5.effectiveStartIso ? t7.effectiveStartIso : t5.effectiveStartIso;
-
-    // Q3: covering index user_pool_dual_window_sum
-    const sumRow = await db
-      .prepare(SQL_Q3_USER_POOL_DUAL_WINDOW_SUM)
-      .bind(t7.effectiveStartIso, t5.effectiveStartIso, groupId, userId, poolId, minStartIso)
-      .first<{ quota_usd_7d: number; quota_usd_5h: number }>();
+    // Q3: Segmented hybrid per-user dual-window sum
+    const sumRow = await queryUserDualWindowSum(
+      db,
+      groupId,
+      userId,
+      poolId,
+      t7.effectiveStartIso,
+      t5.effectiveStartIso,
+    );
 
     const computeWindowDelta = (startIso: string): number => {
       if (!acceptedEvents) return isBackfill ? 0 : 1;
@@ -2182,18 +2179,7 @@ export async function runPoolLowAlerts(
     if (needsEst5h || needsEst7d) {
       const start5h = timings['5h']?.effectiveStartIso ?? nowIso;
       const start7d = timings['7d']?.effectiveStartIso ?? nowIso;
-      const minStartIso =
-        needsEst5h && needsEst7d
-          ? start7d <= start5h
-            ? start7d
-            : start5h
-          : needsEst7d
-            ? start7d
-            : start5h;
-      estRow = await db
-        .prepare(SQL_POOL_DUAL_WINDOW_QUOTA_SUM)
-        .bind(start7d, start5h, groupId, poolId, minStartIso, nowIso)
-        .first<{ quota_usd_7d: number; quota_usd_5h: number }>();
+      estRow = await queryPoolDualWindowSum(db, groupId, poolId, start7d, start5h, nowIso);
     }
 
     for (const windowType of ['5h', '7d'] as const) {

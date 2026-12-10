@@ -127,7 +127,7 @@ func TestClient_EnrollAndIngestChunkingWithRejected(t *testing.T) {
 		t.Fatalf("unexpected enroll response: %+v", enr)
 	}
 
-	// 2. Test ingest chunking over 450 events (must chunk into 200 + 200 + 50, all <=256KB).
+	// 2. Test ingest chunking over 450 events (must chunk into 100 + 100 + 100 + 100 + 50, all <=256KB).
 	events := make([]model.UsageEvent, 450)
 	for i := range events {
 		events[i] = makeSampleUsageEvent(i + 1)
@@ -137,8 +137,8 @@ func TestClient_EnrollAndIngestChunkingWithRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IngestEvents failed: %v", err)
 	}
-	if summary.BatchesSent != 3 {
-		t.Fatalf("expected 3 batches, got %d (sizes=%v)", summary.BatchesSent, batchSizes)
+	if summary.BatchesSent != 5 {
+		t.Fatalf("expected 5 batches, got %d (sizes=%v)", summary.BatchesSent, batchSizes)
 	}
 	if summary.AcceptedCount != 449 || len(summary.Rejected) != 1 || summary.Rejected[0].ErrorCode != "future_timestamp" {
 		t.Fatalf("unexpected summary: %+v", summary)
@@ -1056,7 +1056,7 @@ func TestDaemon_LogsFlushedUntilWatermark_MultiChunkAnchorAndFailure(t *testing.
 		t.Fatalf("anchor upload must NOT advance live watermark, got %s", got)
 	}
 
-	// 2. Write 250 events (> 200 max batch size -> 2 chunks: 200 + 50!).
+	// 2. Write 250 events (> 100 max batch size -> 3 chunks: 100 + 100 + 50!).
 	curTime = time.Date(2026, 12, 7, 14, 20, 0, 0, time.UTC)
 	var sb strings.Builder
 	for i := 1; i <= 250; i++ {
@@ -1077,20 +1077,20 @@ func TestDaemon_LogsFlushedUntilWatermark_MultiChunkAnchorAndFailure(t *testing.
 		t.Fatalf("failed flush must NOT advance watermark, got %s", got)
 	}
 
-	// 4. Retry succeeds: chunk 1 (200 events) MUST send old confirmed watermark (04:00:00Z),
-	//    chunk 2 (final 50 events) MUST send scannedAt (14:20:00Z, NOT upload time 14:25:00Z!)
+	// 4. Retry succeeds: chunks 1 & 2 (100 events each) MUST send old confirmed watermark (04:00:00Z),
+	//    chunk 3 (final 50 events) MUST send scannedAt (14:20:00Z, NOT upload time 14:25:00Z!)
 	failNextIngest.Store(false)
 	if err := d.FlushDueGroups(context.Background(), true); err != nil {
 		t.Fatalf("flush retry failed: %v", err)
 	}
-	if len(ingestWatermarks) != 2 {
-		t.Fatalf("expected 2 ingest chunks, got %d (%v)", len(ingestWatermarks), ingestWatermarks)
+	if len(ingestWatermarks) != 3 {
+		t.Fatalf("expected 3 ingest chunks, got %d (%v)", len(ingestWatermarks), ingestWatermarks)
 	}
-	if ingestWatermarks[0] != "2026-12-07T04:00:00Z" {
-		t.Fatalf("intermediate chunk 1 must send last confirmed watermark 04:00:00Z, got %s", ingestWatermarks[0])
+	if ingestWatermarks[0] != "2026-12-07T04:00:00Z" || ingestWatermarks[1] != "2026-12-07T04:00:00Z" {
+		t.Fatalf("intermediate chunks 1 & 2 must send last confirmed watermark 04:00:00Z, got %v", ingestWatermarks)
 	}
-	if ingestWatermarks[1] != "2026-12-07T14:20:00Z" {
-		t.Fatalf("final chunk 2 must send scannedAt 14:20:00Z (NOT 14:25:00Z), got %s", ingestWatermarks[1])
+	if ingestWatermarks[2] != "2026-12-07T14:20:00Z" {
+		t.Fatalf("final chunk 3 must send scannedAt 14:20:00Z (NOT 14:25:00Z), got %s", ingestWatermarks[2])
 	}
 	if got := d.LastConfirmedFlushedUntil("home-ultra").Format("2006-01-02T15:04:05Z"); got != "2026-12-07T14:20:00Z" {
 		t.Fatalf("confirmed watermark should advance to 14:20:00Z after full flush, got %s", got)
@@ -1559,6 +1559,8 @@ func TestDaemon_AgyUsageFallbackProbeSchedulingAndVerification(t *testing.T) {
 		t.Fatalf("expected skip at +4m (< low_pool_poll_minutes=5), got %d", probeCalls.Load())
 	}
 	// At +5m (== low_pool_poll_minutes=5, well under normal_poll_minutes=15!) -> MUST RUN!
+	// Drop remaining_pct so the changed snapshot is uploaded immediately (not throttled as a <15m no-op).
+	remainingPctToReturn = 12.0
 	curTime = curTime.Add(1 * time.Minute)
 	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
 		t.Fatal(err)
@@ -2231,7 +2233,7 @@ func TestDaemon_BackfillMidBatch401PersistsBackfillIDBeforeError(t *testing.T) {
 	if err := os.MkdirAll(convDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Write 205 events (> MaxIngestBatchEvents=200) so backfill splits into 2 batches.
+	// Write 205 events (> MaxIngestBatchEvents=100) so backfill splits into 3 batches.
 	var sb strings.Builder
 	for i := 1; i <= 205; i++ {
 		sb.WriteString(fmt.Sprintf(`{"step_index":%d,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":10,"event_ts":"2026-12-08T05:00:00Z"}`+"\n", i))
@@ -2277,7 +2279,7 @@ func TestDaemon_BackfillMidBatch401PersistsBackfillIDBeforeError(t *testing.T) {
 		t.Fatalf("expected revoked group with persisted backfill_id, got %+v", g)
 	}
 	hist := d.ListBackfills("home-ultra")
-	if len(hist) != 1 || hist[0].AcceptedCount != 200 || hist[0].BackfillID != res.Groups["home-ultra"].BackfillID {
+	if len(hist) != 1 || hist[0].AcceptedCount != 100 || hist[0].BackfillID != res.Groups["home-ultra"].BackfillID {
 		t.Fatalf("expected partial backfill_id persisted in state/backfills.json for --rollback, got %+v", hist)
 	}
 }
@@ -2881,7 +2883,7 @@ func TestDaemon_BackfillPersistsIDBeforeFirstBatchAndFailsFast(t *testing.T) {
 		t.Fatal(err)
 	}
 	recs := reloadedStore.List("home-ultra")
-	if len(recs) != 1 || recs[0].AcceptedCount != 200 || recs[0].BackfillID != res2.Groups["home-ultra"].BackfillID {
+	if len(recs) != 1 || recs[0].AcceptedCount != 100 || recs[0].BackfillID != res2.Groups["home-ultra"].BackfillID {
 		t.Fatalf("expected backfill_id durably persisted on disk after batch 2 503, got %+v", recs)
 	}
 }

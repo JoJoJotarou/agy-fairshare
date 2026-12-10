@@ -29,6 +29,7 @@ type UsageEvent struct {
 // IngestBatch matches schema/json/ingest-batch.schema.json.
 type IngestBatch struct {
 	SchemaVersion    string       `json:"schema_version"`
+	BatchID          string       `json:"batch_id,omitempty"`
 	ClientSentAt     string       `json:"client_sent_at"`
 	LogsFlushedUntil string       `json:"logs_flushed_until"`
 	AgentVersion     string       `json:"agent_version"`
@@ -60,6 +61,7 @@ type IngestBatchResponse struct {
 type BackfillRollbackResponse struct {
 	BackfillID    string `json:"backfill_id"`
 	DeletedCount  int    `json:"deleted_count"`
+	HasMore       bool   `json:"has_more,omitempty"`
 	ServerTimeUTC string `json:"server_time_utc"`
 }
 

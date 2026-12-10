@@ -18,7 +18,20 @@ export interface RouteDeps {
   fetchImpl: typeof fetch;
 }
 
-export type HttpStatus = 200 | 201 | 204 | 304 | 400 | 401 | 403 | 404 | 409 | 413 | 415 | 500;
+export type HttpStatus =
+  | 200
+  | 201
+  | 204
+  | 304
+  | 400
+  | 401
+  | 403
+  | 404
+  | 409
+  | 413
+  | 415
+  | 500
+  | 503;
 
 export const MAX_FUTURE_WATERMARK_MS = 5 * 60_000; // 5 minutes
 export const SESSION_TTL_SECONDS = 7 * 86400;

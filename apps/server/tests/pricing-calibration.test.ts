@@ -9,6 +9,7 @@ import { createDefaultGroupConfig, DEFAULT_MODEL_RATES, toUtcIso } from '../src/
 import { priceUsageEvent, stripEffortSuffix, validateModelRates } from '../src/pricing.js';
 import { buildInitGroupStatements } from '../src/state.js';
 import { createTestD1 } from './d1Mock.js';
+import { insertTestSegment } from './test-helpers.js';
 
 describe('pricing: dual-track USD, Carbon 3.0x, suffix stripping, BYOM ignore, fallback', () => {
   it('applies Carbon 3.0x quota_multiplier after stripping effort suffix', () => {
@@ -246,13 +247,24 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
 
       // Helper to insert a clean event at exact timestamp
       const addEvent = async (id: string, tsIso: string, quotaUsd: number) => {
-        await db
-          .prepare(
-            `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
-             VALUES ('g1', ?, 'alice', 'mac1', 't3-code', 'gemini-4-neon', 'gemini', 1000, 0, 0, 100, ?, 1.0, ?, 0, ?, ?)`,
-          )
-          .bind(id, quotaUsd, quotaUsd, tsIso, tsIso)
-          .run();
+        insertTestSegment(db, {
+          groupId: 'g1',
+          userId: 'alice',
+          deviceId: 'mac1',
+          ingestedAt: tsIso,
+          events: [
+            {
+              eventId: id,
+              eventTs: tsIso,
+              model: 'gemini-4-neon',
+              poolId: 'gemini',
+              inputTokens: 1000,
+              outputTokens: 100,
+              apiUsd: quotaUsd,
+              quotaUsd,
+            },
+          ],
+        });
       };
 
       // Anchor 0: 10:00:00Z at 100%
@@ -433,12 +445,36 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
             }),
             toUtcIso(t0),
           ),
-        db.prepare(
-          `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
-             VALUES ('g1', 'e3', 'alice', 'mac1', 't3-code', 'gemini-4-neon', 'gemini', 1000, 0, 0, 100, 20.0, 1.0, 20.0, 0, '2026-12-07T10:05:00Z', '2026-12-07T10:05:00Z'),
-                    ('g1', 'e4', 'alice', 'mac1', 't3-code', 'gemini-4-neon', 'gemini', 1000, 0, 0, 100, 30.0, 1.0, 30.0, 0, '2026-12-07T10:20:00Z', '2026-12-07T10:20:00Z')`,
-        ),
       ]);
+
+      insertTestSegment(db, {
+        groupId: 'g1',
+        userId: 'alice',
+        deviceId: 'mac1',
+        ingestedAt: '2026-12-07T10:20:00Z',
+        events: [
+          {
+            eventId: 'e3',
+            eventTs: '2026-12-07T10:05:00Z',
+            model: 'gemini-4-neon',
+            poolId: 'gemini',
+            inputTokens: 1000,
+            outputTokens: 100,
+            apiUsd: 20.0,
+            quotaUsd: 20.0,
+          },
+          {
+            eventId: 'e4',
+            eventTs: '2026-12-07T10:20:00Z',
+            model: 'gemini-4-neon',
+            poolId: 'gemini',
+            inputTokens: 1000,
+            outputTokens: 100,
+            apiUsd: 30.0,
+            quotaUsd: 30.0,
+          },
+        ],
+      });
 
       const res = await processAnchorForWindow(
         db,
@@ -520,13 +556,25 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
         quotaUsd: number,
         isUnpriced: 0 | 1 = 0,
       ) => {
-        await db
-          .prepare(
-            `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
-             VALUES ('g1', ?, 'alice', 'alice-mac', 't3-code', 'gemini-4-neon', 'gemini', 1000, 0, 0, 100, ?, 1.0, ?, ?, ?, ?)`,
-          )
-          .bind(id, quotaUsd, quotaUsd, isUnpriced, tsIso, tsIso)
-          .run();
+        insertTestSegment(db, {
+          groupId: 'g1',
+          userId: 'alice',
+          deviceId: 'alice-mac',
+          ingestedAt: tsIso,
+          events: [
+            {
+              eventId: id,
+              eventTs: tsIso,
+              model: 'gemini-4-neon',
+              poolId: 'gemini',
+              inputTokens: 1000,
+              outputTokens: 100,
+              apiUsd: quotaUsd,
+              quotaUsd,
+              isUnpriced,
+            },
+          ],
+        });
       };
 
       // Fast-clock device reports observed_at = 10:03:00Z while serverNow = 10:00:00Z (+180s skew) -> normalized to 10:00:00Z!

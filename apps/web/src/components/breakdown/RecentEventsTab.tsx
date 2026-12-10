@@ -304,18 +304,48 @@ export function RecentEventsTab({
             hasFilters ? t('events.empty.filteredDescription') : t('events.empty.description')
           }
           action={
-            hasFilters && (
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  setPoolFilter('all');
-                  setMemberFilter(ALL_MEMBERS_FILTER);
-                }}
-              >
-                {t('breakdown.empty.clearFilters')}
-              </Button>
+            (hasFilters || (hasMore && nextCursor) || loadMoreError) && (
+              <div className="flex flex-col items-center gap-2">
+                {loadMoreError && (
+                  <p className="text-xs text-destructive" role="alert">
+                    {loadMoreError.raw || t('events.error.loadMore')}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {hasMore && nextCursor && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={loadingMore}
+                      onClick={() => void handleLoadMore()}
+                    >
+                      <RefreshCw
+                        className={cn('size-3.5', loadingMore && 'animate-spin')}
+                        aria-hidden="true"
+                      />
+                      {loadingMore
+                        ? t('ui.loading')
+                        : loadMoreError
+                          ? t('events.retryMore')
+                          : t('events.loadMore')}
+                    </Button>
+                  )}
+                  {hasFilters && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setPoolFilter('all');
+                        setMemberFilter(ALL_MEMBERS_FILTER);
+                      }}
+                    >
+                      {t('breakdown.empty.clearFilters')}
+                    </Button>
+                  )}
+                </div>
+              </div>
             )
           }
         />

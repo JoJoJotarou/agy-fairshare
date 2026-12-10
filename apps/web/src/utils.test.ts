@@ -4,7 +4,13 @@ import {
   formatEventTimestamp,
   formatWindowSpan,
 } from '@/components/breakdown/rangeUtils';
-import { parseNavSearch, serializeNavUrl } from '@/hooks/useHubData';
+import {
+  BREAKDOWN_POLL_MS,
+  DASHBOARD_POLL_MS,
+  parseNavSearch,
+  resolveHubPollingIntervals,
+  serializeNavUrl,
+} from '@/hooks/useHubData';
 import {
   buildEqualMemberShares,
   formatCountdown,
@@ -244,5 +250,63 @@ describe('Web Pure Logic Helpers', () => {
 
     expect(formatRelativeTime('2026-12-07T12:00:00Z', nowMs, 'zh-CN')).toBe('2 天前');
     expect(formatRelativeTime('2026-12-07T12:00:00Z', nowMs, 'en')).toBe('2d ago');
+  });
+
+  it('resolveHubPollingIntervals throttles dashboard to 120s, breakdown to 180s (5h/today/7d) and 0 (30d/settings)', () => {
+    expect(
+      resolveHubPollingIntervals({
+        tab: 'overview',
+        breakdownSub: 'usage',
+        breakdownRange: '7d',
+      }),
+    ).toEqual({ pollMs: DASHBOARD_POLL_MS, breakdownPollMs: 0 });
+
+    expect(
+      resolveHubPollingIntervals({
+        tab: 'breakdown',
+        breakdownSub: 'usage',
+        breakdownRange: '5h',
+      }),
+    ).toEqual({ pollMs: DASHBOARD_POLL_MS, breakdownPollMs: BREAKDOWN_POLL_MS });
+
+    expect(
+      resolveHubPollingIntervals({
+        tab: 'breakdown',
+        breakdownSub: 'usage',
+        breakdownRange: 'today',
+      }),
+    ).toEqual({ pollMs: DASHBOARD_POLL_MS, breakdownPollMs: BREAKDOWN_POLL_MS });
+
+    expect(
+      resolveHubPollingIntervals({
+        tab: 'breakdown',
+        breakdownSub: 'usage',
+        breakdownRange: '7d',
+      }),
+    ).toEqual({ pollMs: DASHBOARD_POLL_MS, breakdownPollMs: BREAKDOWN_POLL_MS });
+
+    expect(
+      resolveHubPollingIntervals({
+        tab: 'breakdown',
+        breakdownSub: 'usage',
+        breakdownRange: '30d',
+      }),
+    ).toEqual({ pollMs: DASHBOARD_POLL_MS, breakdownPollMs: 0 });
+
+    expect(
+      resolveHubPollingIntervals({
+        tab: 'breakdown',
+        breakdownSub: 'events',
+        breakdownRange: '7d',
+      }),
+    ).toEqual({ pollMs: DASHBOARD_POLL_MS, breakdownPollMs: 0 });
+
+    expect(
+      resolveHubPollingIntervals({
+        tab: 'settings',
+        breakdownSub: 'usage',
+        breakdownRange: '7d',
+      }),
+    ).toEqual({ pollMs: 0, breakdownPollMs: 0 });
   });
 });

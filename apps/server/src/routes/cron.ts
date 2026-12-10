@@ -1,15 +1,21 @@
 import {
+  SQL_CRON_BUMP_USAGE_VERSION_IF_EXPIRED,
   SQL_CRON_EXPIRED_ENROLL_CODES,
   SQL_CRON_GROUPS_RETENTION,
+  SQL_CRON_PRUNE_ROLLUPS,
+  SQL_CRON_PRUNE_SEGMENTS,
   SQL_CRON_STALE_ALERTS,
-  SQL_Q10_CRON_GLOBAL_PRUNE,
-  SQL_Q10_CRON_GROUP_PRUNE,
+  SQL_GLOBAL_KV_GET,
+  SQL_GLOBAL_KV_UPSERT,
   SQL_Q11_CRON_EXPIRED_SESSIONS,
 } from '../db/queries.js';
 import { toUtcIso } from '../defaults.js';
+import { floorUtcHour } from '../storage/usageStore.js';
 import type { GroupConfig } from '../types.js';
 
 export const MAX_CRON_D1_CALLS = 40; // Strictly under Cloudflare D1 Free 50-call invocation limit
+const CRON_SEGMENTS_PER_DELETE = 200;
+const CRON_PRUNE_CURSOR_KEY = 'cron_prune_cursor';
 
 export interface CronCleanupStats {
   pruned_events: number;
@@ -24,9 +30,9 @@ export interface CronCleanupStats {
  * 1. Q11: Indexed expired web_sessions cleanup (reserved budget, runs FIRST)
  * 2. Indexed expired enroll:* keys cleanup in config_kv with json_valid() guard (runs SECOND)
  * 3. Load per-group retention_days & prune stale alert:* keys
- * 4. Q10 global sweep & 5. per-group shorter-retention sweep with fair quota partitioning
- *    so a large global backlog NEVER starves shorter-retention groups (and unused step 5 quota
- *    is recycled back into step 4).
+ * 4. Round-robin per-group retention pruning on WITHOUT ROWID `usage_segments` (200-segment chunks)
+ *    + `usage_rollups` using strict `cutoffHour = floorUtcHour(cutoffIso)` so shorter-retention
+ *    groups are never starved and unused budget recycles across backlogged groups.
  */
 export async function runScheduledCleanup(
   db: D1Database,
@@ -77,62 +83,92 @@ export async function runScheduledCleanup(
     d1Calls += 1;
   }
 
-  let prunedEvents = 0;
-
-  const shorterGroups = perGroupRetention.filter((g) => g.days < maxRetentionDays);
-  const remainingBudget = Math.max(0, MAX_CRON_D1_CALLS - d1Calls);
-  // Reserve fair quota for step 5 whenever shorter-retention groups exist so step 4 never starves step 5
-  const reservedForStep5 =
-    shorterGroups.length > 0
-      ? Math.min(Math.max(shorterGroups.length * 2, 10), Math.floor(remainingBudget / 2))
-      : 0;
-  const step4Ceiling = MAX_CRON_D1_CALLS - reservedForStep5;
-
-  // 4. Q10: Global indexed 500-row loop using idx_events_ts (capped at step4Ceiling)
-  const globalCutoffIso = toUtcIso(nowMs - maxRetentionDays * 86400 * 1000);
-  let globalHasMore = false;
-  while (d1Calls < step4Ceiling) {
-    const res = await db.prepare(SQL_Q10_CRON_GLOBAL_PRUNE).bind(globalCutoffIso).run();
+  // Read persistent rotating group cursor so >18 empty groups never starve group #19+
+  let lastGroupId: string | null = null;
+  if (perGroupRetention.length > 0 && d1Calls < MAX_CRON_D1_CALLS) {
+    const cursorRow = await db
+      .prepare(SQL_GLOBAL_KV_GET)
+      .bind(CRON_PRUNE_CURSOR_KEY)
+      .first<{ value_json: string }>();
     d1Calls += 1;
-    const changes = res.meta?.changes ?? 0;
-    prunedEvents += changes;
-    if (changes < 500) {
-      globalHasMore = false;
-      break;
-    }
-    globalHasMore = true;
-  }
-
-  // 5. Per-group indexed sweep via idx_events_group_ts (round-robin across shorter-retention groups)
-  if (shorterGroups.length > 0 && d1Calls < MAX_CRON_D1_CALLS) {
-    const activeQueue = shorterGroups.map((g) => ({
-      groupId: g.groupId,
-      cutoffIso: toUtcIso(nowMs - g.days * 86400 * 1000),
-      done: false,
-    }));
-    while (d1Calls < MAX_CRON_D1_CALLS && activeQueue.some((g) => !g.done)) {
-      for (const g of activeQueue) {
-        if (g.done || d1Calls >= MAX_CRON_D1_CALLS) continue;
-        const res = await db.prepare(SQL_Q10_CRON_GROUP_PRUNE).bind(g.groupId, g.cutoffIso).run();
-        d1Calls += 1;
-        const changes = res.meta?.changes ?? 0;
-        prunedEvents += changes;
-        if (changes < 500) {
-          g.done = true;
+    if (cursorRow?.value_json) {
+      try {
+        const parsed = JSON.parse(cursorRow.value_json) as { last_group_id?: unknown };
+        if (typeof parsed.last_group_id === 'string' && parsed.last_group_id.length > 0) {
+          lastGroupId = parsed.last_group_id;
         }
+      } catch {
+        lastGroupId = null;
       }
     }
   }
 
-  // Recycle any leftover step-5 budget back to step 4 if global backlog still had rows
-  if (globalHasMore) {
-    while (d1Calls < MAX_CRON_D1_CALLS) {
-      const res = await db.prepare(SQL_Q10_CRON_GLOBAL_PRUNE).bind(globalCutoffIso).run();
-      d1Calls += 1;
-      const changes = res.meta?.changes ?? 0;
-      prunedEvents += changes;
-      if (changes < 500) break;
+  let prunedEvents = 0;
+
+  // 4. Deterministic group_id ASC rotating round-robin prune on WITHOUT ROWID usage_segments + usage_rollups
+  const sorted = perGroupRetention
+    .map((g) => ({
+      groupId: g.groupId,
+      days: g.days,
+      cutoffHour: floorUtcHour(toUtcIso(nowMs - g.days * 86400 * 1000)),
+      segDone: false,
+      rollDone: false,
+    }))
+    .sort((a, b) => (a.groupId < b.groupId ? -1 : a.groupId > b.groupId ? 1 : 0));
+
+  let queue = sorted;
+  if (lastGroupId !== null && sorted.length > 1) {
+    const startIdx = sorted.findIndex((g) => g.groupId > lastGroupId!);
+    if (startIdx > 0) {
+      queue = [...sorted.slice(startIdx), ...sorted.slice(0, startIdx)];
     }
+  }
+
+  const pruneBudget = queue.length > 0 ? MAX_CRON_D1_CALLS - 1 : MAX_CRON_D1_CALLS;
+  let lastProcessedGroupId: string | null = null;
+
+  while (d1Calls < pruneBudget && queue.some((g) => !g.segDone || !g.rollDone)) {
+    let madeProgress = false;
+    for (const g of queue) {
+      if (d1Calls >= pruneBudget) break;
+      if (!g.segDone) {
+        if (d1Calls + 2 > pruneBudget) break;
+        // Atomically bump groups.usage_version ONLY when expired segments exist,
+        // so concurrent backfill rollbacks cannot subtract rollups for cron-deleted segments.
+        const [, segRes] = await db.batch([
+          db
+            .prepare(SQL_CRON_BUMP_USAGE_VERSION_IF_EXPIRED)
+            .bind(g.groupId, g.groupId, g.cutoffHour),
+          db.prepare(SQL_CRON_PRUNE_SEGMENTS).bind(g.groupId, g.groupId, g.cutoffHour),
+        ]);
+        d1Calls += 2;
+        madeProgress = true;
+        lastProcessedGroupId = g.groupId;
+        const rows = (segRes?.results ?? []) as Array<{ event_count: number }>;
+        for (const r of rows) {
+          prunedEvents += Number(r.event_count ?? 0);
+        }
+        if (rows.length < CRON_SEGMENTS_PER_DELETE) {
+          g.segDone = true;
+        }
+      }
+      if (g.segDone && !g.rollDone && d1Calls < pruneBudget) {
+        await db.prepare(SQL_CRON_PRUNE_ROLLUPS).bind(g.groupId, g.cutoffHour).run();
+        d1Calls += 1;
+        madeProgress = true;
+        lastProcessedGroupId = g.groupId;
+        g.rollDone = true;
+      }
+    }
+    if (!madeProgress) break;
+  }
+
+  if (lastProcessedGroupId !== null && d1Calls < MAX_CRON_D1_CALLS) {
+    await db
+      .prepare(SQL_GLOBAL_KV_UPSERT)
+      .bind(CRON_PRUNE_CURSOR_KEY, JSON.stringify({ last_group_id: lastProcessedGroupId }), nowIso)
+      .run();
+    d1Calls += 1;
   }
 
   return {

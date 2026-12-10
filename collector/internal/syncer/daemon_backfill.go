@@ -537,7 +537,8 @@ func (d *Daemon) ListBackfills(groupID string) []spool.BackfillRecord {
 	return d.backfills.List(groupID)
 }
 
-// RollbackBackfill calls DELETE /v1/backfill/:backfill_id on the matching Hub and marks local history rolled back.
+// RollbackBackfill calls DELETE /v1/backfill/:backfill_id on the matching Hub in a loop until
+// has_more == false (each rollback page commits atomically via DB.batch()) and marks local history rolled back.
 func (d *Daemon) RollbackBackfill(ctx context.Context, backfillID, groupID string) (*RollbackBackfillResult, error) {
 	cleanID := strings.TrimSpace(backfillID)
 	if !validBackfillIDRe.MatchString(cleanID) {
@@ -563,26 +564,49 @@ func (d *Daemon) RollbackBackfill(ctx context.Context, backfillID, groupID strin
 		return nil, fmt.Errorf("missing device token for group %q", displayGroupID)
 	}
 
-	resp, err := d.client.RollbackBackfill(ctx, hubURL, token, cleanID)
-	if err != nil {
-		if errors.Is(err, ErrUnauthorized) {
-			d.markGroupRevoked(storageKey)
+	const maxRollbackPaginationIterations = 100
+	totalDeleted := 0
+	var lastResp *model.BackfillRollbackResponse
+	for iter := 0; iter < maxRollbackPaginationIterations; iter++ {
+		resp, err := d.client.RollbackBackfill(ctx, hubURL, token, cleanID)
+		if err != nil {
+			if errors.Is(err, ErrUnauthorized) {
+				d.markGroupRevoked(storageKey)
+			}
+			return nil, fmt.Errorf("rollback %s on group %q: %w", cleanID, displayGroupID, err)
 		}
-		return nil, fmt.Errorf("rollback %s on group %q: %w", cleanID, displayGroupID, err)
+		lastResp = resp
+		totalDeleted += resp.DeletedCount
+		if !resp.HasMore {
+			break
+		}
+	}
+	if lastResp != nil && lastResp.HasMore {
+		return nil, fmt.Errorf("rollback %s on group %q exceeded max pagination iterations (%d) after deleting %d events; retry rollback to finish",
+			cleanID, displayGroupID, maxRollbackPaginationIterations, totalDeleted)
 	}
 
 	if d.backfills != nil {
-		if _, saveErr := d.backfills.MarkRolledBack(cleanID, d.now(), resp.DeletedCount); saveErr != nil {
+		if _, saveErr := d.backfills.MarkRolledBack(cleanID, d.now(), totalDeleted); saveErr != nil {
 			d.logger.Printf("update backfill rollback history error: %v", saveErr)
 		}
 	}
 
+	respID := cleanID
+	serverTime := ""
+	if lastResp != nil {
+		if lastResp.BackfillID != "" {
+			respID = lastResp.BackfillID
+		}
+		serverTime = lastResp.ServerTimeUTC
+	}
+
 	return &RollbackBackfillResult{
-		BackfillID:    resp.BackfillID,
+		BackfillID:    respID,
 		GroupID:       displayGroupID,
 		StorageKey:    storageKey,
-		DeletedCount:  resp.DeletedCount,
-		ServerTimeUTC: resp.ServerTimeUTC,
+		DeletedCount:  totalDeleted,
+		ServerTimeUTC: serverTime,
 	}, nil
 }
 

@@ -33,9 +33,9 @@
 
 1. **创建 D1 并建表**：克隆仓库后进入 `apps/server/`，复制 `wrangler.toml.example` 为 `wrangler.toml`（勿提交含个人 `database_id` 的配置），运行 `npx wrangler d1 create agy-fairshare` 并填入 `database_id`，执行 `npx wrangler d1 migrations apply agy-fairshare --remote`。
 2. **设置口令并上线**：在同一目录运行 `npx wrangler secret put ADMIN_TOKENS` 设置至少 16 位的管理员口令，再回到仓库根目录执行 `pnpm install --frozen-lockfile && pnpm run deploy`。
-3. **初始化家庭组**：打开部署好的网页输入管理员口令登录 → 创建家庭组 → 添加 2~6 位成员的 Google 邮箱 → 把自动生成的**专属看板链接**和**设备注册码**发给家人。
+3. **初始化家庭组**：打开部署好的网页输入 `ADMIN_TOKENS` 管理员口令登录（平台管理员统一用该口令管理所有家庭组）→ 创建家庭组 → 添加 2~6 位成员的 Google 邮箱 → 把自动生成的**成员个人看板链接**和**设备注册码**发给家人。
 
-> 完整图文/命令步骤（含升级、Webhook 通知、D1 备份）：[管理员部署指南（DEPLOYMENT.md）](./docs/DEPLOYMENT.md)
+> 完整图文/命令步骤（含从旧版 `usage_events` 干净重置升级、Webhook 通知、D1 备份）：[管理员部署指南（DEPLOYMENT.md）](./docs/DEPLOYMENT.md)
 
 ### 家庭成员（每台电脑 3 步接入）
 
@@ -82,15 +82,21 @@
 5. **梯度提醒，不放任超额**：
    - `80% ≤ 进度 < 95%` 提前预警 → `95% ≤ 进度 < 100%` 临近红线 → `≥ 100%` 立刻告警 → 超额后每多用 **3% 个人份额**（或每 **10 分钟**）追告一次，支持企业微信 / 飞书 / Telegram / 通用 Webhook。
 
+6. **为什么免费版 Cloudflare D1 绝对用不爆（分段存储 + 实测裕量）**：
+   - D1 用 **`usage_segments`（按小时装袋的原始明细）+ `usage_rollups`（按小时累计账本，0 二级索引）** 替代单条流水表：实时上传 30 条记录只需 **8 次数据库写入**（旧版需 180+ 次，暴降 **>22 倍**）；
+   - 全库统一按 **UTC** 存算，查任意时间窗只拆首尾两个零头小时、中间整小时直接读汇总账本，**100% 秒级精确且换时区零重建**；
+   - 本地真实 Miniflare D1 实测推算：6 人重度满载（每日 18k~36k 次调用）仅占用 Cloudflare 免费版每日写入上限的 **10.4%~17.6%**（详见 [DESIGN.md §5~6](./docs/DESIGN.md#5-存储与查询设计为什么-cloudflare-免费版绝对用不爆)）。
+7. **中英双语看板 & 明细拆解**：Web UI 支持右上角切换 **中文 / EN**（CLI 支持 `--lang zh|en`）；支持 **总览**、**消费明细**（`5h` / `今天` / `7天` / `30天` 汇总分析 + **最近调用 Recent Calls** + 模型费率）及 **我的设备**。
+
 ---
 
 ## 整体组成与 4 端采集来源
 
 | 部分                          | 装在哪                                                                     | 核心职责                                                                                                                                                    |
 | :---------------------------- | :------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **本机采集程序（Go 单文件）** | 每位成员电脑（macOS / Windows / Linux / SSH）                              | **零文本日志抓取（Zero Log Scraping）**，全靠结构化状态与显式授权识别 App / IDE / CLI / T3 Code；断网休眠自动补传；支持 `backfill` 补账与 `--rollback` 撤回 |
-| **云端 Hub + 网页看板**       | Cloudflare Workers + D1（全组 1 份，**8 张表**）                           | 汇总双窗额度、校准容量、推送群提醒、按保留期每日自动清理；手机/电脑打开专属链接免密查看                                                                     |
-| **可选原生插件（`plugin/`）** | `~/.gemini/config/plugins/agy-fairshare`（`agy-fairshare install-plugin`） | `<50ms` 本地只读，写入不可逆 SHA-256 `0600` 逐轮书签表防同窗口切号串账，超额时在对话内本地提示                                                              |
+| **本机采集程序（Go 单文件）** | 每位成员电脑（macOS / Windows / Linux / SSH）                              | **零文本日志抓取（Zero Log Scraping）**，本机 `~/.agy-fairshare/` 收敛为 5 项整洁目录（`config.json` / `tokens.json` / `state/` / `spool/` / `logs/`）；断网休眠自动补传；支持 `backfill` 补账与 `--rollback` 撤回 |
+| **云端 Hub + 网页看板**       | Cloudflare Workers + D1（全组 1 份，**9 张表、0 触发器**）                 | 分段存储 + 汇总双窗额度、校准容量、推送群提醒、按保留期每日自动清理；成员打开个人链接免密查看                                                               |
+| **可选原生插件（`plugin/`）** | `~/.gemini/config/plugins/agy-fairshare`（`agy-fairshare install-plugin`） | `<50ms` 本地只读，写入不可逆 SHA-256 `0600` 逐轮书签表（`state/turn-accounts.jsonl`）防同窗口切号串账，超额时在对话内本地提示                               |
 
 ### 4 端身份识别策略与采集来源
 
@@ -123,13 +129,14 @@
 
 | 命令                                                                             | 作用                                                                                                                |
 | :------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------ |
+| `agy-fairshare [--lang zh\|en] <cmd>`                                            | 全 CLI 命令支持 `--lang zh` / `--lang en` 切换中英文输出（或设 `AGY_FAIRSHARE_LANG`）                               |
 | `agy-fairshare enroll --hub <URL> --code <CODE>`                                 | 注册设备、匹配家庭邮箱并引导单账号信任（支持 `--trust-cli`、`--non-interactive`；插件与服务请用下面的独立命令安装） |
 | `agy-fairshare install-plugin` / `uninstall-plugin`                              | 跨平台一键安装或卸载原生 Antigravity 插件                                                                           |
 | `agy-fairshare service <install\|uninstall\|start\|stop\|restart\|status\|logs>` | 管理开机/登录后台常驻服务与运行日志                                                                                 |
 | `agy-fairshare doctor [--redact] [--json]`                                       | 8 项本地配置、4 端识别、插件、服务与 Hub 连通性体检（加 `--redact` 脱敏邮箱）                                       |
 | `agy-fairshare trust [--t3 <id>] [--cli] [--untrust]`                            | 随时增删单账号信任的 T3 实例或 CLI                                                                                  |
 | `agy-fairshare status [--group <id>] [--json]`                                   | 查看本机缓存的 5h / 7d 窗口余量与个人进度                                                                           |
-| `agy-fairshare backfill --since <RFC3339> [--dry-run]`                           | 按时间段/端补报历史用量；支持 `--list` 查看批次与 `--rollback <id>` 撤回                                            |
+| `agy-fairshare backfill [--days N \| --since <RFC3339>] [--dry-run]`             | 按最近天数或时间段补报历史用量；支持 `--list` 查看批次与 `--rollback <id>` 撤回                                     |
 | `agy-fairshare uninstall [--purge] [--yes]`                                      | 一键停止服务、移除插件并可选清理 `~/.agy-fairshare` 本地数据                                                        |
 
 ---

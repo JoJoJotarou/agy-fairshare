@@ -78,12 +78,19 @@ agy-fairshare doctor              # 8 项健康体检（分享截图可加 --red
 
 ### 注册时会发生什么？
 
-1. **自动匹配家庭邮箱**：Hub 会在注册响应中返回你在该家庭组登记的 Google 邮箱，自动写入本机 `~/.agy-fairshare/device-config.json` 的 `family_emails` 白名单（仅存本机，不写入运行日志、绝不再上传）。
+1. **自动匹配家庭邮箱**：Hub 会在注册响应中返回你在该家庭组登记的 Google 邮箱，自动写入本机 `~/.agy-fairshare/config.json` 的 `family_emails` 白名单（仅存本机，不写入运行日志、绝不再上传）；设备 Bearer Token 单独保存在 `0600` 权限的 `~/.agy-fairshare/tokens.json` 中。
+   本机数据目录始终保持整洁的 **5 项结构**（`~/.agy-fairshare/`）：
+   - `config.json`：设备配置、本地白名单与单账号信任名单（及可选 `"lang": "zh" | "en"`）
+   - `tokens.json`：`0600` 设备鉴权密钥（与配置分离）
+   - `state/`：本机额度缓存 `quota-*.json`、扫描游标 `scan.json`、同步水印 `sync.json`、补账历史 `backfills.json`、插件书签 `turn-accounts.jsonl` 等
+   - `spool/`：断网离线队列与异常隔离目录 `spool/quarantine/`
+   - `logs/`：后台常驻运行日志 `collector.log`
 2. **交互式单账号引导（无需手改 JSON）**：如果本机还没有生成 CLI 或 T3 实例的本地 OAuth token 文件，`enroll` 会自动探测到：
    - 本机 **T3 Code** 中的各 Antigravity 实例（直接显示你在 T3 界面里命名的友好名称，例如 `Antigravity` / `Ultra`）
    - 本机 **Antigravity CLI**（`~/.gemini/antigravity-cli/brain`）
      并向你确认是否仅在这些端里使用当前家庭账号（`[y/N]`）。回答 `y` 后会自动写入 `t3_instances` 或 `trusted_clients: ["antigravity-cli"]`。
 3. **非交互 / 脚本化注册**：CI 或脚本环境可加 `--non-interactive`，按需配合 `--trust-cli` 或 `--t3-instance <id>`。
+4. **CLI 中英双语切换**：任意子命令均支持 `--lang zh` 或 `--lang en`（例如 `agy-fairshare --lang en doctor`），也可通过环境变量 `AGY_FAIRSHARE_LANG=zh|en` 或 `config.json` 中的 `"lang"` 字段固定语言，未指定时自动跟随系统区域设置。
 
 ### 注册后随时调整信任名单（`trust`）
 
@@ -121,7 +128,7 @@ agy-fairshare service uninstall    # 卸载自启服务（保留配置文件）
 | :--------------------- | :--------------------------------------------------- | :------------------------------------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------- |
 | **macOS**              | `launchd`（`com.agy-fairshare.collector`）           | `~/Library/LaunchAgents/com.agy-fairshare.collector.plist`    | 登录桌面自动启动，异常退出自动拉起                                                                                                              |
 | **Linux / Remote SSH** | `systemd --user`（`agy-fairshare.service`）          | `~/.config/systemd/user/agy-fairshare.service`                | **远程 SSH 必看**：若退出 SSH 后进程被系统回收，请执行一次 `sudo loginctl enable-linger $USER`（`service install` / `status` 会自动检测并提示） |
-| **Windows**            | 任务计划程序（`agy-fairshare`）+ 隐藏窗口 VBS 启动器 | `~/.agy-fairshare/collector-launch.vbs` + `collector-run.cmd` | `ONLOGON` 登录静默后台启动，不弹黑框                                                                                                            |
+| **Windows**            | 任务计划程序（`agy-fairshare`）+ 隐藏窗口 VBS 启动器 | `~/.agy-fairshare/state/collector-launch.vbs` + `state/collector-run.cmd` | `ONLOGON` 登录静默后台启动，不弹黑框                                                                                                            |
 
 ---
 
@@ -172,20 +179,23 @@ agy-fairshare service uninstall    # 卸载自启服务（保留配置文件）
 
 - Antigravity IDE `2.10.0` 起与桌面 App 共用 `~/.gemini/antigravity/brain`，但两者登录态各自独立保存在 `state.vscdb` 与 `app_storage.json` 中，采集程序会严格按端分别校验，**永不借用 App 凭证去记 IDE 的账**。
 - **重要避坑**：**不要在 Antigravity IDE 的内置终端里用命令启动桌面 App**（桌面 App 会继承 IDE 注入的 `VSCODE_*` 环境变量，影响进程环境识别）。如需同时使用，请直接从系统启动台 / 桌面快捷方式打开桌面 App。
-- 如果你在同一个聊天窗口内交替登录家庭号与个人号，请务必执行一次 `agy-fairshare install-plugin` 安装原生插件，插件会在发消息前自动将当前账号摘要以 SHA-256 书签写入 `~/.agy-fairshare/turn-accounts.jsonl`（`0600` 权限，自动压缩清理，零明文泄露）。
+- 如果你在同一个聊天窗口内交替登录家庭号与个人号，请务必执行一次 `agy-fairshare install-plugin` 安装原生插件，插件会在发消息前自动将当前账号摘要以 SHA-256 书签写入 `~/.agy-fairshare/state/turn-accounts.jsonl`（`0600` 权限，自动压缩清理，零明文泄露）。
 
 ---
 
 ## 5. 网页看板怎么看与公平规则
 
-手机或电脑打开管理员发给你的**专属看板链接**，首页只放最关键的三块信息（所有时间自动按本地时区显示倒计时）：
+手机或电脑打开管理员发给你的**个人专属看板链接**（`/#token=...`；平台管理员则统一使用 `ADMIN_TOKENS` 登录管理）。页面右上角可随时切换 **中文 / EN** 双语界面，所有时间自动按本地时区显示倒计时，切后台隐藏标签页时自动停止轮询以节省额度：
 
-1. **全家还剩多少（官方水位）**：显示 **Gemini 池** 和 **Claude 3P 池** 的 5 小时、7 天剩余 `%` 和重置倒计时，以及独立计算的 **「未上报差额 %」**（不会平摊到已装机成员头上）。
-2. **每人用了多少（同一把尺）**：同时展示**估算用量金额（`api_usd`）**和叠加倍率后的**占总池百分比 / 个人份额进度**（例如 `Gemini 4 Carbon` 按 `3×` 计额）。
-3. **当前状态红绿灯与 7 日末期共享**：
+1. **总览（Overview）**：展示 **Gemini 池** 和 **Claude 3P 池** 的 5 小时、7 天剩余 `%`、重置倒计时与 **「未上报差额 %」**，以及每位成员的**估算用量金额（`api_usd`）**、**计额金额（`quota_usd`）**和个人份额进度红绿灯：
    - 🟢 **正常（`< 80%`）** → 🟡 **提前预警（`80% ≤ 进度 < 95%`）** → 🟠 **临近红线（`95% ≤ 进度 < 100%`）** → 🔴 **触顶告警（`≥ 100%`）**（继续超额时每多超 `3%` 个人份额或每 `10` 分钟追告一次）。
    - **7 日份额硬上限**：7 天个人份额用完后，新的 5 小时周期分配额度自动降为 `$0`，把物理额度留给还有 7 天余量的家人。
-   - **7 日末期余量共享（默认关闭）**：仅作用于 **7 天窗口**（5 小时窗口不开放末期借用）。管理员可在 Web UI「组设置」按需开启（`1~72` 小时）；开启后，仅在 7 天周期重置前最后 `N` 小时内放开剩余共享且不触发 7 天超额提醒。
+   - **7 日末期余量共享（默认关闭）**：仅作用于 **7 天窗口**（5 小时窗口不开放末期借用）。管理员可在「设置 -> 组设置」按需开启（`1~72` 小时）；开启后，仅在 7 天周期重置前最后 `N` 小时内放开剩余共享且不触发 7 天超额提醒。
+2. **消费明细（Breakdown）**：内置三个子视图，支持按 **`5h` / `今天` / `7天` / `30天`** 四个时间范围筛选（其中 `30天` 关闭自动轮询，切换或手动刷新即刻拉取）：
+   - **汇总分析（Summary）**：每日消耗趋势柱状图 + 按「成员 × 客户端 × 模型」拆解表格；
+   - **最近调用（Recent Calls）**：按时间倒序分页查看每一条脱敏后的 AI 调用（支持按成员和额度池筛选，不含任何对话内容）；
+   - **模型费率（Model Rates）**：查看当前各模型的 API 单价与计额倍率（管理员可跳转修改）。
+3. **我的设备（My Devices）**：自助查看已接入设备、在线状态与最近同步水印，也可自己签发新设备接入命令。
 
 也可以随时在终端快速查看本机缓存的状态摘要：
 
@@ -200,10 +210,11 @@ agy-fairshare status
 周中刚装上采集程序，希望把前面几天确定只用家庭号产生的使用记录补算进账本时：
 
 ```sh
-# 1. 先本地预览条数与估算金额（不上传任何数据）
-agy-fairshare backfill --since "2026-12-07T10:00:00+08:00" --dry-run
+# 1. 先本地预览最近 7 天的条数与估算金额（不上传任何数据）
+agy-fairshare backfill --days 7 --dry-run
 
-# 2. 按需限定结束时间、客户端或仅补有书签/归属标记的记录
+# 2. 确认无误后补传最近 7 天（或用 --since 指定精确起始时刻）
+agy-fairshare backfill --days 7
 agy-fairshare backfill --since "2026-12-07T10:00:00+08:00" --until "2026-12-08T00:00:00+08:00" --source antigravity-app,t3-code
 
 # 3. 仅补报可明确验证归属家庭号的记录（跳过无法证明归属的老记录）
@@ -244,7 +255,7 @@ agy-fairshare doctor --json
 2. **Linux / Remote SSH 断开连接后后台同步停止**：
    - 运行 `sudo loginctl enable-linger $USER`，然后 `agy-fairshare service restart`。
 3. **官方剩余 `%` 在 `agy-fairshare status` 里暂时没变化**：
-   - 确认本机安装了 `agy` CLI（`agy usage --json` 可正常输出）或启用了 T3 Code（`~/.t3/caches/*.json`）；未用完本地缓存周期（默认 `300s`）或离线时仅补传用量明细，联网后自动同步最新快照。
+   - 确认本机安装了 `agy` CLI（`agy usage --json` 可正常输出）或启用了 T3 Code（`~/.t3/caches/*.json`）；本机状态轮询默认 `180s`（3 分钟）、服务端全组 `state_cache` 默认 `900s`（15 分钟，新上报消耗或水位变化时会刷新 `state_version` 触发重算），离线时先记入本地 `spool/` 队列，联网后自动补传并同步最新快照。
 4. **`hub` 检查返回 `401` / 设备被吊销**：
    - 管理员在 Web UI 中吊销了该设备或移除了成员。需要重新接入时，找管理员签发新的注册码重新运行 `agy-fairshare enroll`（老的异常本地队列会自动隔离，不会污染新身份）。
 

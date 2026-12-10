@@ -20,12 +20,13 @@ import (
 )
 
 const (
-	defaultScanInterval        = 5 * time.Second
-	defaultMaintenanceInterval = 5 * time.Minute
-	defaultFutureMaxRetries    = 5
-	defaultFutureMaxTTL        = 10 * time.Minute
-	defaultFutureRetryBackoff  = 15 * time.Second
-	DefaultMaxLogBytes         = int64(5 << 20) // 5 MiB
+	defaultScanInterval         = 5 * time.Second
+	defaultMaintenanceInterval  = 5 * time.Minute
+	defaultFutureMaxRetries     = 5
+	defaultFutureMaxTTL         = 10 * time.Minute
+	defaultFutureRetryBackoff   = 15 * time.Second
+	defaultImmediateFlushEvents = 50
+	DefaultMaxLogBytes          = int64(5 << 20) // 5 MiB
 )
 
 // IdentityHint represents the strictly in-memory local account identity for a watch source.
@@ -47,6 +48,13 @@ type futureRetryState struct {
 	attempts  int
 }
 
+type sentAnchorSnapshot struct {
+	remainingPct float64
+	resetAt      *string
+	source       string
+	sentAt       time.Time
+}
+
 type groupRuntime struct {
 	binding                   config.GroupBinding
 	token                     string
@@ -54,6 +62,7 @@ type groupRuntime struct {
 	etag                      string
 	lastStatePoll             time.Time
 	lastAnchorSent            time.Time
+	lastSentAnchors           map[string]sentAnchorSnapshot
 	lastCLIProbe              time.Time
 	cliProbeFails             int
 	nextCLIProbeAfter         time.Time
@@ -419,6 +428,7 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 			binding:                   g,
 			token:                     tok,
 			revoked:                   isRevoked,
+			lastSentAnchors:           make(map[string]sentAnchorSnapshot),
 			lastConfirmedFlushedUntil: confirmedWM,
 			futureRetries:             make(map[string]futureRetryState),
 		}
@@ -665,7 +675,7 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 		}
 		d.pollStatesInternal(ctx, true)
 	}
-	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+	if err := d.ProbeCLIQuotaAnchors(ctx, true); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
@@ -677,11 +687,11 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
 	now := d.now()
 	debounce := time.Duration(d.cfg.Upload.DebounceSeconds) * time.Second
 	if debounce <= 0 {
-		debounce = 2 * time.Second
+		debounce = time.Duration(config.DefaultDebounceSeconds) * time.Second
 	}
 	maxBatchWait := time.Duration(d.cfg.Upload.MaxBatchSeconds) * time.Second
 	if maxBatchWait <= 0 {
-		maxBatchWait = 15 * time.Second
+		maxBatchWait = time.Duration(config.DefaultMaxBatchSeconds) * time.Second
 	}
 
 	var errs []error
@@ -722,7 +732,7 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
 			continue
 		}
 
-		if !force && !lastQ.IsZero() {
+		if !force && pendingCount < defaultImmediateFlushEvents && !lastQ.IsZero() {
 			debounced := now.Sub(lastQ) >= debounce
 			maxWaited := !firstQ.IsZero() && now.Sub(firstQ) >= maxBatchWait
 			if !debounced && !maxWaited {
@@ -737,7 +747,6 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
 			targetWM = scannedAt
 		}
 
-		flushedAny := false
 		hadFailure := false
 		deferredIDs := make(map[string]struct{})
 
@@ -777,10 +786,7 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
 			// P1-6: Only the final chunk that drains the entire queue (with no ErrSpoolFull backpressure)
 			// may carry targetWM (scannedAt). Intermediate or blocked chunks carry lastConfirmedFlushedUntil!
 			isFinalChunk := !spoolBlocked && len(deferredIDs) == 0 && len(events) == remAll
-			sentAny, chunkErr := d.sendLiveChunkWithSplit(ctx, groupID, hubURL, token, events, confirmedWM, targetWM, isFinalChunk, deferredIDs)
-			if sentAny {
-				flushedAny = true
-			}
+			_, chunkErr := d.sendLiveChunkWithSplit(ctx, groupID, hubURL, token, events, confirmedWM, targetWM, isFinalChunk, deferredIDs)
 			if chunkErr != nil {
 				if errors.Is(chunkErr, ErrUnauthorized) {
 					d.markGroupRevoked(groupID)
@@ -808,11 +814,6 @@ func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
 				// Back off ONLY live flush retries for future_timestamp items; NEVER stall PollStates!
 				d.recordFlushOnlyBackoff(groupID, d.now())
 			}
-		}
-
-		// After a successful upload, proactively refresh /v1/state once.
-		if flushedAny && !d.IsGroupRevoked(groupID) {
-			d.pollGroupState(ctx, groupID)
 		}
 	}
 
@@ -842,6 +843,7 @@ func (d *Daemon) sendLiveChunkWithSplit(
 	now := d.now()
 	batch := model.IngestBatch{
 		SchemaVersion:    model.SchemaVersion,
+		BatchID:          model.DeterministicBatchID(chunk),
 		ClientSentAt:     now.Format("2006-01-02T15:04:05Z"),
 		LogsFlushedUntil: wm.UTC().Format("2006-01-02T15:04:05Z"),
 		AgentVersion:     d.client.agentVersion(),
@@ -1027,7 +1029,7 @@ func (d *Daemon) PollStates(ctx context.Context, force bool) {
 func (d *Daemon) pollStatesInternal(ctx context.Context, force bool) bool {
 	pollEvery := time.Duration(d.cfg.Upload.StatePollSeconds) * time.Second
 	if pollEvery <= 0 {
-		pollEvery = 60 * time.Second
+		pollEvery = time.Duration(config.DefaultStatePollSeconds) * time.Second
 	}
 	now := d.now()
 	anyEmailUpdated := false

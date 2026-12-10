@@ -13,6 +13,7 @@ export const SCHEMA_VER_RE = /^2\.[0-9]+\.[0-9]+$/;
 export const USER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const GROUP_OR_DEVICE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const EVENT_ID_RE = /^[0-9a-f]{64}$/;
+export const BATCH_ID_RE = /^[a-zA-Z0-9._:-]+$/;
 export const BACKFILL_ID_RE = /^bf_[A-Za-z0-9_-]{8,48}$/;
 
 export function isValidUtcIso(val: unknown): val is string {
@@ -211,6 +212,8 @@ export const ErrorCodeSchema = z.enum([
   'csrf_rejected',
   'not_found',
   'conflict',
+  'ingest_conflict_retry',
+  'service_unavailable',
   'payload_too_large',
   'internal_error',
 ]);
@@ -412,6 +415,7 @@ export const UsageEventInputSchema = z.strictObject({
 export const IngestBatchRequestSchema = z
   .strictObject({
     schema_version: SchemaVersionSchema,
+    batch_id: z.string().min(8).max(96).regex(BATCH_ID_RE).optional(),
     client_sent_at: UtcIsoSchema,
     logs_flushed_until: UtcIsoSchema,
     agent_version: z.string().min(1).max(32),

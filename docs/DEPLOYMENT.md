@@ -56,7 +56,7 @@ cp apps/server/wrangler.toml.example apps/server/wrangler.toml
 
 3. 打开 `apps/server/wrangler.toml`，将 `REPLACE_WITH_YOUR_D1_DATABASE_ID` 替换成上一步生成的真实 `database_id`（保留 `migrations_dir = "migrations"`）。
 
-4. 对远程 D1 执行表结构迁移（共创建 **8 张表**：`groups`、`members`、`devices`、`web_sessions`、`usage_events`、`quota_windows`、`config_kv`、`global_kv`）：
+4. 对远程 D1 执行表结构迁移（共创建 **9 张表、0 个触发器、10 个二级索引**：`groups`、`members`、`devices`、`web_sessions`、`usage_segments`、`usage_rollups`、`quota_windows`、`config_kv`、`global_kv`）：
    ```sh
    npx wrangler d1 migrations apply agy-fairshare --remote
    ```
@@ -117,29 +117,115 @@ pnpm run deploy
 
 ## 6. 首次打开 Web UI 完成初始化
 
-在浏览器打开部署好的 Worker 地址（建议先通过环境变量或浏览器访问验证首页能正常打开）：
+在浏览器打开部署好的 Worker 地址（支持右上角一键切换 **中文 / EN** 双语界面）：
 
-1. **输入管理员口令登录**：粘贴第 4 步设置的 `ADMIN_TOKENS`。
+1. **使用管理员口令登录（单平台管理员模型）**：粘贴第 4 步设置的 `ADMIN_TOKENS`。平台管理员统一通过 `ADMIN_TOKENS` 登录管理一个或多个家庭组（无单独的管理员魔术链接）。
 2. **创建家庭组**：
    - 填写家庭组名称（如 `我们家`）；
    - 选择官方订阅档位：`Pro (1x)`、`Ultra (5x)`、`Ultra (20x)`；
-   - 选择统计时区（默认 `Asia/Shanghai`）。
+   - 选择统计时区（默认 `Asia/Shanghai`；云端全用 UTC 存储，后续随时改时区无需重建数据库）。
 3. **添加家庭成员（2~6 人）**：
-   - 进入「成员与份额」，点击「+ 添加成员」；
+   - 进入「设置 -> 成员与份额」，点击「+ 添加成员」；
    - 输入成员昵称与该成员用于家庭订阅的 **Google 邮箱**（邮箱仅在成员本机做白名单比对，不用于向 Google 发起任何请求）；
    - 设置份额模式（默认全员均分，也可切换自定义权重；休假成员可暂时把份额设为 `0`）。
-4. **分发专属链接与设备注册码**：
-   - 添加成员后，系统会生成该成员的**专属看板链接**，直接复制发给家人，家人用手机或电脑浏览器点开即可免密进入；
-   - 成员打开专属链接后，可在看板内直接查看引导并自助生成/使用设备接入命令；管理员也可以在「成员与份额」或「设备管理」为其签发一次性设备注册码。
+4. **分发成员专属链接与设备注册码**：
+   - 添加成员后，系统会生成该成员的**个人专属看板链接**（`/#token=...`），复制发给家人即可免密打开查看「总览 / 消费明细（`5h / 今天 / 7天 / 30天` + `最近调用` + `模型费率`）/ 我的设备」；
+   - 成员打开专属链接后，可在「我的设备」里直接查看引导并自助签发设备接入命令；管理员也可以在「成员与份额」或「设备管理」为其签发一次性设备注册码。
 5. **按需配置群提醒与公平参数（「组设置」）**：
    - **预警阈值与群机器人通知**：支持 **企业微信 Webhook**、**飞书 Webhook**（可选加签密钥）、**Telegram Bot**（Bot Token + 负整数群 `Chat ID`）和**通用 Webhook**。保存后可点击测试按钮验证是否正常推送。
    - **7 日末期余量共享**：**默认关闭**（仅作用于 7 日窗口；5 小时窗口不开放末期共享）。如果你们希望在 7 天周期重置前最后 `1~72` 小时内放开个人上限、大家共同消耗未用完的余量以免清零浪费，可以在「组设置」里手动开启。
 
 ---
 
-## 7. 日常升级与 D1 备份
+## 7. 从旧版 `usage_events` 结构升级（不兼容旧表，干净重置指南）
 
-### 安全升级 Hub
+如果你之前部署过老版本（数据库里还是单条写入的 `usage_events` 表），新版已将存储架构升级为 **`usage_segments` + `usage_rollups`**，把 D1 写入行数降到原来的 **1/22 以下**以保住 Cloudflare 免费额度。**新旧表结构不兼容，也不保留历史明细迁移**，请按下面 3 步干净重置上线：
+
+### 第 1 步：拉取新版代码、重建远程 D1 并执行新迁移（约 1 分钟）
+
+```sh
+cd agy-fairshare
+git pull
+pnpm install --frozen-lockfile
+
+cd apps/server
+
+# （可选）若想留一份旧库归档备份：
+npx wrangler d1 export agy-fairshare --remote --output=legacy-backup-$(date +%F).sql
+
+# 删除旧 D1 并新建同名干净数据库
+npx wrangler d1 delete agy-fairshare --skip-confirmation
+npx wrangler d1 create agy-fairshare
+```
+
+把新输出的 `database_id` 填回 `apps/server/wrangler.toml`，然后应用新的 `0001_initial.sql` 并重新部署 Worker：
+
+```sh
+npx wrangler d1 migrations apply agy-fairshare --remote
+npx wrangler secret put ADMIN_TOKENS   # 若曾改名或新建 Worker，请确认管理员口令已写入
+cd ../..
+pnpm run deploy
+```
+
+> 完成后打开网页，按第 6 节重新创建家庭组、添加成员并生成新的成员链接与注册码。
+
+### 第 2 步：升级成员电脑上的 Go 采集器（切换为 5 项整洁目录）
+
+新版采集器把本机 `~/.agy-fairshare/` 收敛为干净的 **5 项目录结构**：
+
+- `config.json`（设备配置、本地家庭邮箱白名单与单账号信任）
+- `tokens.json`（`0600` 权限独立存放设备 Bearer Token）
+- `state/`（本地额度缓存 `quota-*.json`、扫描游标、同步水印、插件书签 `turn-accounts.jsonl` 等）
+- `spool/`（离线补传队列与隔离目录）
+- `logs/`（后台日志 `collector.log`）
+
+成员在自己电脑上依次执行：
+
+```sh
+# 1. 先停掉旧服务并彻底清理老版平铺配置文件（~/.agy-fairshare/device-config.json 等）
+agy-fairshare uninstall --purge --yes
+
+# 2. 安装最新版采集程序（macOS / Linux / SSH；Windows 请用 install.ps1）
+curl -fsSL https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/install.sh | sh
+
+# 3. 用新注册码接入，并重装插件与自启服务
+agy-fairshare enroll --hub "https://your-family.workers.dev" --code "NEW_ENROLL_CODE"
+agy-fairshare install-plugin
+agy-fairshare service install
+agy-fairshare doctor
+```
+
+### 第 3 步：（可选）补回最近 7 天的本地历史消耗
+
+如果成员需要把最近 7 天本地客户端里已有的历史消耗补回新看板，**只确认该期间一直使用家庭号后**执行：
+
+```sh
+# 先本地预览（不上传）
+agy-fairshare backfill --days 7 --dry-run
+
+# 确认无误后补传最近 7 天（可加 --owned-only 仅补有归属标记的记录）
+agy-fairshare backfill --days 7
+```
+
+---
+
+## 8. Cloudflare 免费版额度与 6 人实测参考
+
+以下基于本地真实 Miniflare D1 对新架构的实测结果推算（完整分接口实测表见 [DESIGN.md §6](./DESIGN.md#6-cloudflare-免费额度边界与真实-miniflare-实测数据)）：
+
+| 6 人重度满载场景（Ultra 20×，默认 30 天保留） | 请求数 / 天（限 100k） | `rows_read` / 天（限 5M） | `rows_written` / 天（限 100k） | D1 体积（限 500 MB） |
+| :--- | ---: | ---: | ---: | ---: |
+| **场景 A：18,000 条调用 / 天**（3k/人/天） | ~4,330（4.3%） | ~288k（5.8%） | ~10.4k（10.4%） | ~170 MB（34%） |
+| **场景 B：36,000 条调用 / 天**（6 人全拉满 Ultra 20× 7d） | ~4,930（4.9%） | ~313k（6.3%） | ~17.6k（17.6%） | ~340 MB（68%） |
+
+> [!TIP]
+> 「5M 读取 / 100k 写入 / 100k 请求 / 5 Cron」为 **Cloudflare 账号内共享额度**，「500 MB」为**单库上限**。如果你们组追求更小的库体积，可在「组设置」把 `retention_days` 调到 `14` 天（36k/天仅占 ~160 MB）。
+
+---
+
+## 9. 日常升级与 D1 备份
+
+### 安全升级 Hub（新版本内常规升级）
 
 ```sh
 cd agy-fairshare

@@ -289,6 +289,7 @@ export interface DailyTrendItem {
 export interface BreakdownResponse {
   group_id: string;
   range: BreakdownRange;
+  state_version?: number;
   window_start: string;
   window_end: string;
   computed_at: string;
@@ -326,6 +327,7 @@ export interface IngestBatchResponse {
 export interface BackfillRollbackResponse {
   backfill_id: string;
   deleted_count: number;
+  has_more?: boolean;
   server_time_utc: string;
 }
 
@@ -366,6 +368,10 @@ export interface AuthContext {
   groupId: string | null;
   userId: string | null;
   deviceId?: string;
+  deviceOs?: DeviceOS;
+  lastSeenAt?: string;
+  logsFlushedUntil?: string;
+  clockSkewMs?: number;
   tokenHash?: string;
   sessionHash?: string;
   credentialHash?: string;

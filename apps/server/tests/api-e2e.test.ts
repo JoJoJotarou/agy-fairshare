@@ -3,6 +3,7 @@ import { createApp, runScheduledCleanup } from '../src/app.js';
 import { createDefaultGroupConfig, groupNotifierEnvPrefix, toUtcIso } from '../src/defaults.js';
 import type { Env } from '../src/types.js';
 import { createTestD1, type SqliteD1Mock } from './d1Mock.js';
+import { insertTestSegment } from './test-helpers.js';
 
 const ADMIN_TOKEN = 'admin_super_secret_token_2026';
 
@@ -817,13 +818,24 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
       }),
     });
 
-    await db
-      .prepare(
-        `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
-         VALUES ('home-ultra', ?, 'alice', 'alice-mac', 't3-code', 'gemini-4-neon', 'gemini', 100, 0, 0, 100, 0.01, 1.0, 0.01, 0, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')`,
-      )
-      .bind(makeEventId(901))
-      .run();
+    insertTestSegment(db, {
+      groupId: 'home-ultra',
+      userId: 'alice',
+      deviceId: 'alice-mac',
+      ingestedAt: '2026-10-01T00:00:00Z',
+      events: [
+        {
+          eventId: makeEventId(901),
+          eventTs: '2026-10-01T00:00:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 100,
+          outputTokens: 100,
+          apiUsd: 0.01,
+          quotaUsd: 0.01,
+        },
+      ],
+    });
 
     await db
       .prepare(
@@ -837,7 +849,7 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     expect(stats.pruned_sessions).toBe(1);
 
     const remainingEvents = await db
-      .prepare(`SELECT COUNT(*) AS cnt FROM usage_events`)
+      .prepare(`SELECT COALESCE(SUM(event_count), 0) AS cnt FROM usage_segments`)
       .first<{ cnt: number }>();
     expect(remainingEvents?.cnt).toBe(1);
   });

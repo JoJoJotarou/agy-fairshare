@@ -1,8 +1,14 @@
 import { QuotaAnchorBatchRequestSchema } from '@agy-fairshare/shared';
 import { Hono } from 'hono';
 import { authenticateDevice, extractBearerToken } from '../auth.js';
-import { processAnchorForWindow } from '../calibration.js';
-import { DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL } from '../db/queries.js';
+import {
+  calibrationKvKey,
+  detectWindowRollover,
+  normalizeAnchorObservedAt,
+  parseCalibrationState,
+  processAnchorForWindow,
+} from '../calibration.js';
+import { DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL, SQL_CONFIG_KV_CAL_RANGE } from '../db/queries.js';
 import { parseUtcMs, toUtcIso } from '../defaults.js';
 import {
   jsonError,
@@ -12,7 +18,8 @@ import {
 } from '../middleware.js';
 import { runPoolLowAlerts } from '../notify.js';
 import { buildBumpStateVersionStatements, getGroupConfig } from '../state.js';
-import type { Env, PoolId } from '../types.js';
+import { hasPoolUsageAfter } from '../storage/usageStore.js';
+import type { CalibrationState, Env, PoolId, QuotaWindowRecord } from '../types.js';
 
 export function createAnchorRoutes(deps: RouteDeps) {
   const router = new Hono<{ Bindings: Env }>();
@@ -66,45 +73,90 @@ export function createAnchorRoutes(deps: RouteDeps) {
       }
     }
 
-    // Atomically verify active device/member/group, record logs_flushed_until, and fetch clock_skew_ms
-    const devUpdate = await c.env.DB.prepare(
-      `UPDATE devices
-       SET last_seen_at = ?,
-           logs_flushed_until = CASE WHEN ? > logs_flushed_until THEN ? ELSE logs_flushed_until END
-       WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}
-       RETURNING clock_skew_ms`,
-    )
-      .bind(
-        nowIso,
-        body.logs_flushed_until,
-        body.logs_flushed_until,
-        auth.groupId,
-        auth.deviceId,
-        auth.tokenHash!,
+    const clockSkewMs = auth.clockSkewMs ?? 0;
+
+    // Prefetch groupConfig, quota_windows, and cal:* states in parallel (zero upfront device write!)
+    const [groupConfig, windowsRes, calRes] = await Promise.all([
+      getGroupConfig(c.env.DB, auth.groupId),
+      c.env.DB.prepare(
+        `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+         FROM quota_windows
+         WHERE group_id = ?`,
       )
-      .run<{ clock_skew_ms: number }>();
+        .bind(auth.groupId)
+        .all<QuotaWindowRecord>(),
+      c.env.DB.prepare(SQL_CONFIG_KV_CAL_RANGE)
+        .bind(auth.groupId)
+        .all<{ key: string; value_json: string }>(),
+    ]);
 
-    if ((devUpdate.meta?.changes ?? 0) === 0) {
-      return jsonError(c, 401, 'unauthorized', 'Device revoked, member removed, or group archived');
+    const winMap = new Map<string, QuotaWindowRecord>();
+    for (const w of windowsRes.results ?? []) {
+      winMap.set(`${w.pool_id}:${w.window_type}`, w);
     }
-    const clockSkewMs = Number(devUpdate.results?.[0]?.clock_skew_ms ?? 0);
 
-    const groupConfig = await getGroupConfig(c.env.DB, auth.groupId);
+    const calMap = new Map<string, CalibrationState>();
+    let hasAnyPendingEnd = false;
+    for (const row of calRes.results ?? []) {
+      const parsedCal = parseCalibrationState(row.value_json);
+      calMap.set(row.key, parsedCal);
+      if (parsedCal.pending_end !== null) {
+        hasAnyPendingEnd = true;
+      }
+    }
+
+    const usageAfterCache = new Map<string, boolean>();
+    const checkUsageAfter = async (poolId: PoolId, afterIso: string): Promise<boolean> => {
+      const cacheKey = `${poolId}\0${afterIso}`;
+      const cached = usageAfterCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+      const hasUsage = await hasPoolUsageAfter(c.env.DB, auth.groupId!, poolId, afterIso);
+      usageAfterCache.set(cacheKey, hasUsage);
+      return hasUsage;
+    };
 
     let updatedWindows = 0;
-    let updated7d = false;
+    let invalidate7d = false;
     let ignoredOutOfOrder = 0;
     let authFailed = false;
     const updatedPools = new Set<PoolId>();
 
     for (const anchor of body.anchors) {
+      const winRow = winMap.get(`${anchor.pool_id}:${anchor.window_type}`);
+      const calState = calMap.get(calibrationKvKey(anchor.pool_id, anchor.window_type));
+      const { obsIso } = normalizeAnchorObservedAt(anchor.observed_at, nowMs, clockSkewMs);
+
+      if (winRow && winRow.observed_at !== null && obsIso <= winRow.observed_at) {
+        ignoredOutOfOrder += 1;
+        continue;
+      }
+
+      // 6-condition no-op gate
+      if (
+        winRow &&
+        winRow.observed_at !== null &&
+        winRow.remaining_pct !== null &&
+        Math.abs(anchor.remaining_pct - winRow.remaining_pct) < 0.01 &&
+        !detectWindowRollover(winRow.reset_at, anchor.reset_at) &&
+        !(winRow.accounting_started_at && winRow.observed_at < winRow.accounting_started_at) &&
+        (calState?.pending_end ?? null) === null &&
+        !(await checkUsageAfter(anchor.pool_id, winRow.observed_at))
+      ) {
+        continue;
+      }
+
       const res = await processAnchorForWindow(
         c.env.DB,
         auth.groupId,
         anchor,
         groupConfig.calibration,
         nowMs,
-        { deviceId: auth.deviceId, tokenHash: auth.tokenHash!, clockSkewMs },
+        {
+          deviceId: auth.deviceId,
+          tokenHash: auth.tokenHash!,
+          clockSkewMs,
+          logsFlushedUntil: body.logs_flushed_until,
+        },
       );
       if (res.authFailed) {
         authFailed = true;
@@ -112,7 +164,9 @@ export function createAnchorRoutes(deps: RouteDeps) {
       }
       if (res.updated) {
         updatedWindows += 1;
-        if (anchor.window_type === '7d') updated7d = true;
+        if (anchor.window_type === '7d' && (res.rolledOver || res.accountingStartedChanged)) {
+          invalidate7d = true;
+        }
         updatedPools.add(anchor.pool_id);
       }
       if (res.ignoredOutOfOrder) ignoredOutOfOrder += 1;
@@ -122,13 +176,45 @@ export function createAnchorRoutes(deps: RouteDeps) {
       return jsonError(c, 401, 'unauthorized', 'Device revoked, member removed, or group archived');
     }
 
-    if (updatedWindows > 0) {
+    if (updatedWindows === 0) {
+      const lastSeenMs = auth.lastSeenAt ? parseUtcMs(auth.lastSeenAt) : 0;
+      const watermarkAdvanced = body.logs_flushed_until > (auth.logsFlushedUntil ?? '');
+      const needsHeartbeat =
+        !Number.isFinite(lastSeenMs) ||
+        nowMs - lastSeenMs >= 180_000 ||
+        (watermarkAdvanced && hasAnyPendingEnd);
+      if (needsHeartbeat) {
+        const devUpdate = await c.env.DB.prepare(
+          `UPDATE devices
+           SET last_seen_at = ?,
+               logs_flushed_until = CASE WHEN ? > logs_flushed_until THEN ? ELSE logs_flushed_until END
+           WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}`,
+        )
+          .bind(
+            nowIso,
+            body.logs_flushed_until,
+            body.logs_flushed_until,
+            auth.groupId,
+            auth.deviceId,
+            auth.tokenHash!,
+          )
+          .run();
+        if ((devUpdate.meta?.changes ?? 0) === 0) {
+          return jsonError(
+            c,
+            401,
+            'unauthorized',
+            'Device revoked, member removed, or group archived',
+          );
+        }
+      }
+    } else {
       await c.env.DB.batch(
         buildBumpStateVersionStatements(
           c.env.DB,
           auth.groupId,
           nowIso,
-          updated7d ? true : 'state_only',
+          invalidate7d ? 'state_and_7d' : 'state_only',
         ),
       );
       const poolList = Array.from(updatedPools);

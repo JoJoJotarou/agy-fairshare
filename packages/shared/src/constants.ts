@@ -315,7 +315,7 @@ export function createDefaultGroupConfig(
       near_limit_pct: 95,
       overspend_step_pct: 3,
       overspend_repeat_minutes: 10,
-      state_cache_seconds: 300,
+      state_cache_seconds: 900,
     },
     calibration: {
       auto_median_samples: 3,

@@ -165,6 +165,10 @@ export async function authenticateDevice(
     device_id: string;
     user_id: string;
     device_status: string;
+    os: DeviceOS;
+    last_seen_at: string;
+    logs_flushed_until: string;
+    clock_skew_ms: number;
     member_status: MemberStatus;
     role: MemberRole;
     group_name: string;
@@ -177,6 +181,10 @@ export async function authenticateDevice(
     groupId: row.group_id,
     userId: row.user_id,
     deviceId: row.device_id,
+    deviceOs: row.os,
+    lastSeenAt: row.last_seen_at,
+    logsFlushedUntil: row.logs_flushed_until,
+    clockSkewMs: Number(row.clock_skew_ms ?? 0),
     tokenHash,
     memberStatus: row.member_status,
   };

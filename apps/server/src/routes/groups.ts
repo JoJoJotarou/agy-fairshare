@@ -497,7 +497,11 @@ export function createGroupRoutes(deps: RouteDeps) {
         groupId,
         ...sessionGuard.binds,
       ),
-      c.env.DB.prepare(`DELETE FROM usage_events WHERE group_id = ?${sessionGuard.sql}`).bind(
+      c.env.DB.prepare(`DELETE FROM usage_segments WHERE group_id = ?${sessionGuard.sql}`).bind(
+        groupId,
+        ...sessionGuard.binds,
+      ),
+      c.env.DB.prepare(`DELETE FROM usage_rollups WHERE group_id = ?${sessionGuard.sql}`).bind(
         groupId,
         ...sessionGuard.binds,
       ),

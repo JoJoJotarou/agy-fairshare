@@ -14,6 +14,7 @@ import {
   ADMIN_TOKEN,
   createServerTestHarness,
   HOME_PREFIX,
+  insertTestSegment,
   makeEventId,
   makeTestUsageEvent,
   type ServerTestHarness,
@@ -59,26 +60,43 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
       )
       .run();
 
-    const insertEv = h.db.sqlite.prepare(
-      `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
-       VALUES (?, ?, 'alice', ?, 't3-code', 'gemini-4-neon', 'gemini', 100, 0, 0, 100, 0.01, 1.0, 0.01, 0, ?, ?)`,
-    );
-    insertEv.run(
-      'old-archived',
-      makeEventId(99000),
-      'old-archived-alice-mac',
-      '2026-11-27T00:00:00Z',
-      '2026-11-27T00:00:00Z',
-    );
+    insertTestSegment(h.db, {
+      groupId: 'old-archived',
+      userId: 'alice',
+      deviceId: 'old-archived-alice-mac',
+      ingestedAt: '2026-11-27T00:00:00Z',
+      events: [
+        {
+          eventId: makeEventId(99000),
+          eventTs: '2026-11-27T00:00:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 100,
+          outputTokens: 100,
+          apiUsd: 0.01,
+          quotaUsd: 0.01,
+        },
+      ],
+    });
     h.db.sqlite.exec('BEGIN');
-    for (let i = 0; i < 2500; i++) {
-      insertEv.run(
-        'home-ultra',
-        makeEventId(10_000 + i),
-        'home-ultra-alice-mac',
-        '2026-10-01T00:00:00Z',
-        '2026-10-01T00:00:00Z',
-      );
+    for (let s = 0; s < 25; s++) {
+      insertTestSegment(h.db, {
+        groupId: 'home-ultra',
+        userId: 'alice',
+        deviceId: 'home-ultra-alice-mac',
+        batchId: `home-ultra-alice-mac:batch_${s}`,
+        ingestedAt: '2026-10-01T00:00:00Z',
+        events: Array.from({ length: 100 }, (_, i) => ({
+          eventId: makeEventId(10_000 + s * 100 + i),
+          eventTs: '2026-10-01T00:00:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini' as const,
+          inputTokens: 100,
+          outputTokens: 100,
+          apiUsd: 0.01,
+          quotaUsd: 0.01,
+        })),
+      });
     }
     h.db.sqlite.exec('COMMIT');
 
@@ -91,9 +109,13 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
     expect(stats.pruned_events).toBe(2501);
 
     const archivedRemaining = h.db.sqlite
-      .prepare(`SELECT COUNT(*) AS cnt FROM usage_events WHERE group_id = 'old-archived'`)
+      .prepare(`SELECT COUNT(*) AS cnt FROM usage_segments WHERE group_id = 'old-archived'`)
       .get() as { cnt: number };
     expect(archivedRemaining.cnt).toBe(0);
+    const archivedRollups = h.db.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM usage_rollups WHERE group_id = 'old-archived'`)
+      .get() as { cnt: number };
+    expect(archivedRollups.cnt).toBe(0);
   });
 
   it('Cron json_valid() guard survives corrupted enroll:* row and step-5 anti-starvation prunes short retention groups', async () => {
@@ -116,29 +138,44 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
       )
       .run();
 
-    const insertEv = h.db.sqlite.prepare(
-      `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
-       VALUES (?, ?, 'alice', ?, 't3-code', 'gemini-4-neon', 'gemini', 10, 0, 0, 10, 0.01, 1.0, 0.01, 0, ?, ?)`,
-    );
     h.db.sqlite.exec('BEGIN');
-    for (let i = 0; i < 20_000; i++) {
-      insertEv.run(
-        'home-ultra',
-        makeEventId(50_000 + i),
-        'home-ultra-alice-mac',
-        '2026-10-01T00:00:00Z',
-        '2026-10-01T00:00:00Z',
-      );
+    for (let s = 0; s < 8000; s++) {
+      insertTestSegment(h.db, {
+        groupId: 'home-ultra',
+        userId: 'alice',
+        deviceId: 'home-ultra-alice-mac',
+        batchId: `home-ultra-alice-mac:huge_${s}`,
+        ingestedAt: '2026-10-01T00:00:00Z',
+        events: [
+          {
+            eventId: makeEventId(50_000 + s),
+            eventTs: '2026-10-01T00:00:00Z',
+            model: 'gemini-4-neon',
+            poolId: 'gemini',
+            inputTokens: 10,
+            outputTokens: 10,
+            apiUsd: 0.01,
+            quotaUsd: 0.01,
+          },
+        ],
+      });
     }
-    for (let i = 0; i < 10; i++) {
-      insertEv.run(
-        'short-ret',
-        makeEventId(90_000 + i),
-        'short-ret-alice-mac',
-        '2026-11-27T00:00:00Z',
-        '2026-11-27T00:00:00Z',
-      );
-    }
+    insertTestSegment(h.db, {
+      groupId: 'short-ret',
+      userId: 'alice',
+      deviceId: 'short-ret-alice-mac',
+      ingestedAt: '2026-11-27T00:00:00Z',
+      events: Array.from({ length: 10 }, (_, i) => ({
+        eventId: makeEventId(90_000 + i),
+        eventTs: '2026-11-27T00:00:00Z',
+        model: 'gemini-4-neon',
+        poolId: 'gemini' as const,
+        inputTokens: 10,
+        outputTokens: 10,
+        apiUsd: 0.01,
+        quotaUsd: 0.01,
+      })),
+    });
     h.db.sqlite.exec('COMMIT');
 
     h.db.queryCount = 0;
@@ -148,9 +185,13 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
     expect(cronStats.pruned_enroll_codes).toBe(1);
 
     const shortRem = h.db.sqlite
-      .prepare(`SELECT COUNT(*) AS cnt FROM usage_events WHERE group_id = 'short-ret'`)
+      .prepare(`SELECT COUNT(*) AS cnt FROM usage_segments WHERE group_id = 'short-ret'`)
       .get() as { cnt: number };
     expect(shortRem.cnt).toBe(0);
+    const shortRollRem = h.db.sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM usage_rollups WHERE group_id = 'short-ret'`)
+      .get() as { cnt: number };
+    expect(shortRollRem.cnt).toBe(0);
   });
 
   it('hard-deleting a member cleans up alert:<uid>:* in config_kv', async () => {

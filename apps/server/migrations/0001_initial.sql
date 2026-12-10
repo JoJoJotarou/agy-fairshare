@@ -4,21 +4,23 @@
 --   * 500 MB per database (5 GB account total), 5M rows read/day, 100k rows written/day
 --   * 50 queries per Worker invocation (use db.batch()) & max 100 bound params per statement
 -- Design principles:
---   * 8 tables, 0 triggers, 11 secondary indexes (every hot & runtime query hits SEARCH ... USING INDEX, zero SCAN)
+--   * 9 tables, 0 triggers, 10 secondary indexes (every hot & runtime query hits SEARCH ... USING INDEX, zero SCAN)
 --   * Strict physical isolation via group_id prefix on all primary keys, foreign keys, and indexes
---   * Single covering index on usage_events computes BOTH 7d and 5h USD + 4-bucket tokens in ONE query
---   * Per-user covering index supports instant strict-alert checks on ingest without busting group cache
---   * Dual-track valuation frozen at ingest: api_usd (official API list $) & quota_usd (api_usd * quota_multiplier)
+--   * Segmented hourly batch storage (usage_segments) + atomic hourly rollups (usage_rollups) in integer nano-USD
+--   * Zero-drift integer nano-USD (1 USD = 1_000_000_000) across rollup increments and backfill rollback rebuilds
+--   * Dual-track valuation frozen at ingest: api_nano_usd & quota_nano_usd (api_usd * quota_multiplier)
 
 PRAGMA foreign_keys = ON;
 
 -- 1. Family groups hosted by this Hub (enables multi-family group isolation on a single Worker + D1)
 CREATE TABLE IF NOT EXISTS groups (
-    group_id   TEXT PRIMARY KEY,
-    name       TEXT NOT NULL,
-    plan_tier  TEXT NOT NULL DEFAULT 'ultra_20x' CHECK (plan_tier IN ('pro_1x', 'ultra_5x', 'ultra_20x', 'custom')),
-    status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    group_id          TEXT PRIMARY KEY,
+    name              TEXT NOT NULL,
+    plan_tier         TEXT NOT NULL DEFAULT 'ultra_20x' CHECK (plan_tier IN ('pro_1x', 'ultra_5x', 'ultra_20x', 'custom')),
+    status            TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+    usage_version     INTEGER NOT NULL DEFAULT 0,
+    usage_write_token TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_groups_status_created
@@ -88,58 +90,58 @@ CREATE INDEX IF NOT EXISTS idx_web_sessions_expires
 CREATE INDEX IF NOT EXISTS idx_web_sessions_group_user
     ON web_sessions (group_id, user_id);
 
--- 5. Strictly anonymized, finalized (source='MODEL', status='DONE') raw usage events
--- Retained for group_config.retention_days (default 30, range 7-90), pruned in indexed 500-row loops.
+-- 5. Strictly anonymized, finalized (source='MODEL', status='DONE') segmented usage batches + hourly rollups
+-- Retained for group_config.retention_days (default 30, range 7-90), pruned via WITHOUT ROWID PK prefix chunks.
 -- NOTE: Zero source code, prompts, filesystem paths, conversation IDs, or emails are stored.
--- 17 columns -> ingest batches chunked at <= 5 rows/statement (85 params <= D1 100-param limit) in 1 db.batch().
-CREATE TABLE IF NOT EXISTS usage_events (
-    group_id              TEXT NOT NULL,
-    event_id              TEXT NOT NULL,
-    user_id               TEXT NOT NULL,
-    device_id             TEXT NOT NULL,
-    client_app            TEXT NOT NULL CHECK (client_app IN ('antigravity-app', 'antigravity-ide', 'antigravity-cli', 't3-code', 'acp-other')),
-    model                 TEXT NOT NULL,
-    pool_id               TEXT NOT NULL CHECK (pool_id IN ('gemini', '3p')),
-    input_tokens          INTEGER NOT NULL CHECK (input_tokens >= 0),
-    cache_read_tokens     INTEGER NOT NULL CHECK (cache_read_tokens >= 0),
-    cache_creation_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_creation_tokens >= 0),
-    output_tokens         INTEGER NOT NULL CHECK (output_tokens >= 0),
-    api_usd               REAL NOT NULL CHECK (api_usd >= 0),
-    quota_multiplier      REAL NOT NULL DEFAULT 1.0 CHECK (quota_multiplier > 0),
-    quota_usd             REAL NOT NULL CHECK (quota_usd >= 0),
-    is_unpriced           INTEGER NOT NULL DEFAULT 0 CHECK (is_unpriced IN (0, 1)),
-    event_ts              TEXT NOT NULL,
-    ingested_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    backfill_id           TEXT,
-    PRIMARY KEY (group_id, event_id),
+CREATE TABLE IF NOT EXISTS usage_segments (
+    group_id       TEXT NOT NULL,
+    bucket_hour    TEXT NOT NULL, -- 'YYYY-MM-DDTHH:00:00Z'
+    batch_id       TEXT NOT NULL, -- server-scoped '<device_id>:<raw_or_hashed_batch_id>'
+    user_id        TEXT NOT NULL,
+    device_id      TEXT NOT NULL,
+    os             TEXT NOT NULL CHECK (os IN ('macos', 'windows', 'linux')),
+    min_ts         TEXT NOT NULL,
+    max_ts         TEXT NOT NULL,
+    event_count    INTEGER NOT NULL CHECK (event_count > 0),
+    events_json    TEXT NOT NULL, -- compact UsageSegmentEvent[] JSON
+    ingested_nonce TEXT NOT NULL, -- per-tx random hex guarding atomic rollup upsert
+    ingested_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    backfill_id    TEXT,
+    PRIMARY KEY (group_id, bucket_hour, batch_id),
     FOREIGN KEY (group_id, user_id) REFERENCES members(group_id, user_id) ON DELETE RESTRICT,
     FOREIGN KEY (group_id, device_id) REFERENCES devices(group_id, device_id) ON DELETE RESTRICT
-);
+) WITHOUT ROWID;
 
--- Single covering index computes BOTH 7d and 5h USD + 4-bucket tokens + daily trend in ONE SQL query
-CREATE INDEX IF NOT EXISTS idx_events_group_pool_ts
-    ON usage_events (
-        group_id, pool_id, event_ts DESC,
-        user_id, quota_usd, api_usd, is_unpriced,
-        input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens
-    );
+CREATE INDEX IF NOT EXISTS idx_segments_group_user_hour
+    ON usage_segments (group_id, user_id, bucket_hour DESC, batch_id DESC);
 
--- Covering index for instant per-user strict alert checks on POST /v1/ingest
-CREATE INDEX IF NOT EXISTS idx_events_group_user_pool_ts
-    ON usage_events (group_id, user_id, pool_id, event_ts DESC, quota_usd);
+CREATE INDEX IF NOT EXISTS idx_segments_group_device_hour
+    ON usage_segments (group_id, device_id, bucket_hour DESC);
 
--- Supports indexed batched retention pruning across all groups without full-table scan
-CREATE INDEX IF NOT EXISTS idx_events_ts
-    ON usage_events (event_ts ASC);
-
--- Supports indexed per-group retention pruning without full-table scan
-CREATE INDEX IF NOT EXISTS idx_events_group_ts
-    ON usage_events (group_id, event_ts ASC);
-
--- Supports indexed per-backfill rollback without indexing live usage_events rows (backfill_id IS NULL)
-CREATE INDEX IF NOT EXISTS idx_events_group_backfill
-    ON usage_events (group_id, backfill_id)
+-- Supports indexed per-backfill rollback without indexing live segments (backfill_id IS NULL)
+CREATE INDEX IF NOT EXISTS idx_segments_group_backfill
+    ON usage_segments (group_id, backfill_id)
     WHERE backfill_id IS NOT NULL;
+
+-- Hourly pre-aggregated rollups in integer nano-USD (1 USD = 1_000_000_000) for zero-drift arithmetic
+CREATE TABLE IF NOT EXISTS usage_rollups (
+    group_id              TEXT NOT NULL REFERENCES groups(group_id) ON DELETE RESTRICT,
+    pool_id               TEXT NOT NULL CHECK (pool_id IN ('gemini', '3p')),
+    bucket_hour           TEXT NOT NULL, -- 'YYYY-MM-DDTHH:00:00Z'
+    user_id               TEXT NOT NULL,
+    client_app            TEXT NOT NULL,
+    model                 TEXT NOT NULL,
+    input_tokens          INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens         INTEGER NOT NULL DEFAULT 0,
+    api_nano_usd          INTEGER NOT NULL DEFAULT 0,
+    quota_nano_usd        INTEGER NOT NULL DEFAULT 0,
+    step_count            INTEGER NOT NULL DEFAULT 0,
+    unpriced_count        INTEGER NOT NULL DEFAULT 0,
+    updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (group_id, pool_id, bucket_hour, user_id, client_app, model)
+) WITHOUT ROWID;
 
 -- 6. Official quota windows (4 rows per group: ('gemini','5h'), ('gemini','7d'), ('3p','5h'), ('3p','7d'))
 CREATE TABLE IF NOT EXISTS quota_windows (

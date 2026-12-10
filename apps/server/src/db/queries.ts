@@ -19,59 +19,128 @@ export const DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL = ` AND EXISTS (
     AND m.status != 'removed' AND g.status = 'active'
 )`;
 
-// Q1: Single-pass dual-window aggregation + post-snapshot spend + 4-bucket tokens (covering idx_events_group_pool_ts)
-export const SQL_Q1_POOL_DUAL_WINDOW_AGG = `SELECT user_id,
-        SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_7d,
-        SUM(CASE WHEN event_ts >= ? THEN api_usd ELSE 0 END)   AS api_usd_7d,
-        SUM(CASE WHEN event_ts >  ? AND event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_after_7d_obs,
-        SUM(CASE WHEN event_ts >= ? THEN input_tokens ELSE 0 END)          AS input_tokens_7d,
-        SUM(CASE WHEN event_ts >= ? THEN cache_read_tokens ELSE 0 END)     AS cache_read_tokens_7d,
-        SUM(CASE WHEN event_ts >= ? THEN cache_creation_tokens ELSE 0 END) AS cache_creation_tokens_7d,
-        SUM(CASE WHEN event_ts >= ? THEN output_tokens ELSE 0 END)         AS output_tokens_7d,
-        SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_5h,
-        SUM(CASE WHEN event_ts >= ? THEN api_usd ELSE 0 END)   AS api_usd_5h,
-        SUM(CASE WHEN event_ts >  ? AND event_ts >= ? THEN quota_usd ELSE 0 END) AS quota_usd_after_5h_obs,
-        SUM(CASE WHEN event_ts >= ? THEN input_tokens ELSE 0 END)          AS input_tokens_5h,
-        SUM(CASE WHEN event_ts >= ? THEN cache_read_tokens ELSE 0 END)     AS cache_read_tokens_5h,
-        SUM(CASE WHEN event_ts >= ? THEN cache_creation_tokens ELSE 0 END) AS cache_creation_tokens_5h,
-        SUM(CASE WHEN event_ts >= ? THEN output_tokens ELSE 0 END)         AS output_tokens_5h
- FROM usage_events
- WHERE group_id = ? AND pool_id = ? AND event_ts >= ?
- GROUP BY user_id`;
+export function sqlPlaceholders(count: number): string {
+  return Array.from({ length: count }, () => '?').join(', ');
+}
 
-// Q2: 7d breakdown by (user_id, client_app, model)
-export const SQL_Q2_POOL_7D_BREAKDOWN = `SELECT user_id, client_app, model, COUNT(*) AS step_count,
+// Q1: Segmented dual-window aggregation (usage_rollups interior + usage_segments edge hours)
+export function buildQ1RollupsSql(edgeHourCount: number): string {
+  return `SELECT user_id,
+        SUM(CASE WHEN bucket_hour >= ? THEN quota_nano_usd ELSE 0 END) AS quota_nano_7d,
+        SUM(CASE WHEN bucket_hour >= ? THEN api_nano_usd ELSE 0 END)   AS api_nano_7d,
+        SUM(CASE WHEN bucket_hour >  ? AND bucket_hour >= ? THEN quota_nano_usd ELSE 0 END) AS quota_nano_after_7d_obs,
+        SUM(CASE WHEN bucket_hour >= ? THEN input_tokens ELSE 0 END)          AS input_tokens_7d,
+        SUM(CASE WHEN bucket_hour >= ? THEN cache_read_tokens ELSE 0 END)     AS cache_read_tokens_7d,
+        SUM(CASE WHEN bucket_hour >= ? THEN cache_creation_tokens ELSE 0 END) AS cache_creation_tokens_7d,
+        SUM(CASE WHEN bucket_hour >= ? THEN output_tokens ELSE 0 END)         AS output_tokens_7d,
+        SUM(CASE WHEN bucket_hour >= ? THEN quota_nano_usd ELSE 0 END) AS quota_nano_5h,
+        SUM(CASE WHEN bucket_hour >= ? THEN api_nano_usd ELSE 0 END)   AS api_nano_5h,
+        SUM(CASE WHEN bucket_hour >  ? AND bucket_hour >= ? THEN quota_nano_usd ELSE 0 END) AS quota_nano_after_5h_obs,
+        SUM(CASE WHEN bucket_hour >= ? THEN input_tokens ELSE 0 END)          AS input_tokens_5h,
+        SUM(CASE WHEN bucket_hour >= ? THEN cache_read_tokens ELSE 0 END)     AS cache_read_tokens_5h,
+        SUM(CASE WHEN bucket_hour >= ? THEN cache_creation_tokens ELSE 0 END) AS cache_creation_tokens_5h,
+        SUM(CASE WHEN bucket_hour >= ? THEN output_tokens ELSE 0 END)         AS output_tokens_5h
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ?
+   AND bucket_hour NOT IN (${sqlPlaceholders(edgeHourCount)})
+ GROUP BY user_id`;
+}
+
+export function buildSegmentsByHoursSql(hourCount: number): string {
+  return `SELECT bucket_hour, user_id, events_json
+ FROM usage_segments
+ WHERE group_id = ? AND bucket_hour IN (${sqlPlaceholders(hourCount)})`;
+}
+
+// Q2: Breakdown items & hourly daily trend on interior full hours in usage_rollups
+export function buildQ2RollupsItemsSql(excludeHourCount = 0): string {
+  const excludeClause =
+    excludeHourCount > 0 ? ` AND bucket_hour NOT IN (${sqlPlaceholders(excludeHourCount)})` : '';
+  return `SELECT user_id, client_app, model,
+        SUM(step_count) AS step_count,
         SUM(input_tokens) AS input_tokens,
         SUM(cache_read_tokens) AS cache_read_tokens,
         SUM(cache_creation_tokens) AS cache_creation_tokens,
         SUM(output_tokens) AS output_tokens,
-        SUM(api_usd) AS api_usd, SUM(quota_usd) AS quota_usd, SUM(is_unpriced) AS unpriced_count
- FROM usage_events
- WHERE group_id = ? AND pool_id = ? AND event_ts >= ? AND event_ts <= ?
+        SUM(api_nano_usd) AS api_nano_usd,
+        SUM(quota_nano_usd) AS quota_nano_usd,
+        SUM(unpriced_count) AS unpriced_count
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ? AND bucket_hour < ?${excludeClause}
  GROUP BY user_id, client_app, model`;
+}
 
-// Q3: Instant per-user dual-window sum on POST /v1/ingest (covering idx_events_group_user_pool_ts)
-export const SQL_Q3_USER_POOL_DUAL_WINDOW_SUM = `SELECT COALESCE(SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END), 0.0) AS quota_usd_7d,
-        COALESCE(SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END), 0.0) AS quota_usd_5h
- FROM usage_events
- WHERE group_id = ? AND user_id = ? AND pool_id = ? AND event_ts >= ?`;
+export function buildQ2RollupsDailySql(excludeHourCount = 0): string {
+  const excludeClause =
+    excludeHourCount > 0 ? ` AND bucket_hour NOT IN (${sqlPlaceholders(excludeHourCount)})` : '';
+  return `SELECT bucket_hour,
+        SUM(api_nano_usd) AS api_nano_usd,
+        SUM(quota_nano_usd) AS quota_nano_usd,
+        SUM(input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens) AS total_tokens
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ? AND bucket_hour < ?${excludeClause}
+ GROUP BY bucket_hour`;
+}
 
-// Q3b: Pool-low estimated group dual-window sum in [effectiveStartIso, nowIso] (covering idx_events_group_pool_ts)
-export const SQL_POOL_DUAL_WINDOW_QUOTA_SUM = `SELECT COALESCE(SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END), 0.0) AS quota_usd_7d,
-        COALESCE(SUM(CASE WHEN event_ts >= ? THEN quota_usd ELSE 0 END), 0.0) AS quota_usd_5h
- FROM usage_events
- WHERE group_id = ? AND pool_id = ? AND event_ts >= ? AND event_ts <= ?`;
+export const SQL_Q2_ROLLUPS_ITEMS = buildQ2RollupsItemsSql(0);
 
-// Q4: Calibration quiet-margin & delta query (covering idx_events_group_pool_ts)
-export const SQL_Q4_CALIBRATION_QUIET_AND_DELTA = `SELECT COALESCE(SUM(CASE WHEN event_ts >= ? AND event_ts <= ? THEN 1 ELSE 0 END), 0) AS quiet1_events,
-        COALESCE(SUM(CASE WHEN event_ts >= ? AND event_ts <= ? THEN 1 ELSE 0 END), 0) AS quiet2_events,
-        COALESCE(SUM(CASE WHEN event_ts >  ? AND event_ts <= ? THEN quota_usd ELSE 0 END), 0.0) AS delta_quota_usd,
-        COALESCE(SUM(CASE WHEN event_ts >  ? AND event_ts <= ? THEN is_unpriced ELSE 0 END), 0) AS unpriced_count
- FROM usage_events
- WHERE group_id = ? AND pool_id = ? AND event_ts >= ? AND event_ts <= ?`;
+export const SQL_Q2_ROLLUPS_DAILY = buildQ2RollupsDailySql(0);
+
+export const SQL_GROUP_USAGE_VERSION = `SELECT usage_version FROM groups WHERE group_id = ?`;
+
+export const GROUP_WRITE_TOKEN_GUARD_SQL = ` AND EXISTS (
+  SELECT 1 FROM groups g_cas
+  WHERE g_cas.group_id = ? AND g_cas.usage_version = ? AND g_cas.usage_write_token = ?
+)`;
+
+export const SQL_GLOBAL_KV_GET = `SELECT value_json FROM global_kv WHERE key = ?`;
+
+export const SQL_GLOBAL_KV_UPSERT = `INSERT INTO global_kv (key, value_json, updated_at)
+ VALUES (?, ?, ?)
+ ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`;
+
+// Q3: Instant per-user dual-window sum on POST /v1/ingest
+export function buildQ3RollupsUserSumSql(edgeHourCount: number): string {
+  return `SELECT COALESCE(SUM(CASE WHEN bucket_hour >= ? THEN quota_nano_usd ELSE 0 END), 0) AS quota_nano_7d,
+        COALESCE(SUM(CASE WHEN bucket_hour >= ? THEN quota_nano_usd ELSE 0 END), 0) AS quota_nano_5h
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ?
+   AND bucket_hour NOT IN (${sqlPlaceholders(edgeHourCount)})
+   AND user_id = ?`;
+}
+
+export function buildUserSegmentsByHoursSql(hourCount: number): string {
+  return `SELECT bucket_hour, batch_id, events_json
+ FROM usage_segments
+ WHERE group_id = ? AND user_id = ? AND bucket_hour IN (${sqlPlaceholders(hourCount)})`;
+}
+
+// Q3b: Pool-low estimated group dual-window sum in [effectiveStartIso, nowIso]
+export function buildPoolDualWindowRollupsSql(edgeHourCount: number): string {
+  return `SELECT COALESCE(SUM(CASE WHEN bucket_hour >= ? THEN quota_nano_usd ELSE 0 END), 0) AS quota_nano_7d,
+        COALESCE(SUM(CASE WHEN bucket_hour >= ? THEN quota_nano_usd ELSE 0 END), 0) AS quota_nano_5h
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ? AND bucket_hour <= ?
+   AND bucket_hour NOT IN (${sqlPlaceholders(edgeHourCount)})`;
+}
+
+// Q4: Calibration interior rollups delta
+export function buildQ4RollupsDeltaSql(edgeHourCount: number): string {
+  return `SELECT COALESCE(SUM(quota_nano_usd), 0) AS delta_quota_nano,
+        COALESCE(SUM(unpriced_count), 0) AS unpriced_count
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ? AND bucket_hour <= ?
+   AND bucket_hour NOT IN (${sqlPlaceholders(edgeHourCount)})`;
+}
+
+// Anchor 6-condition no-op gate: check if any usage exists strictly after winRow.observed_at
+export const SQL_HAS_USAGE_AFTER_ROLLUPS = `SELECT 1 AS ok FROM usage_rollups WHERE group_id = ? AND pool_id = ? AND bucket_hour > ? LIMIT 1`;
+export const SQL_HAS_USAGE_AFTER_SEGMENTS = `SELECT events_json FROM usage_segments WHERE group_id = ? AND bucket_hour = ?`;
 
 // Q5: Authenticate DeviceBearerAuth token & enforce active member/group
-export const SQL_Q5_AUTH_DEVICE = `SELECT d.group_id, d.device_id, d.user_id, d.status AS device_status, m.status AS member_status, m.role, g.name AS group_name
+export const SQL_Q5_AUTH_DEVICE = `SELECT d.group_id, d.device_id, d.user_id, d.status AS device_status,
+        d.os, d.last_seen_at, d.logs_flushed_until, d.clock_skew_ms,
+        m.status AS member_status, m.role, g.name AS group_name
  FROM devices d
  JOIN members m ON m.group_id = d.group_id AND m.user_id = d.user_id
  JOIN groups g  ON g.group_id = d.group_id
@@ -103,38 +172,43 @@ export const SQL_Q8_QUOTA_WINDOW_SINGLE = `SELECT pool_id, window_type, cap_usd,
 // Q9: Single config_kv lookup (PK)
 export const SQL_Q9_CONFIG_KV_GET = `SELECT value_json, updated_at FROM config_kv WHERE group_id = ? AND key = ?`;
 
-// Q10: Cron global 500-row retention delete (idx_events_ts)
-export const SQL_Q10_CRON_GLOBAL_PRUNE = `DELETE FROM usage_events
- WHERE rowid IN (
-   SELECT rowid FROM usage_events
-   WHERE event_ts < ?
-   LIMIT 500
- )`;
+export const SQL_CONFIG_KV_STATE_AND_VERSION = `SELECT key, value_json, updated_at
+ FROM config_kv
+ WHERE group_id = ? AND key IN ('state_cache', 'state_version')`;
 
-// Q10b: Cron per-group 500-row retention delete (idx_events_group_ts)
-export const SQL_Q10_CRON_GROUP_PRUNE = `DELETE FROM usage_events
- WHERE rowid IN (
-   SELECT rowid FROM usage_events
-   WHERE group_id = ? AND event_ts < ?
-   LIMIT 500
- )`;
+export const SQL_CONFIG_KV_KEY_AND_STATE_VERSION = `SELECT key, value_json, updated_at
+ FROM config_kv
+ WHERE group_id = ? AND key IN (?, 'state_version')`;
+
+export const SQL_CONFIG_KV_CAL_RANGE = `SELECT key, value_json
+ FROM config_kv
+ WHERE group_id = ? AND key >= 'cal:' AND key < 'cal;'`;
+
+// Q10: Cron WITHOUT ROWID per-group retention cleanup
+export const SQL_CRON_BUMP_USAGE_VERSION_IF_EXPIRED = `UPDATE groups
+ SET usage_version = usage_version + 1
+ WHERE group_id = ?
+   AND EXISTS (
+     SELECT 1 FROM usage_segments
+     WHERE group_id = ? AND bucket_hour < ?
+   )`;
+
+export const SQL_CRON_PRUNE_SEGMENTS = `DELETE FROM usage_segments
+ WHERE group_id = ?
+   AND (bucket_hour, batch_id) IN (
+     SELECT bucket_hour, batch_id
+     FROM usage_segments
+     WHERE group_id = ? AND bucket_hour < ?
+     ORDER BY bucket_hour ASC, batch_id ASC
+     LIMIT 200
+   )
+ RETURNING event_count`;
+
+export const SQL_CRON_PRUNE_ROLLUPS = `DELETE FROM usage_rollups
+ WHERE group_id = ? AND pool_id IN ('gemini', '3p') AND bucket_hour < ?`;
 
 // Q11: Cron expired web_sessions cleanup (idx_web_sessions_expires)
 export const SQL_Q11_CRON_EXPIRED_SESSIONS = `DELETE FROM web_sessions WHERE expires_at <= ?`;
-
-// Q12: 15-minute UTC buckets on covering index for group_timezone daily trend
-export const SQL_Q12_POOL_7D_DAILY = `SELECT substr(event_ts, 1, 14) || CASE
-          WHEN CAST(substr(event_ts, 15, 2) AS INTEGER) < 15 THEN '00'
-          WHEN CAST(substr(event_ts, 15, 2) AS INTEGER) < 30 THEN '15'
-          WHEN CAST(substr(event_ts, 15, 2) AS INTEGER) < 45 THEN '30'
-          ELSE '45'
-        END || ':00Z' AS bucket_utc,
-        SUM(api_usd) AS api_usd,
-        SUM(quota_usd) AS quota_usd,
-        SUM(input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens) AS total_tokens
- FROM usage_events
- WHERE group_id = ? AND pool_id = ? AND event_ts >= ? AND event_ts <= ?
- GROUP BY bucket_utc`;
 
 // Additional hot runtime queries covered by 0-SCAN index verification
 export const SQL_GROUPS_LIST_OPERATOR_ACTIVE = `SELECT g.group_id, g.name AS group_name, g.plan_tier, g.status,
@@ -187,94 +261,79 @@ export const SQL_CRON_EXPIRED_ENROLL_CODES = `DELETE FROM config_kv
 export const SQL_CRON_STALE_ALERTS = `DELETE FROM config_kv
  WHERE key >= 'alert:' AND key < 'alert;' AND updated_at <= ?`;
 
-export const SQL_BACKFILL_DELETE_DEVICE = `DELETE FROM usage_events
- WHERE group_id = ? AND backfill_id = ? AND user_id = ? AND device_id = ?${DEVICE_ACTIVE_GUARD_SQL}
- RETURNING pool_id`;
+export const SQL_BACKFILL_SELECT_DEVICE = `SELECT bucket_hour, batch_id, user_id, device_id, event_count, events_json
+ FROM usage_segments
+ WHERE group_id = ? AND backfill_id = ? AND user_id = ? AND device_id = ?
+ ORDER BY bucket_hour ASC, batch_id ASC
+ LIMIT 41`;
 
-export const SQL_MEMBER_HAS_USAGE = `SELECT 1 AS ok FROM usage_events WHERE group_id = ? AND user_id = ? LIMIT 1`;
+export const SQL_BACKFILL_SELECT_ADMIN = `SELECT bucket_hour, batch_id, user_id, device_id, event_count, events_json
+ FROM usage_segments
+ WHERE group_id = ? AND backfill_id = ?
+ ORDER BY bucket_hour ASC, batch_id ASC
+ LIMIT 41`;
+
+export function buildRollbackDeleteSegmentsSql(pairCount: number, guardSql = ''): string {
+  const pairClauses = Array.from(
+    { length: pairCount },
+    () => '(bucket_hour = ? AND batch_id = ?)',
+  ).join(' OR ');
+  return `DELETE FROM usage_segments
+ WHERE group_id = ? AND (${pairClauses})${guardSql}
+ RETURNING user_id, event_count, events_json`;
+}
+
+export function buildRollbackCleanupRollupsSql(hourCount: number, guardSql = ''): string {
+  return `DELETE FROM usage_rollups
+ WHERE group_id = ? AND pool_id IN ('gemini', '3p') AND bucket_hour IN (${sqlPlaceholders(hourCount)}) AND step_count <= 0${guardSql}`;
+}
+
+export const SQL_MEMBER_HAS_USAGE = `SELECT 1 AS ok FROM usage_segments WHERE group_id = ? AND user_id = ? LIMIT 1`;
+export const SQL_DEVICE_HAS_USAGE = `SELECT 1 AS ok FROM usage_segments WHERE group_id = ? AND device_id = ? LIMIT 1`;
 
 export const SQL_CONFIG_KV_INVALIDATE_ALL_CACHES = `DELETE FROM config_kv
  WHERE group_id = ? AND (key = 'state_cache' OR (key >= 'breakdown_cache' AND key < 'breakdown_cachf'))`;
 
+export const SQL_CONFIG_KV_INVALIDATE_STATE_AND_7D = `DELETE FROM config_kv
+ WHERE group_id = ? AND key IN ('state_cache', 'breakdown_cache')`;
+
 export const SQL_GROUP_MEMBER_DISPLAY_NAMES = `SELECT user_id, display_name FROM members WHERE group_id = ?`;
 
-export const SQL_GROUP_DEVICE_OS = `SELECT device_id, os FROM devices WHERE group_id = ?`;
+// Recent segments keyset pagination queries (0 SCAN, PK or idx_segments_group_user_hour)
+const RECENT_SEGMENTS_COLS = `bucket_hour, batch_id, user_id, device_id, os, min_ts, max_ts, events_json`;
 
-const RECENT_EVENTS_SELECT_COLS = `event_id, event_ts, user_id, device_id, model, pool_id, client_app,
-        input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
-        api_usd, quota_usd, quota_multiplier`;
-
-function buildRecentEventsSql(opts: {
-  hasUser: boolean;
-  hasPool: boolean;
-  hasCursor: boolean;
-}): string {
-  const filters = ['group_id = ?'];
-  if (opts.hasUser) filters.push('user_id = ?');
-  if (opts.hasPool) filters.push('pool_id = ?');
-  filters.push('event_ts >= ?', 'event_ts <= ?');
-  if (opts.hasCursor) filters.push('(event_ts < ? OR (event_ts = ? AND event_id < ?))');
-  return `SELECT ${RECENT_EVENTS_SELECT_COLS}
- FROM usage_events
- WHERE ${filters.join(' AND ')}
- ORDER BY event_ts DESC, event_id DESC
+export const SQL_RECENT_SEGMENTS_GROUP_FIRST = `SELECT ${RECENT_SEGMENTS_COLS}
+ FROM usage_segments
+ WHERE group_id = ? AND bucket_hour >= ? AND bucket_hour <= ?
+ ORDER BY bucket_hour DESC, batch_id DESC
  LIMIT ?`;
-}
 
-export const SQL_RECENT_EVENTS_ALL = buildRecentEventsSql({
-  hasUser: false,
-  hasPool: false,
-  hasCursor: false,
-});
-export const SQL_RECENT_EVENTS_ALL_CURSOR = buildRecentEventsSql({
-  hasUser: false,
-  hasPool: false,
-  hasCursor: true,
-});
-export const SQL_RECENT_EVENTS_BY_POOL = buildRecentEventsSql({
-  hasUser: false,
-  hasPool: true,
-  hasCursor: false,
-});
-export const SQL_RECENT_EVENTS_BY_POOL_CURSOR = buildRecentEventsSql({
-  hasUser: false,
-  hasPool: true,
-  hasCursor: true,
-});
-export const SQL_RECENT_EVENTS_BY_USER = buildRecentEventsSql({
-  hasUser: true,
-  hasPool: false,
-  hasCursor: false,
-});
-export const SQL_RECENT_EVENTS_BY_USER_CURSOR = buildRecentEventsSql({
-  hasUser: true,
-  hasPool: false,
-  hasCursor: true,
-});
-export const SQL_RECENT_EVENTS_BY_USER_POOL = buildRecentEventsSql({
-  hasUser: true,
-  hasPool: true,
-  hasCursor: false,
-});
-export const SQL_RECENT_EVENTS_BY_USER_POOL_CURSOR = buildRecentEventsSql({
-  hasUser: true,
-  hasPool: true,
-  hasCursor: true,
-});
+export const SQL_RECENT_SEGMENTS_GROUP_NEXT = `SELECT ${RECENT_SEGMENTS_COLS}
+ FROM usage_segments
+ WHERE group_id = ? AND bucket_hour >= ? AND (bucket_hour, batch_id) < (?, ?)
+ ORDER BY bucket_hour DESC, batch_id DESC
+ LIMIT ?`;
 
-export function selectRecentEventsSql(opts: {
-  hasUser: boolean;
-  hasPool: boolean;
-  hasCursor: boolean;
-}): string {
-  if (opts.hasUser && opts.hasPool) {
-    return opts.hasCursor ? SQL_RECENT_EVENTS_BY_USER_POOL_CURSOR : SQL_RECENT_EVENTS_BY_USER_POOL;
-  }
-  if (opts.hasUser) {
-    return opts.hasCursor ? SQL_RECENT_EVENTS_BY_USER_CURSOR : SQL_RECENT_EVENTS_BY_USER;
-  }
-  if (opts.hasPool) {
-    return opts.hasCursor ? SQL_RECENT_EVENTS_BY_POOL_CURSOR : SQL_RECENT_EVENTS_BY_POOL;
-  }
-  return opts.hasCursor ? SQL_RECENT_EVENTS_ALL_CURSOR : SQL_RECENT_EVENTS_ALL;
-}
+export const SQL_RECENT_SEGMENTS_USER_FIRST = `SELECT ${RECENT_SEGMENTS_COLS}
+ FROM usage_segments
+ WHERE group_id = ? AND user_id = ? AND bucket_hour >= ? AND bucket_hour <= ?
+ ORDER BY bucket_hour DESC, batch_id DESC
+ LIMIT ?`;
+
+export const SQL_RECENT_SEGMENTS_USER_NEXT = `SELECT ${RECENT_SEGMENTS_COLS}
+ FROM usage_segments
+ WHERE group_id = ? AND user_id = ? AND bucket_hour >= ? AND (bucket_hour, batch_id) < (?, ?)
+ ORDER BY bucket_hour DESC, batch_id DESC
+ LIMIT ?`;
+
+export const SQL_RECENT_SEGMENTS_GROUP_HOUR_NEXT = `SELECT ${RECENT_SEGMENTS_COLS}
+ FROM usage_segments
+ WHERE group_id = ? AND bucket_hour = ? AND batch_id < ?
+ ORDER BY batch_id DESC
+ LIMIT ?`;
+
+export const SQL_RECENT_SEGMENTS_USER_HOUR_NEXT = `SELECT ${RECENT_SEGMENTS_COLS}
+ FROM usage_segments
+ WHERE group_id = ? AND user_id = ? AND bucket_hour = ? AND batch_id < ?
+ ORDER BY batch_id DESC
+ LIMIT ?`;

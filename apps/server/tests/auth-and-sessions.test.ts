@@ -203,10 +203,14 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
       }),
     });
     expect(ingRes.status).toBe(401);
-    const evCount = h.db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM usage_events`).get() as {
+    const evCount = h.db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM usage_segments`).get() as {
       cnt: number;
     };
     expect(evCount.cnt).toBe(0);
+    const rollupCount = h.db.sqlite.prepare(`SELECT COUNT(*) AS cnt FROM usage_rollups`).get() as {
+      cnt: number;
+    };
+    expect(rollupCount.cnt).toBe(0);
 
     // Re-activate device, then test concurrent revocation during POST /v1/anchor commit
     h.db.sqlite

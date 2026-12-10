@@ -1,12 +1,12 @@
 import {
   DEVICE_ACTIVE_GUARD_SQL,
   DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL,
-  SQL_Q4_CALIBRATION_QUIET_AND_DELTA,
   SQL_Q7_ACTIVE_DEVICES_HEALTH,
   SQL_Q8_QUOTA_WINDOW_SINGLE,
   SQL_Q9_CONFIG_KV_GET,
 } from './db/queries.js';
 import { parseUtcMs, toUtcIso, WINDOW_DURATION_SECONDS } from './defaults.js';
+import { queryCalibrationDelta } from './storage/usageStore.js';
 import type {
   CalibrationAnchorPoint,
   CalibrationConfig,
@@ -34,6 +34,15 @@ export function emptyCalibrationState(): CalibrationState {
     redrift_samples: [],
     redrift_direction: null,
   };
+}
+
+export function parseCalibrationState(rawJson: string | null | undefined): CalibrationState {
+  if (!rawJson) return emptyCalibrationState();
+  try {
+    return { ...emptyCalibrationState(), ...JSON.parse(rawJson) };
+  } catch {
+    return emptyCalibrationState();
+  }
 }
 
 export function computeMedian(values: number[]): number {
@@ -169,9 +178,8 @@ interface Q4AndLogsSnapshot {
 }
 
 /**
- * Q4 + active members + Q7 active devices in ONE consistent db.batch() snapshot.
- * Requires >= 1 recently active (last_seen_at within 24h) device of an active member,
- * AND every recently active device of active members must have logs_flushed_until >= t2 + quiet_margin.
+ * Check active members + Q7 active devices FIRST; only query segmented usage if all recent
+ * active devices have flushed logs >= t2 + quiet_margin.
  * Active members with 0 enrolled devices or devices offline > 24h never stall group calibration.
  */
 async function runQ4AndLogsSnapshot(
@@ -183,43 +191,14 @@ async function runQ4AndLogsSnapshot(
   quietMarginMs: number,
   nowMs: number,
 ): Promise<Q4AndLogsSnapshot> {
-  const q1Start = toUtcIso(t1Ms - quietMarginMs);
-  const q1End = toUtcIso(t1Ms + quietMarginMs);
-  const q2Start = toUtcIso(t2Ms - quietMarginMs);
   const q2End = toUtcIso(t2Ms + quietMarginMs);
-  const t1Iso = toUtcIso(t1Ms);
-  const t2Iso = toUtcIso(t2Ms);
 
-  const [q4Res, activeMembersRes, devicesRes] = await db.batch([
-    db
-      .prepare(SQL_Q4_CALIBRATION_QUIET_AND_DELTA)
-      .bind(
-        q1Start,
-        q1End,
-        q2Start,
-        q2End,
-        t1Iso,
-        t2Iso,
-        t1Iso,
-        t2Iso,
-        groupId,
-        poolId,
-        q1Start,
-        q2End,
-      ),
+  const [activeMembersRes, devicesRes] = await db.batch([
     db
       .prepare(`SELECT user_id FROM members WHERE group_id = ? AND status = 'active'`)
       .bind(groupId),
     db.prepare(SQL_Q7_ACTIVE_DEVICES_HEALTH).bind(groupId),
   ]);
-
-  const row = (q4Res?.results?.[0] as Q4Row | undefined) ?? undefined;
-  const q4: Q4Row = {
-    quiet1_events: Number(row?.quiet1_events ?? 0),
-    quiet2_events: Number(row?.quiet2_events ?? 0),
-    delta_quota_usd: Number(row?.delta_quota_usd ?? 0),
-    unpriced_count: Number(row?.unpriced_count ?? 0),
-  };
 
   const activeMemberIds = ((activeMembersRes?.results ?? []) as Array<{ user_id: string }>).map(
     (r) => r.user_id,
@@ -240,7 +219,15 @@ async function runQ4AndLogsSnapshot(
     recentActiveDevices.length > 0 &&
     recentActiveDevices.every((dev) => dev.logs_flushed_until >= q2End);
 
-  return { q4, logsComplete };
+  if (!logsComplete) {
+    return {
+      q4: { quiet1_events: 0, quiet2_events: 0, delta_quota_usd: 0, unpriced_count: 0 },
+      logsComplete: false,
+    };
+  }
+
+  const q4 = await queryCalibrationDelta(db, groupId, poolId, t1Ms, t2Ms, quietMarginMs);
+  return { q4, logsComplete: true };
 }
 
 function isSameCyclePair(a1: CalibrationAnchorPoint, a2: CalibrationAnchorPoint): boolean {
@@ -272,6 +259,7 @@ export interface AnchorProcessResult {
   updated: boolean;
   ignoredOutOfOrder: boolean;
   rolledOver: boolean;
+  accountingStartedChanged: boolean;
   sampleRecorded: boolean;
   capUpdated: boolean;
   authFailed?: boolean;
@@ -281,6 +269,7 @@ export interface DeviceAuthGuard {
   deviceId: string;
   tokenHash: string;
   clockSkewMs?: number;
+  logsFlushedUntil?: string;
 }
 
 export async function processAnchorForWindow(
@@ -317,6 +306,7 @@ export async function processAnchorForWindow(
         updated: false,
         ignoredOutOfOrder: false,
         rolledOver: false,
+        accountingStartedChanged: false,
         sampleRecorded: false,
         capUpdated: false,
       };
@@ -328,20 +318,14 @@ export async function processAnchorForWindow(
         updated: false,
         ignoredOutOfOrder: true,
         rolledOver: false,
+        accountingStartedChanged: false,
         sampleRecorded: false,
         capUpdated: false,
       };
     }
 
-    let calState: CalibrationState = emptyCalibrationState();
+    let calState: CalibrationState = parseCalibrationState(kvRow?.value_json);
     const hadKvRow = kvRow !== null;
-    if (kvRow) {
-      try {
-        calState = { ...emptyCalibrationState(), ...JSON.parse(kvRow.value_json) };
-      } catch {
-        calState = emptyCalibrationState();
-      }
-    }
     // Coerce numeric version strictly so a stringified version never causes "3"+1="31" CAS deadlock
     const parsedVersion = Number(calState.version ?? 0);
     const prevCalVersion = Number.isFinite(parsedVersion) ? Math.trunc(parsedVersion) : 0;
@@ -541,15 +525,36 @@ export async function processAnchorForWindow(
     const calGuardBinds = hadKvRow ? [groupId, kvKey, prevCalVersion] : [groupId, kvKey];
 
     if (deviceAuth) {
-      statements.push(
-        db
-          .prepare(
-            `UPDATE devices
-             SET last_seen_at = CASE WHEN ? > last_seen_at THEN ? ELSE last_seen_at END
-             WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}`,
-          )
-          .bind(nowIso, nowIso, groupId, deviceAuth.deviceId, deviceAuth.tokenHash),
-      );
+      if (deviceAuth.logsFlushedUntil) {
+        statements.push(
+          db
+            .prepare(
+              `UPDATE devices
+               SET last_seen_at = CASE WHEN ? > last_seen_at THEN ? ELSE last_seen_at END,
+                   logs_flushed_until = CASE WHEN ? > logs_flushed_until THEN ? ELSE logs_flushed_until END
+               WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}`,
+            )
+            .bind(
+              nowIso,
+              nowIso,
+              deviceAuth.logsFlushedUntil,
+              deviceAuth.logsFlushedUntil,
+              groupId,
+              deviceAuth.deviceId,
+              deviceAuth.tokenHash,
+            ),
+        );
+      } else {
+        statements.push(
+          db
+            .prepare(
+              `UPDATE devices
+               SET last_seen_at = CASE WHEN ? > last_seen_at THEN ? ELSE last_seen_at END
+               WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}`,
+            )
+            .bind(nowIso, nowIso, groupId, deviceAuth.deviceId, deviceAuth.tokenHash),
+        );
+      }
     }
 
     const winStmtIdx = statements.length;
@@ -664,6 +669,7 @@ export async function processAnchorForWindow(
         updated: false,
         ignoredOutOfOrder: false,
         rolledOver: false,
+        accountingStartedChanged: false,
         sampleRecorded: false,
         capUpdated: false,
         authFailed: true,
@@ -683,6 +689,7 @@ export async function processAnchorForWindow(
           updated: false,
           ignoredOutOfOrder: true,
           rolledOver: false,
+          accountingStartedChanged: false,
           sampleRecorded: false,
           capUpdated: false,
         };
@@ -695,6 +702,7 @@ export async function processAnchorForWindow(
       updated: true,
       ignoredOutOfOrder: false,
       rolledOver,
+      accountingStartedChanged: nextAccountingStartedAt !== winRow.accounting_started_at,
       sampleRecorded,
       capUpdated: capStmtIdx >= 0 && (batchRes[capStmtIdx]?.meta?.changes ?? 0) > 0,
     };
@@ -704,6 +712,7 @@ export async function processAnchorForWindow(
     updated: false,
     ignoredOutOfOrder: false,
     rolledOver: false,
+    accountingStartedChanged: false,
     sampleRecorded: false,
     capUpdated: false,
   };

@@ -1,14 +1,13 @@
 import {
   SQL_CONFIG_KV_INVALIDATE_ALL_CACHES,
-  SQL_Q1_POOL_DUAL_WINDOW_AGG,
-  SQL_Q2_POOL_7D_BREAKDOWN,
+  SQL_CONFIG_KV_INVALIDATE_STATE_AND_7D,
+  SQL_CONFIG_KV_KEY_AND_STATE_VERSION,
+  SQL_CONFIG_KV_STATE_AND_VERSION,
   SQL_Q7_ACTIVE_DEVICES_HEALTH,
   SQL_Q9_CONFIG_KV_GET,
-  SQL_Q12_POOL_7D_DAILY,
 } from './db/queries.js';
 import {
   createDefaultGroupConfig,
-  createTimezoneDateFormatter,
   DEFAULT_MODEL_RATES,
   getNextLocalMidnightMs,
   normalizePlanTier,
@@ -28,11 +27,10 @@ import {
   formatAdvisoryMarkdown,
   mostSevereStatus,
 } from './fairness.js';
+import { queryBreakdownWindow, queryDualWindowPoolTotals } from './storage/usageStore.js';
 import type {
-  BreakdownItem,
   BreakdownRange,
   BreakdownResponse,
-  DailyTrendItem,
   GroupConfig,
   GroupRow,
   LocalStateCache,
@@ -177,7 +175,7 @@ export function buildBumpStateVersionStatements(
   db: D1Database,
   groupId: string,
   nowIso: string,
-  invalidateCaches: boolean | 'state_only' | 'all' = false,
+  invalidateCaches: boolean | 'state_only' | 'state_and_7d' | 'all' = false,
   guardSql = '',
   guardBinds: unknown[] = [],
 ): D1PreparedStatement[] {
@@ -198,6 +196,12 @@ export function buildBumpStateVersionStatements(
     stmts.push(
       db.prepare(`${SQL_CONFIG_KV_INVALIDATE_ALL_CACHES}${guardSql}`).bind(groupId, ...guardBinds),
     );
+  } else if (invalidateCaches === 'state_and_7d') {
+    stmts.push(
+      db
+        .prepare(`${SQL_CONFIG_KV_INVALIDATE_STATE_AND_7D}${guardSql}`)
+        .bind(groupId, ...guardBinds),
+    );
   } else if (invalidateCaches === 'state_only') {
     stmts.push(
       db
@@ -215,7 +219,7 @@ export async function bumpStateVersion(
   db: D1Database,
   groupId: string,
   nowIso: string,
-  invalidateCaches: boolean | 'state_only' | 'all' = false,
+  invalidateCaches: boolean | 'state_only' | 'state_and_7d' | 'all' = false,
 ): Promise<number> {
   const stmts = [
     ...buildBumpStateVersionStatements(db, groupId, nowIso, invalidateCaches),
@@ -305,24 +309,6 @@ export function buildInitGroupStatements(
   return stmts;
 }
 
-interface Q1Row {
-  user_id: string;
-  quota_usd_7d: number;
-  api_usd_7d: number;
-  quota_usd_after_7d_obs: number;
-  input_tokens_7d: number;
-  cache_read_tokens_7d: number;
-  cache_creation_tokens_7d: number;
-  output_tokens_7d: number;
-  quota_usd_5h: number;
-  api_usd_5h: number;
-  quota_usd_after_5h_obs: number;
-  input_tokens_5h: number;
-  cache_read_tokens_5h: number;
-  cache_creation_tokens_5h: number;
-  output_tokens_5h: number;
-}
-
 /**
  * Compute full group state across both pools (Q1 single-pass per pool) and cache in config_kv.
  * If CAS publish loses twice under heavy contention, returns the freshly computed snapshot directly
@@ -336,11 +322,33 @@ export async function getOrComputeGroupState(
 ): Promise<CachedGroupState | null> {
   const nowIso = toUtcIso(nowMs);
 
-  // Fast-path: 1 config_kv row read!
+  // Fast-path: read state_cache + state_version in 1 query (2 rows); hit ONLY when version matches!
   if (!forceRecompute) {
-    const cached = await getConfigKv<CachedGroupState>(db, groupId, 'state_cache');
-    if (cached && nowIso < cached.value.valid_until) {
-      return cached.value;
+    const kvRows = await db
+      .prepare(SQL_CONFIG_KV_STATE_AND_VERSION)
+      .bind(groupId)
+      .all<{ key: string; value_json: string }>();
+    let cachedState: CachedGroupState | null = null;
+    let currentStateVersion = 0;
+    for (const row of kvRows.results ?? []) {
+      if (row.key === 'state_version') {
+        const parsedVer = Number(row.value_json);
+        if (Number.isFinite(parsedVer)) currentStateVersion = Math.trunc(parsedVer);
+      } else if (row.key === 'state_cache') {
+        try {
+          cachedState = JSON.parse(row.value_json) as CachedGroupState;
+        } catch {
+          cachedState = null;
+        }
+      }
+    }
+    if (
+      cachedState &&
+      typeof cachedState.valid_until === 'string' &&
+      nowIso < cachedState.valid_until &&
+      cachedState.state_version === currentStateVersion
+    ) {
+      return cachedState;
     }
   }
 
@@ -481,36 +489,13 @@ export async function getOrComputeGroupState(
         validUntilMs = t5.nextBoundaryMs;
       }
 
-      const minStartIso =
-        t7.effectiveStartIso <= t5.effectiveStartIso ? t7.effectiveStartIso : t5.effectiveStartIso;
-      const obs7Cutoff = t7.observedAtIso ?? '9999-12-31T23:59:59Z';
-      const obs5Cutoff = t5.observedAtIso ?? '9999-12-31T23:59:59Z';
-
-      // Q1: Single-pass dual-window aggregation + post-snapshot spend + 4-bucket tokens
-      const q1Res = await db
-        .prepare(SQL_Q1_POOL_DUAL_WINDOW_AGG)
-        .bind(
-          t7.effectiveStartIso,
-          t7.effectiveStartIso,
-          obs7Cutoff,
-          t7.effectiveStartIso,
-          t7.effectiveStartIso,
-          t7.effectiveStartIso,
-          t7.effectiveStartIso,
-          t7.effectiveStartIso,
-          t5.effectiveStartIso,
-          t5.effectiveStartIso,
-          obs5Cutoff,
-          t5.effectiveStartIso,
-          t5.effectiveStartIso,
-          t5.effectiveStartIso,
-          t5.effectiveStartIso,
-          t5.effectiveStartIso,
-          groupId,
-          poolId,
-          minStartIso,
-        )
-        .all<Q1Row>();
+      // Q1: Segmented hybrid dual-window aggregation + post-snapshot spend + 4-bucket tokens
+      const q1Rows = await queryDualWindowPoolTotals(db, groupId, poolId, {
+        start7dIso: t7.effectiveStartIso,
+        start5hIso: t5.effectiveStartIso,
+        obs7dIso: t7.observedAtIso,
+        obs5hIso: t5.observedAtIso,
+      });
 
       const spent7d: Record<string, number> = {};
       const spent5h: Record<string, number> = {};
@@ -543,29 +528,19 @@ export async function getOrComputeGroupState(
       let spentAfter7dObs = 0;
       let spentAfter5hObs = 0;
 
-      for (const row of q1Res.results ?? []) {
-        const q7 = Number(row.quota_usd_7d ?? 0);
-        const q5 = Number(row.quota_usd_5h ?? 0);
+      for (const row of q1Rows) {
+        const q7 = row.quota_usd_7d;
+        const q5 = row.quota_usd_5h;
         spent7d[row.user_id] = q7;
         spent5h[row.user_id] = q5;
-        api7d[row.user_id] = Number(row.api_usd_7d ?? 0);
-        api5h[row.user_id] = Number(row.api_usd_5h ?? 0);
-        tokens7d[row.user_id] = {
-          input_tokens: Number(row.input_tokens_7d ?? 0),
-          cache_read_tokens: Number(row.cache_read_tokens_7d ?? 0),
-          cache_creation_tokens: Number(row.cache_creation_tokens_7d ?? 0),
-          output_tokens: Number(row.output_tokens_7d ?? 0),
-        };
-        tokens5h[row.user_id] = {
-          input_tokens: Number(row.input_tokens_5h ?? 0),
-          cache_read_tokens: Number(row.cache_read_tokens_5h ?? 0),
-          cache_creation_tokens: Number(row.cache_creation_tokens_5h ?? 0),
-          output_tokens: Number(row.output_tokens_5h ?? 0),
-        };
+        api7d[row.user_id] = row.api_usd_7d;
+        api5h[row.user_id] = row.api_usd_5h;
+        tokens7d[row.user_id] = row.tokens_7d;
+        tokens5h[row.user_id] = row.tokens_5h;
         totalQuota7d += q7;
         totalQuota5h += q5;
-        spentAfter7dObs += Number(row.quota_usd_after_7d_obs ?? 0);
-        spentAfter5hObs += Number(row.quota_usd_after_5h_obs ?? 0);
+        spentAfter7dObs += row.quota_usd_after_7d_obs;
+        spentAfter5hObs += row.quota_usd_after_5h_obs;
       }
 
       const alloc = dualWindowAllocate({
@@ -759,8 +734,16 @@ const BREAKDOWN_CACHE_KEYS: Record<BreakdownRange, string> = {
   '30d': 'breakdown_cache:30d',
 };
 
+const BREAKDOWN_CACHE_TTL_SECONDS: Record<BreakdownRange, number> = {
+  '5h': 300,
+  today: 300,
+  '7d': 900,
+  '30d': 1800,
+};
+
 /**
- * Cached breakdown + daily trend (Q2 + Q12) + public read-only model_rates for GET /v1/breakdown.
+ * Cached breakdown + daily trend + public read-only model_rates for GET /v1/breakdown.
+ * Uses differentiated TTLs (5h/today: 300s + state_version check, 7d: 900s, 30d: 1800s).
  * If CAS publish loses twice under heavy contention, returns the freshly computed response directly
  * without caching so /v1/breakdown NEVER falsely reports 404.
  */
@@ -773,10 +756,34 @@ export async function getOrComputeBreakdown(
 ): Promise<BreakdownResponse | null> {
   const nowIso = toUtcIso(nowMs);
   const cacheKey = BREAKDOWN_CACHE_KEYS[range];
+  const checkVersionOnCache = range === '5h' || range === 'today';
 
   if (!forceRecompute) {
-    const cached = await getConfigKv<BreakdownResponse>(db, groupId, cacheKey);
-    const val = cached?.value;
+    let val: BreakdownResponse | null = null;
+    let currentStateVersion = 0;
+
+    if (checkVersionOnCache) {
+      const kvRows = await db
+        .prepare(SQL_CONFIG_KV_KEY_AND_STATE_VERSION)
+        .bind(groupId, cacheKey)
+        .all<{ key: string; value_json: string }>();
+      for (const row of kvRows.results ?? []) {
+        if (row.key === 'state_version') {
+          const parsedVer = Number(row.value_json);
+          if (Number.isFinite(parsedVer)) currentStateVersion = Math.trunc(parsedVer);
+        } else if (row.key === cacheKey) {
+          try {
+            val = JSON.parse(row.value_json) as BreakdownResponse;
+          } catch {
+            val = null;
+          }
+        }
+      }
+    } else {
+      const cached = await getConfigKv<BreakdownResponse>(db, groupId, cacheKey);
+      val = cached?.value ?? null;
+    }
+
     if (
       val &&
       typeof val === 'object' &&
@@ -786,7 +793,8 @@ export async function getOrComputeBreakdown(
       typeof val.window_start === 'string' &&
       val.window_start.length > 0 &&
       typeof val.window_end === 'string' &&
-      val.window_end.length > 0
+      val.window_end.length > 0 &&
+      (!checkVersionOnCache || val.state_version === currentStateVersion)
     ) {
       return val;
     }
@@ -824,9 +832,7 @@ export async function getOrComputeBreakdown(
         : Promise.resolve(null),
     ]);
 
-    const items: BreakdownItem[] = [];
-    const daily: DailyTrendItem[] = [];
-    const ttlMs = Math.max(300, groupConfig.fairness.state_cache_seconds) * 1000;
+    const ttlMs = BREAKDOWN_CACHE_TTL_SECONDS[range] * 1000;
     let validUntilMs = nowMs + ttlMs;
 
     let windowStartIso: string;
@@ -870,71 +876,12 @@ export async function getOrComputeBreakdown(
       }
     }
 
-    // Run all Q2 + Q12 breakdown queries across both pools in parallel to avoid serial D1 RTTs
-    const poolQueryResults = await Promise.all(
-      poolQueryPlans.map(async ({ poolId, startIso }) => {
-        const [q2Res, q12Res] = await Promise.all([
-          db
-            .prepare(SQL_Q2_POOL_7D_BREAKDOWN)
-            .bind(groupId, poolId, startIso, windowEndIso)
-            .all<Omit<BreakdownItem, 'pool_id'>>(),
-          db.prepare(SQL_Q12_POOL_7D_DAILY).bind(groupId, poolId, startIso, windowEndIso).all<{
-            bucket_utc: string;
-            api_usd: number;
-            quota_usd: number;
-            total_tokens: number;
-          }>(),
-        ]);
-        return { poolId, q2Res, q12Res };
-      }),
-    );
-
-    const formatLocalDate = createTimezoneDateFormatter(groupConfig.group_timezone);
-
-    for (const { poolId, q2Res, q12Res } of poolQueryResults) {
-      for (const row of q2Res.results ?? []) {
-        items.push({
-          user_id: row.user_id,
-          pool_id: poolId,
-          client_app: row.client_app,
-          model: row.model,
-          step_count: Number(row.step_count),
-          input_tokens: Number(row.input_tokens),
-          cache_read_tokens: Number(row.cache_read_tokens),
-          cache_creation_tokens: Number(row.cache_creation_tokens),
-          output_tokens: Number(row.output_tokens),
-          api_usd: round2(Number(row.api_usd)),
-          quota_usd: round2(Number(row.quota_usd)),
-          unpriced_count: Number(row.unpriced_count),
-        });
-      }
-
-      const localDayMap = new Map<
-        string,
-        { api_usd: number; quota_usd: number; total_tokens: number }
-      >();
-      for (const row of q12Res.results ?? []) {
-        const localDay = formatLocalDate(row.bucket_utc);
-        const cur = localDayMap.get(localDay) ?? { api_usd: 0, quota_usd: 0, total_tokens: 0 };
-        cur.api_usd += Number(row.api_usd);
-        cur.quota_usd += Number(row.quota_usd);
-        cur.total_tokens += Number(row.total_tokens);
-        localDayMap.set(localDay, cur);
-      }
-
-      for (const [day, agg] of localDayMap.entries()) {
-        daily.push({
-          day,
-          pool_id: poolId,
-          api_usd: round2(agg.api_usd),
-          quota_usd: round2(agg.quota_usd),
-          total_tokens: agg.total_tokens,
-        });
-      }
-    }
-
-    daily.sort((a, b) =>
-      a.day === b.day ? a.pool_id.localeCompare(b.pool_id) : a.day.localeCompare(b.day),
+    const { items, daily } = await queryBreakdownWindow(
+      db,
+      groupId,
+      poolQueryPlans,
+      windowEndIso,
+      groupConfig.group_timezone,
     );
 
     if (validUntilMs <= nowMs) {
@@ -943,6 +890,7 @@ export async function getOrComputeBreakdown(
     const response: BreakdownResponse = {
       group_id: groupId,
       range,
+      state_version: stateVersion,
       window_start: windowStartIso,
       window_end: windowEndIso,
       computed_at: nowIso,

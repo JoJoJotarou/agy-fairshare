@@ -19,6 +19,7 @@ import {
   ADMIN_TOKEN,
   createServerTestHarness,
   HOME_PREFIX,
+  insertTestSegment,
   makeEventId,
   makeTestUsageEvent,
   type ServerTestHarness,
@@ -276,12 +277,23 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
       Date.parse('2026-12-07T15:00:05Z'),
     );
 
-    h.db.sqlite
-      .prepare(
-        `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
-         VALUES ('home-ultra', ?, 'alice', ?, 't3-code', 'gemini-4-neon', 'gemini', 1000, 0, 0, 100, 20.0, 1.0, 20.0, 0, '2026-12-07T15:05:00Z', '2026-12-07T15:05:00Z')`,
-      )
-      .run(makeEventId(602), aliceDeviceId);
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-07T15:05:00Z',
+      events: [
+        {
+          eventId: makeEventId(602),
+          eventTs: '2026-12-07T15:05:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 1000,
+          outputTokens: 100,
+          apiUsd: 20.0,
+          quotaUsd: 20.0,
+        },
+      ],
+    });
 
     const waitRes = await processAnchorForWindow(
       h.db,
@@ -443,11 +455,11 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
     await expect(
       h.db
         .prepare(
-          `INSERT INTO usage_events (group_id, event_id, user_id, device_id, client_app, model, pool_id, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, api_usd, quota_multiplier, quota_usd, is_unpriced, event_ts, ingested_at)
-           VALUES ('home-ultra', ?, 'nonexistent_user', 'nonexistent_dev', 't3-code', 'gemini-4-neon', 'gemini', 100, 0, 0, 100, 0.01, 1.0, 0.01, 0, ?, ?)
-           ON CONFLICT(group_id, event_id) DO NOTHING`,
+          `INSERT INTO usage_segments (group_id, bucket_hour, batch_id, user_id, device_id, os, min_ts, max_ts, event_count, events_json, ingested_nonce, ingested_at)
+           VALUES ('home-ultra', '2026-12-07T14:00:00Z', 'bad-batch', 'nonexistent_user', 'nonexistent_dev', 'macos', ?, ?, 1, '[]', 'n1', ?)
+           ON CONFLICT(group_id, bucket_hour, batch_id) DO NOTHING`,
         )
-        .bind(makeEventId(804), toUtcIso(nowMs), toUtcIso(nowMs))
+        .bind(toUtcIso(nowMs), toUtcIso(nowMs), toUtcIso(nowMs))
         .run(),
     ).rejects.toThrow(/FOREIGN KEY/i);
   });

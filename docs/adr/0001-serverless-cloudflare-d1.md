@@ -1,7 +1,10 @@
 # ADR-0001: 选择 Cloudflare Workers + D1（6 表极简结构）作为后端与看板宿主
 
-- **状态**: Accepted（v2 极简重构）
-- **日期**: 2026-12-07
+- **状态**: **Superseded** by Plan A Segmented Storage (`usage_segments` + `usage_rollups` in [`apps/server/migrations/0001_initial.sql`](../../apps/server/migrations/0001_initial.sql))
+- **日期**: 2026-12-07（于 2026-12-09 由 Plan A 分段存储架构替代）
+
+> [!NOTE]
+> 本 ADR 仅保留作早期单表 `usage_events`（7 表）方案的历史决策记录。当前线上运行架构已演进为 **9 张表、0 触发器、10 个二级索引** 的分段存储方案（`usage_segments` + `usage_rollups` + `groups` + `global_kv`），完整的表结构、索引策略、去重与并发 CAS 机制以及 Cron 旋转清理逻辑请见 [`docs/DESIGN.md`](../DESIGN.md)。
 
 ## 背景
 2~6 人家庭组每天总计只有几百到一千多条模型调用记录。后端需要满足：

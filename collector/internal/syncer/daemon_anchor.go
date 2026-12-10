@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -12,7 +13,12 @@ import (
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/parser"
 )
 
-const cliProbeTimeout = 15 * time.Second
+const (
+	cliProbeTimeout         = 15 * time.Second
+	anchorRemainingEpsilon  = 0.01
+	anchorResetTolerance    = 60 * time.Second
+	anchorHeartbeatInterval = 15 * time.Minute
+)
 
 // ScanAndSubmitT3Anchors reads cache JSONs belonging strictly to eligible T3 instances returned
 // by DiscoverT3Instances (never blindly scanning caches_dir) and uploads verified quota snapshots
@@ -124,6 +130,25 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
 			continue
 		}
 
+		if !force {
+			d.mu.Lock()
+			gr := d.groups[targetKey]
+			shouldSend := shouldSendAnchorBatchLocked(gr, batch.Anchors, now)
+			if !shouldSend {
+				// Do NOT mark d.anchorCacheSeen[cachePath] when skipped solely by the local 15m throttle,
+				// so once the 15-minute cooldown expires this unchanged file is re-evaluated and uploaded.
+				if gr != nil {
+					if snap.ObservedAt.After(gr.lastObservedAt) {
+						gr.lastObservedAt = snap.ObservedAt
+					}
+					updateMinRemainingPctLocked(gr, batch.Anchors)
+				}
+				d.mu.Unlock()
+				continue
+			}
+			d.mu.Unlock()
+		}
+
 		if _, err := d.client.Anchor(ctx, hubURL, token, *batch); err != nil {
 			if errors.Is(err, ErrUnauthorized) {
 				d.markGroupRevoked(targetKey)
@@ -145,6 +170,7 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
 				gr.lastObservedAt = snap.ObservedAt
 			}
 			updateMinRemainingPctLocked(gr, batch.Anchors)
+			recordSentAnchorsLocked(gr, batch.Anchors, now)
 		}
 		d.mu.Unlock()
 	}
@@ -274,6 +300,26 @@ func (d *Daemon) ProbeCLIQuotaAnchors(ctx context.Context, force bool) error {
 		return nil
 	}
 
+	if !force {
+		d.mu.Lock()
+		gr := d.groups[targetKey]
+		shouldSend := shouldSendAnchorBatchLocked(gr, batch.Anchors, now)
+		if !shouldSend {
+			if gr != nil {
+				gr.lastCLIProbe = now
+				gr.cliProbeFails = 0
+				gr.nextCLIProbeAfter = time.Time{}
+				if snap.ObservedAt.After(gr.lastObservedAt) {
+					gr.lastObservedAt = snap.ObservedAt
+				}
+				updateMinRemainingPctLocked(gr, batch.Anchors)
+			}
+			d.mu.Unlock()
+			return nil
+		}
+		d.mu.Unlock()
+	}
+
 	if _, err := d.client.Anchor(ctx, hubURL, token, *batch); err != nil {
 		if errors.Is(err, ErrUnauthorized) {
 			d.markGroupRevoked(targetKey)
@@ -294,6 +340,7 @@ func (d *Daemon) ProbeCLIQuotaAnchors(ctx context.Context, force bool) error {
 			gr.lastObservedAt = snap.ObservedAt
 		}
 		updateMinRemainingPctLocked(gr, batch.Anchors)
+		recordSentAnchorsLocked(gr, batch.Anchors, now)
 	}
 	d.mu.Unlock()
 	return nil
@@ -390,4 +437,80 @@ func updateStateObservationsLocked(gr *groupRuntime, st *model.LocalStateCache) 
 	if minPct != nil {
 		gr.latestMinRemainingPct = minPct
 	}
+}
+
+func shouldSendAnchorBatchLocked(gr *groupRuntime, anchors []model.QuotaAnchorItem, now time.Time) bool {
+	if gr == nil || len(anchors) == 0 {
+		return false
+	}
+	if len(gr.lastSentAnchors) == 0 {
+		return true
+	}
+	for _, a := range anchors {
+		key := a.PoolID + ":" + a.WindowType
+		prev, ok := gr.lastSentAnchors[key]
+		if !ok {
+			return true
+		}
+		if a.Source != prev.source {
+			return true
+		}
+		if math.Abs(a.RemainingPct-prev.remainingPct) >= anchorRemainingEpsilon {
+			return true
+		}
+		if !resetAtUnchanged(prev.resetAt, a.ResetAt) {
+			return true
+		}
+		if now.Sub(prev.sentAt) >= anchorHeartbeatInterval {
+			return true
+		}
+	}
+	return false
+}
+
+func recordSentAnchorsLocked(gr *groupRuntime, anchors []model.QuotaAnchorItem, now time.Time) {
+	if gr == nil || len(anchors) == 0 {
+		return
+	}
+	if gr.lastSentAnchors == nil {
+		gr.lastSentAnchors = make(map[string]sentAnchorSnapshot, len(anchors))
+	}
+	for _, a := range anchors {
+		var resetCopy *string
+		if a.ResetAt != nil {
+			s := *a.ResetAt
+			resetCopy = &s
+		}
+		key := a.PoolID + ":" + a.WindowType
+		gr.lastSentAnchors[key] = sentAnchorSnapshot{
+			remainingPct: a.RemainingPct,
+			resetAt:      resetCopy,
+			source:       a.Source,
+			sentAt:       now,
+		}
+	}
+}
+
+func resetAtUnchanged(prev, curr *string) bool {
+	if prev == nil && curr == nil {
+		return true
+	}
+	if prev == nil || curr == nil {
+		return false
+	}
+	p := strings.TrimSpace(*prev)
+	c := strings.TrimSpace(*curr)
+	if p == c {
+		return true
+	}
+	pt, err1 := time.Parse(time.RFC3339Nano, p)
+	ct, err2 := time.Parse(time.RFC3339Nano, c)
+	if err1 == nil && err2 == nil {
+		diff := ct.Sub(pt)
+		if diff < 0 {
+			diff = -diff
+		}
+		return diff <= anchorResetTolerance
+	}
+	return false
 }

@@ -17,8 +17,11 @@ import (
 )
 
 const (
-	DefaultConfigFilename = "config.json"
-	DefaultTokensFilename = "tokens.json"
+	DefaultConfigFilename   = "config.json"
+	DefaultTokensFilename   = "tokens.json"
+	DefaultDebounceSeconds  = 30
+	DefaultMaxBatchSeconds  = 30
+	DefaultStatePollSeconds = 180
 )
 
 // DeviceConfig defines the local collector configuration stored in ~/.agy-fairshare/config.json.
@@ -163,9 +166,9 @@ func DefaultConfig(homeDir, goos string) DeviceConfig {
 		SchemaVersion: model.SchemaVersion,
 		OS:            normOS,
 		Upload: UploadConfig{
-			DebounceSeconds:  2,
-			MaxBatchSeconds:  15,
-			StatePollSeconds: 60,
+			DebounceSeconds:  DefaultDebounceSeconds,
+			MaxBatchSeconds:  DefaultMaxBatchSeconds,
+			StatePollSeconds: DefaultStatePollSeconds,
 		},
 		QuotaProbe: QuotaProbeConfig{
 			NormalPollMinutes:         15,

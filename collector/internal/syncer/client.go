@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	MaxIngestBatchEvents = 200
+	MaxIngestBatchEvents = 100
 	MaxIngestBatchBytes  = 256 * 1024
 
 	maxErrorBodyBytes = 512
@@ -424,11 +424,15 @@ func (c *Client) Enroll(ctx context.Context, hubURL string, req model.EnrollRequ
 	return &out, nil
 }
 
-// ChunkEvents splits events into batches that strictly respect MaxIngestBatchEvents (200)
+// ChunkEvents splits events into batches that strictly respect MaxIngestBatchEvents (100)
 // and MaxIngestBatchBytes (256KB) for the full serialized IngestBatch JSON envelope.
 func ChunkEvents(events []model.UsageEvent, template model.IngestBatch) ([][]model.UsageEvent, error) {
 	if len(events) == 0 {
 		return nil, nil
+	}
+	if template.BatchID == "" {
+		// Include representative batch_id length when measuring envelope overhead.
+		template.BatchID = "b_" + strings.Repeat("0", 32)
 	}
 	template.Events = []model.UsageEvent{}
 	baseBytes, err := json.Marshal(template)
@@ -481,6 +485,9 @@ func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch mo
 	if batch.SchemaVersion == "" {
 		batch.SchemaVersion = model.SchemaVersion
 	}
+	if batch.BatchID == "" {
+		batch.BatchID = model.DeterministicBatchID(batch.Events)
+	}
 	if batch.AgentVersion == "" {
 		batch.AgentVersion = c.agentVersion()
 	}
@@ -518,7 +525,7 @@ func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch mo
 	return &out, nil
 }
 
-// IngestEvents chunks events at <=200 items and <=256KB per request and uploads all chunks.
+// IngestEvents chunks events at <=100 items and <=256KB per request and uploads all chunks.
 // Automatically halves chunks on HTTP 413 down to 1 event.
 // Partial HTTP 200 rejected[] items are collected into IngestSummary without aborting valid chunks.
 func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events []model.UsageEvent, logsFlushedUntil time.Time, isBackfill bool) (*IngestSummary, error) {
@@ -562,6 +569,7 @@ func (c *Client) IngestEventsWithBackfillID(ctx context.Context, hubURL, token s
 	var sendChunk func(chunk []model.UsageEvent) error
 	sendChunk = func(chunk []model.UsageEvent) error {
 		batch := template
+		batch.BatchID = model.DeterministicBatchID(chunk)
 		batch.ClientSentAt = c.now().Format("2006-01-02T15:04:05Z")
 		batch.Events = chunk
 
@@ -599,7 +607,9 @@ func (c *Client) IngestEventsWithBackfillID(ctx context.Context, hubURL, token s
 	return summary, nil
 }
 
-// RollbackBackfill deletes usage_events newly inserted by backfillID for this device via DELETE /v1/backfill/:id.
+// RollbackBackfill deletes one bounded page of backfill usage_segments (and atomically subtracts
+// their deltas from usage_rollups) via DELETE /v1/backfill/:id; each rollback page commits
+// atomically via DB.batch(), and callers loop until has_more == false.
 func (c *Client) RollbackBackfill(ctx context.Context, hubURL, token, backfillID string) (*model.BackfillRollbackResponse, error) {
 	cleanID := strings.TrimSpace(backfillID)
 	if cleanID == "" {

@@ -3,6 +3,7 @@ package model
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"sort"
 	"strings"
 )
 
@@ -40,4 +41,19 @@ func HashAccountEmail(email string) string {
 	}
 	sum := sha256.Sum256([]byte(norm))
 	return accountHashPrefix + hex.EncodeToString(sum[:])
+}
+
+// DeterministicBatchID computes a deterministic, content-addressed batch_id
+// ("b_<first 32 hex chars of sha256(sorted event_ids joined by \n)>") for an ingest chunk.
+func DeterministicBatchID(events []UsageEvent) string {
+	if len(events) == 0 {
+		return ""
+	}
+	ids := make([]string, len(events))
+	for i, ev := range events {
+		ids[i] = ev.EventID
+	}
+	sort.Strings(ids)
+	sum := sha256.Sum256([]byte(strings.Join(ids, "\n")))
+	return "b_" + hex.EncodeToString(sum[:])[:32]
 }
