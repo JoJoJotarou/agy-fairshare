@@ -41,23 +41,25 @@ export function CreateGroupModal({
   const { t } = useI18n();
   const [name, setName] = useState('');
   const [planTier, setPlanTier] = useState<PlanTier>('ultra_20x');
-  const [addSelf, setAddSelf] = useState(true);
   const [selfName, setSelfName] = useState(() => t('modals.create.selfNameDefault'));
   const [selfEmail, setSelfEmail] = useState('');
+  const [managerUsesQuota, setManagerUsesQuota] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const nameId = useId();
   const selfNameId = useId();
   const selfEmailId = useId();
+  const managerUsesQuotaId = useId();
+  const managerUsesQuotaDescId = useId();
 
   useEffect(() => {
     if (open) {
       setName('');
       setPlanTier('ultra_20x');
-      setAddSelf(true);
       setSelfName(t('modals.create.selfNameDefault'));
       setSelfEmail('');
+      setManagerUsesQuota(true);
       setErr(null);
     }
   }, [open]);
@@ -69,15 +71,15 @@ export function CreateGroupModal({
       setErr(t('modals.create.errName'));
       return;
     }
-    if (addSelf) {
-      if (!selfName.trim()) {
-        setErr(t('modals.create.errSelfName'));
-        return;
-      }
-      if (!selfEmail.trim() || !EMAIL_RE.test(selfEmail.trim())) {
-        setErr(t('modals.create.errEmail'));
-        return;
-      }
+    const cleanSelfName = selfName.trim();
+    if (!cleanSelfName) {
+      setErr(t('modals.create.errSelfName'));
+      return;
+    }
+    const cleanSelfEmail = selfEmail.trim().toLowerCase();
+    if (!cleanSelfEmail || !EMAIL_RE.test(cleanSelfEmail)) {
+      setErr(t('modals.create.errEmail'));
+      return;
     }
 
     setBusy(true);
@@ -87,13 +89,12 @@ export function CreateGroupModal({
         name: cleanName,
         plan_tier: planTier,
         group_timezone: detectDefaultTimezone(),
-        initial_member: addSelf
-          ? {
-              display_name: selfName.trim(),
-              google_email: selfEmail.trim().toLowerCase(),
-              role: 'admin',
-            }
-          : null,
+        initial_member: {
+          display_name: cleanSelfName,
+          google_email: cleanSelfEmail,
+          role: 'admin',
+          status: managerUsesQuota ? 'active' : 'paused',
+        },
       });
       notify(t('modals.create.createdToast', { name: res.group.group_name }));
       onCreated(res.group);
@@ -128,6 +129,7 @@ export function CreateGroupModal({
                 onChange={(e) => setName(e.target.value)}
                 placeholder={t('modals.create.namePlaceholder')}
                 maxLength={64}
+                required
                 autoFocus
               />
             </div>
@@ -152,12 +154,13 @@ export function CreateGroupModal({
 
             <div className="h-px bg-border" />
 
-            <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-foreground select-none">
-              <Switch checked={addSelf} onCheckedChange={setAddSelf} />
-              <span className="leading-snug">{t('modals.create.addSelf')}</span>
-            </label>
+            <div className="flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-muted-foreground">
+                  {t('modals.create.managerSectionTitle')}
+                </span>
+              </div>
 
-            {addSelf && (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
                   <label htmlFor={selfNameId} className="text-xs font-medium text-muted-foreground">
@@ -170,6 +173,7 @@ export function CreateGroupModal({
                     onChange={(e) => setSelfName(e.target.value)}
                     placeholder={t('modals.create.selfNamePlaceholder')}
                     maxLength={32}
+                    required
                   />
                 </div>
                 <div className="flex flex-col gap-1.5">
@@ -185,13 +189,42 @@ export function CreateGroupModal({
                     value={selfEmail}
                     onChange={(e) => setSelfEmail(e.target.value)}
                     placeholder="me@gmail.com"
+                    required
                   />
                 </div>
               </div>
-            )}
+
+              <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
+                <div className="min-w-0 flex-1">
+                  <label
+                    htmlFor={managerUsesQuotaId}
+                    className="cursor-pointer text-sm font-medium text-foreground"
+                  >
+                    {t('modals.create.managerUsesQuota')}
+                  </label>
+                  <p
+                    id={managerUsesQuotaDescId}
+                    className="mt-0.5 text-xs leading-relaxed text-muted-foreground"
+                  >
+                    {t('modals.create.managerUsesQuotaHint')}
+                  </p>
+                </div>
+                <Switch
+                  id={managerUsesQuotaId}
+                  aria-describedby={managerUsesQuotaDescId}
+                  size="sm"
+                  checked={managerUsesQuota}
+                  onCheckedChange={setManagerUsesQuota}
+                  className="mt-0.5 shrink-0"
+                />
+              </div>
+            </div>
 
             {err && (
-              <div className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15">
+              <div
+                role="alert"
+                className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15"
+              >
                 {err}
               </div>
             )}

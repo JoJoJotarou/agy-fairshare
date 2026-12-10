@@ -1,5 +1,7 @@
+import { MAX_FAMILY_MEMBERS, MAX_INVITED_MEMBERS } from '@agy-fairshare/shared';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
+import { buildInitGroupStatements } from '../src/state.js';
 import type { Env } from '../src/types.js';
 import { SqliteD1Mock } from './d1Mock.js';
 
@@ -67,9 +69,34 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
       method: 'POST',
       cookie,
       sameOrigin: true,
-      body: { name: 'Bad Tier', plan_tier: 'custom' },
+      body: {
+        name: 'Bad Tier',
+        plan_tier: 'custom',
+        initial_member: { user_id: 'owner', display_name: 'Owner' },
+      },
     });
     expect(badTierCreate.status).toBe(400);
+
+    // Missing initial_member or initial_member.role = 'member' is rejected with 400
+    const missingInitCreate = await req('/v1/admin/groups', {
+      method: 'POST',
+      cookie,
+      sameOrigin: true,
+      body: { name: 'Missing Init', plan_tier: 'pro_1x' },
+    });
+    expect(missingInitCreate.status).toBe(400);
+
+    const memberInitCreate = await req('/v1/admin/groups', {
+      method: 'POST',
+      cookie,
+      sameOrigin: true,
+      body: {
+        name: 'Member Init',
+        plan_tier: 'pro_1x',
+        initial_member: { display_name: 'Bob', role: 'member' },
+      },
+    });
+    expect(memberInitCreate.status).toBe(400);
 
     // 2. Global model rates work even with 0 groups
     const ratesGet = await req('/v1/admin/rates', { cookie });
@@ -93,28 +120,31 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     });
     expect(ratesPut.status).toBe(200);
 
-    // 3. Create group WITHOUT passing group_id (auto-generated) and WITHOUT initial_member
+    // 3. Create group WITHOUT passing group_id (auto-generated) with initial_member (manager)
     const createRes = await req('/v1/admin/groups', {
       method: 'POST',
       cookie,
       sameOrigin: true,
-      body: { name: '我家的 Ultra', plan_tier: 'ultra_20x', group_timezone: 'Asia/Shanghai' },
+      body: {
+        name: '我家的 Ultra',
+        plan_tier: 'ultra_20x',
+        group_timezone: 'Asia/Shanghai',
+        initial_member: {
+          user_id: 'owner',
+          display_name: 'Owner',
+          role: 'admin',
+        },
+      },
     });
     expect(createRes.status).toBe(201);
     const { group } = (await createRes.json()) as {
-      group: { group_id: string; group_name: string };
+      group: { group_id: string; group_name: string; member_count: number };
     };
     expect(group.group_id).toMatch(/^grp_[0-9a-f]{10}$/);
     expect(group.group_name).toBe('我家的 Ultra');
+    expect(group.member_count).toBe(1);
 
-    // 4. Empty-member group returns clean empty_members dashboard instead of 404
-    const dashEmpty = await req(`/v1/dashboard?group_id=${group.group_id}`, { cookie });
-    expect(dashEmpty.status).toBe(200);
-    const dashBody = (await dashEmpty.json()) as { empty_members?: boolean; state: unknown };
-    expect(dashBody.empty_members).toBe(true);
-    expect(dashBody.state).toBeNull();
-
-    // 4b. Same operator session creates the first admin member: gets enroll_code and NO magic link
+    // 4. Upserting the initial admin member issues enroll_code and NO magic link while preserving role='admin'
     const firstAdminRes = await req(`/v1/admin/members?group_id=${group.group_id}`, {
       method: 'POST',
       cookie,
@@ -122,16 +152,17 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
       body: {
         user_id: 'owner',
         display_name: 'Owner',
-        role: 'admin',
         issue_enroll_code: true,
         rotate_web_token: true,
       },
     });
     expect(firstAdminRes.status).toBe(200);
     const firstAdminBody = (await firstAdminRes.json()) as {
+      member: { role: string };
       enroll_code: string | null;
       web_login_url: string | null;
     };
+    expect(firstAdminBody.member.role).toBe('admin');
     expect(firstAdminBody.enroll_code).toMatch(/^agy_enr_/);
     expect(firstAdminBody.web_login_url).toBeNull();
 
@@ -613,5 +644,558 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
         'https://hooks.example.org/fairshare',
       ].sort(),
     );
+  });
+
+  it('enforces Google Family Group 6-seat model (paused manager + 5 invited members = 20% each, seat limits, removal frees seat, 0-admin group)', async () => {
+    expect(MAX_FAMILY_MEMBERS).toBe(6);
+    expect(MAX_INVITED_MEMBERS).toBe(5);
+    const { db, req } = makeHarness();
+
+    // (a) Create group with initial_member status: 'paused' -> role='admin', status='paused', share_weight=0
+    const g1Res = await req('/v1/admin/groups', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: {
+        group_id: 'grp-fam-paused',
+        name: 'Paused Manager Family',
+        plan_tier: 'ultra_20x',
+        initial_member: {
+          user_id: 'mgr',
+          display_name: '组长（不参与）',
+          google_email: 'mgr@gmail.com',
+          status: 'paused',
+        },
+      },
+    });
+    expect(g1Res.status).toBe(201);
+
+    const ovInit = (await (
+      await req('/v1/admin/overview?group_id=grp-fam-paused', { bearer: ADMIN_TOKEN })
+    ).json()) as {
+      members: Array<{
+        user_id: string;
+        role: string;
+        status: string;
+        share_weight: number;
+        effective_share_pct: number;
+      }>;
+    };
+    expect(ovInit.members).toEqual([
+      expect.objectContaining({
+        user_id: 'mgr',
+        role: 'admin',
+        status: 'paused',
+        share_weight: 0,
+        effective_share_pct: 0,
+      }),
+    ]);
+
+    // Add 5 active invited members -> each gets effective_share_pct = 20
+    for (let i = 1; i <= 5; i++) {
+      const addRes = await req('/v1/admin/members?group_id=grp-fam-paused', {
+        method: 'POST',
+        bearer: ADMIN_TOKEN,
+        body: {
+          user_id: `inv${i}`,
+          display_name: `Invited ${i}`,
+          role: 'member',
+        },
+      });
+      expect(addRes.status).toBe(200);
+    }
+
+    const ovFull = (await (
+      await req('/v1/admin/overview?group_id=grp-fam-paused', { bearer: ADMIN_TOKEN })
+    ).json()) as {
+      members: Array<{
+        user_id: string;
+        role: string;
+        status: string;
+        effective_share_pct: number;
+      }>;
+    };
+    expect(ovFull.members).toHaveLength(6);
+    for (let i = 1; i <= 5; i++) {
+      expect(ovFull.members.find((m) => m.user_id === `inv${i}`)?.effective_share_pct).toBe(20);
+    }
+    expect(ovFull.members.find((m) => m.user_id === 'mgr')?.effective_share_pct).toBe(0);
+
+    // Dashboard still resolves targetUserId to paused manager and shows all 6 rows cleanly
+    const dashPausedMgr = (await (
+      await req('/v1/dashboard?group_id=grp-fam-paused', { bearer: ADMIN_TOKEN })
+    ).json()) as {
+      state: {
+        user_id: string;
+        pools: {
+          gemini: {
+            w5h: { remaining_reason: string; status: string };
+            w7d: { remaining_reason: string; status: string };
+          };
+        };
+      };
+      member_rows: { gemini: Array<{ user_id: string; w7d: { user_fair_share_pct: number } }> };
+    };
+    expect(dashPausedMgr.state.user_id).toBe('mgr');
+    expect(dashPausedMgr.state.pools.gemini.w5h.remaining_reason).toBe('paused_or_zero_weight');
+    expect(dashPausedMgr.state.pools.gemini.w5h.status).toBe('N_A');
+    expect(dashPausedMgr.state.pools.gemini.w7d.remaining_reason).toBe('paused_or_zero_weight');
+    expect(dashPausedMgr.member_rows.gemini).toHaveLength(6);
+    expect(
+      dashPausedMgr.member_rows.gemini.find((r) => r.user_id === 'inv1')?.w7d.user_fair_share_pct,
+    ).toBe(20);
+
+    // 6th invited member rejected with 400 family_seat_limit_reached
+    const sixthMemberRes = await req('/v1/admin/members?group_id=grp-fam-paused', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: {
+        user_id: 'inv6',
+        display_name: 'Invited 6',
+        role: 'member',
+      },
+    });
+    expect(sixthMemberRes.status).toBe(400);
+    expect(await sixthMemberRes.json()).toMatchObject({ error: 'family_seat_limit_reached' });
+
+    // Direct demotion of admin to member without transfer is rejected (400 protected_admin_removal)
+    const demoteAtLimitRes = await req('/v1/admin/members/mgr?group_id=grp-fam-paused', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: { role: 'member' },
+    });
+    expect(demoteAtLimitRes.status).toBe(400);
+    expect(await demoteAtLimitRes.json()).toMatchObject({ error: 'protected_admin_removal' });
+
+    // Promoting an existing invited member to admin in a full 6-seat group succeeds (stays 1 admin + 5 members)
+    const promoteExistingRes = await req('/v1/admin/members/inv1?group_id=grp-fam-paused', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: { role: 'admin' },
+    });
+    expect(promoteExistingRes.status).toBe(200);
+    // Restore mgr back to admin
+    expect(
+      (
+        await req('/v1/admin/members/mgr?group_id=grp-fam-paused', {
+          method: 'PATCH',
+          bearer: ADMIN_TOKEN,
+          body: { role: 'admin' },
+        })
+      ).status,
+    ).toBe(200);
+
+    // (c) Removing 1 of the 5 invited members frees a seat for a replacement 5th invited member
+    const removeInv5 = await req('/v1/admin/members/inv5?group_id=grp-fam-paused', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: { status: 'removed' },
+    });
+    expect(removeInv5.status).toBe(200);
+    const replacementRes = await req('/v1/admin/members?group_id=grp-fam-paused', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: {
+        user_id: 'inv6',
+        display_name: 'Invited 6 Replacement',
+        role: 'member',
+      },
+    });
+    expect(replacementRes.status).toBe(200);
+
+    // Reactivating removed inv5 when 5 invited seats are filled is rejected (400 family_seat_limit_reached)
+    const reactivateInv5 = await req('/v1/admin/members/inv5?group_id=grp-fam-paused', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: { status: 'active' },
+    });
+    expect(reactivateInv5.status).toBe(400);
+    expect(await reactivateInv5.json()).toMatchObject({ error: 'family_seat_limit_reached' });
+
+    // (b) Legacy 0-admin group seeded directly via SQL returns clean empty_members dashboard,
+    // allows at most 5 role='member', rejects 6th member, allows 1 admin repair, and rejects 7th member
+    await db.batch(
+      buildInitGroupStatements(
+        db,
+        'grp-no-admin',
+        'Zero Admin Family',
+        'pro_1x',
+        '2026-12-08T08:00:00Z',
+      ),
+    );
+    const dashEmpty = await req('/v1/dashboard?group_id=grp-no-admin', { bearer: ADMIN_TOKEN });
+    expect(dashEmpty.status).toBe(200);
+    expect(await dashEmpty.json()).toMatchObject({ empty_members: true, state: null });
+
+    for (let i = 1; i <= 5; i++) {
+      expect(
+        (
+          await req('/v1/admin/members?group_id=grp-no-admin', {
+            method: 'POST',
+            bearer: ADMIN_TOKEN,
+            body: { user_id: `u${i}`, display_name: `User ${i}`, role: 'member' },
+          })
+        ).status,
+      ).toBe(200);
+    }
+
+    const sixthNoAdminMember = await req('/v1/admin/members?group_id=grp-no-admin', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: { user_id: 'u6', display_name: 'User 6', role: 'member' },
+    });
+    expect(sixthNoAdminMember.status).toBe(400);
+    expect(await sixthNoAdminMember.json()).toMatchObject({ error: 'family_seat_limit_reached' });
+
+    // Adding 1 admin in that 6th slot succeeds
+    const addAdmin6 = await req('/v1/admin/members?group_id=grp-no-admin', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: { user_id: 'boss', display_name: 'Boss', role: 'admin' },
+    });
+    expect(addAdmin6.status).toBe(200);
+
+    // Adding a brand-new 7th member (even as admin!) is rejected
+    const seventhAdmin = await req('/v1/admin/members?group_id=grp-no-admin', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: { user_id: 'boss2', display_name: 'Boss 2', role: 'admin' },
+    });
+    expect(seventhAdmin.status).toBe(400);
+    expect(await seventhAdmin.json()).toMatchObject({ error: 'family_seat_limit_reached' });
+  });
+
+  it('allows Family Manager to pause as sole member, preserves /v1/dashboard & /v1/state target, and unpauses cleanly', async () => {
+    const { req } = makeHarness();
+
+    const gRes = await req('/v1/admin/groups', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: {
+        group_id: 'grp-sole-mgr',
+        name: 'Sole Manager Family',
+        plan_tier: 'ultra_20x',
+        initial_member: { user_id: 'boss', display_name: 'Boss', role: 'admin' },
+      },
+    });
+    expect(gRes.status).toBe(201);
+
+    // Manager pauses as sole member -> 200, share_weight=0
+    const pauseRes = await req('/v1/admin/members/boss?group_id=grp-sole-mgr', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: { status: 'paused' },
+    });
+    expect(pauseRes.status).toBe(200);
+    expect(await pauseRes.json()).toMatchObject({
+      member: { user_id: 'boss', role: 'admin', status: 'paused', share_weight: 0 },
+    });
+
+    // Regular member CANNOT pause if they are sole active member
+    const addRegular = await req('/v1/admin/members?group_id=grp-sole-mgr', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: { user_id: 'kid', display_name: 'Kid', role: 'member' },
+    });
+    expect(addRegular.status).toBe(200);
+    const pauseKid = await req('/v1/admin/members/kid?group_id=grp-sole-mgr', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: { status: 'paused' },
+    });
+    expect(pauseKid.status).toBe(400);
+    expect(await pauseKid.json()).toMatchObject({ error: 'bad_request' });
+
+    // Remove kid so boss is once again sole paused member
+    expect(
+      (
+        await req('/v1/admin/members/kid?group_id=grp-sole-mgr', {
+          method: 'DELETE',
+          bearer: ADMIN_TOKEN,
+        })
+      ).status,
+    ).toBe(200);
+
+    // /v1/dashboard and /v1/state resolve to boss with paused_or_zero_weight
+    const dashRes = await req('/v1/dashboard?group_id=grp-sole-mgr', { bearer: ADMIN_TOKEN });
+    expect(dashRes.status).toBe(200);
+    expect(await dashRes.json()).toMatchObject({
+      state: {
+        user_id: 'boss',
+        status: 'N_A',
+        pools: {
+          gemini: {
+            w5h: { remaining_reason: 'paused_or_zero_weight', status: 'N_A' },
+            w7d: { remaining_reason: 'paused_or_zero_weight', status: 'N_A' },
+          },
+        },
+      },
+    });
+
+    const stateRes = await req('/v1/state?group_id=grp-sole-mgr', { bearer: ADMIN_TOKEN });
+    expect(stateRes.status).toBe(200);
+    expect(await stateRes.json()).toMatchObject({
+      user_id: 'boss',
+      status: 'N_A',
+    });
+
+    // Even in custom share_mode with 0 other active weighted members, unpausing boss restores share_weight = 1.0
+    expect(
+      (
+        await req('/v1/admin/groups/grp-sole-mgr', {
+          method: 'PATCH',
+          bearer: ADMIN_TOKEN,
+          body: { share_mode: 'custom' },
+        })
+      ).status,
+    ).toBe(200);
+
+    const unpauseRes = await req('/v1/admin/members/boss?group_id=grp-sole-mgr', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: { status: 'active' },
+    });
+    expect(unpauseRes.status).toBe(200);
+    expect(await unpauseRes.json()).toMatchObject({
+      member: {
+        user_id: 'boss',
+        status: 'active',
+        share_weight: 1.0,
+        effective_share_pct: 100,
+      },
+    });
+  });
+
+  it('P1-2/P2-2/P2-3: custom-mode reactivation assigns proportional weight, paused/removed weights normalize to 0, and 0-active-member edits/mode switch succeed', async () => {
+    const { db, req } = makeHarness();
+
+    expect(
+      (
+        await req('/v1/admin/groups', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: {
+            group_id: 'grp-p12',
+            name: 'Custom Reactivation',
+            plan_tier: 'ultra_20x',
+            initial_member: { user_id: 'mgr', display_name: 'Mgr', role: 'admin' },
+          },
+        })
+      ).status,
+    ).toBe(201);
+
+    expect(
+      (
+        await req('/v1/admin/members?group_id=grp-p12', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: { user_id: 'bob', display_name: 'Bob', role: 'member' },
+        })
+      ).status,
+    ).toBe(200);
+
+    // Save 40% / 60% custom shares
+    expect(
+      (
+        await req('/v1/admin/groups/grp-p12/shares', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: {
+            mode: 'custom',
+            shares: [
+              { user_id: 'mgr', percent: 40 },
+              { user_id: 'bob', percent: 60 },
+            ],
+          },
+        })
+      ).status,
+    ).toBe(200);
+
+    // P2-2: Pausing with explicit positive share_weight still normalizes stored share_weight to 0
+    const pauseMgr = await req('/v1/admin/members/mgr?group_id=grp-p12', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: { status: 'paused', share_weight: 0.8 },
+    });
+    expect(pauseMgr.status).toBe(200);
+    expect(await pauseMgr.json()).toMatchObject({
+      member: { user_id: 'mgr', status: 'paused', share_weight: 0, effective_share_pct: 0 },
+    });
+    const mgrPausedRow = db.sqlite
+      .prepare(`SELECT share_weight FROM members WHERE group_id = 'grp-p12' AND user_id = 'mgr'`)
+      .get() as { share_weight: number };
+    expect(mgrPausedRow.share_weight).toBe(0);
+
+    // P2-2: POST with status='paused' and positive share_weight=0.8 stores share_weight=0
+    const postPausedCarol = await req('/v1/admin/members?group_id=grp-p12', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: {
+        user_id: 'carol',
+        display_name: 'Carol',
+        role: 'member',
+        status: 'paused',
+        share_weight: 0.8,
+      },
+    });
+    expect(postPausedCarol.status).toBe(200);
+    expect(await postPausedCarol.json()).toMatchObject({
+      member: { user_id: 'carol', status: 'paused', share_weight: 0 },
+    });
+
+    // P1-2: Reactivating manager in custom mode without share_weight assigns proportional weight (0.6 -> 50%/50%)
+    const reactivateMgr = await req('/v1/admin/members/mgr?group_id=grp-p12', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: { status: 'active' },
+    });
+    expect(reactivateMgr.status).toBe(200);
+    expect(await reactivateMgr.json()).toMatchObject({
+      member: {
+        user_id: 'mgr',
+        status: 'active',
+        share_weight: 0.6,
+        effective_share_pct: 50,
+      },
+    });
+
+    // P1-2: Reactivating paused invitee via POST upsert without share_weight also assigns proportional weight (0.6 -> 33.33%)
+    const reactivateCarolPost = await req('/v1/admin/members?group_id=grp-p12', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: { user_id: 'carol', display_name: 'Carol', status: 'active' },
+    });
+    expect(reactivateCarolPost.status).toBe(200);
+    expect(await reactivateCarolPost.json()).toMatchObject({
+      member: {
+        user_id: 'carol',
+        status: 'active',
+        share_weight: 0.6,
+        effective_share_pct: 33.33,
+      },
+    });
+
+    // Remove Carol, pause Bob, then pause Manager -> 0 active members
+    expect(
+      (
+        await req('/v1/admin/members/carol?group_id=grp-p12', {
+          method: 'DELETE',
+          bearer: ADMIN_TOKEN,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await req('/v1/admin/members/bob?group_id=grp-p12', {
+          method: 'PATCH',
+          bearer: ADMIN_TOKEN,
+          body: { status: 'paused' },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await req('/v1/admin/members/mgr?group_id=grp-p12', {
+          method: 'PATCH',
+          bearer: ADMIN_TOKEN,
+          body: { status: 'paused' },
+        })
+      ).status,
+    ).toBe(200);
+
+    // P2-3: With 0 active members, renaming paused invitee succeeds (200)
+    const renamePausedBob = await req('/v1/admin/members/bob?group_id=grp-p12', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: { display_name: 'Bob Vacation' },
+    });
+    expect(renamePausedBob.status).toBe(200);
+    expect(await renamePausedBob.json()).toMatchObject({
+      member: { user_id: 'bob', display_name: 'Bob Vacation', status: 'paused', share_weight: 0 },
+    });
+
+    // P2-3: Switching share_mode to equal and back to custom with 0 active members succeeds (200)
+    expect(
+      (
+        await req('/v1/admin/groups/grp-p12/shares', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: { mode: 'equal' },
+        })
+      ).status,
+    ).toBe(200);
+    const saveEmptyCustom = await req('/v1/admin/groups/grp-p12/shares', {
+      method: 'PUT',
+      bearer: ADMIN_TOKEN,
+      body: { mode: 'custom', shares: [] },
+    });
+    expect(saveEmptyCustom.status).toBe(200);
+    expect(await saveEmptyCustom.json()).toMatchObject({ share_mode: 'custom' });
+  });
+
+  it('P2-4: invalidates pre-deploy state_cache without admin_lookup_version=2 and recomputes paused admin target', async () => {
+    const { db, req } = makeHarness();
+
+    expect(
+      (
+        await req('/v1/admin/groups', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: {
+            group_id: 'grp-p24',
+            name: 'Cache Upgrade Group',
+            plan_tier: 'pro_1x',
+            initial_member: { user_id: 'mgr', display_name: 'Manager', status: 'paused' },
+          },
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await req('/v1/admin/members?group_id=grp-p24', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: { user_id: 'bob', display_name: 'Bob', role: 'member' },
+        })
+      ).status,
+    ).toBe(200);
+
+    // Warm state_cache cleanly
+    const warmState = await req('/v1/state?group_id=grp-p24', { bearer: ADMIN_TOKEN });
+    expect(warmState.status).toBe(200);
+    expect(await warmState.json()).toMatchObject({ user_id: 'mgr' });
+
+    const kvRow = db.sqlite
+      .prepare(
+        `SELECT value_json FROM config_kv WHERE group_id = 'grp-p24' AND key = 'state_cache'`,
+      )
+      .get() as { value_json: string };
+    const cached = JSON.parse(kvRow.value_json) as Record<string, unknown>;
+    expect(cached.admin_lookup_version).toBe(2);
+    expect(cached.admin_user_id).toBe('mgr');
+
+    // Simulate pre-deploy stale cache: admin_user_id = null, missing admin_lookup_version, valid_until in future
+    delete cached.admin_lookup_version;
+    cached.admin_user_id = null;
+    cached.valid_until = '2026-12-09T00:00:00Z';
+    db.sqlite
+      .prepare(
+        `UPDATE config_kv SET value_json = ? WHERE group_id = 'grp-p24' AND key = 'state_cache'`,
+      )
+      .run(JSON.stringify(cached));
+
+    // Read must treat stale cache as a miss, recompute admin_user_id='mgr', and tag admin_lookup_version=2
+    const stateAfter = await req('/v1/state?group_id=grp-p24', { bearer: ADMIN_TOKEN });
+    expect(stateAfter.status).toBe(200);
+    expect(await stateAfter.json()).toMatchObject({ user_id: 'mgr' });
+
+    const kvAfter = db.sqlite
+      .prepare(
+        `SELECT value_json FROM config_kv WHERE group_id = 'grp-p24' AND key = 'state_cache'`,
+      )
+      .get() as { value_json: string };
+    expect(JSON.parse(kvAfter.value_json)).toMatchObject({
+      admin_user_id: 'mgr',
+      admin_lookup_version: 2,
+    });
   });
 });

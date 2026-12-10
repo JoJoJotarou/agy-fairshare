@@ -79,11 +79,12 @@ export const hubApi = {
     name: string;
     plan_tier: PlanTier;
     group_timezone?: string;
-    initial_member?: {
+    initial_member: {
       display_name: string;
       google_email?: string | null;
-      role?: MemberRole;
-    } | null;
+      role?: 'admin';
+      status?: 'active' | 'paused';
+    };
   }) =>
     requestJson<{ group: GroupSummary }>('/v1/admin/groups', {
       method: 'POST',

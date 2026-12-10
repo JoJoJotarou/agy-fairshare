@@ -5,7 +5,11 @@ import {
 } from '@agy-fairshare/shared';
 import { Hono } from 'hono';
 import { authenticateAny } from '../auth.js';
-import { SQL_GROUPS_LIST_OPERATOR_ACTIVE, SQL_GROUPS_LIST_OPERATOR_ALL } from '../db/queries.js';
+import {
+  SQL_GROUPS_LIST_OPERATOR_ACTIVE,
+  SQL_GROUPS_LIST_OPERATOR_ALL,
+  sqlPlaceholders,
+} from '../db/queries.js';
 import {
   normalizeGoogleEmail,
   normalizePlanTier,
@@ -53,6 +57,33 @@ import type {
   PlanTier,
   ShareMode,
 } from '../types.js';
+
+export const SQL_SHARES_EQUAL_UPDATE = `UPDATE members SET share_weight = CASE WHEN status = 'active' THEN 1.0 ELSE 0.0 END WHERE group_id = ?`;
+export const SQL_SHARES_CUSTOM_ACTIVE_UPDATE = `UPDATE members SET share_weight = ? WHERE group_id = ? AND user_id = ? AND status = 'active'`;
+export const SQL_SHARES_CUSTOM_INACTIVE_UPDATE = `UPDATE members SET share_weight = 0.0 WHERE group_id = ? AND status != 'active'`;
+
+export function buildSharesSnapshotGuard(
+  groupId: string,
+  expectedActiveIds: string[],
+): { sql: string; binds: unknown[] } {
+  if (expectedActiveIds.length === 0) {
+    return {
+      sql: ` AND (SELECT COUNT(*) FROM members WHERE group_id = ? AND status = 'active') = 0`,
+      binds: [groupId],
+    };
+  }
+  const placeholders = sqlPlaceholders(expectedActiveIds.length);
+  return {
+    sql: ` AND (SELECT COUNT(*) FROM members WHERE group_id = ? AND status = 'active') = ? AND (SELECT COUNT(*) FROM members WHERE group_id = ? AND status = 'active' AND user_id IN (${placeholders})) = ?`,
+    binds: [
+      groupId,
+      expectedActiveIds.length,
+      groupId,
+      ...expectedActiveIds,
+      expectedActiveIds.length,
+    ],
+  };
+}
 
 export function createGroupRoutes(deps: RouteDeps) {
   const router = new Hono<{ Bindings: Env }>();
@@ -203,26 +234,21 @@ export function createGroupRoutes(deps: RouteDeps) {
     const planTier: PlanTier = body.plan_tier ?? 'ultra_20x';
     const groupTimezone = body.group_timezone ?? 'Asia/Shanghai';
 
-    let initMember: {
-      user_id: string;
-      display_name: string;
-      google_email: string | null;
-      role: MemberRole;
-    } | null = null;
-    if (body.initial_member) {
-      const im = body.initial_member;
-      const emailCheck = normalizeGoogleEmail(im.google_email);
-      if (!emailCheck.ok) {
-        return jsonError(c, 400, 'bad_request', emailCheck.message);
-      }
-      const uid = im.user_id && im.user_id.trim() !== '' ? im.user_id.trim() : generateUserId();
-      initMember = {
-        user_id: uid,
-        display_name: im.display_name,
-        google_email: emailCheck.value,
-        role: im.role ?? 'admin',
-      };
+    const im = body.initial_member;
+    const emailCheck = normalizeGoogleEmail(im.google_email);
+    if (!emailCheck.ok) {
+      return jsonError(c, 400, 'bad_request', emailCheck.message);
     }
+    const uid = im.user_id && im.user_id.trim() !== '' ? im.user_id.trim() : generateUserId();
+    const initStatus = im.status ?? 'active';
+    const initMember = {
+      user_id: uid,
+      display_name: im.display_name,
+      google_email: emailCheck.value,
+      role: 'admin' as const,
+      status: initStatus,
+      share_weight: initStatus === 'paused' ? 0.0 : 1.0,
+    };
 
     const existing = await c.env.DB.prepare(`SELECT group_id FROM groups WHERE group_id = ?`)
       .bind(groupId)
@@ -250,27 +276,27 @@ export function createGroupRoutes(deps: RouteDeps) {
       ),
     );
 
-    if (initMember) {
-      stmts.push(
-        c.env.DB.prepare(
-          `INSERT INTO members (
-             group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
-           )
-           SELECT ?, ?, ?, ?, ?, 'active', 1.0, NULL, ?, ?
-           FROM (SELECT 1)
-           WHERE 1 = 1${sessionGuard.sql}`,
-        ).bind(
-          groupId,
-          initMember.user_id,
-          initMember.display_name,
-          initMember.google_email,
-          initMember.role,
-          nowIso,
-          nowIso,
-          ...sessionGuard.binds,
-        ),
-      );
-    }
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO members (
+           group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
+         )
+         SELECT ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?
+         FROM (SELECT 1)
+         WHERE 1 = 1${sessionGuard.sql}`,
+      ).bind(
+        groupId,
+        initMember.user_id,
+        initMember.display_name,
+        initMember.google_email,
+        initMember.role,
+        initMember.status,
+        initMember.share_weight,
+        nowIso,
+        nowIso,
+        ...sessionGuard.binds,
+      ),
+    );
 
     let results: D1Result[];
     try {
@@ -294,7 +320,7 @@ export function createGroupRoutes(deps: RouteDeps) {
           status: 'active',
           group_timezone: groupTimezone,
           share_mode: 'equal',
-          member_count: initMember ? 1 : 0,
+          member_count: 1,
           device_count: 0,
           role: 'admin',
         } satisfies GroupSummary,
@@ -557,24 +583,54 @@ export function createGroupRoutes(deps: RouteDeps) {
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
 
-    const membersRes = await c.env.DB.prepare(
-      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
-       FROM members
-       WHERE group_id = ?
-       ORDER BY joined_at ASC, user_id ASC`,
-    )
-      .bind(groupId)
-      .all<MemberDbRow>();
-    const allMembers = membersRes.results ?? [];
-    const activeMembers = allMembers.filter((m) => m.status === 'active');
+    const currentCfg = await getGroupConfig(c.env.DB, groupId);
+    const nextCfg: GroupConfig = { ...currentCfg, share_mode: body.mode };
 
-    const nextWeights = new Map<string, number>();
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
 
     if (body.mode === 'equal') {
-      for (const m of allMembers) {
-        nextWeights.set(m.user_id, m.status === 'active' ? 1.0 : 0.0);
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+           SELECT ?, 'group_config', ?, ?
+           FROM (SELECT 1)
+           WHERE 1 = 1${sessionGuard.sql}
+           ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        ).bind(groupId, JSON.stringify(nextCfg), nowIso, ...sessionGuard.binds),
+        c.env.DB.prepare(`${SQL_SHARES_EQUAL_UPDATE}${sessionGuard.sql}`).bind(
+          groupId,
+          ...sessionGuard.binds,
+        ),
+        ...buildBumpStateVersionStatements(
+          c.env.DB,
+          groupId,
+          nowIso,
+          true,
+          sessionGuard.sql,
+          sessionGuard.binds,
+        ),
+      );
+
+      const batchRes = await c.env.DB.batch(stmts);
+      if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+        return rejectRevokedAdminSession(c, nowIso);
       }
     } else {
+      const membersRes = await c.env.DB.prepare(
+        `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
+         FROM members
+         WHERE group_id = ?
+         ORDER BY joined_at ASC, user_id ASC`,
+      )
+        .bind(groupId)
+        .all<MemberDbRow>();
+      const allMembers = membersRes.results ?? [];
+      const activeMembers = allMembers.filter((m) => m.status === 'active');
+
+      const nextWeights = new Map<string, number>();
       const inputMap = new Map<string, number>();
       for (const entry of body.shares) {
         inputMap.set(entry.user_id, entry.percent);
@@ -612,57 +668,67 @@ export function createGroupRoutes(deps: RouteDeps) {
             `Active member shares must sum to 100% (got ${round2(sumPct)}%)`,
           );
         }
-        for (const m of allMembers) {
-          if (m.status !== 'active') {
-            nextWeights.set(m.user_id, 0);
-          } else {
-            const pct = inputMap.get(m.user_id) ?? 0;
-            nextWeights.set(m.user_id, round4(pct / sumPct));
-          }
+        for (const m of activeMembers) {
+          const pct = inputMap.get(m.user_id) ?? 0;
+          nextWeights.set(m.user_id, round4(pct / sumPct));
         }
       }
-    }
 
-    const currentCfg = await getGroupConfig(c.env.DB, groupId);
-    const nextCfg: GroupConfig = { ...currentCfg, share_mode: body.mode };
+      const sharesSnapshotGuard = buildSharesSnapshotGuard(
+        groupId,
+        activeMembers.map((m) => m.user_id),
+      );
+      const combinedGuardSql = `${sessionGuard.sql}${sharesSnapshotGuard.sql}`;
+      const combinedGuardBinds = [...sessionGuard.binds, ...sharesSnapshotGuard.binds];
 
-    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
-    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
-    const stmts: D1PreparedStatement[] = [];
-    if (sessionVerify) stmts.push(sessionVerify);
-
-    stmts.push(
-      c.env.DB.prepare(
-        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-         SELECT ?, 'group_config', ?, ?
-         FROM (SELECT 1)
-         WHERE 1 = 1${sessionGuard.sql}
-         ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      ).bind(groupId, JSON.stringify(nextCfg), nowIso, ...sessionGuard.binds),
-    );
-
-    for (const [uid, weight] of nextWeights.entries()) {
+      const configUpdateIdx = stmts.length;
       stmts.push(
         c.env.DB.prepare(
-          `UPDATE members SET share_weight = ? WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
-        ).bind(weight, groupId, uid, ...sessionGuard.binds),
+          `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+           SELECT ?, 'group_config', ?, ?
+           FROM (SELECT 1)
+           WHERE 1 = 1${combinedGuardSql}
+           ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        ).bind(groupId, JSON.stringify(nextCfg), nowIso, ...combinedGuardBinds),
       );
-    }
 
-    stmts.push(
-      ...buildBumpStateVersionStatements(
-        c.env.DB,
-        groupId,
-        nowIso,
-        true,
-        sessionGuard.sql,
-        sessionGuard.binds,
-      ),
-    );
+      for (const [uid, weight] of nextWeights.entries()) {
+        stmts.push(
+          c.env.DB.prepare(`${SQL_SHARES_CUSTOM_ACTIVE_UPDATE}${combinedGuardSql}`).bind(
+            weight,
+            groupId,
+            uid,
+            ...combinedGuardBinds,
+          ),
+        );
+      }
+      stmts.push(
+        c.env.DB.prepare(`${SQL_SHARES_CUSTOM_INACTIVE_UPDATE}${combinedGuardSql}`).bind(
+          groupId,
+          ...combinedGuardBinds,
+        ),
+        ...buildBumpStateVersionStatements(
+          c.env.DB,
+          groupId,
+          nowIso,
+          true,
+          combinedGuardSql,
+          combinedGuardBinds,
+        ),
+      );
 
-    const batchRes = await c.env.DB.batch(stmts);
-    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
-      return rejectRevokedAdminSession(c, nowIso);
+      const batchRes = await c.env.DB.batch(stmts);
+      if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+        return rejectRevokedAdminSession(c, nowIso);
+      }
+      if ((batchRes[configUpdateIdx]?.meta?.changes ?? 0) === 0) {
+        return jsonError(
+          c,
+          409,
+          'conflict',
+          'Active members changed while saving shares; refresh and retry',
+        );
+      }
     }
 
     const updatedRes = await c.env.DB.prepare(

@@ -182,6 +182,18 @@ export const adminZh = {
   'members.desc':
     '为每位成员绑定 Google 邮箱并管理配额占比；发给家人仅需 1 个专属链接，成员可在看板内自助连接设备。',
   'members.add': '+ 添加成员',
+  'members.invite': '+ 邀请成员',
+  'members.seatSummaryWithAdmin':
+    '家庭席位 {used} / {max}（含组长 1 人，还可邀请 {remaining} 位成员）',
+  'members.seatSummaryFull': '家庭席位已满 {used} / {max}（1 位组长 + {invited} 位成员）',
+  'members.seatSummaryNoAdmin':
+    '家庭席位 {used} / {max}（待设置组长，还可添加组长或 {remaining} 位成员）',
+  'members.seatSummaryNoAdminInvitesFull':
+    '家庭席位 {used} / {max}（待设置组长；5 个成员席位已满，仅可添加组长）',
+  'members.seatSummaryNoAdminFull':
+    '家庭席位已满 {used} / {max}，尚未指定组长，请编辑已有成员设为组长',
+  'members.seatSummaryFullPlain': '家庭席位已满 {used} / {max}',
+  'members.seatLimitHint': '已达 Google 家庭组 6 人上限',
   'members.modeLabel': '份额分配模式',
   'members.modeAria': '份额分配模式',
   'members.modeEqual': '自动均分（活跃成员平分 100%）',
@@ -197,6 +209,8 @@ export const adminZh = {
   'members.statusTip':
     '暂停份额：休假时临时暂停分配（份额置为 0%），不吊销权限；移出家庭组：立即吊销专属链接与设备，但本周期已用额度保留在物理总消耗中以防虚高。',
   'members.meSuffix': '（我）',
+  'members.managerBadge': '组长',
+  'members.managerPausedBadge': '仅作组长（不使用）',
   'members.emailUnbound': '未绑定邮箱',
   'members.shareAria': '{name} 份额占比',
   'members.linkAria': '专属链接',
@@ -212,15 +226,18 @@ export const adminZh = {
   'members.switchedEqualToast': '已切换为自动均分模式',
   'members.customSavedToast': '已保存自定义份额分配',
   'members.addTitle': '添加家庭成员',
+  'members.inviteTitle': '邀请家庭成员',
+  'members.inviteSeatsHint': '还可邀请 {count} 位成员，Google 家庭组除组长外最多 5 人',
   'members.nameLabel': '成员昵称',
   'members.emailLabel': 'Google 邮箱',
   'members.emailHint':
     '成员在电脑上运行 CLI 绑定后，将自动锁定并只采集此 Google 邮箱的用量，忽略其个人账号。',
-  'members.markAsMe': '标记为我（管理员本组账号）',
-  'members.markAsMeHint': '开启后右上角与看板将以此成员显示你的个人配额',
+  'members.setAsManager': '设为家庭组组长',
+  'members.setAsManagerHint': '占用 1 / 6 组长席位；组长使用管理员口令管理本组，不生成成员专属链接',
+  'members.setAsManagerForcedHint': '当前已邀请 5 位成员，剩余席位必须设置为家庭组组长',
   'members.addCancel': '取消',
   'members.addBusy': '添加中…',
-  'members.addSubmit': '添加成员',
+  'members.addManagerSubmit': '添加组长',
   'members.addAndLink': '添加并生成专属链接',
   'members.addErrName': '请输入成员昵称',
   'members.addErrEmail': '请输入有效的 Google 邮箱',
@@ -229,19 +246,28 @@ export const adminZh = {
   'members.addedToastCustom':
     '已添加成员「{name}」（已按默认均分比例接入，可在下方微调自定义份额）',
   'members.editTitle': '编辑成员',
+  'members.editManagerBanner':
+    '组长固定占用 Google 家庭组 1 / 6 席位，不可移出。如组长本人不使用配额，可将状态切换为「仅作组长，不使用」（份额为 0%）。',
   'members.statusLabel': '配额状态',
   'members.statusAria': '配额状态',
   'members.statusActiveOption': '正常（参与配额分配）',
   'members.statusPausedHint': '保留成员与查看权限，本周期份额为 0%',
+  'members.managerStatusActiveOption': '参与使用（参与配额分配）',
+  'members.managerStatusPausedOption': '仅作组长，不使用',
+  'members.managerStatusPausedHint': '固定占 1/6 席位，份额为 0%，不参与配额分摊',
   'members.editErrName': '昵称不能为空',
   'members.editErrEmail': 'Google 邮箱格式不正确',
   'members.editFailed': '保存失败，请检查网络后重试',
   'members.remove': '移除该成员',
   'members.saveEdit': '保存修改',
   'members.updatedToast': '已更新成员「{name}」',
+  'members.reactivatedToastCustom':
+    '已启用「{name}」（已按默认均分比例接入，可在下方微调自定义份额）',
   'members.removedToast': '已移除成员「{name}」',
   'members.removeFailed': '移除失败，请稍后重试',
-  'members.err.protectedAdminRemoval': '不能直接移除管理员本人，请先取消或转移管理员标识',
+  'members.err.familySeatLimit': 'Google 家庭组最多支持 6 个席位（1 位组长 + 最多 5 位受邀成员）',
+  'members.err.protectedAdminRemoval':
+    '组长账号固定占用 1 个家庭席位，不能移出家庭组；如不使用请切换为「仅作组长，不使用」',
   'members.removeConfirmTitle': '移除成员「{name}」？',
   'members.removeConfirmDesc':
     '移除后其专属链接和设备权限将立即失效，本周期已用额度保留在全池总消耗中。',
@@ -272,12 +298,15 @@ export const adminZh = {
   'devices.descMemberEmail': '绑定 Google 账号：{email}。支持在多台电脑上同时安装并自动汇总用量。',
   'devices.descMemberNoEmail': '在这里自助生成绑定命令，管理已连接的电脑设备。',
   'devices.descAdmin':
-    '查看家庭组内所有已连接设备的心跳状态，支持重命名或解绑；可在此生成管理员本机绑定命令（其他成员可通过各自专属链接自助绑定）。',
+    '查看家庭组内所有已连接设备的心跳状态，支持重命名或解绑；可在此生成组长本机绑定命令（其他成员可通过各自专属链接自助绑定）。',
   'devices.connectMine': '+ 连接我的设备',
   'devices.connectNew': '+ 连接新设备',
   'devices.connecting': '生成中…',
-  'devices.adminHint': '先在「成员与份额」将自己标记为管理员账号后，即可绑定本机设备',
-  'devices.adminRequiredToast': '先在「成员与份额」将自己标记为管理员账号后，即可绑定本机设备',
+  'devices.adminHint': '先在「成员与份额」设置家庭组组长后，即可绑定本机设备',
+  'devices.adminPausedHint':
+    '组长当前设为「仅作组长，不使用」，无需绑定本机；如需使用配额请先在「成员与份额」开启',
+  'devices.adminRequiredToast': '先在「成员与份额」设置家庭组组长后，即可绑定本机设备',
+  'devices.adminPausedToast': '组长当前未开启配额使用，请在「成员与份额」开启后再绑定本机',
   'devices.enrollFailed': '生成绑定命令失败，请稍后重试',
   'devices.activeCount': '活跃设备 {count} 台',
   'devices.showRevoked': '显示已解绑设备',
@@ -287,8 +316,10 @@ export const adminZh = {
     '获取 1 条终端命令并在电脑上执行，即可自动汇总 4 端用量与官方配额快照。',
   'devices.emptyDescAdminHasAdmin':
     '点击「+ 连接我的设备」即可为自己生成本机绑定命令；其他成员可通过各自专属链接自助绑定。',
+  'devices.emptyDescAdminPaused':
+    '组长当前设为「仅作组长，不使用」，无需绑定本机设备（如组长需参与使用，请在「成员与份额」开启）。其他家庭成员可通过各自专属链接自助绑定设备。',
   'devices.emptyDescAdminNoAdmin':
-    '先在「成员与份额」将自己标记为管理员账号后，即可绑定本机设备；家庭成员可通过各自专属链接自助绑定。',
+    '先在「成员与份额」设置家庭组组长后，即可绑定本机设备；家庭成员可通过各自专属链接自助绑定。',
   'devices.colName': '设备名称',
   'devices.colOwner': '所属成员',
   'devices.colOs': '系统 / 版本',
@@ -371,16 +402,19 @@ export const adminZh = {
   'modals.create.planTipLabel': '订阅套餐估算基准说明',
   'modals.create.planTip':
     '预设金额仅为初始估算基准（非 Google 官方额度），积累 3 段官方快照后将自动校准，也可随时在设置中手动调整。',
-  'modals.create.addSelf': '同时将我加入为本组成员（方便直接绑定设备统计用量）',
-  'modals.create.selfNameLabel': '我的昵称',
+  'modals.create.managerSectionTitle': '家庭组组长（固定占 1 / 6 席位）',
+  'modals.create.selfNameLabel': '组长昵称',
   'modals.create.selfNameDefault': '我',
-  'modals.create.selfNamePlaceholder': '例如：Me',
-  'modals.create.emailLabel': 'Google 邮箱',
+  'modals.create.selfNamePlaceholder': '例如：组长 / Me',
+  'modals.create.emailLabel': '组长 Google 邮箱',
+  'modals.create.managerUsesQuota': '组长本人也参与使用本组配额',
+  'modals.create.managerUsesQuotaHint':
+    'Google 家庭组最多 6 人（1 位组长 + 最多邀请 5 位成员）。即使组长不使用，也会占 1 个席位；关闭后份额为 0%，随时可在「成员与份额」开启。',
   'modals.create.cancel': '取消',
   'modals.create.submit': '创建家庭组',
   'modals.create.busy': '创建中…',
   'modals.create.errName': '请输入家庭组名称',
-  'modals.create.errSelfName': '请输入你的成员昵称',
+  'modals.create.errSelfName': '请输入组长昵称',
   'modals.create.errEmail': '请输入有效的 Google 邮箱（用于 CLI 自动识别账号）',
   'modals.create.failed': '创建家庭组失败',
   'modals.create.createdToast': '已创建家庭组「{name}」',
@@ -659,6 +693,19 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'members.desc':
     'Bind a Google email to each member and manage quota shares. Family members only need 1 magic link and can connect devices from the dashboard.',
   'members.add': '+ Add member',
+  'members.invite': '+ Invite member',
+  'members.seatSummaryWithAdmin':
+    'Family seats: {used} / {max} (1 manager, {remaining} invite slots left)',
+  'members.seatSummaryFull':
+    'Family seats full: {used} / {max} (1 manager + {invited} invited members)',
+  'members.seatSummaryNoAdmin':
+    'Family seats: {used} / {max} (no manager set; add a manager or up to {remaining} invited members)',
+  'members.seatSummaryNoAdminInvitesFull':
+    'Family seats: {used} / {max} (no manager set; all 5 invited slots used, add a manager next)',
+  'members.seatSummaryNoAdminFull':
+    'Seats full: {used} / {max}, no manager assigned — edit an existing member to set as Family Manager',
+  'members.seatSummaryFullPlain': 'Family seats full: {used} / {max}',
+  'members.seatLimitHint': 'Google Family Group 6-seat limit reached',
   'members.modeLabel': 'Share mode',
   'members.modeAria': 'Share mode',
   'members.modeEqual': 'Equal split (active members, 100%)',
@@ -675,6 +722,8 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'members.statusTip':
     'Paused: share is set to 0% while on leave without revoking access. Removed: links and devices revoke immediately, but usage already spent this cycle stays in total consumption to avoid undercounting.',
   'members.meSuffix': ' (me)',
+  'members.managerBadge': 'Manager',
+  'members.managerPausedBadge': 'Manager only (unused)',
   'members.emailUnbound': 'No email',
   'members.shareAria': '{name} share',
   'members.linkAria': 'Magic link',
@@ -690,15 +739,21 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'members.switchedEqualToast': 'Switched to equal split mode',
   'members.customSavedToast': 'Custom share allocation saved',
   'members.addTitle': 'Add family member',
+  'members.inviteTitle': 'Invite family member',
+  'members.inviteSeatsHint':
+    '{count} invite slot(s) remaining (Google Family Groups allow up to 5 invited members besides the manager).',
   'members.nameLabel': 'Member name',
   'members.emailLabel': 'Google email',
   'members.emailHint':
     "After the member runs the CLI binding on their computer, only this Google email's usage is collected; their personal account is ignored.",
-  'members.markAsMe': "Mark as me (admin's account in this group)",
-  'members.markAsMeHint': 'When on, the header and dashboard show your quota via this member',
+  'members.setAsManager': 'Set as family manager',
+  'members.setAsManagerHint':
+    'Assigns this account to the 1 / 6 manager seat. Managers sign in with the admin token instead of a magic link.',
+  'members.setAsManagerForcedHint':
+    'All 5 invited member slots are full; this remaining seat must be set as the family manager.',
   'members.addCancel': 'Cancel',
   'members.addBusy': 'Adding…',
-  'members.addSubmit': 'Add member',
+  'members.addManagerSubmit': 'Add manager',
   'members.addAndLink': 'Add & create magic link',
   'members.addErrName': 'Enter a member name',
   'members.addErrEmail': 'Enter a valid Google email',
@@ -707,20 +762,29 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'members.addedToastCustom':
     'Added member "{name}" with an equal share; fine-tune custom shares below',
   'members.editTitle': 'Edit member',
+  'members.editManagerBanner':
+    'The family manager permanently holds 1 / 6 Google Family seats and cannot be removed. If the manager does not use quota, switch status to "Manager only (not using)" for a 0% share.',
   'members.statusLabel': 'Quota status',
   'members.statusAria': 'Quota status',
   'members.statusActiveOption': 'Active (takes part in allocation)',
   'members.statusPausedHint': 'Keeps member and view access, share is 0% this cycle',
+  'members.managerStatusActiveOption': 'Active (uses quota share)',
+  'members.managerStatusPausedOption': 'Manager only (not using)',
+  'members.managerStatusPausedHint': 'Holds 1/6 seat with 0% share and no quota allocation',
   'members.editErrName': 'Name cannot be empty',
   'members.editErrEmail': 'Invalid Google email format',
   'members.editFailed': 'Save failed. Check your network and try again.',
   'members.remove': 'Remove member',
   'members.saveEdit': 'Save changes',
   'members.updatedToast': 'Updated member "{name}"',
+  'members.reactivatedToastCustom':
+    'Enabled "{name}" with an equal share; fine-tune custom shares below',
   'members.removedToast': 'Removed member "{name}"',
   'members.removeFailed': 'Remove failed. Try again later.',
+  'members.err.familySeatLimit':
+    'Google Family Group supports at most 6 seats (1 family manager + up to 5 invited members)',
   'members.err.protectedAdminRemoval':
-    'Cannot remove the group admin directly. Unmark or transfer the admin role first.',
+    'The family manager permanently holds 1 family seat and cannot be removed; switch status to "Manager only (not using)" instead.',
   'members.removeConfirmTitle': 'Remove member "{name}"?',
   'members.removeConfirmDesc':
     'Their magic link and device access stop immediately. Usage already spent this cycle stays in total consumption.',
@@ -753,14 +817,16 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
     'Bound Google account: {email}. Install on multiple computers and usage aggregates automatically.',
   'devices.descMemberNoEmail': 'Generate your binding command here and manage connected computers.',
   'devices.descAdmin':
-    "See heartbeat status for every connected device in the group, rename or unbind them, and generate this admin machine's binding command (other members can self-bind via their own magic links).",
+    "See heartbeat status for every connected device in the group, rename or unbind them, and generate the family manager's machine binding command (other members can self-bind via their own magic links).",
   'devices.connectMine': '+ Connect my device',
   'devices.connectNew': '+ Connect new device',
   'devices.connecting': 'Generating…',
-  'devices.adminHint':
-    'Mark yourself as the admin account under Members & Shares to bind this machine',
-  'devices.adminRequiredToast':
-    'Mark yourself as the admin account under Members & Shares to bind this machine',
+  'devices.adminHint': 'Set a family manager under Members & Shares to bind this machine',
+  'devices.adminPausedHint':
+    'Manager is set to "Manager only (not using)" — enable quota usage under Members & Shares to bind this machine',
+  'devices.adminRequiredToast': 'Set a family manager under Members & Shares to bind this machine',
+  'devices.adminPausedToast':
+    'Enable quota usage for the family manager under Members & Shares before binding this machine',
   'devices.enrollFailed': 'Failed to generate binding command. Try again later.',
   'devices.activeCount': '{count} active devices',
   'devices.showRevoked': 'Show unbound devices',
@@ -770,8 +836,10 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
     'Get one terminal command and run it on your computer to aggregate usage across all 4 clients plus official quota snapshots.',
   'devices.emptyDescAdminHasAdmin':
     'Click "+ Connect my device" to generate your own binding command; other members can self-bind via their magic links.',
+  'devices.emptyDescAdminPaused':
+    'The family manager is currently set to not use quota, so no manager machine needs to be bound (enable usage under Members & Shares if needed). Invited members can self-bind via their magic links.',
   'devices.emptyDescAdminNoAdmin':
-    'Mark yourself as the admin account under Members & Shares to bind this machine; family members can self-bind via their own magic links.',
+    'Set a family manager under Members & Shares to bind this machine; family members can self-bind via their own magic links.',
   'devices.colName': 'Device name',
   'devices.colOwner': 'Owner',
   'devices.colOs': 'OS / Version',
@@ -856,16 +924,19 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'modals.create.planTipLabel': 'Plan estimate baseline',
   'modals.create.planTip':
     'Preset amounts are only starting estimates (not official Google quota). They auto-calibrate after 3 official snapshots and can be adjusted manually in settings anytime.',
-  'modals.create.addSelf': 'Add me as a member too (easier to bind a device and track usage)',
-  'modals.create.selfNameLabel': 'My name',
+  'modals.create.managerSectionTitle': 'Family Manager (holds 1 / 6 seats)',
+  'modals.create.selfNameLabel': 'Manager name',
   'modals.create.selfNameDefault': 'Me',
   'modals.create.selfNamePlaceholder': 'e.g. Me',
-  'modals.create.emailLabel': 'Google email',
+  'modals.create.emailLabel': 'Manager Google email',
+  'modals.create.managerUsesQuota': 'Family manager also uses quota in this group',
+  'modals.create.managerUsesQuotaHint':
+    'Google Family Groups support up to 6 seats (1 manager + up to 5 invited members). The manager always holds 1 seat even if unused; turning this off sets their share to 0% and can be enabled anytime under Members & Shares.',
   'modals.create.cancel': 'Cancel',
   'modals.create.submit': 'Create group',
   'modals.create.busy': 'Creating…',
   'modals.create.errName': 'Enter a group name',
-  'modals.create.errSelfName': 'Enter your member name',
+  'modals.create.errSelfName': 'Enter the manager name',
   'modals.create.errEmail': 'Enter a valid Google email (used by the CLI to detect the account)',
   'modals.create.failed': 'Failed to create group',
   'modals.create.createdToast': 'Created group "{name}"',

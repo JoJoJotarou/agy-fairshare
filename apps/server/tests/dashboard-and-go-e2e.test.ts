@@ -159,6 +159,7 @@ describe('Real Cross-Language E2E: Compiled Go CLI -> HTTPS Hub -> Dashboard + P
         group_id: 'home-e2e',
         name: '实测家庭组',
         plan_tier: 'pro_1x',
+        initial_member: { user_id: 'alice', display_name: 'Alice', role: 'admin' },
       }),
     });
     expect(gRes.status).toBe(201);

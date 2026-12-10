@@ -212,6 +212,8 @@ export const ErrorCodeSchema = z.enum([
   'csrf_rejected',
   'not_found',
   'conflict',
+  'family_seat_limit_reached',
+  'protected_admin_removal',
   'ingest_conflict_retry',
   'service_unavailable',
   'payload_too_large',
@@ -487,11 +489,15 @@ const OptionalGoogleEmailSchema = z
   }, 'Invalid google_email format')
   .nullish();
 
+export const MAX_FAMILY_MEMBERS = 6;
+export const MAX_INVITED_MEMBERS = 5;
+
 export const InitialMemberInputSchema = z.object({
   user_id: z.union([z.literal(''), z.string().trim().regex(USER_ID_RE)]).nullish(),
   display_name: z.string().trim().min(1).max(32),
   google_email: OptionalGoogleEmailSchema,
-  role: MemberRoleSchema.optional(),
+  role: z.literal('admin').optional(),
+  status: z.enum(['active', 'paused']).optional(),
 });
 
 export const CreateGroupInputSchema = z
@@ -501,7 +507,7 @@ export const CreateGroupInputSchema = z
     group_name: z.string().trim().min(1).max(64).optional(),
     plan_tier: PlanTierSchema.optional(),
     group_timezone: IanaTimezoneSchema.optional(),
-    initial_member: InitialMemberInputSchema.nullish(),
+    initial_member: InitialMemberInputSchema,
   })
   .refine((d) => Boolean(d.name || d.group_name), {
     message: 'name or group_name must be 1..64 non-blank characters',

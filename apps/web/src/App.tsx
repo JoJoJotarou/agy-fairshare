@@ -253,7 +253,7 @@ function AppShell({
   const activeMyDeviceCount = myDevices.filter((d) => d.status === 'active').length;
   const gid = ws.currentGroup?.group_id ?? null;
   const adminMember = ws.isOperator
-    ? (adminOverview?.members.find((m) => m.status === 'active' && m.role === 'admin') ?? null)
+    ? (adminOverview?.members.find((m) => m.status !== 'removed' && m.role === 'admin') ?? null)
     : null;
   const headerMe =
     ws.isOperator && adminMember

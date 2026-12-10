@@ -227,6 +227,11 @@ async function applyWindowOverride(
   });
 }
 
+export const SQL_RESOLVE_GROUP_ADMIN_USER_ID = `SELECT user_id FROM members
+ WHERE group_id = ? AND role = 'admin' AND status != 'removed'
+ ORDER BY joined_at ASC, user_id ASC
+ LIMIT 1`;
+
 async function resolveDefaultTargetUserId(
   db: D1Database,
   groupId: string,
@@ -240,12 +245,7 @@ async function resolveDefaultTargetUserId(
   let adminUserId = cached.admin_user_id;
   if (adminUserId === undefined) {
     const adminRow = await db
-      .prepare(
-        `SELECT user_id FROM members
-         WHERE group_id = ? AND role = 'admin' AND status = 'active'
-         ORDER BY joined_at ASC, user_id ASC
-         LIMIT 1`,
-      )
+      .prepare(SQL_RESOLVE_GROUP_ADMIN_USER_ID)
       .bind(groupId)
       .first<{ user_id: string }>();
     adminUserId = adminRow?.user_id ?? null;

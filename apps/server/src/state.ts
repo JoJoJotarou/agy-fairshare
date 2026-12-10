@@ -45,6 +45,8 @@ import type {
   WindowSnapshot,
 } from './types.js';
 
+export const STATE_CACHE_ADMIN_LOOKUP_VERSION = 2;
+
 export interface CachedGroupState {
   schema_version: string;
   group_id: string;
@@ -54,6 +56,7 @@ export interface CachedGroupState {
   valid_until: string;
   members_online: MemberOnline[];
   admin_user_id?: string | null;
+  admin_lookup_version?: number;
   member_emails?: Record<string, string | null>;
   per_user: Record<
     string,
@@ -346,7 +349,8 @@ export async function getOrComputeGroupState(
       cachedState &&
       typeof cachedState.valid_until === 'string' &&
       nowIso < cachedState.valid_until &&
-      cachedState.state_version === currentStateVersion
+      cachedState.state_version === currentStateVersion &&
+      cachedState.admin_lookup_version === STATE_CACHE_ADMIN_LOOKUP_VERSION
     ) {
       return cachedState;
     }
@@ -661,7 +665,7 @@ export async function getOrComputeGroupState(
     }
 
     const adminUserId =
-      members.find((m) => m.status === 'active' && m.role === 'admin')?.user_id ?? null;
+      members.find((m) => m.status !== 'removed' && m.role === 'admin')?.user_id ?? null;
 
     const cachedState: CachedGroupState = {
       schema_version: SCHEMA_VERSION,
@@ -672,6 +676,7 @@ export async function getOrComputeGroupState(
       valid_until: validUntilIso,
       members_online: membersOnline,
       admin_user_id: adminUserId,
+      admin_lookup_version: STATE_CACHE_ADMIN_LOOKUP_VERSION,
       member_emails: memberEmails,
       per_user: perUser,
     };

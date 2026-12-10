@@ -55,6 +55,20 @@ import {
   SQL_RECENT_SEGMENTS_USER_NEXT,
   SQL_WEB_SESSIONS_DELETE_USER,
 } from '../src/db/queries.js';
+import {
+  buildSharesSnapshotGuard,
+  SQL_SHARES_CUSTOM_ACTIVE_UPDATE,
+  SQL_SHARES_CUSTOM_INACTIVE_UPDATE,
+  SQL_SHARES_EQUAL_UPDATE,
+} from '../src/routes/groups.js';
+import {
+  buildFamilySeatLimitGuard,
+  SQL_ACTIVE_WEIGHTED_MEMBER_SUMMARY,
+  SQL_MEMBER_BATCH_DIAGNOSTIC,
+  SQL_MEMBER_SEAT_COUNTS,
+  SQL_SHARE_MODE_REACTIVATION_WEIGHT_EXPR,
+} from '../src/routes/members.js';
+import { SQL_RESOLVE_GROUP_ADMIN_USER_ID } from '../src/routes/windows.js';
 import { buildInitGroupStatements } from '../src/state.js';
 import { queryUserDualWindowSum } from '../src/storage/usageStore.js';
 import { createTestD1 } from './d1Mock.js';
@@ -181,6 +195,23 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           },
         ],
       });
+
+      const memberSeatGuard = buildFamilySeatLimitGuard(
+        'grp-alpha',
+        'new-user',
+        'member',
+        'active',
+      );
+      const memberExistingSeatGuard = buildFamilySeatLimitGuard(
+        'grp-alpha',
+        'alice',
+        'member',
+        'active',
+        true,
+      );
+      const adminSeatGuard = buildFamilySeatLimitGuard('grp-alpha', 'new-user', 'admin', 'active');
+      const sharesGuardEmpty = buildSharesSnapshotGuard('grp-alpha', []);
+      const sharesGuardSet = buildSharesSnapshotGuard('grp-alpha', ['alice', 'bob']);
 
       const queryCases: Array<{
         name: string;
@@ -506,6 +537,75 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           sql: SQL_GLOBAL_KV_UPSERT,
           binds: ['cron_prune_cursor', '{"last_group_id":"grp-alpha"}', nowIso],
           requireSearch: false,
+        },
+        {
+          name: 'MEMBER_SEAT_COUNTS',
+          sql: SQL_MEMBER_SEAT_COUNTS,
+          binds: ['grp-alpha', 'alice'],
+        },
+        {
+          name: 'ACTIVE_WEIGHTED_MEMBER_SUMMARY',
+          sql: SQL_ACTIVE_WEIGHTED_MEMBER_SUMMARY,
+          binds: ['grp-alpha', 'alice'],
+        },
+        {
+          name: 'MEMBER_BATCH_DIAGNOSTIC',
+          sql: SQL_MEMBER_BATCH_DIAGNOSTIC,
+          binds: [
+            'grp-alpha',
+            'alice',
+            'grp-alpha',
+            'alice',
+            'grp-alpha',
+            'alice',
+            'grp-alpha',
+            'alice',
+            'grp-alpha',
+            'alice',
+            'grp-alpha',
+            'alice',
+            'grp-alpha',
+          ],
+        },
+        {
+          name: 'SHARES_EQUAL_UPDATE',
+          sql: SQL_SHARES_EQUAL_UPDATE,
+          binds: ['grp-alpha'],
+        },
+        {
+          name: 'SHARES_CUSTOM_ACTIVE_UPDATE',
+          sql: `${SQL_SHARES_CUSTOM_ACTIVE_UPDATE}${sharesGuardSet.sql}`,
+          binds: [0.5, 'grp-alpha', 'alice', ...(sharesGuardSet.binds as (string | number)[])],
+        },
+        {
+          name: 'SHARES_CUSTOM_INACTIVE_UPDATE',
+          sql: `${SQL_SHARES_CUSTOM_INACTIVE_UPDATE}${sharesGuardEmpty.sql}`,
+          binds: ['grp-alpha', ...(sharesGuardEmpty.binds as (string | number)[])],
+        },
+        {
+          name: 'RESOLVE_GROUP_ADMIN_USER_ID',
+          sql: SQL_RESOLVE_GROUP_ADMIN_USER_ID,
+          binds: ['grp-alpha'],
+        },
+        {
+          name: 'FAMILY_SEAT_LIMIT_GUARD_MEMBER_SELECT',
+          sql: `SELECT 1 FROM members WHERE group_id = ? AND user_id = ?${memberSeatGuard.sql}`,
+          binds: ['grp-alpha', 'alice', ...(memberSeatGuard.binds as (string | number)[])],
+        },
+        {
+          name: 'FAMILY_SEAT_LIMIT_GUARD_EXISTING_SEAT_SELECT',
+          sql: `SELECT 1 FROM members WHERE group_id = ? AND user_id = ?${memberExistingSeatGuard.sql}`,
+          binds: ['grp-alpha', 'alice', ...(memberExistingSeatGuard.binds as (string | number)[])],
+        },
+        {
+          name: 'FAMILY_SEAT_LIMIT_GUARD_ADMIN_SELECT',
+          sql: `SELECT 1 FROM members WHERE group_id = ? AND user_id = ?${adminSeatGuard.sql}`,
+          binds: ['grp-alpha', 'alice', ...(adminSeatGuard.binds as (string | number)[])],
+        },
+        {
+          name: 'SHARE_MODE_REACTIVATION_WEIGHT_UPDATE',
+          sql: `UPDATE members SET share_weight = CASE WHEN status = 'active' AND share_weight > 0 THEN share_weight ELSE ${SQL_SHARE_MODE_REACTIVATION_WEIGHT_EXPR} END WHERE group_id = ? AND user_id = ?`,
+          binds: ['grp-alpha', 0.25, 'grp-alpha', 'alice'],
         },
       ];
 

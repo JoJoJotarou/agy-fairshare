@@ -28,7 +28,7 @@ When 2–6 people share a Google One (AI Pro / AI Ultra) Antigravity subscriptio
 
 1. **Create D1 & Apply Migrations**: Inside `apps/server/`, copy `wrangler.toml.example` to `wrangler.toml` (never commit your personal `database_id`), create D1 via `npx wrangler d1 create agy-fairshare`, paste the `database_id`, and run `npx wrangler d1 migrations apply agy-fairshare --remote`.
 2. **Set Admin Secret & Deploy**: In the same directory run `npx wrangler secret put ADMIN_TOKENS` (>= 16 chars, comma-separated for zero-downtime rotation), then back at the repository root run `pnpm install --frozen-lockfile && pnpm run deploy`.
-3. **Initialize Group**: Open the deployed Web UI (bilingual **EN / 中文** toggle), sign in with `ADMIN_TOKENS` (single platform-admin model), create your group, add 2–6 members' Google emails, and share each member's personal dashboard link (`/#token=...`) & device enroll code.
+3. **Initialize Group**: Open the deployed Web UI (bilingual **EN / 中文** toggle), sign in with `ADMIN_TOKENS` (single platform-admin model), create your group and set the required **Family Manager** (Google Family Groups support up to 6 seats: **1 manager + up to 5 invited members**; the manager can choose to use quota or hold their seat at 0% unused), invite up to 5 members with their Google emails, and share each invited member's personal dashboard link (`/#token=...`) & device enroll code.
 
 > Full deployment, backup & clean reset guide (if upgrading from legacy `usage_events`): [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)
 

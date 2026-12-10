@@ -119,7 +119,12 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
       method: 'POST',
       cookie: bobCookie,
       sameOrigin: true,
-      body: JSON.stringify({ group_id: 'rogue-group', name: 'Rogue', plan_tier: 'pro_1x' }),
+      body: JSON.stringify({
+        group_id: 'rogue-group',
+        name: 'Rogue',
+        plan_tier: 'pro_1x',
+        initial_member: { user_id: 'owner', display_name: 'Owner', role: 'admin' },
+      }),
     });
     expect(blocked.status).toBe(403);
 
@@ -134,7 +139,12 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
       method: 'POST',
       cookie: opCookie,
       sameOrigin: true,
-      body: JSON.stringify({ group_id: 'legit-group', name: 'Legit', plan_tier: 'pro_1x' }),
+      body: JSON.stringify({
+        group_id: 'legit-group',
+        name: 'Legit',
+        plan_tier: 'pro_1x',
+        initial_member: { user_id: 'owner', display_name: 'Owner', role: 'admin' },
+      }),
     });
     expect(allowed.status).toBe(201);
   });
@@ -442,14 +452,14 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     ).toBe(404);
     expect(getVer()).toBe(verBefore);
 
-    // Operator demotes Alice first, then removes Alice -> Alice's device revoked; operator session stays 200
+    // Operator transfers admin to Bob (demoting Alice), then removes Alice -> Alice's device revoked; operator session stays 200
     expect(
       (
-        await h.req('/v1/admin/members/alice?group_id=home-ultra', {
+        await h.req('/v1/admin/members/bob?group_id=home-ultra', {
           method: 'PATCH',
           cookie: opCookie,
           sameOrigin: true,
-          body: JSON.stringify({ role: 'member' }),
+          body: JSON.stringify({ role: 'admin' }),
         })
       ).status,
     ).toBe(200);
@@ -531,6 +541,35 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     expect(meRow.role).toBe('admin');
     expect(meRow.web_token_hash).toBeNull();
 
+    // Creating a group with missing initial_member or initial_member.role = 'member' MUST return 400
+    expect(
+      (
+        await h.req('/v1/admin/groups', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            group_id: 'group-missing-init',
+            name: 'Group Missing Init',
+            plan_tier: 'pro_1x',
+          }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await h.req('/v1/admin/groups', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            group_id: 'group-member-init',
+            name: 'Group Member Init',
+            plan_tier: 'pro_1x',
+            initial_member: { user_id: 'alice', display_name: 'Alice', role: 'member' },
+          }),
+        })
+      ).status,
+    ).toBe(400);
+
     const gA = await h.req('/v1/admin/groups', {
       method: 'POST',
       bearer: ADMIN_TOKEN,
@@ -539,14 +578,24 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
         name: 'Group A',
         plan_tier: 'pro_1x',
         initial_member: {
-          user_id: 'alice',
-          display_name: 'Alice',
-          google_email: 'alice@gmail.com',
-          role: 'member',
+          user_id: 'owner',
+          display_name: 'Owner',
+          status: 'paused',
         },
       }),
     });
     expect(gA.status).toBe(201);
+    const aliceAdd = await h.req('/v1/admin/members?group_id=group-a', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        user_id: 'alice',
+        display_name: 'Alice',
+        google_email: 'alice@gmail.com',
+        role: 'member',
+      }),
+    });
+    expect(aliceAdd.status).toBe(200);
     const aliceRow = h.db.sqlite
       .prepare(
         `SELECT role, web_token_hash FROM members WHERE group_id = 'group-a' AND user_id = 'alice'`,
@@ -726,63 +775,88 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
       ).status,
     ).toBe(200);
 
-    expect(
-      (
-        await h.req('/v1/admin/members/alice?group_id=grp-admin-guard', {
-          method: 'DELETE',
-          bearer: ADMIN_TOKEN,
-        })
-      ).status,
-    ).toBe(400);
+    const delAdminRes = await h.req('/v1/admin/members/alice?group_id=grp-admin-guard', {
+      method: 'DELETE',
+      bearer: ADMIN_TOKEN,
+    });
+    expect(delAdminRes.status).toBe(400);
+    expect(await delAdminRes.json()).toMatchObject({ error: 'protected_admin_removal' });
 
+    const patchAdminRes = await h.req('/v1/admin/members/alice?group_id=grp-admin-guard', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ status: 'removed' }),
+    });
+    expect(patchAdminRes.status).toBe(400);
+    expect(await patchAdminRes.json()).toMatchObject({ error: 'protected_admin_removal' });
+
+    const postAdminRoleRes = await h.req('/v1/admin/members?group_id=grp-admin-guard', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        user_id: 'alice',
+        display_name: 'Alice',
+        role: 'admin',
+        status: 'removed',
+        share_weight: 0,
+      }),
+    });
+    expect(postAdminRoleRes.status).toBe(400);
+    expect(await postAdminRoleRes.json()).toMatchObject({ error: 'protected_admin_removal' });
+
+    const postAdminDefaultRes = await h.req('/v1/admin/members?group_id=grp-admin-guard', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        user_id: 'alice',
+        display_name: 'Alice',
+        status: 'removed',
+        share_weight: 0,
+      }),
+    });
+    expect(postAdminDefaultRes.status).toBe(400);
+    expect(await postAdminDefaultRes.json()).toMatchObject({ error: 'protected_admin_removal' });
+
+    // POST upsert of existing admin without role preserves role='admin'
+    const upsertAdminRes = await h.req('/v1/admin/members?group_id=grp-admin-guard', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        user_id: 'alice',
+        display_name: 'Alice Updated',
+        status: 'active',
+        share_weight: 1.0,
+      }),
+    });
+    expect(upsertAdminRes.status).toBe(200);
+    expect(await upsertAdminRes.json()).toMatchObject({
+      member: { user_id: 'alice', display_name: 'Alice Updated', role: 'admin' },
+    });
+
+    // Direct demotion (PATCH { role: 'member' }) AND combined demotion+removal (PATCH { role: 'member', status: 'removed' }) MUST fail with 400 protected_admin_removal
+    const directDemoteRes = await h.req('/v1/admin/members/alice?group_id=grp-admin-guard', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ role: 'member' }),
+    });
+    expect(directDemoteRes.status).toBe(400);
+    expect(await directDemoteRes.json()).toMatchObject({ error: 'protected_admin_removal' });
+
+    const demoteRemoveRes = await h.req('/v1/admin/members/alice?group_id=grp-admin-guard', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ role: 'member', status: 'removed' }),
+    });
+    expect(demoteRemoveRes.status).toBe(400);
+    expect(await demoteRemoveRes.json()).toMatchObject({ error: 'protected_admin_removal' });
+
+    // Transferring admin to Bob atomically demotes Alice, allowing operator to delete Alice (200)
     expect(
       (
-        await h.req('/v1/admin/members/alice?group_id=grp-admin-guard', {
+        await h.req('/v1/admin/members/bob?group_id=grp-admin-guard', {
           method: 'PATCH',
           bearer: ADMIN_TOKEN,
-          body: JSON.stringify({ status: 'removed' }),
-        })
-      ).status,
-    ).toBe(400);
-
-    expect(
-      (
-        await h.req('/v1/admin/members?group_id=grp-admin-guard', {
-          method: 'POST',
-          bearer: ADMIN_TOKEN,
-          body: JSON.stringify({
-            user_id: 'alice',
-            display_name: 'Alice',
-            role: 'admin',
-            status: 'removed',
-            share_weight: 0,
-          }),
-        })
-      ).status,
-    ).toBe(400);
-
-    expect(
-      (
-        await h.req('/v1/admin/members?group_id=grp-admin-guard', {
-          method: 'POST',
-          bearer: ADMIN_TOKEN,
-          body: JSON.stringify({
-            user_id: 'alice',
-            display_name: 'Alice',
-            status: 'removed',
-            share_weight: 0,
-          }),
-        })
-      ).status,
-    ).toBe(400);
-
-    // After demoting Alice to member, operator CAN remove/delete Alice (200)
-    expect(
-      (
-        await h.req('/v1/admin/members/alice?group_id=grp-admin-guard', {
-          method: 'PATCH',
-          bearer: ADMIN_TOKEN,
-          body: JSON.stringify({ role: 'member' }),
+          body: JSON.stringify({ role: 'admin' }),
         })
       ).status,
     ).toBe(200);
@@ -842,6 +916,7 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
         bearer: ADMIN_TOKEN,
       });
       expect(delRes.status).toBe(400);
+      expect(await delRes.json()).toMatchObject({ error: 'protected_admin_removal' });
     } finally {
       h.db.batch = origBatch;
     }
@@ -1374,5 +1449,746 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     } finally {
       crypto.subtle.importKey = origImportKey;
     }
+  });
+
+  it('concurrent POST and PATCH member seat races at 4/5 invited members are blocked by SQL guard with 409 family_seat_limit_reached', async () => {
+    const createGroupRes = await h.req('/v1/admin/groups', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        group_id: 'grp-seat-race',
+        name: 'Seat Race Group',
+        plan_tier: 'ultra_20x',
+        initial_member: { user_id: 'manager', display_name: 'Manager', role: 'admin' },
+      }),
+    });
+    expect(createGroupRes.status).toBe(201);
+
+    // Seed 4 invited members (4/5 invited seats, 5/6 total seats)
+    for (let i = 1; i <= 4; i++) {
+      const res = await h.req('/v1/admin/members?group_id=grp-seat-race', {
+        method: 'POST',
+        bearer: ADMIN_TOKEN,
+        body: JSON.stringify({
+          user_id: `m${i}`,
+          display_name: `Member ${i}`,
+          role: 'member',
+        }),
+      });
+      expect(res.status).toBe(200);
+    }
+
+    // Create and remove a 6th user_id so we can also test PATCH reactivation race later
+    expect(
+      (
+        await h.req('/v1/admin/members?group_id=grp-seat-race', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            user_id: 'former',
+            display_name: 'Former',
+            role: 'member',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await h.req('/v1/admin/members/former?group_id=grp-seat-race', {
+          method: 'PATCH',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ status: 'removed' }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const verBefore = (
+      h.db.sqlite
+        .prepare(
+          `SELECT value_json FROM config_kv WHERE group_id = 'grp-seat-race' AND key = 'state_version'`,
+        )
+        .get() as { value_json: string }
+    ).value_json;
+
+    // Concurrent race on POST: inject 5th invited member right before db.batch runs
+    const origBatch = h.db.batch.bind(h.db);
+    let injectOnPost = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (injectOnPost) {
+        injectOnPost = false;
+        h.db.sqlite
+          .prepare(
+            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('grp-seat-race', 'm5-race', 'Member 5 Race', 'member', 'active', 1.0, ?, ?)`,
+          )
+          .run(toUtcIso(h.getNowMs()), toUtcIso(h.getNowMs()));
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const postRaceRes = await h.req('/v1/admin/members?group_id=grp-seat-race', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        user_id: 'm6-loser',
+        display_name: 'Member 6 Loser',
+        role: 'member',
+        issue_enroll_code: true,
+      }),
+    });
+    h.db.batch = origBatch;
+
+    expect(postRaceRes.status).toBe(409);
+    expect(await postRaceRes.json()).toMatchObject({ error: 'family_seat_limit_reached' });
+    expect(
+      h.db.sqlite
+        .prepare(
+          `SELECT user_id FROM members WHERE group_id = 'grp-seat-race' AND user_id = 'm6-loser'`,
+        )
+        .get(),
+    ).toBeUndefined();
+    const enrollCount = h.db.sqlite
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM config_kv WHERE group_id = 'grp-seat-race' AND key LIKE 'enroll:%'`,
+      )
+      .get() as { cnt: number };
+    expect(enrollCount.cnt).toBe(0);
+    const verAfterPost = (
+      h.db.sqlite
+        .prepare(
+          `SELECT value_json FROM config_kv WHERE group_id = 'grp-seat-race' AND key = 'state_version'`,
+        )
+        .get() as { value_json: string }
+    ).value_json;
+    expect(verAfterPost).toBe(verBefore);
+
+    // Free seat by removing m5-race, then test concurrent PATCH reactivation race
+    h.db.sqlite
+      .prepare(`DELETE FROM members WHERE group_id = 'grp-seat-race' AND user_id = 'm5-race'`)
+      .run();
+    let injectOnPatch = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (injectOnPatch) {
+        injectOnPatch = false;
+        h.db.sqlite
+          .prepare(
+            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('grp-seat-race', 'm5-patch-race', 'Member 5 Patch Race', 'member', 'active', 1.0, ?, ?)`,
+          )
+          .run(toUtcIso(h.getNowMs()), toUtcIso(h.getNowMs()));
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const patchRaceRes = await h.req('/v1/admin/members/former?group_id=grp-seat-race', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ status: 'active' }),
+    });
+    h.db.batch = origBatch;
+
+    expect(patchRaceRes.status).toBe(409);
+    expect(await patchRaceRes.json()).toMatchObject({ error: 'family_seat_limit_reached' });
+    const formerRow = h.db.sqlite
+      .prepare(`SELECT status FROM members WHERE group_id = 'grp-seat-race' AND user_id = 'former'`)
+      .get() as { status: string };
+    expect(formerRow.status).toBe('removed');
+  });
+
+  it('P1-3: PUT /shares equal mode handles concurrent status flip atomically and custom mode rejects stale membership snapshot with 409 conflict', async () => {
+    expect(
+      (
+        await h.req('/v1/admin/groups', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            group_id: 'grp-shares-race',
+            name: 'Shares Race',
+            plan_tier: 'ultra_20x',
+            initial_member: { user_id: 'alice', display_name: 'Alice', role: 'admin' },
+          }),
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await h.req('/v1/admin/members?group_id=grp-shares-race', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            user_id: 'bob',
+            display_name: 'Bob',
+            role: 'member',
+            status: 'paused',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Start in custom mode (alice 100%)
+    expect(
+      (
+        await h.req('/v1/admin/groups/grp-shares-race/shares', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            mode: 'custom',
+            shares: [{ user_id: 'alice', percent: 100 }],
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 1. Equal mode race: alice pauses and bob activates mid-flight -> atomic SQL sets alice=0, bob=1
+    const origBatch = h.db.batch.bind(h.db);
+    let flipOnEqual = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (flipOnEqual) {
+        flipOnEqual = false;
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET status = 'paused', share_weight = 0 WHERE group_id = 'grp-shares-race' AND user_id = 'alice'`,
+          )
+          .run();
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET status = 'active', share_weight = 0 WHERE group_id = 'grp-shares-race' AND user_id = 'bob'`,
+          )
+          .run();
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const equalRaceRes = await h.req('/v1/admin/groups/grp-shares-race/shares', {
+      method: 'PUT',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ mode: 'equal' }),
+    });
+    h.db.batch = origBatch;
+    expect(equalRaceRes.status).toBe(200);
+    const equalJson = (await equalRaceRes.json()) as {
+      share_mode: string;
+      members: Array<{
+        user_id: string;
+        status: string;
+        share_weight: number;
+        effective_share_pct: number;
+      }>;
+    };
+    expect(equalJson.share_mode).toBe('equal');
+    expect(equalJson.members.find((m) => m.user_id === 'alice')).toMatchObject({
+      status: 'paused',
+      share_weight: 0,
+      effective_share_pct: 0,
+    });
+    expect(equalJson.members.find((m) => m.user_id === 'bob')).toMatchObject({
+      status: 'active',
+      share_weight: 1,
+      effective_share_pct: 100,
+    });
+
+    // 2. Custom mode race: alice activates mid-flight -> 409 conflict, DB untouched
+    const verBefore = (
+      h.db.sqlite
+        .prepare(
+          `SELECT value_json FROM config_kv WHERE group_id = 'grp-shares-race' AND key = 'state_version'`,
+        )
+        .get() as { value_json: string }
+    ).value_json;
+
+    let activateAliceOnCustom = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (activateAliceOnCustom) {
+        activateAliceOnCustom = false;
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET status = 'active', share_weight = 0.5 WHERE group_id = 'grp-shares-race' AND user_id = 'alice'`,
+          )
+          .run();
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const customRaceRes = await h.req('/v1/admin/groups/grp-shares-race/shares', {
+      method: 'PUT',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        mode: 'custom',
+        shares: [{ user_id: 'bob', percent: 100 }],
+      }),
+    });
+    h.db.batch = origBatch;
+    expect(customRaceRes.status).toBe(409);
+    expect(await customRaceRes.json()).toMatchObject({ error: 'conflict' });
+
+    const cfgRow = h.db.sqlite
+      .prepare(
+        `SELECT value_json FROM config_kv WHERE group_id = 'grp-shares-race' AND key = 'group_config'`,
+      )
+      .get() as { value_json: string };
+    expect(JSON.parse(cfgRow.value_json)).toMatchObject({ share_mode: 'equal' });
+    const verAfter = (
+      h.db.sqlite
+        .prepare(
+          `SELECT value_json FROM config_kv WHERE group_id = 'grp-shares-race' AND key = 'state_version'`,
+        )
+        .get() as { value_json: string }
+    ).value_json;
+    expect(verAfter).toBe(verBefore);
+  });
+
+  it('P2-1: captures exact rejection reason inside batch for concurrent hard-delete (404) and concurrent seat-full + seat-free race (409 family_seat_limit_reached)', async () => {
+    expect(
+      (
+        await h.req('/v1/admin/groups', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            group_id: 'grp-p21',
+            name: 'P2-1 Batch Diag',
+            plan_tier: 'ultra_20x',
+            initial_member: { user_id: 'manager', display_name: 'Manager', role: 'admin' },
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
+    for (let i = 1; i <= 4; i++) {
+      expect(
+        (
+          await h.req('/v1/admin/members?group_id=grp-p21', {
+            method: 'POST',
+            bearer: ADMIN_TOKEN,
+            body: JSON.stringify({ user_id: `m${i}`, display_name: `M${i}`, role: 'member' }),
+          })
+        ).status,
+      ).toBe(200);
+    }
+
+    expect(
+      (
+        await h.req('/v1/admin/members?group_id=grp-p21', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ user_id: 'target', display_name: 'Target', role: 'member' }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 1. Concurrent hard-delete of PATCH target before batch -> returns 404 not_found (not 409 active-weight)
+    const origBatch = h.db.batch.bind(h.db);
+    let deleteTargetOnPatch = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (deleteTargetOnPatch) {
+        deleteTargetOnPatch = false;
+        h.db.sqlite
+          .prepare(`DELETE FROM members WHERE group_id = 'grp-p21' AND user_id = 'target'`)
+          .run();
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const patchDeletedRes = await h.req('/v1/admin/members/target?group_id=grp-p21', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ display_name: 'Target Updated' }),
+    });
+    h.db.batch = origBatch;
+    expect(patchDeletedRes.status).toBe(404);
+    expect(await patchDeletedRes.json()).toMatchObject({ error: 'not_found' });
+
+    // 2. Concurrent seat-full inside batch + immediate seat-free right after batch -> still returns 409 family_seat_limit_reached
+    let seatRaceOnce = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (seatRaceOnce) {
+        seatRaceOnce = false;
+        h.db.sqlite
+          .prepare(
+            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('grp-p21', 'm5-tx', 'M5 Tx', 'member', 'active', 1.0, ?, ?)`,
+          )
+          .run(toUtcIso(h.getNowMs()), toUtcIso(h.getNowMs()));
+        const res = await origBatch<T>(stmts);
+        // Simulate seat freed immediately after batch commits before any post-batch check could run
+        h.db.sqlite
+          .prepare(`DELETE FROM members WHERE group_id = 'grp-p21' AND user_id = 'm5-tx'`)
+          .run();
+        return res;
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const seatRaceRes = await h.req('/v1/admin/members?group_id=grp-p21', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ user_id: 'm6', display_name: 'M6', role: 'member' }),
+    });
+    h.db.batch = origBatch;
+    expect(seatRaceRes.status).toBe(409);
+    expect(await seatRaceRes.json()).toMatchObject({ error: 'family_seat_limit_reached' });
+  });
+
+  it('Re-review regressions: role-omitted POST cannot reverse manager transfer, reactivation respects live equal mode & small weights, metadata PATCH preserves concurrent reactivation, and full legacy 6-invitee group allows metadata edits', async () => {
+    const nowIso = toUtcIso(h.getNowMs());
+
+    // 1. Role-omitted POST for old manager racing with concurrent manager transfer to bob must NOT demote bob or restore alice as admin
+    expect(
+      (
+        await h.req('/v1/admin/groups', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            group_id: 'grp-rr',
+            name: 'Re-Review Group',
+            plan_tier: 'ultra_20x',
+            initial_member: { user_id: 'alice', display_name: 'Alice', role: 'admin' },
+          }),
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await h.req('/v1/admin/members?group_id=grp-rr', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ user_id: 'bob', display_name: 'Bob', role: 'member' }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const origBatch = h.db.batch.bind(h.db);
+    let transferBeforePost = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (transferBeforePost) {
+        transferBeforePost = false;
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET role = 'member' WHERE group_id = 'grp-rr' AND user_id = 'alice'`,
+          )
+          .run();
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET role = 'admin', web_token_hash = NULL WHERE group_id = 'grp-rr' AND user_id = 'bob'`,
+          )
+          .run();
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const postNoRole = await h.req('/v1/admin/members?group_id=grp-rr', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ user_id: 'alice', display_name: 'Alice Renamed' }),
+    });
+    h.db.batch = origBatch;
+    expect(postNoRole.status).toBe(200);
+
+    const rolesAfterTransferRace = h.db.sqlite
+      .prepare(
+        `SELECT user_id, role, display_name FROM members WHERE group_id = 'grp-rr' ORDER BY user_id ASC`,
+      )
+      .all() as Array<{ user_id: string; role: string; display_name: string }>;
+    expect(rolesAfterTransferRace).toEqual([
+      { user_id: 'alice', role: 'member', display_name: 'Alice Renamed' },
+      { user_id: 'bob', role: 'admin', display_name: 'Bob' },
+    ]);
+
+    // 2. Reactivation in custom mode racing with PUT /shares switching to equal mode writes 1.0 (50%/50%, not 20%/80%)
+    expect(
+      (
+        await h.req('/v1/admin/groups/grp-rr/shares', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            mode: 'custom',
+            shares: [
+              { user_id: 'alice', percent: 75 },
+              { user_id: 'bob', percent: 25 },
+            ],
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await h.req('/v1/admin/members/alice?group_id=grp-rr', {
+          method: 'PATCH',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ status: 'paused' }),
+        })
+      ).status,
+    ).toBe(200);
+
+    let switchToEqualMidFlight = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (switchToEqualMidFlight) {
+        switchToEqualMidFlight = false;
+        const cfgRow = h.db.sqlite
+          .prepare(
+            `SELECT value_json FROM config_kv WHERE group_id = 'grp-rr' AND key = 'group_config'`,
+          )
+          .get() as { value_json: string };
+        const cfg = JSON.parse(cfgRow.value_json) as Record<string, unknown>;
+        cfg.share_mode = 'equal';
+        h.db.sqlite
+          .prepare(
+            `UPDATE config_kv SET value_json = ? WHERE group_id = 'grp-rr' AND key = 'group_config'`,
+          )
+          .run(JSON.stringify(cfg));
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET share_weight = CASE WHEN status = 'active' THEN 1.0 ELSE 0.0 END WHERE group_id = 'grp-rr'`,
+          )
+          .run();
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const reactivateRaceRes = await h.req('/v1/admin/members/alice?group_id=grp-rr', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ status: 'active' }),
+    });
+    h.db.batch = origBatch;
+    expect(reactivateRaceRes.status).toBe(200);
+    const reactivatedAlice = (await reactivateRaceRes.json()) as {
+      member: { share_weight: number; effective_share_pct: number };
+    };
+    expect(reactivatedAlice.member.share_weight).toBe(1);
+    expect(reactivatedAlice.member.effective_share_pct).toBe(50);
+
+    // 3. Small active weight (0.001) without 0.01 floor yields 0.001 (50%/50% share) on reactivation
+    expect(
+      (
+        await h.req('/v1/admin/groups/grp-rr/shares', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            mode: 'custom',
+            shares: [
+              { user_id: 'alice', percent: 50 },
+              { user_id: 'bob', percent: 50 },
+            ],
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    h.db.sqlite
+      .prepare(
+        `UPDATE members SET share_weight = 0.001 WHERE group_id = 'grp-rr' AND user_id = 'bob'`,
+      )
+      .run();
+    expect(
+      (
+        await h.req('/v1/admin/members/alice?group_id=grp-rr', {
+          method: 'PATCH',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ status: 'paused' }),
+        })
+      ).status,
+    ).toBe(200);
+    const smallReactRes = await h.req('/v1/admin/members/alice?group_id=grp-rr', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ status: 'active' }),
+    });
+    expect(smallReactRes.status).toBe(200);
+    const smallReactJson = (await smallReactRes.json()) as {
+      member: { share_weight: number; effective_share_pct: number };
+    };
+    expect(smallReactJson.member.share_weight).toBe(0.001);
+    expect(smallReactJson.member.effective_share_pct).toBe(50);
+
+    // 4. Metadata-only PATCH prepared while invitee is paused must NOT overwrite a concurrent reactivation
+    expect(
+      (
+        await h.req('/v1/admin/members/alice?group_id=grp-rr', {
+          method: 'PATCH',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ status: 'paused' }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await h.req('/v1/admin/members/bob?group_id=grp-rr', {
+          method: 'PATCH',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ status: 'paused' }),
+        })
+      ).status,
+    ).toBe(200);
+
+    let reactivateBeforeRename = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (reactivateBeforeRename) {
+        reactivateBeforeRename = false;
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET status = 'active', share_weight = 1.0 WHERE group_id = 'grp-rr' AND user_id = 'alice'`,
+          )
+          .run();
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const renameRaceRes = await h.req('/v1/admin/members/alice?group_id=grp-rr', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ display_name: 'Alice V2' }),
+    });
+    h.db.batch = origBatch;
+    expect(renameRaceRes.status).toBe(200);
+    expect((await renameRaceRes.json()) as { member: unknown }).toMatchObject({
+      member: {
+        user_id: 'alice',
+        display_name: 'Alice V2',
+        status: 'active',
+        share_weight: 1,
+      },
+    });
+
+    // 5. Full legacy managerless group with 6 paused invitees allows metadata rename (200)
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO groups (group_id, name, plan_tier, status, created_at) VALUES ('grp-leg6', 'Legacy 6', 'ultra_20x', 'active', ?)`,
+      )
+      .run(nowIso);
+    for (let i = 1; i <= 6; i++) {
+      h.db.sqlite
+        .prepare(
+          `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
+           VALUES ('grp-leg6', ?, ?, 'member', 'paused', 0.0, ?, ?)`,
+        )
+        .run(`u${i}`, `User ${i}`, nowIso, nowIso);
+    }
+    const legRename = await h.req('/v1/admin/members/u1?group_id=grp-leg6', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ display_name: 'User 1 Renamed' }),
+    });
+    expect(legRename.status).toBe(200);
+    expect(await legRename.json()).toMatchObject({
+      member: { user_id: 'u1', display_name: 'User 1 Renamed', status: 'paused', role: 'member' },
+    });
+
+    // 6. Role-omitted POST for old manager after concurrent transfer + hard-delete must insert as 'member' (never duplicate 'admin')
+    expect(
+      (
+        await h.req('/v1/admin/groups', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            group_id: 'grp-rr2',
+            name: 'Re-Review Group 2',
+            plan_tier: 'ultra_20x',
+            initial_member: { user_id: 'alice', display_name: 'Alice', role: 'admin' },
+          }),
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await h.req('/v1/admin/members?group_id=grp-rr2', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ user_id: 'bob', display_name: 'Bob', role: 'member' }),
+        })
+      ).status,
+    ).toBe(200);
+
+    let transferAndDeleteAlice = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (transferAndDeleteAlice) {
+        transferAndDeleteAlice = false;
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET role = 'admin', web_token_hash = NULL WHERE group_id = 'grp-rr2' AND user_id = 'bob'`,
+          )
+          .run();
+        h.db.sqlite
+          .prepare(`DELETE FROM members WHERE group_id = 'grp-rr2' AND user_id = 'alice'`)
+          .run();
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const postReinsertRes = await h.req('/v1/admin/members?group_id=grp-rr2', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ user_id: 'alice', display_name: 'Alice Reinsert' }),
+    });
+    h.db.batch = origBatch;
+    expect(postReinsertRes.status).toBe(200);
+    const adminsAfterReinsert = h.db.sqlite
+      .prepare(`SELECT user_id, role FROM members WHERE group_id = 'grp-rr2' ORDER BY user_id ASC`)
+      .all() as Array<{ user_id: string; role: string }>;
+    expect(adminsAfterReinsert).toEqual([
+      { user_id: 'alice', role: 'member' },
+      { user_id: 'bob', role: 'admin' },
+    ]);
+
+    // 7. Role-only PATCH promoting alice racing with soft-removing alice -> 409 conflict, bob remains admin and alice stays removed member
+    let removeAliceBeforePromote = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (removeAliceBeforePromote) {
+        removeAliceBeforePromote = false;
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET status = 'removed', share_weight = 0, web_token_hash = NULL WHERE group_id = 'grp-rr2' AND user_id = 'alice'`,
+          )
+          .run();
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const promoteRemovedRace = await h.req('/v1/admin/members/alice?group_id=grp-rr2', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ role: 'admin' }),
+    });
+    h.db.batch = origBatch;
+    expect(promoteRemovedRace.status).toBe(409);
+    const rolesAfterPromoteRace = h.db.sqlite
+      .prepare(
+        `SELECT user_id, role, status FROM members WHERE group_id = 'grp-rr2' ORDER BY user_id ASC`,
+      )
+      .all() as Array<{ user_id: string; role: string; status: string }>;
+    expect(rolesAfterPromoteRace).toEqual([
+      { user_id: 'alice', role: 'member', status: 'removed' },
+      { user_id: 'bob', role: 'admin', status: 'active' },
+    ]);
+
+    // 8. Metadata-only PATCH prepared while alice is 'removed', racing with reactivation + new web_token_hash, must NOT clear her new web_token_hash
+    let reactivateAndLinkAlice = true;
+    h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
+      if (reactivateAndLinkAlice) {
+        reactivateAndLinkAlice = false;
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET status = 'active', share_weight = 1.0, web_token_hash = 'fresh_hash_123' WHERE group_id = 'grp-rr2' AND user_id = 'alice'`,
+          )
+          .run();
+      }
+      return origBatch<T>(stmts);
+    }) as typeof h.db.batch;
+
+    const renameRemovedRace = await h.req('/v1/admin/members/alice?group_id=grp-rr2', {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ display_name: 'Alice Preserved Link' }),
+    });
+    h.db.batch = origBatch;
+    expect(renameRemovedRace.status).toBe(200);
+    const aliceLinkRow = h.db.sqlite
+      .prepare(
+        `SELECT display_name, status, web_token_hash FROM members WHERE group_id = 'grp-rr2' AND user_id = 'alice'`,
+      )
+      .get() as { display_name: string; status: string; web_token_hash: string | null };
+    expect(aliceLinkRow).toEqual({
+      display_name: 'Alice Preserved Link',
+      status: 'active',
+      web_token_hash: 'fresh_hash_123',
+    });
   });
 });

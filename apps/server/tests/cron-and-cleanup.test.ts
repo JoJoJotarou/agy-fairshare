@@ -344,6 +344,7 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
             group_id: 'bad-tz',
             name: 'Bad TZ',
             group_timezone: 'Mars/Olympus_Mons',
+            initial_member: { user_id: 'owner', display_name: 'Owner', role: 'admin' },
           }),
         })
       ).status,

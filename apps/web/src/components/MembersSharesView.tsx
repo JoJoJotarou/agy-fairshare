@@ -1,3 +1,4 @@
+import { MAX_FAMILY_MEMBERS, MAX_INVITED_MEMBERS } from '@agy-fairshare/shared';
 import { Link2, Pencil, Users } from 'lucide-react';
 import { type FormEvent, useEffect, useId, useMemo, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
@@ -46,6 +47,9 @@ function formatMemberMutationError(
   t: (key: MessageKey) => string,
 ): string {
   if (err instanceof ApiError) {
+    if (err.code === 'family_seat_limit_reached') {
+      return t('members.err.familySeatLimit');
+    }
     if (err.code === 'protected_admin_removal' || err.message === PROTECTED_ADMIN_REMOVAL_MSG) {
       return t('members.err.protectedAdminRemoval');
     }
@@ -101,11 +105,26 @@ export function MembersSharesView({
   const editStatusId = useId();
   const editIsAdminId = useId();
 
-  const visibleMembers = useMemo(() => members.filter((m) => m.status !== 'removed'), [members]);
+  const visibleMembers = useMemo(() => {
+    const nonRemoved = members.filter((m) => m.status !== 'removed');
+    return [...nonRemoved].sort((a, b) => {
+      const aIsAdmin = a.role === 'admin' ? 0 : 1;
+      const bIsAdmin = b.role === 'admin' ? 0 : 1;
+      return aIsAdmin - bIsAdmin;
+    });
+  }, [members]);
   const activeMembers = useMemo(
     () => visibleMembers.filter((m) => m.status === 'active'),
     [visibleMembers],
   );
+  const adminMember = visibleMembers.find((m) => m.role === 'admin') ?? null;
+  const hasAdmin = Boolean(adminMember);
+  const invitedCount = visibleMembers.filter((m) => m.role !== 'admin').length;
+  const remainingInvites = Math.max(0, MAX_INVITED_MEMBERS - invitedCount);
+  const canAddMember = hasAdmin
+    ? visibleMembers.length < MAX_FAMILY_MEMBERS && remainingInvites > 0
+    : visibleMembers.length < MAX_FAMILY_MEMBERS;
+  const mustAddAsAdmin = !hasAdmin && invitedCount >= MAX_INVITED_MEMBERS;
 
   // Sync draft percentages whenever members or server share mode changes
   useEffect(() => {
@@ -143,17 +162,26 @@ export function MembersSharesView({
       return !Number.isFinite(draftNum) || Math.abs(draftNum - Number(savedPct)) > 0.01;
     });
 
+  const effectiveEditRole = editing
+    ? editing.role === 'admin'
+      ? 'admin'
+      : !hasAdmin && editIsAdmin
+        ? 'admin'
+        : 'member'
+    : 'member';
+
   const hasEditChanges = Boolean(
     editing &&
     (editName.trim() !== editing.display_name.trim() ||
       editEmail.trim().toLowerCase() !== (editing.google_email ?? '').trim().toLowerCase() ||
       editStatus !== editing.status ||
-      editIsAdmin !== (editing.role === 'admin')),
+      effectiveEditRole !== editing.role),
   );
 
-  function memberStatusLabel(status: MemberStatus): string {
-    if (status === 'active') return t('memberStatus.active');
-    if (status === 'paused') return t('memberStatus.paused');
+  function memberStatusLabel(m: MemberRecord): string {
+    if (m.role === 'admin' && m.status === 'paused') return t('members.managerPausedBadge');
+    if (m.status === 'active') return t('memberStatus.active');
+    if (m.status === 'paused') return t('memberStatus.paused');
     return t('memberStatus.removed');
   }
 
@@ -251,13 +279,14 @@ export function MembersSharesView({
             )
           : 1.0;
 
+      const effectiveIsAdmin = !hasAdmin && (mustAddAsAdmin || addIsAdmin);
       const res = await hubApi.createMember(groupId, {
         display_name: dn,
         google_email: em,
-        role: addIsAdmin ? 'admin' : 'member',
+        role: effectiveIsAdmin ? 'admin' : 'member',
         status: 'active',
         share_weight: initialWeight,
-        rotate_web_token: !addIsAdmin,
+        rotate_web_token: !effectiveIsAdmin,
       });
       // If group is in equal mode, automatically rebalance equal weights cleanly
       if (serverShareMode === 'equal') {
@@ -268,7 +297,7 @@ export function MembersSharesView({
       setAddEmail('');
       setAddIsAdmin(false);
       await onRefresh();
-      if (!addIsAdmin && res.web_login_url) {
+      if (!effectiveIsAdmin && res.web_login_url) {
         setLinkModal({ member: res.member, url: res.web_login_url });
       }
       notify(
@@ -277,7 +306,7 @@ export function MembersSharesView({
           : t('members.addedToast', { name: dn }),
       );
     } catch (err) {
-      setAddErr(err instanceof ApiError ? err.message : t('members.addFailed'));
+      setAddErr(formatMemberMutationError(err, t('members.addFailed'), t));
     } finally {
       setAddBusy(false);
     }
@@ -309,16 +338,36 @@ export function MembersSharesView({
     setEditErr(null);
     try {
       const statusChanged = editing.status !== editStatus;
-      await hubApi.patchMember(groupId, editing.user_id, {
-        display_name: dn,
-        google_email: em || null,
-        role: editIsAdmin ? 'admin' : 'member',
-        status: editStatus,
-      });
+      const wasReactivated = editing.status !== 'active' && editStatus === 'active';
+      const nextRole =
+        editing.role === 'admin' ? 'admin' : !hasAdmin && editIsAdmin ? 'admin' : 'member';
+      const patchPayload: {
+        display_name?: string;
+        google_email?: string | null;
+        role?: 'admin' | 'member';
+        status?: MemberStatus;
+      } = {};
+      if (dn !== editing.display_name.trim()) {
+        patchPayload.display_name = dn;
+      }
+      if (em !== (editing.google_email ?? '').trim().toLowerCase()) {
+        patchPayload.google_email = em || null;
+      }
+      if (nextRole !== editing.role) {
+        patchPayload.role = nextRole;
+      }
+      if (statusChanged) {
+        patchPayload.status = editStatus;
+      }
+      await hubApi.patchMember(groupId, editing.user_id, patchPayload);
       if (statusChanged && serverShareMode === 'equal') {
         await hubApi.saveGroupShares(groupId, { mode: 'equal' });
       }
-      notify(t('members.updatedToast', { name: dn }));
+      notify(
+        wasReactivated && serverShareMode === 'custom'
+          ? t('members.reactivatedToastCustom', { name: dn })
+          : t('members.updatedToast', { name: dn }),
+      );
       setEditing(null);
       await onRefresh();
     } catch (err) {
@@ -385,23 +434,63 @@ export function MembersSharesView({
   function openAddModal() {
     setAddName('');
     setAddEmail('');
-    setAddIsAdmin(false);
+    setAddIsAdmin(!hasAdmin);
     setAddErr(null);
     setShowAdd(true);
   }
 
+  const seatSummaryText = hasAdmin
+    ? canAddMember
+      ? t('members.seatSummaryWithAdmin', {
+          used: visibleMembers.length,
+          max: MAX_FAMILY_MEMBERS,
+          remaining: remainingInvites,
+        })
+      : t('members.seatSummaryFull', {
+          used: visibleMembers.length,
+          max: MAX_FAMILY_MEMBERS,
+          invited: invitedCount,
+        })
+    : visibleMembers.length >= MAX_FAMILY_MEMBERS
+      ? t('members.seatSummaryNoAdminFull', {
+          used: visibleMembers.length,
+          max: MAX_FAMILY_MEMBERS,
+        })
+      : mustAddAsAdmin
+        ? t('members.seatSummaryNoAdminInvitesFull', {
+            used: visibleMembers.length,
+            max: MAX_FAMILY_MEMBERS,
+          })
+        : t('members.seatSummaryNoAdmin', {
+            used: visibleMembers.length,
+            max: MAX_FAMILY_MEMBERS,
+            remaining: remainingInvites,
+          });
+
+  const addButtonLabel = hasAdmin ? t('members.invite') : t('members.add');
+
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
+        <div className="min-w-0 flex-1">
           <h2 className="text-lg font-semibold tracking-tight text-foreground">
             {t('members.title')}
           </h2>
           <p className="mt-1 text-sm text-muted-foreground">{t('members.desc')}</p>
+          <div className="mt-2">
+            <Badge variant={canAddMember ? 'muted' : 'warning'} tnum>
+              {seatSummaryText}
+            </Badge>
+          </div>
         </div>
-        <Button type="button" size="sm" onClick={openAddModal}>
-          {t('members.add')}
-        </Button>
+        <div className="flex flex-col items-start gap-1.5 sm:items-end">
+          <Button type="button" size="sm" onClick={openAddModal} disabled={!canAddMember}>
+            {addButtonLabel}
+          </Button>
+          {!canAddMember && (
+            <p className="text-xs text-muted-foreground">{t('members.seatLimitHint')}</p>
+          )}
+        </div>
       </div>
 
       <div className="flex flex-col gap-4 rounded-2xl bg-card p-5">
@@ -430,8 +519,8 @@ export function MembersSharesView({
             title={t('members.emptyTitle')}
             description={t('members.emptyDesc')}
             action={
-              <Button type="button" size="sm" onClick={openAddModal}>
-                {t('members.add')}
+              <Button type="button" size="sm" onClick={openAddModal} disabled={!canAddMember}>
+                {addButtonLabel}
               </Button>
             }
             className="rounded-xl border border-border bg-background"
@@ -470,8 +559,13 @@ export function MembersSharesView({
                       <td className="px-4 py-3 font-semibold text-foreground">
                         <div className="flex items-center gap-2.5">
                           <UserAvatar name={m.display_name} size="sm" />
-                          <div className="flex min-w-0 items-center">
+                          <div className="flex min-w-0 items-center gap-1.5">
                             <span className="truncate">{m.display_name}</span>
+                            {m.role === 'admin' && (
+                              <Badge variant="secondary" size="xs" className="shrink-0">
+                                {t('members.managerBadge')}
+                              </Badge>
+                            )}
                             {isMe && (
                               <span className="shrink-0 whitespace-pre text-xs font-normal text-muted-foreground">
                                 {t('members.meSuffix')}
@@ -491,7 +585,7 @@ export function MembersSharesView({
                       </td>
                       <td className="px-4 py-3">
                         <Badge variant={isActive ? 'success' : 'muted'}>
-                          {memberStatusLabel(m.status)}
+                          {memberStatusLabel(m)}
                         </Badge>
                       </td>
                       <td className="px-4 py-3 text-right">
@@ -544,22 +638,32 @@ export function MembersSharesView({
           </div>
         )}
 
-        {shareMode === 'custom' && activeMembers.length > 0 && (
+        {shareMode === 'custom' && (activeMembers.length > 0 || hasShareChanges) && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3.5">
-            <div className={cn('text-sm', isCustomSumValid ? 'text-success' : 'text-destructive')}>
-              {t('members.sumPrefix')}
-              <strong className="tnum font-semibold">{draftSum.toFixed(1)}%</strong>
-              {!isCustomSumValid && (
-                <span className="ml-1 text-xs">{t('members.sumMustBe100')}</span>
-              )}
-            </div>
+            {activeMembers.length > 0 ? (
+              <div
+                className={cn('text-sm', isCustomSumValid ? 'text-success' : 'text-destructive')}
+              >
+                {t('members.sumPrefix')}
+                <strong className="tnum font-semibold">{draftSum.toFixed(1)}%</strong>
+                {!isCustomSumValid && (
+                  <span className="ml-1 text-xs">{t('members.sumMustBe100')}</span>
+                )}
+              </div>
+            ) : (
+              <span />
+            )}
             <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" variant="ghost" size="sm" onClick={applyEqualDraft}>
-                {t('members.equalize')}
-              </Button>
-              <Button type="button" variant="secondary" size="sm" onClick={normalizeDraftTo100}>
-                {t('members.normalize')}
-              </Button>
+              {activeMembers.length > 0 && (
+                <>
+                  <Button type="button" variant="ghost" size="sm" onClick={applyEqualDraft}>
+                    {t('members.equalize')}
+                  </Button>
+                  <Button type="button" variant="secondary" size="sm" onClick={normalizeDraftTo100}>
+                    {t('members.normalize')}
+                  </Button>
+                </>
+              )}
               <Button
                 type="button"
                 size="sm"
@@ -588,10 +692,15 @@ export function MembersSharesView({
       >
         <DialogContent className="sm:max-w-115">
           <DialogHeader>
-            <DialogTitle>{t('members.addTitle')}</DialogTitle>
+            <DialogTitle>{hasAdmin ? t('members.inviteTitle') : t('members.addTitle')}</DialogTitle>
           </DialogHeader>
           <form onSubmit={handleAddMember} className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <DialogBody className="flex flex-col gap-4">
+              {hasAdmin && (
+                <p className="rounded-xl border border-border bg-muted/40 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                  {t('members.inviteSeatsHint', { count: remainingInvites })}
+                </p>
+              )}
               <div className="flex flex-col gap-1.5">
                 <label htmlFor={addNameId} className="text-xs font-medium text-muted-foreground">
                   {t('members.nameLabel')}
@@ -621,25 +730,36 @@ export function MembersSharesView({
                   {t('members.emailHint')}
                 </p>
               </div>
-              <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
-                <div className="min-w-0 flex-1">
-                  <label htmlFor={addIsAdminId} className="text-sm font-medium text-foreground">
-                    {t('members.markAsMe')}
-                  </label>
-                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                    {t('members.markAsMeHint')}
-                  </p>
+              {!hasAdmin && (
+                <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
+                  <div className="min-w-0 flex-1">
+                    <label
+                      htmlFor={addIsAdminId}
+                      className="cursor-pointer text-sm font-medium text-foreground"
+                    >
+                      {t('members.setAsManager')}
+                    </label>
+                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                      {mustAddAsAdmin
+                        ? t('members.setAsManagerForcedHint')
+                        : t('members.setAsManagerHint')}
+                    </p>
+                  </div>
+                  <Switch
+                    id={addIsAdminId}
+                    size="sm"
+                    checked={mustAddAsAdmin ? true : addIsAdmin}
+                    disabled={mustAddAsAdmin}
+                    onCheckedChange={(checked) => setAddIsAdmin(mustAddAsAdmin ? true : checked)}
+                    className="mt-0.5 shrink-0"
+                  />
                 </div>
-                <Switch
-                  id={addIsAdminId}
-                  size="sm"
-                  checked={addIsAdmin}
-                  onCheckedChange={setAddIsAdmin}
-                  className="mt-0.5 shrink-0"
-                />
-              </div>
+              )}
               {addErr && (
-                <div className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15">
+                <div
+                  role="alert"
+                  className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15"
+                >
                   {addErr}
                 </div>
               )}
@@ -657,8 +777,8 @@ export function MembersSharesView({
               <Button type="submit" size="sm" disabled={addBusy || addName.trim().length === 0}>
                 {addBusy
                   ? t('members.addBusy')
-                  : addIsAdmin
-                    ? t('members.addSubmit')
+                  : !hasAdmin && (mustAddAsAdmin || addIsAdmin)
+                    ? t('members.addManagerSubmit')
                     : t('members.addAndLink')}
               </Button>
             </DialogFooter>
@@ -682,6 +802,11 @@ export function MembersSharesView({
             className="flex min-h-0 flex-1 flex-col overflow-hidden"
           >
             <DialogBody className="flex flex-col gap-4">
+              {editing?.role === 'admin' && (
+                <div className="rounded-xl border border-border bg-muted/40 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                  {t('members.editManagerBanner')}
+                </div>
+              )}
               <div className="flex flex-col gap-1.5">
                 <label htmlFor={editNameId} className="text-xs font-medium text-muted-foreground">
                   {t('members.nameLabel')}
@@ -714,53 +839,74 @@ export function MembersSharesView({
                 <SimpleSelect
                   id={editStatusId}
                   value={editStatus}
-                  options={[
-                    { value: 'active', label: t('members.statusActiveOption') },
-                    {
-                      value: 'paused',
-                      label: t('memberStatus.paused'),
-                      hint: t('members.statusPausedHint'),
-                    },
-                  ]}
+                  options={
+                    editing?.role === 'admin'
+                      ? [
+                          { value: 'active', label: t('members.managerStatusActiveOption') },
+                          {
+                            value: 'paused',
+                            label: t('members.managerStatusPausedOption'),
+                            hint: t('members.managerStatusPausedHint'),
+                          },
+                        ]
+                      : [
+                          { value: 'active', label: t('members.statusActiveOption') },
+                          {
+                            value: 'paused',
+                            label: t('memberStatus.paused'),
+                            hint: t('members.statusPausedHint'),
+                          },
+                        ]
+                  }
                   onValueChange={(val) => setEditStatus(val as MemberStatus)}
                   ariaLabel={t('members.statusAria')}
                 />
               </div>
-              <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
-                <div className="min-w-0 flex-1">
-                  <label htmlFor={editIsAdminId} className="text-sm font-medium text-foreground">
-                    {t('members.markAsMe')}
-                  </label>
-                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                    {t('members.markAsMeHint')}
-                  </p>
+              {editing?.role === 'member' && !hasAdmin && (
+                <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
+                  <div className="min-w-0 flex-1">
+                    <label
+                      htmlFor={editIsAdminId}
+                      className="cursor-pointer text-sm font-medium text-foreground"
+                    >
+                      {t('members.setAsManager')}
+                    </label>
+                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                      {t('members.setAsManagerHint')}
+                    </p>
+                  </div>
+                  <Switch
+                    id={editIsAdminId}
+                    size="sm"
+                    checked={editIsAdmin}
+                    onCheckedChange={setEditIsAdmin}
+                    className="mt-0.5 shrink-0"
+                  />
                 </div>
-                <Switch
-                  id={editIsAdminId}
-                  size="sm"
-                  checked={editIsAdmin}
-                  onCheckedChange={setEditIsAdmin}
-                  className="mt-0.5 shrink-0"
-                />
-              </div>
+              )}
               {editErr && (
-                <div className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15">
+                <div
+                  role="alert"
+                  className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15"
+                >
                   {editErr}
                 </div>
               )}
             </DialogBody>
-            <DialogFooter className="sm:justify-between">
-              <Button
-                type="button"
-                variant="destructive"
-                size="sm"
-                onClick={() => {
-                  if (editing) setDeletingMember(editing);
-                }}
-                disabled={editBusy}
-              >
-                {t('members.remove')}
-              </Button>
+            <DialogFooter className={editing?.role === 'admin' ? undefined : 'sm:justify-between'}>
+              {editing?.role !== 'admin' && (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    if (editing) setDeletingMember(editing);
+                  }}
+                  disabled={editBusy}
+                >
+                  {t('members.remove')}
+                </Button>
+              )}
               <div className="flex items-center gap-2">
                 <Button
                   type="button"

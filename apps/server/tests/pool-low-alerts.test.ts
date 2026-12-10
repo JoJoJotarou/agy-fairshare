@@ -86,7 +86,12 @@ describe('Pool-Low Group Alerts (fairness.pool_low_thresholds_pct)', () => {
         await req('/v1/admin/groups', {
           method: 'POST',
           bearer: ADMIN_TOKEN,
-          body: JSON.stringify({ group_id: groupId, name: `Group ${groupId}`, plan_tier: tier }),
+          body: JSON.stringify({
+            group_id: groupId,
+            name: `Group ${groupId}`,
+            plan_tier: tier,
+            initial_member: { user_id: 'alice', display_name: 'Alice', role: 'admin' },
+          }),
         })
       ).status,
     ).toBe(201);

@@ -65,7 +65,12 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     const g1 = await req('/v1/admin/groups', {
       method: 'POST',
       bearer: ADMIN_TOKEN,
-      body: JSON.stringify({ group_id: 'home-ultra', name: '主家庭组', plan_tier: 'ultra_5x' }),
+      body: JSON.stringify({
+        group_id: 'home-ultra',
+        name: '主家庭组',
+        plan_tier: 'ultra_5x',
+        initial_member: { user_id: 'alice', display_name: 'Alice', role: 'admin' },
+      }),
     });
     expect(g1.status).toBe(201);
 
@@ -73,7 +78,17 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     const g2 = await req('/v1/admin/groups', {
       method: 'POST',
       bearer: ADMIN_TOKEN,
-      body: JSON.stringify({ group_id: 'friends-pro', name: '朋友拼车组', plan_tier: 'pro_1x' }),
+      body: JSON.stringify({
+        group_id: 'friends-pro',
+        name: '朋友拼车组',
+        plan_tier: 'pro_1x',
+        initial_member: {
+          user_id: 'friends-admin',
+          display_name: 'Friends Admin',
+          role: 'admin',
+          status: 'paused',
+        },
+      }),
     });
     expect(g2.status).toBe(201);
 

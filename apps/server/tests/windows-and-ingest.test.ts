@@ -690,7 +690,12 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
       await h.req('/v1/admin/groups', {
         method: 'POST',
         bearer: ADMIN_TOKEN,
-        body: JSON.stringify({ group_id: `scale-grp-${g}`, name: `G${g}`, plan_tier: 'pro_1x' }),
+        body: JSON.stringify({
+          group_id: `scale-grp-${g}`,
+          name: `G${g}`,
+          plan_tier: 'pro_1x',
+          initial_member: { user_id: 'owner', display_name: 'Owner', role: 'admin' },
+        }),
       });
     }
     const globalPut = await h.req('/v1/admin/rates', {

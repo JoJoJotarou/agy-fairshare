@@ -33,7 +33,7 @@
 
 1. **创建 D1 并建表**：克隆仓库后进入 `apps/server/`，复制 `wrangler.toml.example` 为 `wrangler.toml`（勿提交含个人 `database_id` 的配置），运行 `npx wrangler d1 create agy-fairshare` 并填入 `database_id`，执行 `npx wrangler d1 migrations apply agy-fairshare --remote`。
 2. **设置口令并上线**：在同一目录运行 `npx wrangler secret put ADMIN_TOKENS` 设置至少 16 位的管理员口令，再回到仓库根目录执行 `pnpm install --frozen-lockfile && pnpm run deploy`。
-3. **初始化家庭组**：打开部署好的网页输入 `ADMIN_TOKENS` 管理员口令登录（平台管理员统一用该口令管理所有家庭组）→ 创建家庭组 → 添加 2~6 位成员的 Google 邮箱 → 把自动生成的**成员个人看板链接**和**设备注册码**发给家人。
+3. **初始化家庭组**：打开部署好的网页输入 `ADMIN_TOKENS` 管理员口令登录（平台管理员统一用该口令管理所有家庭组）→ 创建家庭组并填写**家庭组组长**邮箱（Google 家庭组最多 6 席：**1 位必选组长 + 最多邀请 5 位成员**；组长可选择参与使用配额，或「仅作组长、不使用」以 0% 份额占位）→ 邀请最多 5 位家庭成员并绑定 Google 邮箱 → 把自动生成的**成员个人看板链接**和**设备注册码**发给家人。
 
 > 完整图文/命令步骤（含从旧版 `usage_events` 干净重置升级、Webhook 通知、D1 备份）：[管理员部署指南（DEPLOYMENT.md）](./docs/DEPLOYMENT.md)
 

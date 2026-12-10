@@ -69,8 +69,10 @@ export function DevicesView({
   const memberNameById = new Map(members.map((m) => [m.user_id, m.display_name]));
   const adminMember =
     mode === 'admin'
-      ? (members.find((m) => m.status === 'active' && m.role === 'admin') ?? null)
+      ? (members.find((m) => m.status !== 'removed' && m.role === 'admin') ?? null)
       : null;
+  const canAdminConnect = Boolean(adminMember && adminMember.status === 'active');
+  const isAdminPaused = Boolean(adminMember && adminMember.status === 'paused');
   const visibleDevices = showRevoked ? devices : devices.filter((d) => d.status === 'active');
 
   async function handleConnectDevice() {
@@ -86,6 +88,10 @@ export function DevicesView({
       } else {
         if (!adminMember) {
           notify(t('devices.adminRequiredToast'));
+          return;
+        }
+        if (adminMember.status !== 'active') {
+          notify(t('devices.adminPausedToast'));
           return;
         }
         const res = await hubApi.issueAdminEnrollCode(groupId, adminMember.user_id, 10);
@@ -171,7 +177,7 @@ export function DevicesView({
             type="button"
             size="sm"
             onClick={handleConnectDevice}
-            disabled={enrollBusy || (mode === 'admin' && !adminMember)}
+            disabled={enrollBusy || (mode === 'admin' && !canAdminConnect)}
           >
             {enrollBusy
               ? t('devices.connecting')
@@ -179,6 +185,9 @@ export function DevicesView({
                 ? t('devices.connectMine')
                 : t('devices.connectNew')}
           </Button>
+          {mode === 'admin' && isAdminPaused && (
+            <p className="text-xs text-muted-foreground">{t('devices.adminPausedHint')}</p>
+          )}
           {mode === 'admin' && !adminMember && (
             <p className="text-xs text-muted-foreground">{t('devices.adminHint')}</p>
           )}
@@ -205,12 +214,14 @@ export function DevicesView({
             description={
               mode === 'member'
                 ? t('devices.emptyDescMember')
-                : adminMember
+                : canAdminConnect
                   ? t('devices.emptyDescAdminHasAdmin')
-                  : t('devices.emptyDescAdminNoAdmin')
+                  : isAdminPaused
+                    ? t('devices.emptyDescAdminPaused')
+                    : t('devices.emptyDescAdminNoAdmin')
             }
             action={
-              (mode === 'member' || Boolean(adminMember)) && (
+              (mode === 'member' || canAdminConnect) && (
                 <Button type="button" size="sm" onClick={handleConnectDevice} disabled={enrollBusy}>
                   {enrollBusy
                     ? t('devices.connecting')
