@@ -105,9 +105,7 @@ pnpm exec wrangler deploy -c wrangler.local.jsonc
    ```jsonc
    "routes": [
      { "pattern": "fairshare.example.com", "custom_domain": true }
-   ],
-   // 可选：关闭默认 *.workers.dev 入口
-   "workers_dev": false
+   ]
    ```
 
 2. 重新运行 `pnpm exec wrangler deploy -c wrangler.local.jsonc`，Cloudflare 会自动配置 DNS 与 TLS 证书；后续成员看板链接与 `agy-fairshare enroll --hub "https://fairshare.example.com"` 直接使用该域名即可。
