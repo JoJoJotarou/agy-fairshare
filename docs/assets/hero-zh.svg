@@ -1,0 +1,219 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 284" width="1200" height="284" role="img" aria-label="agy-fairshare — 让 Google Antigravity 家庭共享额度透明、公平、不越界">
+  <defs>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --bg-soft: #f7f7f8;
+        --card: #ffffff;
+        --border: rgba(17, 17, 17, 0.09);
+        --border-strong: rgba(17, 17, 17, 0.14);
+        --fg: #111111;
+        --muted: #52525b;
+        --subtle: #71717a;
+        --track: rgba(17, 17, 17, 0.08);
+        --pill-bg: #f4f4f5;
+        --gemini: #1a5fd4;
+        --gemini-soft: rgba(26, 95, 212, 0.12);
+        --tp: #b84d2a;
+        --tp-soft: rgba(184, 77, 42, 0.12);
+        --ok: #166534;
+        --ok-dot: #16a34a;
+        --ok-soft: rgba(22, 163, 74, 0.12);
+        --dot-grid: rgba(17, 17, 17, 0.055);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111113;
+          --bg-soft: #18181b;
+          --card: #18181b;
+          --border: rgba(255, 255, 255, 0.09);
+          --border-strong: rgba(255, 255, 255, 0.15);
+          --fg: #fafafa;
+          --muted: #a1a1aa;
+          --subtle: #71717a;
+          --track: rgba(255, 255, 255, 0.1);
+          --pill-bg: #222226;
+          --gemini: #60a5fa;
+          --gemini-soft: rgba(96, 165, 250, 0.16);
+          --tp: #f09575;
+          --tp-soft: rgba(240, 149, 117, 0.16);
+          --ok: #4ade80;
+          --ok-dot: #4ade80;
+          --ok-soft: rgba(74, 222, 128, 0.14);
+          --dot-grid: rgba(255, 255, 255, 0.06);
+        }
+      }
+      .font-sans {
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+      }
+      .font-mono {
+        font-family: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+      .pulse-dot {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: pulseRing 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+      }
+      .dial-spin {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: dialBreath 7s ease-in-out infinite;
+      }
+      .bar-shimmer {
+        animation: barBreathe 4.2s ease-in-out infinite;
+      }
+      .bar-shimmer-delay {
+        animation: barBreathe 4.2s ease-in-out 1.4s infinite;
+      }
+      @keyframes pulseRing {
+        0%, 100% { transform: scale(1); opacity: 0.75; }
+        50% { transform: scale(2.1); opacity: 0; }
+      }
+      @keyframes dialBreath {
+        0%, 100% { transform: rotate(0deg); }
+        50% { transform: rotate(18deg); }
+      }
+      @keyframes barBreathe {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.72; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .pulse-dot, .dial-spin, .bar-shimmer, .bar-shimmer-delay {
+          animation: none !important;
+        }
+      }
+    </style>
+
+    <pattern id="dotGrid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="var(--dot-grid)" />
+    </pattern>
+
+    <radialGradient id="glowGemini" cx="18%" cy="12%" r="55%">
+      <stop offset="0%" stop-color="var(--gemini)" stop-opacity="0.11" />
+      <stop offset="100%" stop-color="var(--gemini)" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="glow3p" cx="88%" cy="88%" r="50%">
+      <stop offset="0%" stop-color="var(--tp)" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="var(--tp)" stop-opacity="0" />
+    </radialGradient>
+
+    <clipPath id="frameClip">
+      <rect x="2" y="2" width="1196" height="280" rx="22" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#frameClip)">
+    <rect x="2" y="2" width="1196" height="280" rx="22" fill="var(--bg)" />
+    <rect x="2" y="2" width="1196" height="280" fill="url(#dotGrid)" />
+    <rect x="2" y="2" width="1196" height="280" fill="url(#glowGemini)" />
+    <rect x="2" y="2" width="1196" height="280" fill="url(#glow3p)" />
+  </g>
+  <rect x="2" y="2" width="1196" height="280" rx="22" fill="none" stroke="var(--border)" stroke-width="1.5" />
+
+  <!-- Left column: Brand + Headline + Tags -->
+  <g transform="translate(52, 46)">
+    <!-- BrandMark (matches InsetHeader.tsx) -->
+    <g transform="translate(0, 2)">
+      <rect x="0" y="0" width="38" height="38" rx="11" fill="var(--bg-soft)" stroke="var(--border-strong)" stroke-width="1" />
+      <g transform="translate(9, 9)">
+        <circle cx="10" cy="10" r="7.5" fill="none" stroke="var(--fg)" stroke-width="2.2" stroke-opacity="0.18" />
+        <g class="dial-spin">
+          <path d="M10 2.5A7.5 7.5 0 0 1 17.5 10" fill="none" stroke="var(--gemini)" stroke-width="2.2" stroke-linecap="round" />
+          <path d="M10 17.5A7.5 7.5 0 0 1 2.5 10" fill="none" stroke="var(--tp)" stroke-width="2.2" stroke-linecap="round" />
+        </g>
+        <circle cx="10" cy="10" r="2.2" fill="var(--fg)" />
+      </g>
+    </g>
+
+    <text x="50" y="27" class="font-sans" font-size="22" font-weight="700" letter-spacing="-0.03em" fill="var(--fg)">agy-fairshare</text>
+
+    <!-- Status Pill -->
+    <g transform="translate(198, 9)">
+      <rect x="0" y="0" width="144" height="24" rx="12" fill="var(--ok-soft)" />
+      <circle cx="14" cy="12" r="3.5" fill="var(--ok-dot)" class="pulse-dot" />
+      <circle cx="14" cy="12" r="3.5" fill="var(--ok-dot)" />
+      <text x="25" y="16" class="font-sans" font-size="11.5" font-weight="600" fill="var(--ok)">开源 · 零成本自托管</text>
+    </g>
+
+    <!-- Headline -->
+    <text x="0" y="92" class="font-sans" font-size="31" font-weight="750" letter-spacing="-0.03em" fill="var(--fg)">让 Google Antigravity 家庭共享</text>
+    <text x="0" y="132" class="font-sans" font-size="31" font-weight="750" letter-spacing="-0.03em" fill="var(--fg)">额度透明、公平、不越界</text>
+
+    <!-- Subline -->
+    <text x="0" y="164" class="font-sans" font-size="14.5" fill="var(--muted)">面向 2–6 人 Google One 家庭组 · 本机零日志只读计数 · 免费 Cloudflare Workers + D1</text>
+
+    <!-- Feature Pills -->
+    <g transform="translate(0, 184)">
+      <rect x="0" y="0" width="124" height="28" rx="8" fill="var(--pill-bg)" stroke="var(--border)" stroke-width="1" />
+      <text x="62" y="18" text-anchor="middle" class="font-sans" font-size="12" font-weight="500" fill="var(--fg)">只传数字不传内容</text>
+
+      <rect x="134" y="0" width="124" height="28" rx="8" fill="var(--pill-bg)" stroke="var(--border)" stroke-width="1" />
+      <text x="196" y="18" text-anchor="middle" class="font-sans" font-size="12" font-weight="500" fill="var(--fg)">4 端自动归属防串账</text>
+
+      <rect x="268" y="0" width="124" height="28" rx="8" fill="var(--pill-bg)" stroke="var(--border)" stroke-width="1" />
+      <text x="330" y="18" text-anchor="middle" class="font-sans" font-size="12" font-weight="500" fill="var(--fg)">1 套 Hub 托管多组</text>
+
+      <rect x="402" y="0" width="118" height="28" rx="8" fill="var(--pill-bg)" stroke="var(--border)" stroke-width="1" />
+      <text x="461" y="18" text-anchor="middle" class="font-sans" font-size="12" font-weight="500" fill="var(--fg)">企微 / 飞书 / TG</text>
+    </g>
+  </g>
+
+  <!-- Right column: Minimalist Dual-Pool Fair-Share Preview Card -->
+  <g transform="translate(756, 38)">
+    <rect x="0" y="0" width="392" height="208" rx="16" fill="var(--card)" stroke="var(--border-strong)" stroke-width="1.2" />
+
+    <!-- Card Header -->
+    <text x="20" y="29" class="font-sans" font-size="12" font-weight="600" fill="var(--muted)">家庭共享池 · 双周期实时水位</text>
+    <g transform="translate(296, 14)">
+      <rect x="0" y="0" width="76" height="22" rx="11" fill="var(--gemini-soft)" />
+      <text x="38" y="14.5" text-anchor="middle" class="font-mono" font-size="10.5" font-weight="600" fill="var(--gemini)">5H · 7D</text>
+    </g>
+
+    <!-- Gemini Pool Row -->
+    <g transform="translate(20, 50)">
+      <circle cx="6" cy="8" r="4.5" fill="var(--gemini)" />
+      <text x="18" y="12" class="font-sans" font-size="13" font-weight="600" fill="var(--fg)">Gemini 池</text>
+      <text x="352" y="12" text-anchor="end" class="font-mono" font-size="12.5" font-weight="600" fill="var(--fg)">剩 54% <tspan fill="var(--subtle)" font-weight="400">· 4 人均分</tspan></text>
+
+      <!-- Segmented bar -->
+      <rect x="0" y="22" width="352" height="10" rx="5" fill="var(--track)" />
+      <rect x="0" y="22" width="64" height="10" rx="5" fill="var(--gemini)" class="bar-shimmer" />
+      <rect x="68" y="22" width="54" height="10" rx="4" fill="var(--gemini)" opacity="0.72" />
+      <rect x="126" y="22" width="34" height="10" rx="4" fill="var(--gemini)" opacity="0.46" />
+      <rect x="164" y="22" width="16" height="10" rx="4" fill="var(--gemini)" opacity="0.28" />
+    </g>
+
+    <!-- 3P Pool Row -->
+    <g transform="translate(20, 102)">
+      <circle cx="6" cy="8" r="4.5" fill="var(--tp)" />
+      <text x="18" y="12" class="font-sans" font-size="13" font-weight="600" fill="var(--fg)">3P 模型池</text>
+      <text x="352" y="12" text-anchor="end" class="font-mono" font-size="12.5" font-weight="600" fill="var(--fg)">剩 31% <tspan fill="var(--subtle)" font-weight="400">· 7D 封顶保护</tspan></text>
+
+      <!-- Segmented bar -->
+      <rect x="0" y="22" width="352" height="10" rx="5" fill="var(--track)" />
+      <rect x="0" y="22" width="94" height="10" rx="5" fill="var(--tp)" class="bar-shimmer-delay" />
+      <rect x="98" y="22" width="66" height="10" rx="4" fill="var(--tp)" opacity="0.72" />
+      <rect x="168" y="22" width="52" height="10" rx="4" fill="var(--tp)" opacity="0.46" />
+      <rect x="224" y="22" width="24" height="10" rx="4" fill="var(--tp)" opacity="0.28" />
+    </g>
+
+    <!-- Divider -->
+    <line x1="20" y1="154" x2="372" y2="154" stroke="var(--border)" stroke-width="1" />
+
+    <!-- Bottom 4-Client Chips -->
+    <g transform="translate(20, 168)">
+      <rect x="0" y="0" width="84" height="24" rx="6" fill="var(--pill-bg)" />
+      <text x="42" y="15.5" text-anchor="middle" class="font-mono" font-size="10.5" fill="var(--muted)">App</text>
+
+      <rect x="90" y="0" width="84" height="24" rx="6" fill="var(--pill-bg)" />
+      <text x="132" y="15.5" text-anchor="middle" class="font-mono" font-size="10.5" fill="var(--muted)">IDE</text>
+
+      <rect x="180" y="0" width="84" height="24" rx="6" fill="var(--pill-bg)" />
+      <text x="222" y="15.5" text-anchor="middle" class="font-mono" font-size="10.5" fill="var(--muted)">CLI (agy)</text>
+
+      <rect x="270" y="0" width="82" height="24" rx="6" fill="var(--pill-bg)" />
+      <text x="311" y="15.5" text-anchor="middle" class="font-mono" font-size="10.5" fill="var(--muted)">T3 Code</text>
+    </g>
+  </g>
+</svg>

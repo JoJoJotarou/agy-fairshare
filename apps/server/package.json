@@ -11,8 +11,8 @@
   "type": "module",
   "scripts": {
     "build": "pnpm --filter @agy-fairshare/web build",
-    "dev": "wrangler dev",
-    "deploy": "pnpm --filter @agy-fairshare/web build && wrangler deploy",
+    "dev": "wrangler dev -c ../../wrangler.jsonc",
+    "deploy": "pnpm --filter @agy-fairshare/web build && wrangler d1 migrations apply DB --remote -y -c ../../wrangler.jsonc && wrangler deploy -c ../../wrangler.jsonc",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
@@ -26,6 +26,6 @@
     "@types/node": "^22.13.10",
     "typescript": "^5.8.2",
     "vitest": "^3.0.8",
-    "wrangler": "^4.2.0"
+    "wrangler": "^4.172.1"
   }
 }

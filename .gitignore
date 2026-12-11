@@ -3,10 +3,13 @@
 .env.*
 .dev.vars
 .dev.vars.*
+!.dev.vars.example
 *.local.json
 group-config.local.json
 backup-*.sql
 legacy-backup-*.sql
+wrangler.local.jsonc
+wrangler.local.toml
 apps/server/wrangler.toml
 hub/wrangler.toml
 .agents/

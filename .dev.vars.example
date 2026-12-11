@@ -1,0 +1,5 @@
+# Operator admin token(s) used to sign in to the Web UI and manage family groups.
+# Must be at least 16 characters; separate multiple tokens with commas for zero-downtime rotation.
+# Example: openssl rand -hex 24
+# Note: Cloudflare Deploy button requires a non-empty example value; "your_token_here" is 15 chars (<16) so the server rejects it until replaced.
+ADMIN_TOKENS=your_token_here

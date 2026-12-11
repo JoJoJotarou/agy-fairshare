@@ -4,7 +4,17 @@
 
 ---
 
-## 1. 部署前准备
+## 1. 部署方式选择
+
+### 方式 A：Cloudflare 一键部署（推荐）
+
+无需在本地安装 Node.js 或 Wrangler，直接点击按钮即可在 Cloudflare 网页端完成克隆仓库、自动新建并绑定 D1 数据库、填入 `ADMIN_TOKENS` 口令、建表迁移与部署上线：
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/JoJoJotarou/agy-fairshare)
+
+部署完成后，如需绑定自定义域名，可在 Cloudflare Dashboard 对应 Worker 的 **Settings → Domains & Routes** 中直接添加，然后跳至 [第 6 节：首次打开 Web UI 完成初始化](#6-首次打开-web-ui-完成初始化)。
+
+### 方式 B：本地命令行手动部署（准备工作）
 
 1. 一个已注册的 [Cloudflare 账号](https://dash.cloudflare.com/)（免费版即可创建 Workers 与 D1）。
 2. 本机已安装：
@@ -16,18 +26,20 @@
 
 ---
 
-## 2. 拉取代码、安装依赖并准备配置
+## 2. 拉取代码、安装依赖并准备本地配置
+
+仓库根目录内置了单份公开配置 [`wrangler.jsonc`](../wrangler.jsonc)（供 Cloudflare 一键部署与自动建库使用）。手动命令行部署时建议复制一份本地私有配置 `wrangler.local.jsonc`：
 
 ```sh
 git clone https://github.com/JoJoJotarou/agy-fairshare.git
 cd agy-fairshare
 pnpm install --frozen-lockfile
-cp apps/server/wrangler.toml.example apps/server/wrangler.toml
+cp wrangler.jsonc wrangler.local.jsonc
 ```
 
 > [!WARNING]
-> **切勿将 `apps/server/wrangler.toml` 提交到公开 Git 仓库！**
-> `apps/server/wrangler.toml` 会写入你个人 Cloudflare 账号的 D1 `database_id`。
+> **切勿将 `wrangler.local.jsonc` 或包含你个人 `database_id` 的配置提交到公开 Git 仓库！**
+> `wrangler.local.jsonc` 已加入 `.gitignore`，避免误提交私有 D1 ID 或自定义域名。
 
 ---
 
@@ -35,10 +47,9 @@ cp apps/server/wrangler.toml.example apps/server/wrangler.toml
 
 `v0.1.0` 起为干净的初始基线 Schema（[`apps/server/migrations/0001_initial.sql`](../apps/server/migrations/0001_initial.sql)）：
 
-1. 进入 `apps/server/` 并登录 Cloudflare（首次运行会打开浏览器授权）：
+1. 在仓库根目录登录 Cloudflare（首次运行会打开浏览器授权）：
 
    ```sh
-   cd apps/server
    pnpm exec wrangler login
    ```
 
@@ -48,12 +59,12 @@ cp apps/server/wrangler.toml.example apps/server/wrangler.toml
    pnpm exec wrangler d1 create agy-fairshare
    ```
 
-   将终端输出中的真实 `database_id` 填入 `apps/server/wrangler.toml`（替换 `REPLACE_WITH_YOUR_D1_DATABASE_ID`，保留 `migrations_dir = "migrations"`）。
+   将终端输出中的真实 `database_id` 添加到 `wrangler.local.jsonc` 的 `d1_databases[0]` 中（保留 `"binding": "DB"` 与 `"migrations_dir": "apps/server/migrations"`）。
 
 3. 对远程 D1 执行初始迁移：
 
    ```sh
-   pnpm exec wrangler d1 migrations apply agy-fairshare --remote
+   pnpm exec wrangler d1 migrations apply DB --remote -c wrangler.local.jsonc
    ```
 
 ---
@@ -66,8 +77,8 @@ cp apps/server/wrangler.toml.example apps/server/wrangler.toml
 # 建议先生成高强度随机口令：
 openssl rand -hex 24
 
-# 写入 Cloudflare Worker Secret（仍在 apps/server/ 目录下执行）：
-pnpm exec wrangler secret put ADMIN_TOKENS
+# 写入 Cloudflare Worker Secret：
+pnpm exec wrangler secret put ADMIN_TOKENS -c wrangler.local.jsonc
 ```
 
 > **多口令零停机轮换**：`ADMIN_TOKENS` 支持用英文逗号分隔多个口令（如 `new-token,old-token`）。轮换时先保留新旧两个口令，确认所有管理员设备切换后再更新为仅保留新口令。
@@ -76,11 +87,11 @@ pnpm exec wrangler secret put ADMIN_TOKENS
 
 ## 5. 构建前端并部署上线
 
-回到仓库根目录执行部署命令（自动打包 `apps/web/dist` 并部署 Worker API、静态资源与每日 UTC `03:00` 过期清理 Cron）：
+在仓库根目录执行构建与部署（打包 `apps/web/dist` 并部署 Worker API、静态资源与每日 UTC `03:00` 过期清理 Cron）：
 
 ```sh
-cd ../..
-pnpm run deploy
+pnpm run build
+pnpm exec wrangler deploy -c wrangler.local.jsonc
 ```
 
 部署完成后终端会输出访问地址，例如：`https://agy-fairshare.<你的子域名>.workers.dev`。
@@ -89,17 +100,17 @@ pnpm run deploy
 
 如果希望使用托管在 Cloudflare DNS 下的自有域名：
 
-1. 在 `apps/server/wrangler.toml` 顶层（`compatibility_date` 之后、`[assets]` 之前）取消注释并修改为你的域名：
+1. 在 `wrangler.local.jsonc` 顶层添加 `routes`（或直接在一键部署后的 Cloudflare Dashboard 后台配置）：
 
-   ```toml
-   routes = [
-     { pattern = "fairshare.example.com", custom_domain = true },
-   ]
-   # 可选：关闭默认 *.workers.dev 入口
-   # workers_dev = false
+   ```jsonc
+   "routes": [
+     { "pattern": "fairshare.example.com", "custom_domain": true }
+   ],
+   // 可选：关闭默认 *.workers.dev 入口
+   "workers_dev": false
    ```
 
-2. 重新运行 `pnpm run deploy`，Cloudflare 会自动配置 DNS 与 TLS 证书；后续成员看板链接与 `agy-fairshare enroll --hub "https://fairshare.example.com"` 直接使用该域名即可。
+2. 重新运行 `pnpm exec wrangler deploy -c wrangler.local.jsonc`，Cloudflare 会自动配置 DNS 与 TLS 证书；后续成员看板链接与 `agy-fairshare enroll --hub "https://fairshare.example.com"` 直接使用该域名即可。
 
 > [!TIP]
 > **中国大陆直连遇到 TLS 握手 `Connection reset by peer` 时**：
@@ -138,17 +149,16 @@ pnpm run deploy
 cd agy-fairshare
 git pull
 pnpm install --frozen-lockfile
-cd apps/server
-pnpm exec wrangler d1 migrations apply agy-fairshare --remote
-cd ../..
-pnpm run deploy
+pnpm run build
+pnpm exec wrangler d1 migrations apply DB --remote -c wrangler.local.jsonc
+pnpm exec wrangler deploy -c wrangler.local.jsonc
 ```
 
 ### 导出 D1 数据库备份
 
 ```sh
-cd agy-fairshare/apps/server
-pnpm exec wrangler d1 export agy-fairshare --remote --output=backup-$(date +%F).sql
+cd agy-fairshare
+pnpm exec wrangler d1 export DB --remote -c wrangler.local.jsonc --output=backup-$(date +%F).sql
 ```
 
 > 请妥善保管导出的 `.sql` 备份文件（含设备哈希、成员配置及历史统计），切勿提交到公开仓库。

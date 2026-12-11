@@ -12,10 +12,11 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "dev:server": "pnpm --filter @agy-fairshare/server dev",
+    "dev:server": "wrangler dev",
     "dev:web": "pnpm --filter @agy-fairshare/web dev",
     "build": "pnpm --filter @agy-fairshare/web build",
-    "deploy": "pnpm --filter @agy-fairshare/server run deploy",
+    "db:migrate": "wrangler d1 migrations apply DB --remote -y",
+    "deploy": "pnpm run build && pnpm run db:migrate && wrangler deploy",
     "typecheck": "pnpm -r run typecheck",
     "test": "pnpm --filter @agy-fairshare/server test && pnpm --filter @agy-fairshare/web test",
     "lint": "oxlint apps packages",
@@ -24,10 +25,18 @@
     "check:go": "cd collector && go vet ./... && go test ./... && golangci-lint run",
     "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm build && node scripts/check-repo.mjs"
   },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_TOKENS": {
+        "description": "Replace the placeholder with your own >=16-char operator token (save it — Cloudflare secrets cannot be viewed after deploy). Generate with: `openssl rand -hex 24`"
+      }
+    }
+  },
   "devDependencies": {
     "outtrue": "^0.7.0",
     "oxfmt": "^0.82.0",
-    "oxlint": "^1.97.0"
+    "oxlint": "^1.97.0",
+    "wrangler": "^4.172.1"
   },
   "packageManager": "pnpm@10.10.0"
 }

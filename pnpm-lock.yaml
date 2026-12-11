@@ -17,6 +17,9 @@ importers:
       oxlint:
         specifier: ^1.97.0
         version: 1.97.0
+      wrangler:
+        specifier: ^4.172.1
+        version: 4.172.1(@types/node@22.20.7)(vitest@3.2.7(@types/node@22.20.7)(jiti@2.7.0)(lightningcss@1.33.0))
 
   apps/server:
     dependencies:
@@ -43,7 +46,7 @@ importers:
         specifier: ^3.0.8
         version: 3.2.7(@types/node@22.20.7)(jiti@2.7.0)(lightningcss@1.33.0)
       wrangler:
-        specifier: ^4.2.0
+        specifier: ^4.172.1
         version: 4.172.1(@types/node@22.20.7)(vitest@3.2.7(@types/node@22.20.7)(jiti@2.7.0)(lightningcss@1.33.0))
 
   apps/web:
