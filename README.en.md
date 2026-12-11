@@ -6,9 +6,9 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Shared Contracts](https://img.shields.io/badge/Contracts-TypeScript%20Shared%20Package-success.svg)](./packages/shared/src/index.ts)
-[![Free Hosting](https://img.shields.io/badge/Backend-Cloudflare%20Workers%20%2B%20D1-F38020.svg)](./docs/adr/0001-serverless-cloudflare-d1.md)
+[![Free Hosting](https://img.shields.io/badge/Backend-Cloudflare%20Workers%20%2B%20D1-F38020.svg)](./docs/DEPLOYMENT.md)
 
-[Quick Start](#-5-minute-quick-start) · [Deployment Guide](./docs/DEPLOYMENT.md) · [User Guide](./docs/USER_GUIDE_CONCEPT.md) · [Design (ZH)](./docs/DESIGN.md) · [Privacy](./docs/PRIVACY.md) · [简体中文](./README.md)
+[Quick Start](#5-minute-quick-start) · [Deployment Guide (ZH)](./docs/DEPLOYMENT.md) · [4-Client Attribution (ZH)](./docs/ACCOUNT_ATTRIBUTION.md) · [Design (ZH)](./docs/DESIGN.md) · [Privacy (ZH)](./docs/PRIVACY.md) · [简体中文](./README.md)
 
 </div>
 
@@ -16,25 +16,27 @@
 
 ## What Problem Does It Solve?
 
-When 2–6 people share a Google One (AI Pro / AI Ultra) Antigravity subscription, everyone draws from the same shared pools (**Gemini** and **3P Claude**, each with a **5-hour** and **7-day** window). The official UI only shows total remaining `%`, not who used how much.
+When 2–6 people share a Google One (AI Pro / AI Ultra) Antigravity subscription, everyone draws from the same shared pools (**Gemini** and **3P**, each with a **5-hour** and **7-day** window). The official UI only shows total remaining `%`, not who used how much.
 
-`agy-fairshare` runs a zero-CGO static single-file Go binary on each member's computer (no Node / Python runtime required, organized cleanly into 5 items under `~/.agy-fairshare/`: `config.json`, `tokens.json`, `state/`, `spool/`, `logs/`) that reads only numeric usage stats (timestamp, client, model, token counts) and sends them to a private Cloudflare Workers + D1 dashboard (free tier, **9 D1 tables, 0 triggers**) so everyone sees the exact same numbers.
+`agy-fairshare` runs a zero-CGO static single-file Go binary on each member's computer (no Node or Python runtime required) that reads only structured local state and numeric token/model stats, then syncs them to a self-hosted **Cloudflare Workers + D1** dashboard (**Single Operator Hub**: 1 deployment hosts `1..N` independent family groups) so everyone sees the same numbers and gets warned before overspending.
 
 ---
 
 ## 5-Minute Quick Start
 
-### Admin (1 Cloudflare Workers + D1 deployment per group)
+### Operator Hub Setup (1 Cloudflare Workers + D1 deployment hosts N groups)
 
-1. **Create D1 & Apply Migrations**: Inside `apps/server/`, copy `wrangler.toml.example` to `wrangler.toml` (never commit your personal `database_id`), create D1 via `npx wrangler d1 create agy-fairshare`, paste the `database_id`, and run `npx wrangler d1 migrations apply agy-fairshare --remote`.
-2. **Set Admin Secret & Deploy**: In the same directory run `npx wrangler secret put ADMIN_TOKENS` (>= 16 chars, comma-separated for zero-downtime rotation), then back at the repository root run `pnpm install --frozen-lockfile && pnpm run deploy`.
-3. **Initialize Group**: Open the deployed Web UI (bilingual **EN / 中文** toggle), sign in with `ADMIN_TOKENS` (single platform-admin model), create your group and set the required **Family Manager** (Google Family Groups support up to 6 seats: **1 manager + up to 5 invited members**; the manager can choose to use quota or hold their seat at 0% unused), invite up to 5 members with their Google emails, and share each invited member's personal dashboard link (`/#token=...`) & device enroll code.
+> Prerequisites: **Node.js ≥ 22.12.0**, **pnpm 10**, and a free Cloudflare account.
 
-> Full deployment, backup & clean reset guide (if upgrading from legacy `usage_events`): [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)
+1. **Install dependencies & prepare config**: Clone the repository, run `pnpm install --frozen-lockfile` at the repo root, and copy `cp apps/server/wrangler.toml.example apps/server/wrangler.toml` (never commit your personal `database_id`).
+2. **Create D1, migrate & set secret**: Inside `apps/server/`, run `pnpm exec wrangler d1 create agy-fairshare`, paste the `database_id` into `wrangler.toml`, run `pnpm exec wrangler d1 migrations apply agy-fairshare --remote`, and set an admin secret (`>= 16` chars) with `pnpm exec wrangler secret put ADMIN_TOKENS`.
+3. **Deploy & initialize**: Back at the repository root, run `pnpm run deploy`. Sign in with `ADMIN_TOKENS` (Single Operator model) → create a family group and set the **Family Manager** email (Google Family Groups allow up to 6 seats: 1 manager + up to 5 members; the manager can optionally hold 0% unused) → add members and emails → share each person's **single global personal dashboard link** (`/#token=...` from **People** management, which lets them switch across all active groups they belong to) and device enroll code.
 
-### Member (3 steps per computer)
+> Full deployment, custom domain / TLS 1.3 troubleshooting, backup & routine upgrade guide: [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)
 
-1. **Install the collector**:
+### Member Setup (3 steps per computer, `v0.1.0`)
+
+1. **Install the collector** (set `AGY_FAIRSHARE_VERSION=v0.1.0` or PowerShell `-Version v0.1.0` to pin a release; defaults to latest):
    - macOS / Linux / Remote SSH:
      ```sh
      curl -fsSL https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/install.sh | sh
@@ -43,77 +45,73 @@ When 2–6 people share a Google One (AI Pro / AI Ultra) Antigravity subscriptio
      ```powershell
      irm https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/install.ps1 | iex
      ```
-2. **Enroll this device**:
+2. **Enroll this device (auto-matches family emails & interactive CLI/T3 trust)**:
    ```sh
    agy-fairshare enroll --hub "https://your-family.workers.dev" --code "ENROLL_CODE_FROM_ADMIN"
    ```
-3. **Install plugin, background service, and run diagnostics**:
+3. **Install optional plugin, start background service & run diagnostics**:
    ```sh
-   agy-fairshare install-plugin    # Recommended for same-window account switching & inline quota warnings
+   agy-fairshare install-plugin    # Recommended for same-window account switching & inline warnings
    agy-fairshare service install   # Enable auto-start on login and start daemon
-   agy-fairshare doctor            # 8-item diagnostic check (add --redact when sharing output)
+   agy-fairshare doctor            # Verify local config, 4-client attribution, plugin, service & Hub (add --redact to share)
    ```
 
 ---
 
-## How It Works (Plain Rules)
+## Core Rules & Architecture
 
-1. **Dual-Track USD Valuation**:
-   - **Estimated Spend (`api_usd`)**: converts tokens using public API list prices so everyone has an intuitive dollar measure.
-   - **Quota Spend (`quota_usd`)**: multiplies `api_usd` by each model's platform quota weight (e.g., `3.0x` for `gemini-4-carbon`, `1.0x` for others, editable by admin).
-2. **Estimated Pool Baseline (`C`) + 3-Sample Auto-Median Calibration**:
-   - Google only reports remaining `%`, not dollar caps. `C` is always an estimated reference baseline: it starts from built-in tier estimates (Pro `1x`, Ultra `5x`, Ultra `20x`), then auto-locks to the median of 3 clean official-snapshot intervals — no noisy online EWMA drift.
-   - Missing/unmonitored devices never inflate honest members' `%`; any gap appears separately as **unexplained `%`**.
-3. **Dual-Window Fair Share (7d-First)**:
-   - Compute 7-day remaining share first, then cap 5-hour allowance strictly by 7-day remaining (anyone who finishes their weekly share gets `$0` in new 5-hour cycles).
-   - **7d tail surplus sharing is opt-in (7d only, default OFF)** in Group Settings (`1–72` hours before 7d reset; 5h windows do not do tail borrow).
-   - Outside active 7d tail surplus sharing, strict reminders fire at **80%**, **95%**, **100%**, and repeat every **+3% personal share** (or every **10 minutes**) if overspending continues.
-4. **Why It Stays Comfortably Within Cloudflare's Free Tier (`usage_segments` + `usage_rollups`)**:
-   - Instead of writing 6+ index/table rows per event (`usage_events`), events are packed by UTC hour into `usage_segments` (~**8 total D1 writes** for a 30-event live batch — **>22× fewer writes**) alongside a zero-secondary-index hourly ledger (`usage_rollups`) in integer nano-USD.
-   - Time-range queries splice **exact-second edge hours (`usage_segments`) + whole interior hours (`usage_rollups`)** for **100% second-exact results**, storing everything in UTC (zero `group_timezone` config) and bucketing `daily[]` into official 7D-cycle Day 1–Day 7 24h slots in Worker memory.
-   - Verified on real Miniflare D1: a 6-member heavy Ultra 20x group (18,000–36,000 events/day) uses only **10.4%–17.6%** of D1's 100k `rows_written`/day limit and **5.8%–6.3%** of the 5M `rows_read`/day limit (full breakdown in [`docs/DESIGN.md`](./docs/DESIGN.md)).
-5. **Bilingual UI & Detailed Breakdown**: Web dashboard supports **EN / 中文** switching (CLI supports `--lang zh|en`), **Overview**, **Breakdown** (official 7D-cycle pagination with Day 1–Day 7 trends & period-over-period comparison, cursor-paginated **Recent Calls**, and **Model Rates**), and **My Devices**, with hidden-tab poll suppression (`refreshWhenHidden: false`) and auto-poll disabled on historical cycles (`cycle < 0`).
+1. **Numbers Only, Never Content (Privacy Boundary)**: The collector checks a local-only `family_emails` allowlist (or user-confirmed single-account trust lists) and automatically excludes personal, work/enterprise, and BYOM sessions. Source code, prompts, file paths, OAuth credentials, and plaintext emails **never leave your computer** or enter logs (see [`docs/PRIVACY.md`](./docs/PRIVACY.md)).
+2. **Single Operator Hub & Three-Layer Identity**: One Hub hosts `1..N` independent family groups using a `persons` (global people + single permanent magic link) → `person_emails` (global email vault, at most 1 active family group per Google email) → `members` (per-group seats) model aligned with Google Family Group rules.
+3. **Dual-Track USD Valuation & 3-Sample Auto-Median Calibration**: Tracks both intuitive list-price spend (`api_usd`) and pool-weighted spend (`quota_usd = api_usd * quota_multiplier`). Estimated pool baseline `C` starts from plan-tier presets (`pro_1x`, `ultra_5x`, `ultra_20x`) and locks to the median of 3 clean official-snapshot intervals; any gap between official remaining `%` and reported member spend is isolated as **unexplained `%`** rather than inflating active members.
+4. **Dual-Window Fair Share (7D-First, No Borrowing Debt)**: Computes 7-day remaining share first (protecting non-overspending members via water-filling redistribution), then caps 5-hour allowances strictly by 7-day remaining (`$0` in new 5h cycles once weekly share is exhausted). 5h windows never borrow; 7d tail surplus sharing is opt-in (default OFF) in Group Settings.
+5. **Tiered Alerts & Multi-Channel Notifiers**: Configurable personal warning/near-limit/overspend/repeat reminders and pool-low alerts via **WeCom**, **Feishu**, **Telegram**, and **Generic Webhook**.
+6. **UTC Segmented Storage & Bilingual Web UI**: Stores and computes everything in UTC and integer `nano-USD` (`usage_segments` + `usage_rollups` edge-spliced queries within Cloudflare's Free Tier). The bilingual **EN / 中文** dashboard includes **Quota Overview**, **Usage Summary** (official 7D-cycle pagination with Day 1–Day 7 trends & period-over-period comparison), **Recent Events**, **Model Rates**, **My Devices**, **Profile**, and **People**.
 
 ---
 
-## 4-Client Zero-Log-Scraping Architecture
+## Components & 4-Client Zero-Log-Scraping Attribution
 
-`agy-fairshare` **never scrapes plain-text CLI or ACP runtime logs**. Every client is attributed using structured local state or explicit single-account trust:
+| Component | Where It Runs | Responsibility |
+| :--- | :--- | :--- |
+| **Local Collector (Static Go Binary)** | Each member's machine (macOS / Windows / Linux / SSH) | **Zero Log Scraping**; clean 5-item layout under `~/.agy-fairshare/` (`config.json`, `tokens.json`, `state/`, `spool/`, `logs/`); offline spooling, `backfill`, and `proxy` management |
+| **Cloudflare Workers + D1 Hub & Web UI** | Self-hosted Cloudflare Worker + D1 (1 per Hub) | Segmented storage, dual-window fairness, calibration, group notifications, daily retention cleanup; passwordless member access via global personal link |
+| **Optional Native Plugin ([`plugin/`](./plugin/README.md))** | `~/.gemini/config/plugins/agy-fairshare` | `<50ms` read-only `PreInvocation` hook; writes irreversible SHA-256 `0600` bookmarks to `~/.agy-fairshare/state/turn-accounts.jsonl` for same-window account switching and inline warnings |
 
-- **Antigravity App**: reads `app_storage.json` (structured JSON with torn-write retry) + `~/.gemini/antigravity/brain`.
-- **Antigravity IDE**: pure-Go read-only SQLite parser on `state.vscdb` (`google.google-antigravity` + `-wal` overlay + torn-write retry; never borrows App credentials). Do not launch the desktop App from an IDE integrated terminal (it inherits `VSCODE_*` env vars).
-- **Antigravity CLI (`agy`) & T3 Code**:
-  - On macOS (Keychain), Windows (Credential Manager), and Linux Desktop (Secret Service), `agy` defaults to the global OS keyring and shares login state with App/IDE without writing token files (only headless Linux / SSH / Docker falls back to file storage automatically).
-  - **Multi-account / isolated convention (Recommended)**: Set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (in T3 instance Environment Variables, or `~/.zshrc` / `~/.bashrc` / Windows User Env for CLI) and re-login once. Each client/instance writes its own isolated `0600` `antigravity-oauth-token` — zero conflict between CLI and T3.
-  - **Single-account dedicated convention (Zero env var needed)**: Interactive `agy-fairshare enroll` auto-detects T3 instances (showing UI `displayName`) and CLI and writes `t3_instances` or `trusted_clients: ["antigravity-cli"]` on confirmation. Manage anytime with `agy-fairshare trust --t3 <id>` / `--cli` (`--untrust`).
-- **Same-window switching**: `agy-fairshare install-plugin` writes SHA-256 hashed path & email byte-offset bookmarks to `0600` `~/.agy-fairshare/state/turn-accounts.jsonl` (auto-compacted, zero plaintext emails/paths on disk).
+All 4 clients are attributed via structured local state or explicit single-account trust (details in [`docs/ACCOUNT_ATTRIBUTION.md`](./docs/ACCOUNT_ATTRIBUTION.md)):
 
-The per-client attribution rules and the single authoritative tested-version baseline live in one place: [docs/ACCOUNT_ATTRIBUTION.md](./docs/ACCOUNT_ATTRIBUTION.md) (baseline verified on macOS; Windows and Linux paths & service managers — Task Scheduler / `systemd --user` — are cross-platform compiled and unit-tested, pending live OS testing).
-
----
-
-## CLI Lifecycle Commands
-
-| Command                                                                                            | Purpose                                                                                                              |
-| :------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------- |
-| `agy-fairshare [--lang zh\|en] <cmd>`                                                                | Switch CLI output language (`zh` / `en`, or via `AGY_FAIRSHARE_LANG`)                                              |
-| `agy-fairshare enroll --hub <URL> --code <CODE>`                                                   | Enroll device (`--non-interactive`, `--trust-cli`); install the plugin and service with the dedicated commands below |
-| `agy-fairshare install-plugin` / `uninstall-plugin`                                                | Install or remove the native Antigravity PreInvocation plugin (macOS / Linux / Windows)                              |
-| `agy-fairshare service <install\|uninstall\|start\|stop\|restart\|status\|logs>`                   | Manage background daemon & auto-start on login                                                                       |
-| `agy-fairshare doctor [--redact] [--json]`                                                         | Run 8-item diagnostic check (use `--redact` to mask emails when sharing)                                             |
-| `agy-fairshare trust [--t3 <id>] [--cli] [--untrust]`                                              | Trust or untrust single-account T3 instances / CLI                                                                   |
-| `agy-fairshare status [--group <id>] [--json]`                                                     | Inspect locally cached 5h / 7d quotas & personal progress                                                            |
-| `agy-fairshare backfill [--days N \| --since <RFC3339>] [--until ...] [--source ...] [--owned-only] [--dry-run]` | Backfill historical usage; use `--list` or `--rollback <id>` to inspect/revert                                       |
-| `agy-fairshare uninstall [--purge] [--yes]`                                                        | Stop service, remove plugin, and optionally purge local data                                                         |
+- **Antigravity App**: `app_storage.json` (with torn-write retry & enterprise account skip) + `~/.gemini/antigravity/brain`.
+- **Antigravity IDE**: pure-Go read-only `state.vscdb` (`google.google-antigravity` + `-wal` overlay), sharing `~/.gemini/antigravity/brain`.
+- **Antigravity CLI (`agy`)**: `agy usage --json` + `~/.gemini/antigravity-cli/brain` (isolated file token via `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` or single-account trust via `enroll` / `trust`).
+- **T3 Code**: `~/.t3/userdata/settings.json` + `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/` + `~/.t3/caches/*.json` (automatically skips proxy and BYOM instances).
 
 ---
 
-## Documentation
+## CLI Command Reference
 
-- [Cloudflare Workers + D1 Deployment Guide (ZH)](./docs/DEPLOYMENT.md)
-- [Setup, 4-Client Guide, Service & Uninstall (ZH)](./docs/USER_GUIDE_CONCEPT.md)
-- [4-Client Attribution & Zero-Log Architecture (ZH)](./docs/ACCOUNT_ATTRIBUTION.md)
-- [Architecture & Fairness Rules (ZH)](./docs/DESIGN.md)
-- [Native Plugin (`plugin/`)](./plugin/README.md)
-- [Privacy & Security](./docs/PRIVACY.md) · [Compliance](./docs/COMPLIANCE.md) · [SECURITY.md](./SECURITY.md)
-- [ADRs](./docs/adr/README.md) · [Shared Contracts](./packages/shared/src/index.ts) · repo-wide check: `pnpm check`
+Run `agy-fairshare --help` or `agy-fairshare <cmd> --help` for full flags and usage:
+
+| Command | Purpose |
+| :--- | :--- |
+| `agy-fairshare [--lang zh\|en] <cmd>` | Switch CLI output language (`zh` / `en`, or set `AGY_FAIRSHARE_LANG`) |
+| `agy-fairshare enroll --hub <URL> --code <CODE>` | Enroll device, match family emails, and configure trust (`--proxy`, `--trust-cli`, `--non-interactive`) |
+| `agy-fairshare install-plugin` / `uninstall-plugin` | Install or remove the native Antigravity `PreInvocation` plugin (macOS / Linux / Windows) |
+| `agy-fairshare service <install\|uninstall\|start\|stop\|restart\|status\|logs>` | Manage background daemon & auto-start on login |
+| `agy-fairshare proxy [status\|set <url\|direct>\|clear]` | Inspect, set, or clear an explicit Hub proxy for the collector (`--json`) |
+| `agy-fairshare doctor [--redact] [--json]` | Diagnose local config, 4-client attribution, plugin, service & Hub connectivity (`--redact` masks sensitive values) |
+| `agy-fairshare trust [--t3 <id>] [--cli] [--untrust]` | Trust or untrust single-account T3 instances or CLI |
+| `agy-fairshare status [--group <id>] [--json]` | Inspect locally cached 5h / 7d quotas & personal progress |
+| `agy-fairshare backfill [--days N \| --since <RFC3339>] [--until <RFC3339>] [--source <id>] [--owned-only] [--dry-run]` | Backfill historical usage; use `--list` or `--rollback <id>` to inspect/revert |
+| `agy-fairshare uninstall [--purge] [--yes]` | Stop service, remove plugin, and optionally purge local `~/.agy-fairshare` data |
+
+---
+
+## Documentation & Code Sources of Truth
+
+- **Release Notes**: [`CHANGELOG.md`](./CHANGELOG.md)
+- **Deployment Guide (Cloudflare Workers + D1, ZH)**: [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)
+- **4-Client Attribution & Zero-Log Architecture (ZH)**: [`docs/ACCOUNT_ATTRIBUTION.md`](./docs/ACCOUNT_ATTRIBUTION.md)
+- **Architecture & Fairness Overview (ZH)**: [`docs/DESIGN.md`](./docs/DESIGN.md)
+- **Native Plugin (`plugin/`)**: [`plugin/README.md`](./plugin/README.md)
+- **Privacy, Security & Disclaimer**: [`docs/PRIVACY.md`](./docs/PRIVACY.md) · [`SECURITY.md`](./SECURITY.md) · [`DISCLAIMER.md`](./DISCLAIMER.md)
+- **Code Sources of Truth**: [`packages/shared/src/schemas.ts`](./packages/shared/src/schemas.ts) · [`packages/shared/src/constants.ts`](./packages/shared/src/constants.ts) · [`apps/server/migrations/0001_initial.sql`](./apps/server/migrations/0001_initial.sql) · [`apps/server/src/fairness.ts`](./apps/server/src/fairness.ts)
+- **Contributing & Repo Gate**: [`CONTRIBUTING.md`](./CONTRIBUTING.md) · `pnpm check && pnpm check:go`

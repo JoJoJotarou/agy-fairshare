@@ -1,13 +1,13 @@
-name: Model Price Override or Pool Rule / 新增模型池映射、别名或正价覆盖
-description: 当上游自动同步源尚未收录某新模型，或需补充 model_aliases / pool_rules / ignored_models (BYOM) 时提交
+name: Model Rate / Alias / Ignore Update
+description: 新增或调整 DEFAULT_MODEL_RATES 中的 models、aliases 或 ignored_patterns
 title: "[Prices]: "
 labels: ["prices", "schema"]
 body:
   - type: input
     id: model_id
     attributes:
-      label: 模型 ID 或 glob 通配符 / Model ID or Glob Pattern
-      placeholder: "例如: gemini-4-neon* 或 *BYOM*"
+      label: 模型 ID 或通配符 / Model ID or Pattern
+      placeholder: "例如: gemini-4-neon 或 *byom*"
     validations:
       required: true
   - type: dropdown
@@ -15,18 +15,18 @@ body:
     attributes:
       label: 变更类型 / Change Type
       options:
-        - pool_rules -> gemini
-        - pool_rules -> 3p
-        - model_aliases (内部模型名映射至上游键)
-        - ignored_models (BYOM/自带外部API)
-        - overrides (上游 models.dev 暂未收录)
+        - models -> pool_id = gemini
+        - models -> pool_id = 3p
+        - aliases (映射模型名至已定价目标模型)
+        - ignored_patterns (BYOM / 需忽略的模式)
     validations:
       required: true
   - type: textarea
     id: rationale
     attributes:
-      label: 说明与官方正价来源（仅 overrides / model_aliases 需要） / Rationale & Official Source
+      label: 定价与倍率依据 / Pricing & Multiplier Rationale
       description: |
-        说明需匹配的原因；若需补充 `model_aliases` 或 `overrides`，请附上 `models.dev` 上游键（`<provider>/<model_id>`）或 `input_per_1m_usd`、`cache_read_per_1m_usd`、`output_per_1m_usd` 及官方定价链接。
+        对应 `packages/shared/src/schemas.ts` 中 `ModelRatesSchema` 与 `packages/shared/src/constants.ts` 中 `DEFAULT_MODEL_RATES`。
+        若为 `models` 变更，请提供 `pool_id`、`input_per_1m_usd`、`cache_read_per_1m_usd`、`cache_creation_per_1m_usd`、`output_per_1m_usd`、`quota_multiplier` 及官方定价来源；若为 `aliases`，请说明目标规范模型键。
     validations:
       required: true

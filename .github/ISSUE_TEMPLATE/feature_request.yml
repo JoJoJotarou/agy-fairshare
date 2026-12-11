@@ -1,5 +1,5 @@
 name: Feature Request / 功能与设计建议
-description: 提出公平算法改进、ACP/多账号适配、新通知渠道或功能建议
+description: 提出公平算法改进、多客户端适配、新通知渠道或功能建议
 title: "[Feat]: "
 labels: ["enhancement"]
 body:
@@ -11,14 +11,14 @@ body:
     id: problem
     attributes:
       label: 想解决什么痛点？ / What problem does this solve?
-      description: 从“2~6 人、N 台电脑（含 ACP 多账号/中途接入）公平协作”的真实场景出发描述需求。
+      description: 从“2~6 人、N 台电脑（含多账号/多客户端接入）公平协作”的真实场景出发描述需求。
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
       label: 建议方案 / Proposed solution
-      description: 简述设计思路，是否需要修改 `schema/` 或新增 ADR？
+      description: 简述设计思路，以及是否需要修改 `packages/shared/src/schemas.ts` 或 D1 迁移结构？
     validations:
       required: true
   - type: checkboxes

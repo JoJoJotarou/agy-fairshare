@@ -12,11 +12,11 @@ body:
     attributes:
       label: 涉及模块 / Component
       options:
-        - Docs / SVG 图解
-        - Schema / OpenAPI / D1 契约
+        - Docs / 文档
+        - Contracts / D1 Schema (`packages/shared`, `migrations/`)
         - Collector (端侧采集与 Hook)
         - Hub (Cloudflare Workers / D1)
-        - Notifier (微信 / 飞书 / Telegram)
+        - Notifier (企业微信 / 飞书 / Telegram / 通用 Webhook)
     validations:
       required: true
   - type: dropdown
@@ -39,4 +39,4 @@ body:
     id: reproduce
     attributes:
       label: 复现步骤或上下文 / Reproduction or Context
-      description: 请附上相关文件路径、报错信息或脱敏后的样本数据。
+      description: 请附上相关文件路径、报错信息或脱敏后的样本数据（`agy-fairshare doctor --redact`）。
