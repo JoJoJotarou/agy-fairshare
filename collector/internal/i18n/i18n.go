@@ -1,10 +1,15 @@
 package i18n
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Lang represents a supported CLI display language.
@@ -958,21 +963,94 @@ func ParseLang(val string) (Lang, bool) {
 	if norm == "" {
 		return "", false
 	}
-	if norm == "zh" || strings.HasPrefix(norm, "zh_") || strings.HasPrefix(norm, "zh-") || strings.HasPrefix(norm, "zh.") {
+	if norm == "zh" || strings.HasPrefix(norm, "zh_") || strings.HasPrefix(norm, "zh-") || strings.HasPrefix(norm, "zh.") || strings.HasPrefix(norm, "zh@") {
 		return LangZH, true
 	}
-	if norm == "en" || strings.HasPrefix(norm, "en_") || strings.HasPrefix(norm, "en-") || strings.HasPrefix(norm, "en.") {
+	if norm == "en" || strings.HasPrefix(norm, "en_") || strings.HasPrefix(norm, "en-") || strings.HasPrefix(norm, "en.") || strings.HasPrefix(norm, "en@") {
 		return LangEN, true
 	}
 	return "", false
+}
+
+var (
+	osLocaleOnce       sync.Once
+	osLocaleCached     string
+	detectOSLocaleFunc = detectOSLocaleCached
+)
+
+func detectOSLocaleCached() string {
+	osLocaleOnce.Do(func() {
+		osLocaleCached = detectOSLocale()
+	})
+	return osLocaleCached
+}
+
+func detectOSLocale() string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "defaults", "read", "-g", "AppleLanguages").Output()
+	if err != nil {
+		return ""
+	}
+	return parseAppleLanguages(string(out))
+}
+
+func parseAppleLanguages(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "(")
+	trimmed = strings.TrimSuffix(trimmed, ")")
+	for _, line := range strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ','
+	}) {
+		entry := strings.TrimSpace(line)
+		entry = strings.Trim(entry, `"'`)
+		entry = strings.TrimSpace(entry)
+		if entry != "" {
+			return entry
+		}
+	}
+	return ""
+}
+
+func isNeutralLocale(loc string) bool {
+	switch strings.ToLower(strings.TrimSpace(loc)) {
+	case "", "c", "posix", "c.utf-8", "c.utf8", "utf-8":
+		return true
+	default:
+		return false
+	}
+}
+
+func firstNonEmptyColonEntry(val string) string {
+	for _, part := range strings.Split(val, ":") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func resolveLocaleToken(loc string) (Lang, bool) {
+	trimmed := strings.TrimSpace(loc)
+	if isNeutralLocale(trimmed) {
+		return "", false
+	}
+	if l, ok := ParseLang(trimmed); ok {
+		return l, true
+	}
+	return LangEN, true
 }
 
 // Detect resolves the active CLI language with precedence:
 // 1. flagLang (--lang)
 // 2. AGY_FAIRSHARE_LANG env var
 // 3. configLang (config.json "lang" field)
-// 4. System locale (LC_ALL -> LC_MESSAGES -> LANG)
-// 5. Fallback: LangEN
+// 4. POSIX locale env (LC_ALL -> LC_MESSAGES -> LANGUAGE -> LANG), treating neutral locales as unspecified
+// 5. OS locale fallback (e.g. macOS AppleLanguages)
+// 6. Fallback: LangEN
 func Detect(flagLang, configLang string) Lang {
 	if l, ok := ParseLang(flagLang); ok {
 		return l
@@ -983,12 +1061,18 @@ func Detect(flagLang, configLang string) Lang {
 	if l, ok := ParseLang(configLang); ok {
 		return l
 	}
-	for _, envKey := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
-		if loc := strings.TrimSpace(os.Getenv(envKey)); loc != "" {
-			if strings.HasPrefix(strings.ToLower(loc), "zh") {
-				return LangZH
-			}
-			return LangEN
+	for _, envKey := range []string{"LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"} {
+		raw := os.Getenv(envKey)
+		if envKey == "LANGUAGE" {
+			raw = firstNonEmptyColonEntry(raw)
+		}
+		if l, ok := resolveLocaleToken(raw); ok {
+			return l
+		}
+	}
+	if detectOSLocaleFunc != nil {
+		if l, ok := resolveLocaleToken(detectOSLocaleFunc()); ok {
+			return l
 		}
 	}
 	return LangEN

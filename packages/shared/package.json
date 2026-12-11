@@ -2,6 +2,12 @@
   "name": "@agy-fairshare/shared",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JoJoJotarou/agy-fairshare.git",
+    "directory": "packages/shared"
+  },
   "type": "module",
   "exports": {
     ".": "./src/index.ts",

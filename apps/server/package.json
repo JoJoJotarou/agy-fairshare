@@ -1,7 +1,13 @@
 {
   "name": "@agy-fairshare/server",
-  "version": "2.1.0",
+  "version": "0.1.0",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JoJoJotarou/agy-fairshare.git",
+    "directory": "apps/server"
+  },
   "type": "module",
   "scripts": {
     "build": "pnpm --filter @agy-fairshare/web build",

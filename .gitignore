@@ -2,10 +2,15 @@
 .env
 .env.*
 .dev.vars
+.dev.vars.*
 *.local.json
 group-config.local.json
+backup-*.sql
+legacy-backup-*.sql
 apps/server/wrangler.toml
 hub/wrangler.toml
+.agents/
+skills-lock.json
 
 # Cloudflare Wrangler / Workers
 .wrangler/

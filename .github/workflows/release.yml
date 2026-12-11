@@ -7,49 +7,121 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag to build and publish (e.g. v0.2.0). Defaults to tag ref when run on a tag."
+        description: "Release tag to build (e.g. v0.1.0). Defaults to tag ref when run on a tag."
         required: false
         type: string
+      publish:
+        description: "Publish GitHub Release for the resolved tag (default: false = dry-run artifact build)."
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Build & Publish Collector Binaries
+  verify:
+    name: Verify Tag & Run Full Suite
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
         with:
-          go-version-file: collector/go.mod
+          fetch-depth: 0
 
-      - name: Resolve release tag and version
+      - name: Resolve and validate release tag
         id: meta
         env:
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           TAG="${INPUT_VERSION}"
           if [ -z "$TAG" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
           fi
           if [ -z "$TAG" ]; then
-            echo "::error::A release tag (e.g. v0.2.0) is required when dispatching manually from a branch."
+            echo "::error::A release tag (e.g. v0.1.0) is required when dispatching manually from a branch."
             exit 1
           fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid release tag '${TAG}'. Expected SemVer tag matching ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$."
+            exit 1
+          fi
+
+          CHECKOUT_REF="${GITHUB_REF}"
+          SHOULD_PUBLISH="false"
+          if [ "${EVENT_NAME}" = "push" ]; then
+            SHOULD_PUBLISH="true"
+          else
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              CHECKOUT_REF="refs/tags/${TAG}"
+              git checkout -q "${CHECKOUT_REF}"
+              if [ "${INPUT_PUBLISH}" = "true" ]; then
+                SHOULD_PUBLISH="true"
+              fi
+            else
+              if [ "${INPUT_PUBLISH}" = "true" ]; then
+                echo "::error::Tag ${TAG} does not exist; push the tag first or run workflow_dispatch with publish=false."
+                exit 1
+              fi
+              echo "::notice::Tag ${TAG} does not exist yet; running dry-run verification and build against ${GITHUB_REF}."
+            fi
+          fi
+
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=${CHECKOUT_REF}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
 
-      - name: Run Go tests
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: collector/go.mod
+          cache-dependency-path: collector/go.sum
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run full JS/TS & repo checks
+        run: pnpm check
+
+      - name: Run Go vet & tests
         working-directory: collector
-        run: go test -count=1 ./...
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+  build:
+    name: Build Collector Binaries
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: collector/go.mod
+          cache-dependency-path: collector/go.sum
 
       - name: Build cross-platform static binaries
         working-directory: collector
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
           mkdir -p ../dist
           LDFLAGS="-s -w -X main.Version=${VERSION}"
@@ -73,11 +145,38 @@ jobs:
             > checksums.txt
           cat checksums.txt
 
+      - name: Upload workflow release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: collector-${{ needs.verify.outputs.tag }}
+          path: |
+            dist/agy-fairshare-darwin-arm64
+            dist/agy-fairshare-darwin-amd64
+            dist/agy-fairshare-linux-amd64
+            dist/agy-fairshare-linux-arm64
+            dist/agy-fairshare-windows-amd64.exe
+            dist/agy-fairshare-windows-arm64.exe
+            dist/checksums.txt
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    if: needs.verify.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: collector-${{ needs.verify.outputs.tag }}
+          path: dist
+
       - name: Publish GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.verify.outputs.tag }}
           generate_release_notes: true
           files: |
             dist/agy-fairshare-darwin-arm64

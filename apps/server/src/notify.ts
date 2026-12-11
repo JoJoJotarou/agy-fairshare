@@ -1246,7 +1246,7 @@ export async function dispatchNotifications(
           return {
             channel: 'wecom_webhook',
             ok: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: sanitizeNotifyError(err instanceof Error ? err.message : String(err)),
           };
         }
       })(),
@@ -1314,7 +1314,7 @@ export async function dispatchNotifications(
           return {
             channel: 'feishu_webhook',
             ok: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: sanitizeNotifyError(err instanceof Error ? err.message : String(err)),
           };
         }
       })(),
@@ -1386,7 +1386,7 @@ export async function dispatchNotifications(
           return {
             channel: 'telegram_bot',
             ok: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: sanitizeNotifyError(err instanceof Error ? err.message : String(err)),
           };
         }
       })(),
@@ -1425,7 +1425,7 @@ export async function dispatchNotifications(
           return {
             channel: 'generic_webhook',
             ok: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: sanitizeNotifyError(err instanceof Error ? err.message : String(err)),
           };
         }
       })(),

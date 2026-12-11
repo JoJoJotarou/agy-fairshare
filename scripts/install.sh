@@ -252,8 +252,12 @@ chmod 0755 "$STAGED_BIN"
 
 WAS_RUNNING=0
 if [ -x "$TARGET_BIN" ]; then
-  if "$TARGET_BIN" service status 2>/dev/null | grep -q 'Running:[[:space:]]*true'; then
+  if "$TARGET_BIN" service status --json 2>/dev/null | grep -q '"running"[[:space:]]*:[[:space:]]*true'; then
     WAS_RUNNING=1
+  elif "$TARGET_BIN" service status 2>/dev/null | grep -q 'Running:[[:space:]]*true'; then
+    WAS_RUNNING=1
+  fi
+  if [ "$WAS_RUNNING" -eq 1 ]; then
     printf 'Stopping running agy-fairshare background service...\n'
     "$TARGET_BIN" service stop || true
   fi

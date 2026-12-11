@@ -178,17 +178,37 @@ try {
     $wasRunning = $false
     $wasInstalled = $false
     if (Test-Path -LiteralPath $targetExe) {
+        $statusProbed = $false
         try {
-            $statusLines = & $targetExe service status 2>$null
-            $statusText = ($statusLines -join "`n")
-            if ($statusText -match 'Installed:\s*true') {
-                $wasInstalled = $true
-            }
-            if ($statusText -match 'Running:\s*true') {
-                $wasRunning = $true
+            $jsonLines = & $targetExe service status --json 2>$null
+            if ($LASTEXITCODE -eq 0 -and $jsonLines) {
+                $status = ($jsonLines -join "`n") | ConvertFrom-Json
+                if ($null -ne $status) {
+                    $statusProbed = $true
+                    if ($status.installed -eq $true) {
+                        $wasInstalled = $true
+                    }
+                    if ($status.running -eq $true) {
+                        $wasRunning = $true
+                    }
+                }
             }
         } catch {
-            # Ignore status probe errors on older or broken binaries.
+            # Fall back to legacy plain-text status probe if --json is unsupported.
+        }
+        if (-not $statusProbed) {
+            try {
+                $statusLines = & $targetExe service status 2>$null
+                $statusText = ($statusLines -join "`n")
+                if ($statusText -match 'Installed:\s*true') {
+                    $wasInstalled = $true
+                }
+                if ($statusText -match 'Running:\s*true') {
+                    $wasRunning = $true
+                }
+            } catch {
+                # Ignore status probe errors on older or broken binaries.
+            }
         }
 
         $activeProcs = @(Get-Process -Name "agy-fairshare" -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.Equals($targetExe, [System.StringComparison]::OrdinalIgnoreCase) })
