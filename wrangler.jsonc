@@ -15,9 +15,6 @@
       "migrations_dir": "apps/server/migrations"
     }
   ],
-  "secrets": {
-    "required": ["ADMIN_TOKENS"]
-  },
   "triggers": {
     "crons": ["0 3 * * *"]
   }
