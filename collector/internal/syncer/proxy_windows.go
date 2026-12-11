@@ -40,7 +40,7 @@ func loadSystemProxy() systemProxyConfig {
 	if r0 != 0 {
 		return systemProxyConfig{}
 	}
-	defer procRegCloseKey.Call(uintptr(hKey))
+	defer func() { _, _, _ = procRegCloseKey.Call(uintptr(hKey)) }()
 
 	proxyEnable, ok := queryRegDWORD(hKey, "ProxyEnable")
 	if !ok || proxyEnable == 0 {
