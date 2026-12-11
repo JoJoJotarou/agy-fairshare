@@ -1,0 +1,7 @@
+# Enforce LF line endings across platforms so gofmt, shell scripts, and JS formatters stay consistent on Windows CI.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary

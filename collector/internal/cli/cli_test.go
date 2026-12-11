@@ -1043,34 +1043,65 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	serviceInstalled := false
 	serviceRunning := false
 	withMockServiceDeps(t, homeDir, func(_ context.Context, name string, args ...string) (string, error) {
 		joined := name + " " + strings.Join(args, " ")
 		switch {
-		case strings.Contains(joined, "bootstrap"), strings.Contains(joined, "enable --now"), strings.Contains(joined, "/Run"), strings.Contains(joined, " start "):
-			serviceRunning = true
+		case strings.Contains(joined, "/Create"):
+			serviceInstalled = true
 			return "", nil
-		case strings.Contains(joined, "bootout"), strings.Contains(joined, " stop "), strings.Contains(joined, "/End"), strings.Contains(joined, "disable --now"):
+		case strings.Contains(joined, "bootstrap"), strings.Contains(joined, "enable --now"), strings.Contains(joined, "/Run"), strings.Contains(joined, " start "):
+			serviceInstalled = true
+			serviceRunning = true
+			if strings.Contains(joined, "/Run") {
+				_ = os.MkdirAll(filepath.Join(dataDir, "state"), 0o700)
+				_ = os.WriteFile(filepath.Join(dataDir, "state", "collector.pid"), []byte("7777\n"), 0o600)
+			}
+			return "", nil
+		case strings.Contains(joined, "bootout"), strings.Contains(joined, " stop "), strings.Contains(joined, "/End"), strings.Contains(joined, "disable --now"), strings.Contains(joined, "/Delete"), name == "taskkill":
 			if !serviceRunning && strings.Contains(joined, "bootout") {
 				return "not loaded", errors.New("exit 3")
 			}
 			serviceRunning = false
+			if strings.Contains(joined, "disable --now") || strings.Contains(joined, "/Delete") {
+				serviceInstalled = false
+			}
+			_ = os.Remove(filepath.Join(dataDir, "state", "collector.pid"))
 			return "", nil
 		case strings.Contains(joined, "print"):
 			if serviceRunning {
 				return "state = running\npid = 7777\n", nil
 			}
 			return "not loaded", errors.New("exit 113")
+		case strings.Contains(joined, "MainPID"):
+			if serviceRunning {
+				return "7777\n", nil
+			}
+			return "0\n", nil
+		case strings.Contains(joined, "is-enabled"):
+			if serviceInstalled {
+				return "enabled\n", nil
+			}
+			return "disabled\n", errors.New("exit 1")
 		case strings.Contains(joined, "is-active"):
 			if serviceRunning {
 				return "active\n", nil
 			}
 			return "inactive\n", errors.New("exit 3")
+		case name == "tasklist":
+			if serviceRunning {
+				return "\"agy-fairshare.exe\",\"7777\",\"Console\",\"1\",\"10,000 K\"\n", nil
+			}
+			return "", nil
 		case strings.Contains(joined, "/Query"):
 			if serviceRunning {
 				return "Status: Running\n", nil
 			}
-			return "Status: Ready\n", nil
+			if serviceInstalled {
+				return "Status: Ready\n", nil
+			}
+			return "ERROR: The system cannot find the file specified.", errors.New("exit 1")
 		default:
 			return "", nil
 		}
