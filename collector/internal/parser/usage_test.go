@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -243,18 +244,27 @@ func TestParseUsageFileDetailed_RotationTruncationAndInPlaceOverwriteRewind(t *t
 	}
 
 	// 2. Rotation via rename (new FileID, LARGER file so size >= offset!) -> MUST rewind via FileID!
-	// Hold old fd open so the OS cannot reuse the old inode.
-	oldFD, err := os.Open(logPath)
-	if err != nil {
-		t.Fatal(err)
+	// Hold old fd open on Unix so the OS cannot reuse the old inode; on Windows move the old file aside.
+	var oldFD *os.File
+	if runtime.GOOS != "windows" {
+		var openErr error
+		oldFD, openErr = os.Open(logPath)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		defer oldFD.Close()
 	}
-	defer oldFD.Close()
 
 	rotated := filepath.Join(filepath.Dir(logPath), "transcript.rotated.jsonl")
 	line3 := `{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":333,"output_tokens":33,"event_ts":"2026-12-07T10:10:00Z"}` + "\n" +
 		`{"step_index":4,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":444,"output_tokens":44,"event_ts":"2026-12-07T10:11:00Z"}` + "\n"
 	if err := os.WriteFile(rotated, []byte(line3), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		if err := os.Rename(logPath, logPath+".old"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Rename(rotated, logPath); err != nil {
 		t.Fatal(err)

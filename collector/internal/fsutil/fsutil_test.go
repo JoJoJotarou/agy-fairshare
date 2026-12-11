@@ -108,24 +108,34 @@ func TestFileIDFromFile_StableAndChangesOnRotation(t *testing.T) {
 		t.Fatalf("expected non-empty FileID")
 	}
 
-	// Rotate by creating a new file and renaming it over p (keep f1 open so inode cannot be immediately reused!).
+	// Rotate by creating a new file and renaming it over p.
+	// On Unix keep f1 open so the inode cannot be immediately reused; on Windows NTFS forbids
+	// renaming over an open file, so close f1 and move p aside to keep its FileIndex occupied.
 	tmp := filepath.Join(dir, "transcript.new.jsonl")
 	if err := os.WriteFile(tmp, []byte("line2\n"), 0o600); err != nil {
 		f1.Close()
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "windows" {
+		_ = f1.Close()
+		if err := os.Rename(p, p+".old"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.Rename(tmp, p); err != nil {
-		f1.Close()
+		_ = f1.Close()
 		t.Fatal(err)
 	}
 
 	f2, err := os.Open(p)
 	if err != nil {
-		f1.Close()
+		_ = f1.Close()
 		t.Fatal(err)
 	}
 	defer f2.Close()
-	defer f1.Close()
+	if runtime.GOOS != "windows" {
+		defer f1.Close()
+	}
 
 	st2, _ := f2.Stat()
 	id2 := FileIDFromFile(f2, st2)

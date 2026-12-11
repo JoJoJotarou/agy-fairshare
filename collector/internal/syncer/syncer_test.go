@@ -949,17 +949,24 @@ func TestDaemon_TranscriptRotationAndInPlaceOverwriteRewind(t *testing.T) {
 		t.Fatalf("expected 1 event after same-size in-place overwrite rewind, got %d", n)
 	}
 
-	// 2. Rotate via rename with a larger file (keep old fd open to guarantee new inode) -> MUST rewind!
-	oldFD, err := os.Open(logFile)
-	if err != nil {
-		t.Fatal(err)
+	// 2. Rotate via rename with a larger file (keep old fd open on Unix / move aside on Windows to guarantee new FileID) -> MUST rewind!
+	if runtime.GOOS != "windows" {
+		oldFD, err := os.Open(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer oldFD.Close()
 	}
-	defer oldFD.Close()
 
 	tmp := filepath.Join(filepath.Dir(logFile), "transcript.new.jsonl")
 	writeTranscript(t, tmp,
 		`{"step_index":3,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":300,"output_tokens":30,"event_ts":"2026-12-07T14:10:00Z"}`+"\n"+
 			`{"step_index":4,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":400,"output_tokens":40,"event_ts":"2026-12-07T14:11:00Z"}`+"\n")
+	if runtime.GOOS == "windows" {
+		if err := os.Rename(logFile, logFile+".old"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.Rename(tmp, logFile); err != nil {
 		t.Fatal(err)
 	}

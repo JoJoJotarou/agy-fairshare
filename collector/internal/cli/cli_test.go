@@ -1000,6 +1000,7 @@ func TestCLI_PluginTrustServiceDoctorAndUninstall(t *testing.T) {
 	t.Setenv("AGY_FAIRSHARE_LANG", "en")
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1342,6 +1343,7 @@ func TestCLI_EnrollInteractivePromptsAndNonTTYNeverBlocks(t *testing.T) {
 	t.Run("non_tty_never_blocks_and_removed_flags_rejected", func(t *testing.T) {
 		homeDir := t.TempDir()
 		t.Setenv("HOME", homeDir)
+		t.Setenv("USERPROFILE", homeDir)
 		cfgPath := filepath.Join(homeDir, ".agy-fairshare", "config.json")
 
 		// Seed T3 & CLI dirs so prompts WOULD trigger if TTY guard failed.
@@ -1400,6 +1402,7 @@ func TestCLI_EnrollInteractivePromptsAndNonTTYNeverBlocks(t *testing.T) {
 	t.Run("interactive_tty_t3_and_cli_prompts", func(t *testing.T) {
 		homeDir := t.TempDir()
 		t.Setenv("HOME", homeDir)
+		t.Setenv("USERPROFILE", homeDir)
 		cfgPath := filepath.Join(homeDir, ".agy-fairshare", "config.json")
 
 		userdataDir := filepath.Join(homeDir, ".t3", "userdata")
@@ -1665,6 +1668,7 @@ func TestCLI_BilingualOutputAndLangFlagPrecedence(t *testing.T) {
 
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
 	dataDir := filepath.Join(homeDir, ".agy-fairshare")
 	cfgPath := filepath.Join(dataDir, "config.json")
 	statePath := filepath.Join(dataDir, "state", "quota-home-ultra.json")
@@ -1986,6 +1990,7 @@ func TestCLI_UninstallPurge_RejectsUnrelatedConfigAndHeldLock(t *testing.T) {
 	t.Setenv("AGY_FAIRSHARE_LANG", "en")
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
 	withMockServiceDeps(t, homeDir, func(_ context.Context, _ string, _ ...string) (string, error) {
 		return "", nil
 	})
@@ -2053,6 +2058,7 @@ func TestCLI_UninstallPurge_RejectsUnrelatedConfigAndHeldLock(t *testing.T) {
 func TestCLI_Hook_OAuthToTrustedCLITransition(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
 	dataDir := filepath.Join(homeDir, ".agy-fairshare")
 	cfgPath := filepath.Join(dataDir, "config.json")
 	cliTokenPath := filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
@@ -2224,6 +2230,7 @@ func TestCLI_BackfillDaysBoundsLocalizedAndEnrollConfigHint(t *testing.T) {
 	// 2. Localized skipped source reasons and since/all labels in ZH.
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
 	dataDir := filepath.Join(homeDir, ".agy-fairshare")
 	cfgPath := filepath.Join(dataDir, "config.json")
 	cfg := &config.DeviceConfig{

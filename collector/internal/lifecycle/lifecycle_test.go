@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -42,7 +43,10 @@ func TestPlugin_InstallInspectExecAndUninstall(t *testing.T) {
 		t.Fatalf("InstallPlugin darwin failed: %v", err)
 	}
 	st := InspectPlugin(wantDir, "darwin")
-	if !st.Installed || !st.PluginJSONExists || !st.HooksJSONExists || !st.HookScriptExists || !st.HookScriptExecutable {
+	if !st.PluginJSONExists || !st.HooksJSONExists || !st.HookScriptExists {
+		t.Fatalf("expected plugin files present, got %+v", st)
+	}
+	if runtime.GOOS != "windows" && (!st.Installed || !st.HookScriptExecutable) {
 		t.Fatalf("expected healthy installed plugin, got %+v", st)
 	}
 	if st.Version != "0.2.0" {
@@ -73,24 +77,26 @@ func TestPlugin_InstallInspectExecAndUninstall(t *testing.T) {
 		t.Fatalf("expected shell-quoted BinaryPath fallback in script, got:\n%s", string(shRaw))
 	}
 
-	// Execute pre-invocation.sh in isolated PATH/HOME without agy-fairshare -> must fail open with {} and exit 0.
-	cmd := exec.Command("sh", res.HookScriptPath)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + homeDir}
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("pre-invocation.sh should fail open with exit 0: %v", err)
-	}
-	if strings.TrimSpace(string(out)) != "{}" {
-		t.Fatalf("expected fail-open {}, got %q", string(out))
-	}
+	if runtime.GOOS != "windows" {
+		// Execute pre-invocation.sh in isolated PATH/HOME without agy-fairshare -> must fail open with {} and exit 0.
+		cmd := exec.Command("sh", res.HookScriptPath)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + homeDir}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("pre-invocation.sh should fail open with exit 0: %v", err)
+		}
+		if strings.TrimSpace(string(out)) != "{}" {
+			t.Fatalf("expected fail-open {}, got %q", string(out))
+		}
 
-	// Non-executable script should be flagged by InspectPlugin.
-	if err := os.Chmod(res.HookScriptPath, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	stBad := InspectPlugin(wantDir, "darwin")
-	if stBad.Installed || stBad.HookScriptExecutable {
-		t.Fatalf("expected Installed=false when script lacks exec bit, got %+v", stBad)
+		// Non-executable script should be flagged by InspectPlugin.
+		if err := os.Chmod(res.HookScriptPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stBad := InspectPlugin(wantDir, "darwin")
+		if stBad.Installed || stBad.HookScriptExecutable {
+			t.Fatalf("expected Installed=false when script lacks exec bit, got %+v", stBad)
+		}
 	}
 
 	// Uninstall returns (true, nil) then (false, nil).
@@ -178,7 +184,13 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 	// 1. macOS (launchd)
 	t.Run("darwin", func(t *testing.T) {
 		home := t.TempDir()
-		dataDir := filepath.Join(t.TempDir(), "data&app<1>")
+		rawDirName := "data&app<1>"
+		wantEscaped := "data&amp;app&lt;1&gt;"
+		if runtime.GOOS == "windows" {
+			rawDirName = "data&app'1'"
+			wantEscaped = "data&amp;app&#39;1&#39;"
+		}
+		dataDir := filepath.Join(t.TempDir(), rawDirName)
 		cfgPath := filepath.Join(dataDir, "config.json")
 		binPath := filepath.Join(home, "bin", "agy-fairshare")
 
@@ -214,8 +226,8 @@ func TestServiceManager_DarwinLinuxWindowsAndLogs(t *testing.T) {
 			t.Fatal(err)
 		}
 		plistStr := string(plistRaw)
-		if !strings.Contains(plistStr, "data&amp;app&lt;1&gt;") {
-			t.Fatalf("expected XML-escaped path in plist, got:\n%s", plistStr)
+		if !strings.Contains(plistStr, wantEscaped) {
+			t.Fatalf("expected XML-escaped path %q in plist, got:\n%s", wantEscaped, plistStr)
 		}
 		if !strings.Contains(plistStr, "<key>RunAtLoad</key>\n  <true/>") ||
 			!strings.Contains(plistStr, "<key>KeepAlive</key>\n  <true/>") ||
@@ -863,6 +875,7 @@ func TestSafetyGuards_PurgePluginAndEscaping(t *testing.T) {
 	}
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
 	homeCfg := filepath.Join(homeDir, "config.json")
 	if err := os.WriteFile(homeCfg, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
