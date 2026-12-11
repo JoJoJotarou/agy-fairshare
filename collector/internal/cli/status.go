@@ -58,8 +58,7 @@ func cmdStatus(args []string, flagLang string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	// Read-only path: device-config.json and state-cache-*.json are updated atomically
-	// via temp-file rename, so status MUST NOT acquire the exclusive daemon write lock.
+	// Atomic renames let status read the config and quota cache without the daemon write lock.
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
 		lang := i18n.Detect(flagLang, "")

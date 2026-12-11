@@ -120,6 +120,19 @@ interface GroupSummaryRow {
   group_config_json: string | null;
 }
 
+function toGroupSummary(row: GroupSummaryRow, role: GroupSummary['role']): GroupSummary {
+  return {
+    group_id: row.group_id,
+    group_name: row.group_name,
+    plan_tier: normalizePlanTier(row.plan_tier),
+    status: row.status,
+    share_mode: parseShareModeFromConfigJson(row.group_config_json),
+    member_count: Number(row.member_count ?? 0),
+    device_count: Number(row.device_count ?? 0),
+    role,
+  };
+}
+
 export function createGroupRoutes(deps: RouteDeps) {
   const router = new Hono<{ Bindings: Env }>();
 
@@ -140,17 +153,8 @@ export function createGroupRoutes(deps: RouteDeps) {
       const sql = includeArchived ? SQL_GROUPS_LIST_OPERATOR_ALL : SQL_GROUPS_LIST_OPERATOR_ACTIVE;
       const res = await c.env.DB.prepare(sql).all<GroupSummaryRow>();
 
-      for (const r of res.results ?? []) {
-        groups.push({
-          group_id: r.group_id,
-          group_name: r.group_name,
-          plan_tier: normalizePlanTier(r.plan_tier),
-          status: r.status,
-          share_mode: parseShareModeFromConfigJson(r.group_config_json),
-          member_count: Number(r.member_count ?? 0),
-          device_count: Number(r.device_count ?? 0),
-          role: 'admin',
-        });
+      for (const row of res.results ?? []) {
+        groups.push(toGroupSummary(row, 'admin'));
       }
     } else {
       const bindings =
@@ -167,23 +171,12 @@ export function createGroupRoutes(deps: RouteDeps) {
               ]
             : [];
       if (bindings.length > 0) {
-        const batchRes = await c.env.DB.batch(
+        const batchRes = await c.env.DB.batch<GroupSummaryRow>(
           bindings.map((b) => c.env.DB.prepare(SQL_GROUP_SUMMARY_BY_ID).bind(b.groupId)),
         );
-        for (let i = 0; i < bindings.length; i++) {
-          const binding = bindings[i]!;
-          const row = (batchRes[i]?.results?.[0] as GroupSummaryRow | undefined) ?? null;
-          if (!row) continue;
-          groups.push({
-            group_id: row.group_id,
-            group_name: row.group_name,
-            plan_tier: normalizePlanTier(row.plan_tier),
-            status: row.status,
-            share_mode: parseShareModeFromConfigJson(row.group_config_json),
-            member_count: Number(row.member_count ?? 0),
-            device_count: Number(row.device_count ?? 0),
-            role: binding.role,
-          });
+        for (const [i, binding] of bindings.entries()) {
+          const row = batchRes[i]?.results?.[0];
+          if (row) groups.push(toGroupSummary(row, binding.role));
         }
       }
     }

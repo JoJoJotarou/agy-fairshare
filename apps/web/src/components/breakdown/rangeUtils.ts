@@ -193,17 +193,6 @@ export function formatCycleLabel(t: TranslateFn, cycle: number): string {
   return t('breakdown.cycle.ago', { count: Math.abs(cycle) });
 }
 
-export function formatElapsedText(t: TranslateFn, elapsedSeconds: number): string {
-  const safe = Math.max(0, elapsedSeconds);
-  if (safe < 3600) {
-    return t('breakdown.kpi.elapsedMins', { mins: Math.max(1, Math.floor(safe / 60)) });
-  }
-  if (safe < 86_400) {
-    return t('breakdown.kpi.elapsedHours', { hours: (safe / 3600).toFixed(1) });
-  }
-  return t('breakdown.kpi.elapsedDays', { days: (safe / 86_400).toFixed(1) });
-}
-
 export interface PctDelta {
   kind: 'pct' | 'new' | 'flat' | 'none';
   pct: number | null;

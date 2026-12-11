@@ -8,7 +8,7 @@ const (
 	DefaultAgentVersion = "0.1.0"
 )
 
-// UsageEvent matches schema/json/usage-event.schema.json (additionalProperties: false).
+// UsageEvent matches UsageEventInputSchema in packages/shared/src/schemas.ts.
 // It intentionally contains no user_id, device_id, pool_id, api_usd, quota_usd, prompts, paths, or emails.
 type UsageEvent struct {
 	SchemaVersion       string `json:"schema_version"`
@@ -26,7 +26,7 @@ type UsageEvent struct {
 	StepKey string `json:"-"`
 }
 
-// IngestBatch matches schema/json/ingest-batch.schema.json.
+// IngestBatch matches IngestBatchRequestSchema in packages/shared/src/schemas.ts.
 type IngestBatch struct {
 	SchemaVersion    string       `json:"schema_version"`
 	BatchID          string       `json:"batch_id,omitempty"`
@@ -46,7 +46,7 @@ type IngestRejectedItem struct {
 	Message   string  `json:"message"`
 }
 
-// IngestBatchResponse matches schema/json/ingest-batch.schema.json#/$defs/IngestBatchResponse.
+// IngestBatchResponse is the result of POST /v1/ingest.
 type IngestBatchResponse struct {
 	AcceptedCount  int                  `json:"accepted_count"`
 	DuplicateCount int                  `json:"duplicate_count"`
@@ -65,7 +65,7 @@ type BackfillRollbackResponse struct {
 	ServerTimeUTC string `json:"server_time_utc"`
 }
 
-// QuotaAnchorItem matches schema/json/calibration-anchor.schema.json#/$defs/QuotaAnchorItem.
+// QuotaAnchorItem matches QuotaAnchorItemSchema in packages/shared/src/schemas.ts.
 type QuotaAnchorItem struct {
 	PoolID          string  `json:"pool_id"`
 	WindowType      string  `json:"window_type"`
@@ -76,21 +76,21 @@ type QuotaAnchorItem struct {
 	AccountVerified bool    `json:"account_verified"`
 }
 
-// QuotaAnchorBatch matches schema/json/calibration-anchor.schema.json.
+// QuotaAnchorBatch matches QuotaAnchorBatchRequestSchema in packages/shared/src/schemas.ts.
 type QuotaAnchorBatch struct {
 	SchemaVersion    string            `json:"schema_version"`
 	LogsFlushedUntil string            `json:"logs_flushed_until"`
 	Anchors          []QuotaAnchorItem `json:"anchors"`
 }
 
-// AnchorResponse matches POST /v1/anchor 200 response in hub-api.v1.yaml.
+// AnchorResponse is the result of POST /v1/anchor.
 type AnchorResponse struct {
 	UpdatedWindows    int    `json:"updated_windows"`
 	IgnoredOutOfOrder int    `json:"ignored_out_of_order"`
 	ServerTimeUTC     string `json:"server_time_utc"`
 }
 
-// EnrollRequest matches POST /v1/enroll request body in hub-api.v1.yaml.
+// EnrollRequest is the request body for POST /v1/enroll.
 type EnrollRequest struct {
 	GroupID      string `json:"group_id,omitempty"`
 	EnrollCode   string `json:"enroll_code"`
@@ -99,7 +99,7 @@ type EnrollRequest struct {
 	AgentVersion string `json:"agent_version"`
 }
 
-// EnrollResponse matches POST /v1/enroll 200 response in hub-api.v1.yaml.
+// EnrollResponse is the result of POST /v1/enroll.
 type EnrollResponse struct {
 	GroupID     string `json:"group_id"`
 	GroupName   string `json:"group_name,omitempty"`
@@ -110,7 +110,7 @@ type EnrollResponse struct {
 	EnrolledAt  string `json:"enrolled_at"`
 }
 
-// LocalStateCache matches schema/json/local-state-cache.schema.json.
+// LocalStateCache stores the Hub state returned by GET /v1/state.
 type LocalStateCache struct {
 	SchemaVersion    string         `json:"schema_version"`
 	GroupID          string         `json:"group_id"`
@@ -140,7 +140,7 @@ type PoolsSnapshot struct {
 	ThirdP PoolSnapshot `json:"3p"`
 }
 
-// PoolSnapshot matches LocalStateCache#/$defs/PoolSnapshot.
+// PoolSnapshot is the cached state of one model pool.
 type PoolSnapshot struct {
 	W5h               WindowSnapshot `json:"w5h"`
 	W7d               WindowSnapshot `json:"w7d"`
@@ -155,7 +155,7 @@ type TokenCounts struct {
 	OutputTokens        int64 `json:"output_tokens"`
 }
 
-// WindowSnapshot matches LocalStateCache#/$defs/WindowSnapshot.
+// WindowSnapshot is the cached state of one quota window.
 type WindowSnapshot struct {
 	Idle                  bool         `json:"idle"`
 	CapUSD                float64      `json:"cap_usd"`

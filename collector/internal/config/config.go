@@ -72,8 +72,7 @@ type WatchRoot struct {
 }
 
 // GroupBinding binds this device to one family group hub.
-// Device bearer tokens are stored separately in a 0600 tokens.json file so device-config.json
-// strictly conforms to device-config.schema.json (additionalProperties: false).
+// Device bearer tokens are stored separately in a 0600 tokens.json file.
 type GroupBinding struct {
 	GroupID        string        `json:"group_id"`
 	HubURL         string        `json:"hub_url"`
@@ -139,11 +138,6 @@ func StateDir(configDir string) string {
 // TokensPathForConfig returns the sibling 0600 tokens.json path for a given config file path.
 func TokensPathForConfig(configPath string) string {
 	return filepath.Join(filepath.Dir(configPath), DefaultTokensFilename)
-}
-
-// DefaultStateCachePath returns an absolute path for a group's local quota cache.
-func DefaultStateCachePath(configDir, groupID string) string {
-	return filepath.Join(StateDir(configDir), fmt.Sprintf("quota-%s.json", groupID))
 }
 
 // DefaultConfig builds a cross-platform default DeviceConfig for the given homeDir and OS.
@@ -328,12 +322,9 @@ func DefaultStateCachePathForBinding(configDir, hubURL, groupID string) string {
 
 // UpsertGroup adds or updates a GroupBinding keyed by (normalized hub_origin, group_id).
 func (c *DeviceConfig) UpsertGroup(binding GroupBinding) {
-	wantOrigin := NormalizeHubOrigin(binding.HubURL)
-	for i := range c.Groups {
-		if c.Groups[i].GroupID == binding.GroupID && NormalizeHubOrigin(c.Groups[i].HubURL) == wantOrigin {
-			c.Groups[i] = binding
-			return
-		}
+	if existing := c.FindGroupByHub(binding.HubURL, binding.GroupID); existing != nil {
+		*existing = binding
+		return
 	}
 	c.Groups = append(c.Groups, binding)
 }

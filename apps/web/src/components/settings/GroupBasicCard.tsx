@@ -4,6 +4,7 @@ import type { GroupBasicCardProps } from '@/components/settings/types';
 import {
   ConfirmDialog,
   DialogBody,
+  DialogForm,
   InfoTip,
   NumberInput,
   SimpleSelect,
@@ -274,10 +275,7 @@ export function GroupBasicCard({
               {t('settings.danger.deleteTitle', { name: groupConfig.group_name })}
             </DialogTitle>
           </DialogHeader>
-          <form
-            onSubmit={handleConfirmDelete}
-            className="flex min-h-0 flex-1 flex-col overflow-hidden"
-          >
+          <DialogForm onSubmit={handleConfirmDelete}>
             <DialogBody className="flex flex-col gap-3">
               <label
                 htmlFor={deleteConfirmId}
@@ -315,7 +313,7 @@ export function GroupBasicCard({
                 {dangerBusy ? t('settings.danger.deleting') : t('settings.danger.delete')}
               </Button>
             </DialogFooter>
-          </form>
+          </DialogForm>
         </DialogContent>
       </Dialog>
 

@@ -1,5 +1,5 @@
 import { Contact, Link2, Lock, Pencil, Trash2, X } from 'lucide-react';
-import { type FormEvent, type KeyboardEvent, useId, useMemo, useState } from 'react';
+import { type FormEvent, useId, useMemo, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
 import { InsetHeaderActions } from '@/components/InsetHeader';
 import { formatSharePct } from '@/components/overview/overviewHelpers';
@@ -8,6 +8,8 @@ import {
   ConfirmDialog,
   CopyIconButton,
   DialogBody,
+  DialogForm,
+  ErrorMessage,
   EmptyStateCard,
   UserAvatar,
 } from '@/components/shared/AppPrimitives';
@@ -23,6 +25,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useI18n } from '@/i18n';
+import { cn } from '@/lib/utils';
 import type { PersonEmailRecord, PersonMembershipSummary, PersonRecord } from '@/types';
 import { EMAIL_RE } from '@/utils';
 
@@ -38,6 +41,53 @@ function parseEmailTokens(raw: string): string[] {
     .split(/[\s,;]+/)
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
+}
+
+function EmailDraftInput({
+  id,
+  value,
+  busy,
+  className,
+  onChange,
+  onAdd,
+}: {
+  id: string;
+  value: string;
+  busy: boolean;
+  className?: string;
+  onChange: (value: string) => void;
+  onAdd: () => void;
+}) {
+  const { t } = useI18n();
+
+  return (
+    <div className={cn('flex items-center gap-2', className)}>
+      <Input
+        id={id}
+        type="text"
+        inputMode="email"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ',') {
+            e.preventDefault();
+            onAdd();
+          }
+        }}
+        placeholder={t('people.emailInputPlaceholder')}
+        className="min-w-0 flex-1"
+      />
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        disabled={busy || value.trim().length === 0}
+        onClick={onAdd}
+      >
+        {t('people.emailAddBtn')}
+      </Button>
+    </div>
+  );
 }
 
 export function PeopleView({ persons, loading = false, onRefresh, notify }: PeopleViewProps) {
@@ -115,13 +165,6 @@ export function PeopleView({ persons, loading = false, onRefresh, notify }: Peop
     setCreateEmailInput('');
     setCreateErr(null);
     return { ok: true, next };
-  }
-
-  function handleCreateEmailKeyDown(e: KeyboardEvent<HTMLInputElement>) {
-    if (e.key === 'Enter' || e.key === ',') {
-      e.preventDefault();
-      addEmailsToCreateDraft();
-    }
   }
 
   async function handleCreateSubmit(e: FormEvent) {
@@ -215,13 +258,6 @@ export function PeopleView({ persons, loading = false, onRefresh, notify }: Peop
     setEditEmailInput('');
     setEditErr(null);
     return { ok: true, nextAdded, nextRemoved };
-  }
-
-  function handleEditEmailKeyDown(e: KeyboardEvent<HTMLInputElement>) {
-    if (e.key === 'Enter' || e.key === ',') {
-      e.preventDefault();
-      addEmailsToEditDraft();
-    }
   }
 
   function removeEmailFromEditDraft(email: string) {
@@ -571,10 +607,7 @@ export function PeopleView({ persons, loading = false, onRefresh, notify }: Peop
           <DialogHeader>
             <DialogTitle>{t('people.createTitle')}</DialogTitle>
           </DialogHeader>
-          <form
-            onSubmit={handleCreateSubmit}
-            className="flex min-h-0 flex-1 flex-col overflow-hidden"
-          >
+          <DialogForm onSubmit={handleCreateSubmit}>
             <DialogBody className="flex flex-col gap-4">
               <div className="flex flex-col gap-1.5">
                 <label
@@ -607,32 +640,16 @@ export function PeopleView({ persons, loading = false, onRefresh, notify }: Peop
                 >
                   {t('people.emailsLabel')}
                 </label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id={createEmailId}
-                    type="text"
-                    inputMode="email"
-                    value={createEmailInput}
-                    onChange={(e) => {
-                      setCreateEmailInput(e.target.value);
-                      if (createErr) setCreateErr(null);
-                    }}
-                    onKeyDown={handleCreateEmailKeyDown}
-                    placeholder={t('people.emailInputPlaceholder')}
-                    className="min-w-0 flex-1"
-                  />
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={createBusy || createEmailInput.trim().length === 0}
-                    onClick={() => {
-                      addEmailsToCreateDraft();
-                    }}
-                  >
-                    {t('people.emailAddBtn')}
-                  </Button>
-                </div>
+                <EmailDraftInput
+                  id={createEmailId}
+                  value={createEmailInput}
+                  busy={createBusy}
+                  onChange={(value) => {
+                    setCreateEmailInput(value);
+                    if (createErr) setCreateErr(null);
+                  }}
+                  onAdd={addEmailsToCreateDraft}
+                />
 
                 {createEmails.length > 0 && (
                   <div className="mt-1 flex flex-wrap gap-1.5">
@@ -659,14 +676,7 @@ export function PeopleView({ persons, loading = false, onRefresh, notify }: Peop
                 )}
               </div>
 
-              {createErr && (
-                <div
-                  role="alert"
-                  className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15"
-                >
-                  {createErr}
-                </div>
-              )}
+              {createErr && <ErrorMessage role="alert">{createErr}</ErrorMessage>}
             </DialogBody>
             <DialogFooter>
               <Button
@@ -686,7 +696,7 @@ export function PeopleView({ persons, loading = false, onRefresh, notify }: Peop
                 {createBusy ? t('people.createBusy') : t('people.createSubmit')}
               </Button>
             </DialogFooter>
-          </form>
+          </DialogForm>
         </DialogContent>
       </Dialog>
 
@@ -701,10 +711,7 @@ export function PeopleView({ persons, loading = false, onRefresh, notify }: Peop
           <DialogHeader>
             <DialogTitle>{t('people.editTitle')}</DialogTitle>
           </DialogHeader>
-          <form
-            onSubmit={handleEditSubmit}
-            className="flex min-h-0 flex-1 flex-col overflow-hidden"
-          >
+          <DialogForm onSubmit={handleEditSubmit}>
             <DialogBody className="flex flex-col gap-4">
               {editing?.is_operator && (
                 <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
@@ -802,42 +809,20 @@ export function PeopleView({ persons, loading = false, onRefresh, notify }: Peop
                   <p className="text-xs text-muted-foreground">{t('people.noEmails')}</p>
                 )}
 
-                <div className="flex items-center gap-2 pt-1">
-                  <Input
-                    id={editEmailId}
-                    type="text"
-                    inputMode="email"
-                    value={editEmailInput}
-                    onChange={(e) => {
-                      setEditEmailInput(e.target.value);
-                      if (editErr) setEditErr(null);
-                    }}
-                    onKeyDown={handleEditEmailKeyDown}
-                    placeholder={t('people.emailInputPlaceholder')}
-                    className="min-w-0 flex-1"
-                  />
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={editBusy || editEmailInput.trim().length === 0}
-                    onClick={() => {
-                      addEmailsToEditDraft();
-                    }}
-                  >
-                    {t('people.emailAddBtn')}
-                  </Button>
-                </div>
+                <EmailDraftInput
+                  id={editEmailId}
+                  value={editEmailInput}
+                  busy={editBusy}
+                  className="pt-1"
+                  onChange={(value) => {
+                    setEditEmailInput(value);
+                    if (editErr) setEditErr(null);
+                  }}
+                  onAdd={addEmailsToEditDraft}
+                />
               </div>
 
-              {editErr && (
-                <div
-                  role="alert"
-                  className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15"
-                >
-                  {editErr}
-                </div>
-              )}
+              {editErr && <ErrorMessage role="alert">{editErr}</ErrorMessage>}
             </DialogBody>
             <DialogFooter>
               <Button
@@ -853,7 +838,7 @@ export function PeopleView({ persons, loading = false, onRefresh, notify }: Peop
                 {editBusy ? t('people.editSaving') : t('people.editSave')}
               </Button>
             </DialogFooter>
-          </form>
+          </DialogForm>
         </DialogContent>
       </Dialog>
 

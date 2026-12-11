@@ -127,41 +127,7 @@ func statFileStamp(path string) (fileStamp, error) {
 // ReadAppStorageHint returns the cached app_storage.json hint when (mtime, size) is unchanged.
 // Transient read/parse errors are never cached so recovery happens immediately on the next call.
 func (r *Resolver) ReadAppStorageHint(path string) (parser.LocalAccountHint, error) {
-	clean := filepath.Clean(strings.TrimSpace(path))
-	if clean == "" || clean == "." {
-		return parser.LocalAccountHint{}, os.ErrNotExist
-	}
-	stamp, err := statFileStamp(clean)
-	if err != nil {
-		return parser.LocalAccountHint{}, err
-	}
-	if !stamp.exists {
-		r.mu.Lock()
-		delete(r.appStorageCache, clean)
-		r.mu.Unlock()
-		return parser.LocalAccountHint{}, os.ErrNotExist
-	}
-
-	r.mu.Lock()
-	if ent, ok := r.appStorageCache[clean]; ok && ent.stamp == stamp {
-		r.mu.Unlock()
-		return ent.hint, nil
-	}
-	readFn := r.readAppStorageFn
-	r.mu.Unlock()
-
-	hint, err := readFn(clean)
-	if err != nil {
-		return parser.LocalAccountHint{}, err
-	}
-
-	r.mu.Lock()
-	if len(r.appStorageCache) >= maxCacheEntries {
-		r.appStorageCache = make(map[string]cachedHint)
-	}
-	r.appStorageCache[clean] = cachedHint{stamp: stamp, hint: hint}
-	r.mu.Unlock()
-	return hint, nil
+	return r.readCachedFileHint(path, &r.appStorageCache, r.readAppStorageFn)
 }
 
 // ReadIDEVSCDBHint returns the cached state.vscdb hint when BOTH state.vscdb and its sibling
@@ -211,6 +177,10 @@ func (r *Resolver) ReadIDEVSCDBHint(path string) (parser.LocalAccountHint, error
 
 // ReadOAuthTokenHint returns the cached OAuth token hint when (mtime, size) is unchanged.
 func (r *Resolver) ReadOAuthTokenHint(path string) (parser.LocalAccountHint, error) {
+	return r.readCachedFileHint(path, &r.oauthCache, r.readOAuthTokenFn)
+}
+
+func (r *Resolver) readCachedFileHint(path string, cache *map[string]cachedHint, read func(string) (parser.LocalAccountHint, error)) (parser.LocalAccountHint, error) {
 	clean := filepath.Clean(strings.TrimSpace(path))
 	if clean == "" || clean == "." {
 		return parser.LocalAccountHint{}, os.ErrNotExist
@@ -221,29 +191,28 @@ func (r *Resolver) ReadOAuthTokenHint(path string) (parser.LocalAccountHint, err
 	}
 	if !stamp.exists {
 		r.mu.Lock()
-		delete(r.oauthCache, clean)
+		delete(*cache, clean)
 		r.mu.Unlock()
 		return parser.LocalAccountHint{}, os.ErrNotExist
 	}
 
 	r.mu.Lock()
-	if ent, ok := r.oauthCache[clean]; ok && ent.stamp == stamp {
+	if ent, ok := (*cache)[clean]; ok && ent.stamp == stamp {
 		r.mu.Unlock()
 		return ent.hint, nil
 	}
-	readFn := r.readOAuthTokenFn
 	r.mu.Unlock()
 
-	hint, err := readFn(clean)
+	hint, err := read(clean)
 	if err != nil {
 		return parser.LocalAccountHint{}, err
 	}
 
 	r.mu.Lock()
-	if len(r.oauthCache) >= maxCacheEntries {
-		r.oauthCache = make(map[string]cachedHint)
+	if len(*cache) >= maxCacheEntries {
+		*cache = make(map[string]cachedHint)
 	}
-	r.oauthCache[clean] = cachedHint{stamp: stamp, hint: hint}
+	(*cache)[clean] = cachedHint{stamp: stamp, hint: hint}
 	r.mu.Unlock()
 	return hint, nil
 }

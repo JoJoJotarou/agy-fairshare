@@ -7,6 +7,8 @@ import {
   ConfirmDialog,
   CopyIconButton,
   DialogBody,
+  DialogForm,
+  ErrorMessage,
   EmptyStateCard,
   InfoTip,
   NumberInput,
@@ -117,7 +119,7 @@ export function MembersSharesView({
 
   const visibleMembers = useMemo(() => {
     const nonRemoved = members.filter((m) => m.status !== 'removed');
-    return [...nonRemoved].sort((a, b) => {
+    return nonRemoved.sort((a, b) => {
       const aIsAdmin = a.role === 'admin' ? 0 : 1;
       const bIsAdmin = b.role === 'admin' ? 0 : 1;
       return aIsAdmin - bIsAdmin;
@@ -127,8 +129,7 @@ export function MembersSharesView({
     () => visibleMembers.filter((m) => m.status === 'active'),
     [visibleMembers],
   );
-  const adminMember = visibleMembers.find((m) => m.role === 'admin') ?? null;
-  const hasAdmin = Boolean(adminMember);
+  const hasAdmin = visibleMembers.some((m) => m.role === 'admin');
   const invitedCount = visibleMembers.filter((m) => m.role !== 'admin').length;
   const remainingInvites = Math.max(0, MAX_INVITED_MEMBERS - invitedCount);
   const canAddMember = hasAdmin
@@ -146,13 +147,10 @@ export function MembersSharesView({
 
   const canLinkExisting = availablePersons.length > 0 && !mustAddAsAdmin;
   const effectiveAddMode: 'new' | 'existing' = canLinkExisting ? addMode : 'new';
-  const selectedExistingPerson = useMemo(
-    () => availablePersons.find((p) => p.person_id === addPersonId) ?? availablePersons[0] ?? null,
-    [availablePersons, addPersonId],
-  );
-  const selectedExistingFreeEmails = useMemo(
-    () => (selectedExistingPerson?.emails ?? []).filter((e) => !e.active_group_id),
-    [selectedExistingPerson],
+  const selectedExistingPerson =
+    availablePersons.find((p) => p.person_id === addPersonId) ?? availablePersons[0] ?? null;
+  const selectedExistingFreeEmails = (selectedExistingPerson?.emails ?? []).filter(
+    (e) => !e.active_group_id,
   );
   const existingPersonOptions = useMemo(
     () =>
@@ -221,13 +219,8 @@ export function MembersSharesView({
       return !Number.isFinite(draftNum) || Math.abs(draftNum - Number(savedPct)) > 0.01;
     });
 
-  const effectiveEditRole = editing
-    ? editing.role === 'admin'
-      ? 'admin'
-      : !hasAdmin && editIsAdmin
-        ? 'admin'
-        : 'member'
-    : 'member';
+  const effectiveEditRole =
+    editing && (editing.role === 'admin' || (!hasAdmin && editIsAdmin)) ? 'admin' : 'member';
 
   const hasEditChanges = Boolean(
     editing &&
@@ -322,11 +315,8 @@ export function MembersSharesView({
     setAddMode(nextMode);
     setAddErr(null);
     if (nextMode === 'existing') {
-      const target =
-        availablePersons.find((p) => p.person_id === addPersonId) ?? availablePersons[0] ?? null;
-      setAddPersonId(target?.person_id ?? '');
-      const firstFree = target?.emails.find((e) => !e.active_group_id)?.email ?? '';
-      setAddEmail(firstFree);
+      setAddPersonId(selectedExistingPerson?.person_id ?? '');
+      setAddEmail(selectedExistingFreeEmails[0]?.email ?? '');
       setAddIsAdmin(false);
     } else {
       setAddEmail('');
@@ -463,8 +453,6 @@ export function MembersSharesView({
     try {
       const statusChanged = editing.status !== editStatus;
       const wasReactivated = editing.status !== 'active' && editStatus === 'active';
-      const nextRole =
-        editing.role === 'admin' ? 'admin' : !hasAdmin && editIsAdmin ? 'admin' : 'member';
       const patchPayload: {
         display_name?: string;
         google_email?: string | null;
@@ -477,8 +465,8 @@ export function MembersSharesView({
       if (em !== (editing.google_email ?? '').trim().toLowerCase()) {
         patchPayload.google_email = em || null;
       }
-      if (nextRole !== editing.role) {
-        patchPayload.role = nextRole;
+      if (effectiveEditRole !== editing.role) {
+        patchPayload.role = effectiveEditRole;
       }
       if (statusChanged) {
         patchPayload.status = editStatus;
@@ -821,11 +809,7 @@ export function MembersSharesView({
           </div>
         )}
 
-        {shareErr && (
-          <div className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15">
-            {shareErr}
-          </div>
-        )}
+        {shareErr && <ErrorMessage>{shareErr}</ErrorMessage>}
       </div>
 
       {/* Add Member Dialog */}
@@ -839,7 +823,7 @@ export function MembersSharesView({
           <DialogHeader>
             <DialogTitle>{hasAdmin ? t('members.inviteTitle') : t('members.addTitle')}</DialogTitle>
           </DialogHeader>
-          <form onSubmit={handleAddMember} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <DialogForm onSubmit={handleAddMember}>
             <DialogBody className="flex flex-col gap-4">
               {hasAdmin && (
                 <p className="rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
@@ -1000,14 +984,7 @@ export function MembersSharesView({
                 </>
               )}
 
-              {addErr && (
-                <div
-                  role="alert"
-                  className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15"
-                >
-                  {addErr}
-                </div>
-              )}
+              {addErr && <ErrorMessage role="alert">{addErr}</ErrorMessage>}
             </DialogBody>
             <DialogFooter>
               <Button
@@ -1038,7 +1015,7 @@ export function MembersSharesView({
                       : t('members.addAndLink')}
               </Button>
             </DialogFooter>
-          </form>
+          </DialogForm>
         </DialogContent>
       </Dialog>
 
@@ -1053,10 +1030,7 @@ export function MembersSharesView({
           <DialogHeader>
             <DialogTitle>{t('members.editTitle')}</DialogTitle>
           </DialogHeader>
-          <form
-            onSubmit={handleSaveMember}
-            className="flex min-h-0 flex-1 flex-col overflow-hidden"
-          >
+          <DialogForm onSubmit={handleSaveMember}>
             <DialogBody className="flex flex-col gap-4">
               {editing?.role === 'admin' && (
                 <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
@@ -1149,14 +1123,7 @@ export function MembersSharesView({
                   />
                 </div>
               )}
-              {editErr && (
-                <div
-                  role="alert"
-                  className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15"
-                >
-                  {editErr}
-                </div>
-              )}
+              {editErr && <ErrorMessage role="alert">{editErr}</ErrorMessage>}
             </DialogBody>
             <DialogFooter className={editing?.role === 'admin' ? undefined : 'sm:justify-between'}>
               {editing?.role !== 'admin' && (
@@ -1187,7 +1154,7 @@ export function MembersSharesView({
                 </Button>
               </div>
             </DialogFooter>
-          </form>
+          </DialogForm>
         </DialogContent>
       </Dialog>
 

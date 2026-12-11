@@ -1564,6 +1564,65 @@ export interface AcceptedEventDelta {
   quota_usd: number;
 }
 
+async function saveAlertState(
+  db: D1Database,
+  groupId: string,
+  kvKey: string,
+  state: StoredAlertWindowState | PoolLowAlertState,
+  nowIso: string,
+  expectedRev: number | null,
+): Promise<boolean> {
+  const stmt =
+    expectedRev === null
+      ? db
+          .prepare(
+            `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(group_id, key) DO NOTHING`,
+          )
+          .bind(groupId, kvKey, JSON.stringify(state), nowIso)
+      : db
+          .prepare(
+            `UPDATE config_kv
+             SET value_json = ?, updated_at = ?
+             WHERE group_id = ? AND key = ?
+               AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?`,
+          )
+          .bind(JSON.stringify(state), nowIso, groupId, kvKey, expectedRev);
+  const result = await stmt.run();
+  return (result.meta?.changes ?? 0) !== 0;
+}
+
+async function rollbackAlertState(
+  db: D1Database,
+  groupId: string,
+  kvKey: string,
+  prevState: StoredAlertWindowState | PoolLowAlertState | null | undefined,
+  nowIso: string,
+  committedRev: number,
+): Promise<void> {
+  if (prevState) {
+    await saveAlertState(
+      db,
+      groupId,
+      kvKey,
+      { ...prevState, rev: committedRev + 1 },
+      nowIso,
+      committedRev,
+    );
+    return;
+  }
+
+  await db
+    .prepare(
+      `DELETE FROM config_kv
+       WHERE group_id = ? AND key = ?
+         AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?`,
+    )
+    .bind(groupId, kvKey, committedRev)
+    .run();
+}
+
 /**
  * Instant per-user strict alert check on POST /v1/ingest via covering-index query Q3.
  * Uses per-(group_id, user_id, pool_id, window_type) config_kv keys with rev CAS BEFORE dispatch
@@ -1781,26 +1840,15 @@ export async function runInstantUserAlerts(
           rev: committedRev,
         };
 
-        const casRes = hadRow
-          ? await db
-              .prepare(
-                `UPDATE config_kv
-                 SET value_json = ?, updated_at = ?
-                 WHERE group_id = ? AND key = ?
-                   AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?`,
-              )
-              .bind(JSON.stringify(nextWithRev), nowIso, groupId, kvKey, prevRev)
-              .run()
-          : await db
-              .prepare(
-                `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT(group_id, key) DO NOTHING`,
-              )
-              .bind(groupId, kvKey, JSON.stringify(nextWithRev), nowIso)
-              .run();
-
-        if ((casRes.meta?.changes ?? 0) === 0) {
+        const saved = await saveAlertState(
+          db,
+          groupId,
+          kvKey,
+          nextWithRev,
+          nowIso,
+          hadRow ? prevRev : null,
+        );
+        if (!saved) {
           // Concurrent request claimed this transition first; re-read and re-evaluate once
           continue;
         }
@@ -1865,32 +1913,8 @@ export async function runInstantUserAlerts(
             );
           }
 
-          // S-P0-3: If ALL enabled channels failed, rollback alert state (CAS on committedRev) so alert isn't silently lost!
           if (results.length > 0 && failed.length === results.length) {
-            if (hadRow && prevState) {
-              const restored: StoredAlertWindowState = {
-                ...prevState,
-                rev: committedRev + 1,
-              };
-              await db
-                .prepare(
-                  `UPDATE config_kv
-                   SET value_json = ?, updated_at = ?
-                   WHERE group_id = ? AND key = ?
-                     AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?`,
-                )
-                .bind(JSON.stringify(restored), nowIso, groupId, kvKey, committedRev)
-                .run();
-            } else {
-              await db
-                .prepare(
-                  `DELETE FROM config_kv
-                   WHERE group_id = ? AND key = ?
-                     AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?`,
-                )
-                .bind(groupId, kvKey, committedRev)
-                .run();
-            }
+            await rollbackAlertState(db, groupId, kvKey, prevState, nowIso, committedRev);
           } else {
             triggered.push({
               pool_id: poolId,
@@ -2242,58 +2266,42 @@ export async function runPoolLowAlerts(
           nowIso,
         );
         const trackedResetAt = t.resetAtIso ?? w.reset_at ?? null;
-        const needsMetadataSync =
+        const metadataState =
           !trans.shouldFire &&
           hadRow &&
           prevState !== null &&
           prevState.window_key === windowKey &&
           ((prevState.last_reset_at ?? null) !== trackedResetAt ||
-            (prevState.last_effective_start ?? null) !== t.effectiveStartIso);
+            (prevState.last_effective_start ?? null) !== t.effectiveStartIso)
+            ? prevState
+            : null;
 
-        if (!trans.shouldFire && !needsMetadataSync) {
+        if (!trans.shouldFire && !metadataState) {
           break;
         }
         const triggeredThresholdPct = trans.triggeredThresholdPct;
 
         const committedRev = prevRev + 1;
-        const nextWithRev: PoolLowAlertState = needsMetadataSync
-          ? {
-              ...prevState!,
-              last_reset_at: trackedResetAt,
-              last_effective_start: t.effectiveStartIso,
-              rev: committedRev,
-            }
-          : {
-              ...trans.nextState,
-              last_reset_at: trackedResetAt,
-              last_effective_start: t.effectiveStartIso,
-              rev: committedRev,
-            };
+        const nextWithRev: PoolLowAlertState = {
+          ...(metadataState ?? trans.nextState),
+          last_reset_at: trackedResetAt,
+          last_effective_start: t.effectiveStartIso,
+          rev: committedRev,
+        };
 
-        const casRes = hadRow
-          ? await db
-              .prepare(
-                `UPDATE config_kv
-                 SET value_json = ?, updated_at = ?
-                 WHERE group_id = ? AND key = ?
-                   AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?`,
-              )
-              .bind(JSON.stringify(nextWithRev), nowIso, groupId, kvKey, prevRev)
-              .run()
-          : await db
-              .prepare(
-                `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT(group_id, key) DO NOTHING`,
-              )
-              .bind(groupId, kvKey, JSON.stringify(nextWithRev), nowIso)
-              .run();
-
-        if ((casRes.meta?.changes ?? 0) === 0) {
+        const saved = await saveAlertState(
+          db,
+          groupId,
+          kvKey,
+          nextWithRev,
+          nowIso,
+          hadRow ? prevRev : null,
+        );
+        if (!saved) {
           continue;
         }
 
-        if (needsMetadataSync || triggeredThresholdPct === null) {
+        if (metadataState || triggeredThresholdPct === null) {
           break;
         }
 
@@ -2355,30 +2363,7 @@ export async function runPoolLowAlerts(
         }
 
         if (results.length > 0 && failed.length === results.length) {
-          if (hadRow && prevState) {
-            const restored: PoolLowAlertState = {
-              ...prevState,
-              rev: committedRev + 1,
-            };
-            await db
-              .prepare(
-                `UPDATE config_kv
-                 SET value_json = ?, updated_at = ?
-                 WHERE group_id = ? AND key = ?
-                   AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?`,
-              )
-              .bind(JSON.stringify(restored), nowIso, groupId, kvKey, committedRev)
-              .run();
-          } else {
-            await db
-              .prepare(
-                `DELETE FROM config_kv
-                 WHERE group_id = ? AND key = ?
-                   AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?`,
-              )
-              .bind(groupId, kvKey, committedRev)
-              .run();
-          }
+          await rollbackAlertState(db, groupId, kvKey, prevState, nowIso, committedRev);
         } else {
           triggered.push({
             pool_id: poolId,

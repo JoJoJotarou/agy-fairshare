@@ -301,11 +301,7 @@ async function applyWindowOverride(
     c.env.DB.prepare(
       `SELECT CAST(value_json AS INTEGER) AS v FROM config_kv WHERE group_id = ? AND key = 'state_version'`,
     ).bind(groupId),
-    c.env.DB.prepare(
-      `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
-       FROM quota_windows
-       WHERE group_id = ? AND pool_id = ? AND window_type = ?`,
-    ).bind(groupId, poolId, windowType),
+    c.env.DB.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, windowType),
   );
 
   const batchRes = await c.env.DB.batch(stmts);
@@ -857,61 +853,38 @@ export function createWindowRoutes(deps: RouteDeps) {
     );
   });
 
-  // POST /v1/admin/windows/:pool/:win/reset
-  router.post('/v1/admin/windows/:pool/:win/reset', async (c) => {
-    const nowIso = toUtcIso(deps.getNow());
-    const guard = await requireAdmin(c, nowIso, true);
-    if (!guard.ok) return guard.response;
+  const windowActions = {
+    reset: { resetAccountingNow: true },
+    recalibrate: { triggerAutoRecalibrate: true },
+  };
+  for (const [action, options] of Object.entries(windowActions)) {
+    router.post(`/v1/admin/windows/:pool/:win/${action}`, async (c) => {
+      const nowIso = toUtcIso(deps.getNow());
+      const guard = await requireAdmin(c, nowIso, true);
+      if (!guard.ok) return guard.response;
 
-    const poolParsed = PoolIdSchema.safeParse(c.req.param('pool'));
-    const winParsed = WindowTypeSchema.safeParse(c.req.param('win'));
-    if (!poolParsed.success || !winParsed.success) {
-      return jsonError(c, 400, 'bad_request', 'Invalid pool or window');
-    }
+      const poolParsed = PoolIdSchema.safeParse(c.req.param('pool'));
+      const winParsed = WindowTypeSchema.safeParse(c.req.param('win'));
+      if (!poolParsed.success || !winParsed.success) {
+        return jsonError(c, 400, 'bad_request', 'Invalid pool or window');
+      }
 
-    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
-    if (!groupRes.ok) {
-      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
-    }
+      const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
+      if (!groupRes.ok) {
+        return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+      }
 
-    return applyWindowOverride(
-      c,
-      guard.auth,
-      groupRes.groupId,
-      poolParsed.data,
-      winParsed.data,
-      { resetAccountingNow: true },
-      nowIso,
-    );
-  });
-
-  // POST /v1/admin/windows/:pool/:win/recalibrate
-  router.post('/v1/admin/windows/:pool/:win/recalibrate', async (c) => {
-    const nowIso = toUtcIso(deps.getNow());
-    const guard = await requireAdmin(c, nowIso, true);
-    if (!guard.ok) return guard.response;
-
-    const poolParsed = PoolIdSchema.safeParse(c.req.param('pool'));
-    const winParsed = WindowTypeSchema.safeParse(c.req.param('win'));
-    if (!poolParsed.success || !winParsed.success) {
-      return jsonError(c, 400, 'bad_request', 'Invalid pool or window');
-    }
-
-    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
-    if (!groupRes.ok) {
-      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
-    }
-
-    return applyWindowOverride(
-      c,
-      guard.auth,
-      groupRes.groupId,
-      poolParsed.data,
-      winParsed.data,
-      { triggerAutoRecalibrate: true },
-      nowIso,
-    );
-  });
+      return applyWindowOverride(
+        c,
+        guard.auth,
+        groupRes.groupId,
+        poolParsed.data,
+        winParsed.data,
+        options,
+        nowIso,
+      );
+    });
+  }
 
   return router;
 }

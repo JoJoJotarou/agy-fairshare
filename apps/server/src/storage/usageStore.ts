@@ -414,6 +414,35 @@ export async function queryDualWindowPoolTotals(
   return out;
 }
 
+function sumDualWindowQuota(
+  [rollupRes, segRes]: D1Result<unknown>[],
+  poolId: PoolId,
+  minStartIso: string,
+  start7dIso: string,
+  start5hIso: string,
+  endIso?: string,
+): { quota_usd_7d: number; quota_usd_5h: number } {
+  const row = rollupRes?.results?.[0] as
+    | { quota_nano_7d?: number; quota_nano_5h?: number }
+    | undefined;
+  let nano7d = Number(row?.quota_nano_7d ?? 0);
+  let nano5h = Number(row?.quota_nano_5h ?? 0);
+
+  for (const seg of (segRes?.results ?? []) as Array<{ events_json: string }>) {
+    for (const ev of parseSegmentEvents(seg.events_json)) {
+      if (ev.p !== poolId || (endIso !== undefined && ev.ts > endIso) || ev.ts < minStartIso)
+        continue;
+      if (ev.ts >= start7dIso) nano7d += ev.qn;
+      if (ev.ts >= start5hIso) nano5h += ev.qn;
+    }
+  }
+
+  return {
+    quota_usd_7d: nano7d / NANO_PER_USD,
+    quota_usd_5h: nano5h / NANO_PER_USD,
+  };
+}
+
 export async function queryUserDualWindowSum(
   db: D1Database,
   groupId: string,
@@ -431,32 +460,14 @@ export async function queryUserDualWindowSum(
   const rollupSql = buildQ3RollupsUserSumSql(edgeHours.length);
   const segmentSql = buildUserSegmentsByHoursSql(edgeHours.length);
 
-  const [rollupRes, segRes] = await db.batch([
+  const results = await db.batch([
     db
       .prepare(rollupSql)
       .bind(start7dIso, start5hIso, groupId, poolId, minStartHour, ...edgeHours, userId),
     db.prepare(segmentSql).bind(groupId, userId, ...edgeHours),
   ]);
 
-  const row = (rollupRes?.results?.[0] as
-    | { quota_nano_7d?: number; quota_nano_5h?: number }
-    | undefined) ?? { quota_nano_7d: 0, quota_nano_5h: 0 };
-
-  let nano7d = Number(row.quota_nano_7d ?? 0);
-  let nano5h = Number(row.quota_nano_5h ?? 0);
-
-  for (const seg of (segRes?.results ?? []) as Array<{ events_json: string }>) {
-    for (const ev of parseSegmentEvents(seg.events_json)) {
-      if (ev.p !== poolId || ev.ts < minStartIso) continue;
-      if (ev.ts >= start7dIso) nano7d += ev.qn;
-      if (ev.ts >= start5hIso) nano5h += ev.qn;
-    }
-  }
-
-  return {
-    quota_usd_7d: nano7d / NANO_PER_USD,
-    quota_usd_5h: nano5h / NANO_PER_USD,
-  };
+  return sumDualWindowQuota(results, poolId, minStartIso, start7dIso, start5hIso);
 }
 
 export async function queryPoolDualWindowSum(
@@ -480,32 +491,14 @@ export async function queryPoolDualWindowSum(
   const rollupSql = buildPoolDualWindowRollupsSql(edgeHours.length);
   const segmentSql = buildSegmentsByHoursSql(edgeHours.length);
 
-  const [rollupRes, segRes] = await db.batch([
+  const results = await db.batch([
     db
       .prepare(rollupSql)
       .bind(start7dIso, start5hIso, groupId, poolId, minStartHour, endHour, ...edgeHours),
     db.prepare(segmentSql).bind(groupId, ...edgeHours),
   ]);
 
-  const row = (rollupRes?.results?.[0] as
-    | { quota_nano_7d?: number; quota_nano_5h?: number }
-    | undefined) ?? { quota_nano_7d: 0, quota_nano_5h: 0 };
-
-  let nano7d = Number(row.quota_nano_7d ?? 0);
-  let nano5h = Number(row.quota_nano_5h ?? 0);
-
-  for (const seg of (segRes?.results ?? []) as Array<{ events_json: string }>) {
-    for (const ev of parseSegmentEvents(seg.events_json)) {
-      if (ev.p !== poolId || ev.ts > endIso || ev.ts < minStartIso) continue;
-      if (ev.ts >= start7dIso) nano7d += ev.qn;
-      if (ev.ts >= start5hIso) nano5h += ev.qn;
-    }
-  }
-
-  return {
-    quota_usd_7d: nano7d / NANO_PER_USD,
-    quota_usd_5h: nano5h / NANO_PER_USD,
-  };
+  return sumDualWindowQuota(results, poolId, minStartIso, start7dIso, start5hIso, endIso);
 }
 
 export async function queryCalibrationDelta(

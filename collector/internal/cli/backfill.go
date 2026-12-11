@@ -345,19 +345,7 @@ func localizeSkippedReason(lang i18n.Lang, reason string) string {
 
 const backfillProgressThrottle = 80 * time.Millisecond
 
-var isTerminalWriterFunc = isTerminalWriter
-
-func isTerminalWriter(w io.Writer) bool {
-	f, ok := w.(*os.File)
-	if !ok {
-		return false
-	}
-	st, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return st.Mode()&os.ModeCharDevice != 0
-}
+var isTerminalWriterFunc = func(w io.Writer) bool { return isTerminal(w) }
 
 type backfillProgressRenderer struct {
 	mu           sync.Mutex

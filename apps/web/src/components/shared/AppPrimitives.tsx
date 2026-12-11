@@ -30,12 +30,34 @@ import { cn } from '@/lib/utils';
 import type { PlanTier } from '@/types';
 import { copyText, normalizePlanTier, PLAN_TIER_LABELS } from '@/utils';
 
+export function DialogForm({
+  children,
+  onSubmit,
+}: Pick<ComponentProps<'form'>, 'children' | 'onSubmit'>) {
+  return (
+    <form onSubmit={onSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {children}
+    </form>
+  );
+}
+
 export function DialogBody({ className, ...props }: ComponentProps<'div'>) {
   return (
     <div
       className={cn('min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4', className)}
       {...props}
     />
+  );
+}
+
+export function ErrorMessage({ children, role }: Pick<ComponentProps<'div'>, 'children' | 'role'>) {
+  return (
+    <div
+      role={role}
+      className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15"
+    >
+      {children}
+    </div>
   );
 }
 

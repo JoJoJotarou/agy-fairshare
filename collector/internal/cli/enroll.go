@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -234,7 +235,7 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 					if hasT3ReadableAccount(resolver, inst) {
 						continue
 					}
-					if sliceContainsExact(accountFilter.T3Instances, inst.InstanceID) {
+					if slices.Contains(accountFilter.T3Instances, inst.InstanceID) {
 						continue
 					}
 					if findT3InstanceConflict(cfg, cleanHubURL, resp.GroupID, inst.InstanceID) != nil {

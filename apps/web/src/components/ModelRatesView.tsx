@@ -5,6 +5,8 @@ import {
   ActionIconButton,
   ConfirmDialog,
   DialogBody,
+  DialogForm,
+  ErrorMessage,
   MultiplierBadge,
   NumberInput,
   SimpleSelect,
@@ -353,7 +355,7 @@ export function ModelRatesView({
               </DialogTitle>
             </DialogHeader>
             {editing && (
-              <form onSubmit={saveModel} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <DialogForm onSubmit={saveModel}>
                 <DialogBody className="flex flex-col gap-4">
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="flex flex-col gap-1.5">
@@ -515,11 +517,7 @@ export function ModelRatesView({
                     />
                   </div>
 
-                  {err && (
-                    <div className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15">
-                      {err}
-                    </div>
-                  )}
+                  {err && <ErrorMessage>{err}</ErrorMessage>}
                 </DialogBody>
                 <DialogFooter>
                   <Button
@@ -572,7 +570,7 @@ export function ModelRatesView({
                     {busy ? t('rates.saving') : t('rates.save')}
                   </Button>
                 </DialogFooter>
-              </form>
+              </DialogForm>
             )}
           </DialogContent>
         </Dialog>

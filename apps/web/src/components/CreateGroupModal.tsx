@@ -1,6 +1,13 @@
 import { type FormEvent, useEffect, useId, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
-import { DialogBody, InfoTip, SimpleSelect, UserAvatar } from '@/components/shared/AppPrimitives';
+import {
+  DialogBody,
+  DialogForm,
+  ErrorMessage,
+  InfoTip,
+  SimpleSelect,
+  UserAvatar,
+} from '@/components/shared/AppPrimitives';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -116,7 +123,7 @@ export function CreateGroupModal({
         <DialogHeader>
           <DialogTitle>{t('modals.create.title')}</DialogTitle>
         </DialogHeader>
-        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <DialogForm onSubmit={handleSubmit}>
           <DialogBody className="flex flex-col gap-4">
             <div className="flex flex-col gap-1.5">
               <label htmlFor={nameId} className="w-fit text-xs font-medium text-muted-foreground">
@@ -282,14 +289,7 @@ export function CreateGroupModal({
               </div>
             </div>
 
-            {err && (
-              <div
-                role="alert"
-                className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15"
-              >
-                {err}
-              </div>
-            )}
+            {err && <ErrorMessage role="alert">{err}</ErrorMessage>}
           </DialogBody>
           <DialogFooter>
             <Button type="button" variant="ghost" size="sm" onClick={onClose} disabled={busy}>
@@ -299,7 +299,7 @@ export function CreateGroupModal({
               {busy ? t('modals.create.busy') : t('modals.create.submit')}
             </Button>
           </DialogFooter>
-        </form>
+        </DialogForm>
       </DialogContent>
     </Dialog>
   );

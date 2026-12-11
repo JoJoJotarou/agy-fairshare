@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,13 +31,13 @@ var newClientFunc = func() *syncer.Client {
 }
 
 // isInteractiveStdinFunc detects whether stdin is an interactive TTY (overridable in unit tests).
-var isInteractiveStdinFunc = isTerminalStdin
+var isInteractiveStdinFunc = func(r io.Reader) bool { return isTerminal(r) }
 
 // newServiceDepsFunc builds ServiceDeps for the given config path (overridable in unit tests).
 var newServiceDepsFunc = defaultServiceDeps
 
-func isTerminalStdin(r io.Reader) bool {
-	f, ok := r.(*os.File)
+func isTerminal(stream any) bool {
+	f, ok := stream.(*os.File)
 	if !ok {
 		return false
 	}
@@ -152,7 +153,12 @@ func extractLangFlag(args []string) (flagLang string, rest []string, errMsg stri
 			}
 			continue
 		}
-		if arg == "--lang" || arg == "-lang" {
+		name, val, inline := strings.Cut(arg, "=")
+		if name != "--lang" && name != "-lang" {
+			rest = append(rest, arg)
+			continue
+		}
+		if !inline {
 			if i+1 >= len(args) {
 				if errMsg == "" {
 					l := i18n.Detect("", "")
@@ -160,33 +166,18 @@ func extractLangFlag(args []string) (flagLang string, rest []string, errMsg stri
 				}
 				break
 			}
-			val := args[i+1]
-			parsed, err := i18n.ParseFlagLang(val)
-			if err != nil {
-				if errMsg == "" {
-					l := i18n.Detect("", "")
-					errMsg = i18n.T(l, i18n.KeyErrInvalidLang, val)
-				}
-			} else {
-				flagLang = string(parsed)
-			}
 			i++
-			continue
+			val = args[i]
 		}
-		if strings.HasPrefix(arg, "--lang=") || strings.HasPrefix(arg, "-lang=") {
-			val := strings.SplitN(arg, "=", 2)[1]
-			parsed, err := i18n.ParseFlagLang(val)
-			if err != nil {
-				if errMsg == "" {
-					l := i18n.Detect("", "")
-					errMsg = i18n.T(l, i18n.KeyErrInvalidLang, val)
-				}
-			} else {
-				flagLang = string(parsed)
+		parsed, err := i18n.ParseFlagLang(val)
+		if err != nil {
+			if errMsg == "" {
+				l := i18n.Detect("", "")
+				errMsg = i18n.T(l, i18n.KeyErrInvalidLang, val)
 			}
 			continue
 		}
-		rest = append(rest, arg)
+		flagLang = string(parsed)
 	}
 	return flagLang, rest, errMsg
 }
@@ -311,7 +302,7 @@ func findT3InstanceConflict(cfg *config.DeviceConfig, hubURL, groupID, instanceI
 		if g.GroupID == groupID && config.NormalizeHubOrigin(g.HubURL) == wantOrigin {
 			continue
 		}
-		if sliceContainsExact(g.AccountFilter.T3Instances, wantInst) {
+		if slices.Contains(g.AccountFilter.T3Instances, wantInst) {
 			return g
 		}
 	}
@@ -368,15 +359,6 @@ func removeString(slice []string, val string, lower bool) []string {
 		out = append(out, existing)
 	}
 	return out
-}
-
-func sliceContainsExact(slice []string, val string) bool {
-	for _, s := range slice {
-		if s == val {
-			return true
-		}
-	}
-	return false
 }
 
 func sliceContainsFold(slice []string, val string) bool {

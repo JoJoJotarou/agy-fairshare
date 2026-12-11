@@ -450,68 +450,38 @@ export function BreakdownSummaryTab({
       ? t('breakdown.delta.vsPrevPace', { prev: prevFormatted })
       : t('breakdown.delta.vsPrevCycle', { prev: prevFormatted });
 
-  const quotaComp = computeCycleDeltaWithPace({
-    currentVal: currAgg.quotaUsd,
-    prevVal: prevAgg?.quotaUsd,
-    comparison,
-    cycle,
-    currentElapsedSeconds: elapsedSeconds,
-    currentDurationSeconds: durationSeconds,
-    isCurrentTruncated,
-  });
-  const apiComp = computeCycleDeltaWithPace({
-    currentVal: currAgg.apiUsd,
-    prevVal: prevAgg?.apiUsd,
-    comparison,
-    cycle,
-    currentElapsedSeconds: elapsedSeconds,
-    currentDurationSeconds: durationSeconds,
-    isCurrentTruncated,
-  });
-  const tokenComp = computeCycleDeltaWithPace({
-    currentVal: currAgg.totalTokens,
-    prevVal: prevAgg?.totalTokens,
-    comparison,
-    cycle,
-    currentElapsedSeconds: elapsedSeconds,
-    currentDurationSeconds: durationSeconds,
-    isCurrentTruncated,
-  });
-  const cacheHitDelta = computePpDelta(currAgg.cacheHit, prevAgg?.cacheHit);
-
   const prevDurationCompact = comparison
     ? formatCycleDurationCompact(t, comparison.prev_duration_seconds)
     : '';
 
-  const quotaTooltip =
-    comparison && prevAgg
-      ? quotaComp.usedDailyRate && comparison.prev_truncated
-        ? t('breakdown.delta.vsPrevTruncated', {
-            duration: prevDurationCompact,
-            prevRate: formatUsd(quotaComp.prevDailyRate ?? 0),
-          })
-        : compareTip(formatUsd(prevAgg.quotaUsd))
-      : '';
+  function compareMetric(metric: 'quotaUsd' | 'apiUsd' | 'totalTokens') {
+    const { delta, usedDailyRate, prevDailyRate } = computeCycleDeltaWithPace({
+      currentVal: currAgg[metric],
+      prevVal: prevAgg?.[metric],
+      comparison,
+      cycle,
+      currentElapsedSeconds: elapsedSeconds,
+      currentDurationSeconds: durationSeconds,
+      isCurrentTruncated,
+    });
+    if (!comparison || !prevAgg) return { delta, tooltip: '' };
 
-  const apiTooltip =
-    comparison && prevAgg
-      ? apiComp.usedDailyRate && comparison.prev_truncated
-        ? t('breakdown.delta.vsPrevTruncated', {
-            duration: prevDurationCompact,
-            prevRate: formatUsd(apiComp.prevDailyRate ?? 0),
-          })
-        : compareTip(formatUsd(prevAgg.apiUsd))
-      : '';
+    const format = metric === 'totalTokens' ? formatTokens : formatUsd;
+    const truncatedTip =
+      metric === 'totalTokens'
+        ? 'breakdown.delta.vsPrevTruncatedTokens'
+        : 'breakdown.delta.vsPrevTruncated';
+    const tooltip =
+      usedDailyRate && comparison.prev_truncated
+        ? t(truncatedTip, { duration: prevDurationCompact, prevRate: format(prevDailyRate ?? 0) })
+        : compareTip(format(prevAgg[metric]));
+    return { delta, tooltip };
+  }
 
-  const tokenTooltip =
-    comparison && prevAgg
-      ? tokenComp.usedDailyRate && comparison.prev_truncated
-        ? t('breakdown.delta.vsPrevTruncatedTokens', {
-            duration: prevDurationCompact,
-            prevRate: formatTokens(tokenComp.prevDailyRate ?? 0),
-          })
-        : compareTip(formatTokens(prevAgg.totalTokens))
-      : '';
+  const quotaComp = compareMetric('quotaUsd');
+  const apiComp = compareMetric('apiUsd');
+  const tokenComp = compareMetric('totalTokens');
+  const cacheHitDelta = computePpDelta(currAgg.cacheHit, prevAgg?.cacheHit);
 
   const cacheHitTooltip =
     comparison && prevAgg && prevAgg.cacheHit !== null
@@ -600,9 +570,7 @@ export function BreakdownSummaryTab({
               <span className="text-2xl font-semibold tracking-tight text-foreground">
                 {formatUsd(currAgg.quotaUsd)}
               </span>
-              {comparison && prevAgg && (
-                <PctDeltaBadge delta={quotaComp.delta} semantic="spend" tooltip={quotaTooltip} />
-              )}
+              {comparison && prevAgg && <PctDeltaBadge {...quotaComp} semantic="spend" />}
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
@@ -660,9 +628,7 @@ export function BreakdownSummaryTab({
               <span className="text-2xl font-semibold tracking-tight text-foreground">
                 {formatUsd(currAgg.apiUsd)}
               </span>
-              {comparison && prevAgg && (
-                <PctDeltaBadge delta={apiComp.delta} semantic="spend" tooltip={apiTooltip} />
-              )}
+              {comparison && prevAgg && <PctDeltaBadge {...apiComp} semantic="spend" />}
             </div>
           </div>
           <span className="text-xs text-muted-foreground">{multSubline}</span>
@@ -678,9 +644,7 @@ export function BreakdownSummaryTab({
               <span className="text-2xl font-semibold tracking-tight text-foreground">
                 {formatTokens(currAgg.totalTokens)}
               </span>
-              {comparison && prevAgg && (
-                <PctDeltaBadge delta={tokenComp.delta} semantic="neutral" tooltip={tokenTooltip} />
-              )}
+              {comparison && prevAgg && <PctDeltaBadge {...tokenComp} semantic="neutral" />}
             </div>
           </div>
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs text-muted-foreground">

@@ -1,7 +1,7 @@
 import { type FormEvent, useId, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
 import { BrandMark } from '@/components/InsetHeader';
-import { ThemeSwitcher } from '@/components/shared/AppPrimitives';
+import { ErrorMessage, ThemeSwitcher } from '@/components/shared/AppPrimitives';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -94,11 +94,7 @@ export function LoginScreen({ initialError, onLoginSuccess, onOpenHelp }: LoginS
               autoFocus
             />
           </div>
-          {errorMessage && (
-            <div className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive dark:bg-destructive/15">
-              {errorMessage}
-            </div>
-          )}
+          {errorMessage && <ErrorMessage>{errorMessage}</ErrorMessage>}
           <Button
             type="submit"
             disabled={busy || token.trim().length === 0}

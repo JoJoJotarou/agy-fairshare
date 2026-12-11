@@ -1,4 +1,3 @@
-import { MAX_BREAKDOWN_HISTORY_CYCLES } from '@agy-fairshare/shared';
 import { AlertTriangle, ChevronLeft, ChevronRight, Layers } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -147,12 +146,9 @@ export function BreakdownView({
     return Array.from(map.entries()).map(([value, label]) => ({ value, label }));
   }, [resolvedMembers, breakdown, memberNames, selectedMembers]);
 
-  const minCycle = useMemo(() => {
-    if (!breakdown) return -MAX_BREAKDOWN_HISTORY_CYCLES;
-    return resolveEffectiveMinCycle(breakdown, poolFilter);
-  }, [breakdown, poolFilter]);
-
+  const minCycle = resolveEffectiveMinCycle(breakdown, poolFilter);
   const effectiveCycle = Math.max(breakdownCycle, minCycle);
+  const matchingBreakdown = breakdown?.cycle === effectiveCycle ? breakdown : null;
 
   // Clamp breakdownCycle safely when switching to a pool with fewer historical cycles
   useEffect(() => {
@@ -162,20 +158,10 @@ export function BreakdownView({
     }
   }, [breakdown, breakdownCycle, minCycle, onCycleChange]);
 
-  const activePoolMeta = useMemo(
-    () =>
-      breakdown && breakdown.cycle === effectiveCycle
-        ? resolveActivePoolCycleMeta(breakdown, poolFilter)
-        : null,
-    [breakdown, effectiveCycle, poolFilter],
-  );
-
+  const activePoolMeta = resolveActivePoolCycleMeta(matchingBreakdown, poolFilter);
   const dualPoolDivergence = useMemo(
-    () =>
-      breakdown && breakdown.cycle === effectiveCycle
-        ? getDualPoolCycleDivergence(breakdown, poolFilter, effectiveTimezone)
-        : null,
-    [breakdown, effectiveCycle, poolFilter, effectiveTimezone],
+    () => getDualPoolCycleDivergence(matchingBreakdown, poolFilter, effectiveTimezone),
+    [matchingBreakdown, poolFilter, effectiveTimezone],
   );
 
   const isTruncatedCycle = Boolean(
@@ -201,22 +187,15 @@ export function BreakdownView({
         effectiveTimezone,
       );
     }
-    if (breakdown && breakdown.cycle === effectiveCycle) {
+    if (matchingBreakdown) {
       return formatCycleDateRange(
-        breakdown.window_start,
-        breakdown.cycle_end || breakdown.window_end,
+        matchingBreakdown.window_start,
+        matchingBreakdown.cycle_end || matchingBreakdown.window_end,
         effectiveTimezone,
       );
     }
     return '';
-  }, [
-    activePoolMeta,
-    currentSubTab,
-    eventsWindowSpan,
-    breakdown,
-    effectiveCycle,
-    effectiveTimezone,
-  ]);
+  }, [activePoolMeta, currentSubTab, eventsWindowSpan, matchingBreakdown, effectiveTimezone]);
 
   const renderCycleControls = () => (
     <div className="flex flex-wrap items-center gap-1.5">

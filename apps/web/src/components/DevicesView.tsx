@@ -6,6 +6,7 @@ import {
   ActionIconButton,
   ConfirmDialog,
   DialogBody,
+  DialogForm,
   EmptyStateCard,
   UserAvatar,
 } from '@/components/shared/AppPrimitives';
@@ -346,10 +347,7 @@ export function DevicesView({
           <DialogHeader>
             <DialogTitle>{t('devices.renameTitle')}</DialogTitle>
           </DialogHeader>
-          <form
-            onSubmit={handleSaveRename}
-            className="flex min-h-0 flex-1 flex-col overflow-hidden"
-          >
+          <DialogForm onSubmit={handleSaveRename}>
             <DialogBody className="flex flex-col gap-2">
               <label
                 htmlFor={renameInputId}
@@ -399,7 +397,7 @@ export function DevicesView({
                 {renameBusy ? t('devices.saving') : t('devices.renameSave')}
               </Button>
             </DialogFooter>
-          </form>
+          </DialogForm>
         </DialogContent>
       </Dialog>
 

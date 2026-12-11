@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -212,13 +214,7 @@ func BuildVerifiedAnchorBatch(snap *ParsedQuotaSnapshot, verified bool, logsFlus
 		dedup[key] = item
 	}
 
-	orderedKeys := []string{"gemini:5h", "gemini:7d", "3p:5h", "3p:7d"}
-	out := make([]model.QuotaAnchorItem, 0, len(dedup))
-	for _, k := range orderedKeys {
-		if item, ok := dedup[k]; ok {
-			out = append(out, item)
-		}
-	}
+	out := orderAnchorItems(dedup)
 	if len(out) == 0 {
 		return nil, errors.New("no valid (pool_id, window_type) anchors in snapshot")
 	}
@@ -265,7 +261,7 @@ func DiscoverT3Instances(userdataDir, cachesDir string, skipProxyAndAPIKey bool)
 
 	var instances []T3Instance
 	configured := make(map[string]struct{}, len(parsed.ProviderInstances))
-	for _, id := range sortedMapKeysAny(parsed.ProviderInstances) {
+	for _, id := range slices.Sorted(maps.Keys(parsed.ProviderInstances)) {
 		configured[id] = struct{}{}
 		cfg := parsed.ProviderInstances[id]
 		if cfg == nil {
@@ -467,8 +463,12 @@ func anchorTimestampPriority(containerName, key string) int {
 func extractAnchorItems(containers []map[string]any, source, defaultObservedAt string) ([]model.QuotaAnchorItem, error) {
 	found := make(map[string]model.QuotaAnchorItem, 4)
 
-	put := func(item model.QuotaAnchorItem) error {
-		key := item.PoolID + ":" + item.WindowType
+	readWindow := func(wm map[string]any, poolID, winType string) error {
+		item, present, err := parseWindowObject(wm, poolID, winType, source, defaultObservedAt)
+		if err != nil || !present {
+			return err
+		}
+		key := poolID + ":" + winType
 		if existing, exists := found[key]; exists {
 			if anchorsConflict(existing, item) {
 				return fmt.Errorf("conflicting duplicate quota observation for %s", key)
@@ -479,150 +479,96 @@ func extractAnchorItems(containers []map[string]any, source, defaultObservedAt s
 		return nil
 	}
 
-	for _, c := range containers {
-		// Pattern A: nested pools map: pools.{gemini|3p}.{5h|7d|w5h|w7d}
-		for _, mapKey := range []string{"pools", "limits", "quotas", "rateLimits", "rate_limits"} {
-			if poolsMap, ok := asMap(c[mapKey]); ok {
-				for _, poolKey := range sortedMapKeys(poolsMap) {
-					poolID := normalizePoolID(poolKey)
-					if poolID == "" {
-						continue
-					}
-					pm, ok := asMap(poolsMap[poolKey])
-					if !ok {
-						continue
-					}
-					for _, winKey := range sortedMapKeys(pm) {
-						winType := normalizeWindowType(winKey)
-						if winType == "" {
-							continue
-						}
-						wm, ok := asMap(pm[winKey])
-						if !ok {
-							continue
-						}
-						item, present, err := parseWindowObject(wm, poolID, winType, source, defaultObservedAt)
-						if err != nil {
-							return nil, err
-						}
-						if present {
-							if err := put(item); err != nil {
-								return nil, err
-							}
-						}
-					}
-				}
-			}
-		}
-
-		// Pattern B: direct pool keys at container level (e.g., {"gemini": {"5h": ...}, "3p": {"5h": ...}})
-		for _, poolKey := range sortedMapKeys(c) {
+	readPoolMap := func(pools map[string]any) error {
+		// Sort keys because the first error and the first equivalent observation win.
+		for _, poolKey := range slices.Sorted(maps.Keys(pools)) {
 			poolID := normalizePoolID(poolKey)
-			if poolID == "" {
+			pm, ok := asMap(pools[poolKey])
+			if poolID == "" || !ok {
 				continue
 			}
-			pm, ok := asMap(c[poolKey])
-			if !ok {
-				continue
-			}
-			for _, winKey := range sortedMapKeys(pm) {
+			for _, winKey := range slices.Sorted(maps.Keys(pm)) {
 				winType := normalizeWindowType(winKey)
-				if winType == "" {
-					continue
-				}
 				wm, ok := asMap(pm[winKey])
-				if !ok {
+				if winType == "" || !ok {
 					continue
 				}
-				item, present, err := parseWindowObject(wm, poolID, winType, source, defaultObservedAt)
-				if err != nil {
-					return nil, err
-				}
-				if present {
-					if err := put(item); err != nil {
-						return nil, err
-					}
+				if err := readWindow(wm, poolID, winType); err != nil {
+					return err
 				}
 			}
 		}
+		return nil
+	}
 
-		// Pattern C: array of window/bucket/quota objects
-		for _, arrKey := range []string{"windows", "buckets", "quotas", "rateLimits", "rate_limits", "limits", "entries", "items", "models", "pools"} {
-			arr, ok := c[arrKey].([]any)
+	readWindows := func(windows []any, groupPoolID string) error {
+		for _, elem := range windows {
+			wm, ok := asMap(elem)
 			if !ok {
 				continue
 			}
-			for _, elem := range arr {
-				wm, ok := asMap(elem)
-				if !ok {
-					continue
-				}
-				poolID := extractPoolIDFromMap(wm)
-				winType := extractWindowTypeFromMap(wm)
-				if poolID == "" || winType == "" {
-					continue
-				}
-				item, present, err := parseWindowObject(wm, poolID, winType, source, defaultObservedAt)
-				if err != nil {
-					return nil, err
-				}
-				if present {
-					if err := put(item); err != nil {
-						return nil, err
-					}
-				}
+			poolID := extractPoolIDFromMap(wm)
+			if poolID == "" {
+				poolID = groupPoolID
+			}
+			winType := extractWindowTypeFromMap(wm)
+			if poolID == "" || winType == "" {
+				continue
+			}
+			if err := readWindow(wm, poolID, winType); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, c := range containers {
+		// Nested pool maps precede direct pool keys such as gemini and 3p.
+		for _, key := range []string{"pools", "limits", "quotas", "rateLimits", "rate_limits"} {
+			pools, _ := asMap(c[key])
+			if err := readPoolMap(pools); err != nil {
+				return nil, err
+			}
+		}
+		if err := readPoolMap(c); err != nil {
+			return nil, err
+		}
+
+		for _, key := range []string{"windows", "buckets", "quotas", "rateLimits", "rate_limits", "limits", "entries", "items", "models", "pools"} {
+			windows, _ := c[key].([]any)
+			if err := readWindows(windows, ""); err != nil {
+				return nil, err
 			}
 		}
 
-		// Pattern D: groups array where each group has name/id and buckets array (real `agy usage --json` format)
-		if groups, ok := c["groups"].([]any); ok {
-			for _, grpElem := range groups {
-				gm, ok := asMap(grpElem)
-				if !ok {
-					continue
-				}
-				groupPoolID := extractPoolIDFromMap(gm)
-				for _, bKey := range []string{"buckets", "windows"} {
-					bArr, ok := gm[bKey].([]any)
-					if !ok {
-						continue
-					}
-					for _, bElem := range bArr {
-						wm, ok := asMap(bElem)
-						if !ok {
-							continue
-						}
-						poolID := extractPoolIDFromMap(wm)
-						if poolID == "" {
-							poolID = groupPoolID
-						}
-						winType := extractWindowTypeFromMap(wm)
-						if poolID == "" || winType == "" {
-							continue
-						}
-						item, present, err := parseWindowObject(wm, poolID, winType, source, defaultObservedAt)
-						if err != nil {
-							return nil, err
-						}
-						if present {
-							if err := put(item); err != nil {
-								return nil, err
-							}
-						}
-					}
+		// agy usage --json also groups buckets by pool.
+		groups, _ := c["groups"].([]any)
+		for _, elem := range groups {
+			group, ok := asMap(elem)
+			if !ok {
+				continue
+			}
+			groupPoolID := extractPoolIDFromMap(group)
+			for _, key := range []string{"buckets", "windows"} {
+				windows, _ := group[key].([]any)
+				if err := readWindows(windows, groupPoolID); err != nil {
+					return nil, err
 				}
 			}
 		}
 	}
 
-	orderedKeys := []string{"gemini:5h", "gemini:7d", "3p:5h", "3p:7d"}
-	out := make([]model.QuotaAnchorItem, 0, len(found))
-	for _, k := range orderedKeys {
-		if item, ok := found[k]; ok {
+	return orderAnchorItems(found), nil
+}
+
+func orderAnchorItems(items map[string]model.QuotaAnchorItem) []model.QuotaAnchorItem {
+	out := make([]model.QuotaAnchorItem, 0, len(items))
+	for _, key := range []string{"gemini:5h", "gemini:7d", "3p:5h", "3p:7d"} {
+		if item, ok := items[key]; ok {
 			out = append(out, item)
 		}
 	}
-	return out, nil
+	return out
 }
 
 func parseWindowObject(wm map[string]any, poolID, winType, source, defaultObservedAt string) (model.QuotaAnchorItem, bool, error) {
@@ -736,24 +682,6 @@ func anchorsConflict(a, b model.QuotaAnchorItem) bool {
 		return true
 	}
 	return false
-}
-
-func sortedMapKeys(m map[string]any) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func sortedMapKeysAny(m map[string]map[string]any) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 func extractPoolIDFromMap(wm map[string]any) string {
