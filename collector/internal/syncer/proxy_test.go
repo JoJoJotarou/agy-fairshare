@@ -535,3 +535,206 @@ func TestClient_CACertErrorsAndErrorBodyTruncation(t *testing.T) {
 		t.Fatalf("expected truncated ErrUnauthorized, got len=%d err=%v", len(err.Error()), err)
 	}
 }
+
+func TestValidateConfigProxy(t *testing.T) {
+	cases := []struct {
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{raw: "", want: ""},
+		{raw: "   ", want: ""},
+		{raw: "direct", want: "direct"},
+		{raw: " DIRECT ", want: "direct"},
+		{raw: "127.0.0.1:7890", want: "http://127.0.0.1:7890"},
+		{raw: "http://127.0.0.1:7890", want: "http://127.0.0.1:7890"},
+		{raw: "https://proxy.example.com:8443", want: "https://proxy.example.com:8443"},
+		{raw: "socks5://127.0.0.1:7891", want: "socks5://127.0.0.1:7891"},
+		{raw: "socks5h://127.0.0.1:7891", want: "socks5h://127.0.0.1:7891"},
+		{raw: "socks://127.0.0.1:7891", want: "socks5://127.0.0.1:7891"},
+		{raw: "ftp://127.0.0.1:21", wantErr: true},
+		{raw: "http://", wantErr: true},
+		{raw: ":7890", wantErr: true},
+		{raw: "http://proxy.example.com:0", wantErr: true},
+		{raw: "http://proxy.example.com:99999", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		got, err := ValidateConfigProxy(tc.raw)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("ValidateConfigProxy(%q) expected error, got %q", tc.raw, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("ValidateConfigProxy(%q) unexpected error: %v", tc.raw, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("ValidateConfigProxy(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestResolveProxyForURLWithConfig_Precedence(t *testing.T) {
+	resetProxyTestHooks(t)
+	loadSystemProxyFunc = func() systemProxyConfig {
+		return systemProxyConfig{
+			HTTPProxy:  "http://127.0.0.1:17890",
+			HTTPSProxy: "http://127.0.0.1:17892",
+		}
+	}
+
+	hubURL, _ := url.Parse("https://hub.workers.dev/v1/health")
+
+	// 1. Loopback always stays direct even when configProxy and env are set.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+	for _, raw := range []string{"http://127.0.0.1:8787", "https://localhost:8443", "http://[::1]:8787"} {
+		u, _ := url.Parse(raw)
+		if p, src, err := ResolveProxyForURLWithConfig(u, "http://127.0.0.1:7890"); err != nil || p != nil || src != "direct" {
+			t.Fatalf("loopback %s should stay direct, got (%v, %q, %v)", raw, p, src, err)
+		}
+	}
+
+	// 2. Explicit env proxy wins over configProxy.
+	if p, src, err := ResolveProxyForURLWithConfig(hubURL, "http://127.0.0.1:7890"); err != nil || src != "env" || p == nil || p.String() != "http://127.0.0.1:9999" {
+		t.Fatalf("expected env proxy to beat configProxy, got (%v, %q, %v)", p, src, err)
+	}
+
+	// 3. NO_PROXY wins over configProxy.
+	t.Setenv("NO_PROXY", "*.workers.dev")
+	if p, src, err := ResolveProxyForURLWithConfig(hubURL, "http://127.0.0.1:7890"); err != nil || p != nil || src != "direct" {
+		t.Fatalf("expected NO_PROXY to beat configProxy, got (%v, %q, %v)", p, src, err)
+	}
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("NO_PROXY", "")
+
+	// 4. configProxy "direct" (case-insensitive) bypasses OS system proxy.
+	if p, src, err := ResolveProxyForURLWithConfig(hubURL, "DIRECT"); err != nil || p != nil || src != "config:direct" {
+		t.Fatalf("expected config:direct, got (%v, %q, %v)", p, src, err)
+	}
+
+	// 5. Explicit configProxy URL (including scheme-less host:port and socks5h) beats OS system proxy.
+	if p, src, err := ResolveProxyForURLWithConfig(hubURL, "127.0.0.1:7890"); err != nil || src != "config" || p == nil || p.String() != "http://127.0.0.1:7890" {
+		t.Fatalf("expected config proxy http://127.0.0.1:7890, got (%v, %q, %v)", p, src, err)
+	}
+	if p, src, err := ResolveProxyForURLWithConfig(hubURL, "socks5h://127.0.0.1:7891"); err != nil || src != "config" || p == nil || p.String() != "socks5h://127.0.0.1:7891" {
+		t.Fatalf("expected config proxy socks5h://127.0.0.1:7891, got (%v, %q, %v)", p, src, err)
+	}
+
+	// 6. Invalid configProxy surfaces error with source="config".
+	if p, src, err := ResolveProxyForURLWithConfig(hubURL, "ftp://127.0.0.1:21"); err == nil || p != nil || src != "config" {
+		t.Fatalf("expected invalid configProxy error, got (%v, %q, %v)", p, src, err)
+	}
+
+	// 7. Empty configProxy falls back to OS system proxy.
+	if p, src, err := ResolveProxyForURLWithConfig(hubURL, ""); err != nil || src != "system" || p == nil || p.String() != "http://127.0.0.1:17892" {
+		t.Fatalf("expected system proxy fallback, got (%v, %q, %v)", p, src, err)
+	}
+}
+
+func TestClient_SetConfigProxy_RoutesAndBypassesMockProxy(t *testing.T) {
+	resetProxyTestHooks(t)
+	// Point OS system proxy at a closed port so any accidental system-proxy fallback fails.
+	loadSystemProxyFunc = func() systemProxyConfig {
+		return systemProxyConfig{
+			HTTPProxy:  "http://127.0.0.1:1",
+			HTTPSProxy: "http://127.0.0.1:1",
+		}
+	}
+
+	var proxyHits atomic.Int32
+	var lastProxiedHost atomic.Value
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		lastProxiedHost.Store(r.Host)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true,"via":"mock-proxy"}`))
+	}))
+	defer proxySrv.Close()
+
+	c := NewClient("0.1.0")
+
+	// Route through mock HTTP proxy via SetConfigProxy (without recreating Client/Transport).
+	c.SetConfigProxy(proxySrv.URL)
+	resp, err := c.HTTPClient.Get("http://hub.example.invalid/v1/health")
+	if err != nil {
+		t.Fatalf("expected request through SetConfigProxy mock proxy to succeed, got %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from mock proxy, got %d", resp.StatusCode)
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("expected 1 proxy hit, got %d", proxyHits.Load())
+	}
+	if got, _ := lastProxiedHost.Load().(string); got != "hub.example.invalid" {
+		t.Fatalf("expected proxied Host=hub.example.invalid, got %q", got)
+	}
+
+	// Switching to "direct" must bypass both the mock proxy AND the broken OS system proxy.
+	// Calling Proxy callback directly confirms (nil, nil) without making an external DNS call.
+	c.SetConfigProxy("direct")
+	tr := c.HTTPClient.Transport.(*http.Transport)
+	req, _ := http.NewRequest(http.MethodGet, "https://hub.example.invalid/v1/health", nil)
+	gotProxy, err := tr.Proxy(req)
+	if err != nil || gotProxy != nil {
+		t.Fatalf("expected direct proxy (nil, nil) after SetConfigProxy(\"direct\"), got (%v, %v)", gotProxy, err)
+	}
+	if proxyHits.Load() != 1 {
+		t.Fatalf("expected proxyHits to remain 1 after switching to direct, got %d", proxyHits.Load())
+	}
+}
+
+func TestParseProxyURL_CredentialSanitizationAndSentinel(t *testing.T) {
+	resetProxyTestHooks(t)
+	loadSystemProxyFunc = func() systemProxyConfig { return systemProxyConfig{} }
+
+	malformed := []string{
+		"http://bob:S3cret-9k2yq1xw@corp-proxy.example:notaport",
+		"http://bob:S3cret-9k2yq1xw@corp-proxy.example:80 80",
+		"http://bob:S3cret-9k2yq1xw@corp proxy.example:8080",
+		"http://bob:S3cret@host:notaport",
+		"http://bob:S3cret-9k2yq1xw@corp-proxy.example:99999",
+		"ftp://bob:S3cret-9k2yq1xw@corp-proxy.example:8080",
+		"http://bob:S3cret-9k2yq1xw@",
+		"http://bob:S3cret-9k2yq1xw@[::1",
+		"socks://bob:S3cret-9k2yq1xw@corp-proxy.example:notaport",
+	}
+
+	hubURL, _ := url.Parse("https://hub.workers.dev/v1/health")
+
+	for _, raw := range malformed {
+		if _, err := parseProxyURL(raw, "http"); err == nil || !errors.Is(err, ErrInvalidProxyConfig) {
+			t.Fatalf("parseProxyURL(%q): expected ErrInvalidProxyConfig, got %v", raw, err)
+		} else if strings.Contains(err.Error(), "bob") || strings.Contains(err.Error(), "S3cret") {
+			t.Fatalf("parseProxyURL(%q) leaked credentials in error: %v", raw, err)
+		}
+
+		if _, err := ValidateConfigProxy(raw); err == nil || !errors.Is(err, ErrInvalidProxyConfig) {
+			t.Fatalf("ValidateConfigProxy(%q): expected ErrInvalidProxyConfig, got %v", raw, err)
+		} else if strings.Contains(err.Error(), "bob") || strings.Contains(err.Error(), "S3cret") {
+			t.Fatalf("ValidateConfigProxy(%q) leaked credentials in error: %v", raw, err)
+		}
+
+		t.Setenv("HTTPS_PROXY", "")
+		if _, src, err := ResolveProxyForURLWithConfig(hubURL, raw); err == nil || src != "config" || !errors.Is(err, ErrInvalidProxyConfig) {
+			t.Fatalf("ResolveProxyForURLWithConfig(config=%q): expected (config, ErrInvalidProxyConfig), got (%q, %v)", raw, src, err)
+		} else if strings.Contains(err.Error(), "bob") || strings.Contains(err.Error(), "S3cret") {
+			t.Fatalf("ResolveProxyForURLWithConfig(config=%q) leaked credentials in error: %v", raw, err)
+		}
+
+		t.Setenv("HTTPS_PROXY", raw)
+		if _, _, err := ResolveProxyForURLWithConfig(hubURL, ""); err == nil || !errors.Is(err, ErrInvalidProxyConfig) {
+			t.Fatalf("ResolveProxyForURLWithConfig(env=%q): expected ErrInvalidProxyConfig, got %v", raw, err)
+		} else if strings.Contains(err.Error(), "bob") || strings.Contains(err.Error(), "S3cret") {
+			t.Fatalf("ResolveProxyForURLWithConfig(env=%q) leaked credentials in error: %v", raw, err)
+		}
+		t.Setenv("HTTPS_PROXY", "")
+	}
+
+	if _, err := parseProxyURL("   ", "http"); err == nil || !errors.Is(err, ErrInvalidProxyConfig) {
+		t.Fatalf("parseProxyURL(blank): expected ErrInvalidProxyConfig, got %v", err)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2282,4 +2283,476 @@ func TestCLI_BackfillDaysBoundsLocalizedAndEnrollConfigHint(t *testing.T) {
 		!strings.Contains(out.String(), "doctor --config "+customCfg) {
 		t.Fatalf("expected non-default --config preserved in enroll next steps:\n%s", out.String())
 	}
+}
+
+func TestCLI_BackfillProgress_JSONQuiet_NonTTYMilestones_AndTTYLifecycle(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
+	var failIngest atomic.Bool
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ingest" && r.Method == http.MethodPost {
+			if failIngest.Load() {
+				http.Error(w, "upstream error", http.StatusInternalServerError)
+				return
+			}
+			var batch model.IngestBatch
+			if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount: len(batch.Events),
+				Rejected:      []model.IngestRejectedItem{},
+				ServerTimeUTC: "2026-12-08T07:00:00Z",
+				BackfillID:    batch.BackfillID,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	withTestTLSClient(t, srv)
+
+	dir := t.TempDir()
+	brainApp := filepath.Join(dir, "brain-app")
+	appStoragePath := filepath.Join(dir, "app_storage.json")
+	if err := os.WriteFile(appStoragePath, []byte(`{"agy.onboarding.lastLoginUsername":"alice@gmail.com","agy.onboarding.lastLoginIsGcpTos":"false"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	recentLog := filepath.Join(brainApp, "conv-recent", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(recentLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(recentLog, []byte(
+		`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":100,"output_tokens":50,"event_ts":"2026-12-08T03:00:00Z"}`+"\n"+
+			`{"step_index":2,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":200,"output_tokens":50,"event_ts":"2026-12-08T04:00:00Z"}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	oldLog := filepath.Join(brainApp, "conv-old", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(oldLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldLog, []byte(`{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":50,"output_tokens":10,"event_ts":"2026-12-08T03:30:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleTime := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(oldLog, staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots: []config.WatchRoot{
+			{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainApp, Enabled: true},
+		},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "alice-mac",
+			EnrolledAt:     "2026-12-08T01:00:00Z",
+			StateCachePath: filepath.Join(dir, "state", "quota-home-ultra.json"),
+			AccountFilter: config.AccountFilter{
+				Enabled:              true,
+				FamilyEmails:         []string{"alice@gmail.com"},
+				IgnoreGcpTosAccounts: true,
+				AppStoragePath:       &appStoragePath,
+			},
+		}},
+	}
+	if err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{config.BindingKey(srv.URL, "home-ultra"): "tok-1"}}
+	if err := config.SaveTokens(config.TokensPathForConfig(cfgPath), tokens); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+
+	// 1. --json mode MUST keep stdout pure JSON and stderr completely quiet.
+	code := runCLI([]string{
+		"backfill",
+		"--since", "2026-12-08T02:00:00Z",
+		"--json",
+		"--config", cfgPath,
+	}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("backfill --json failed: code=%d stderr=%s", code, errOut.String())
+	}
+	if errOut.Len() != 0 {
+		t.Fatalf("expected zero progress noise on stderr in --json mode, got:\n%s", errOut.String())
+	}
+	var jsonRes syncer.BackfillResult
+	if err := json.Unmarshal(out.Bytes(), &jsonRes); err != nil {
+		t.Fatalf("expected pure JSON on stdout, got decode error (%v):\n%s", err, out.String())
+	}
+	if g := jsonRes.Groups[config.BindingKey(srv.URL, "home-ultra")]; g == nil || g.AcceptedCount != 3 {
+		t.Fatalf("unexpected --json backfill result: %+v (groups=%+v)", g, jsonRes.Groups)
+	}
+
+	// 2. Non-TTY non-JSON mode MUST emit concise stage milestones to stderr (no \r) and summary to stdout.
+	out.Reset()
+	errOut.Reset()
+	code = runCLI([]string{
+		"backfill",
+		"--since", "2026-12-08T02:00:00Z",
+		"--lang", "zh",
+		"--config", cfgPath,
+	}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("backfill non-tty zh failed: code=%d stderr=%s", code, errOut.String())
+	}
+	errStr := errOut.String()
+	if strings.Contains(errStr, "\r") || strings.Contains(errStr, "\x1b[2K") {
+		t.Fatalf("non-TTY stderr must not contain CR/ANSI escape spam, got:\n%q", errStr)
+	}
+	for _, want := range []string{
+		"[1/3] 扫描日志源",
+		"[2/3] 解析日志",
+		"[3/3] 上传数据",
+	} {
+		if !strings.Contains(errStr, want) {
+			t.Fatalf("expected milestone %q in non-TTY stderr, got:\n%s", want, errStr)
+		}
+	}
+	if !strings.Contains(out.String(), "共扫描到 3 条记录：新补传 3 条") {
+		t.Fatalf("expected summary on stdout, got:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "[1/3]") || strings.Contains(out.String(), "[2/3]") || strings.Contains(out.String(), "[3/3]") {
+		t.Fatalf("progress lines must NEVER go to stdout, got:\n%s", out.String())
+	}
+
+	// 3. Simulated TTY stderr MUST render \r\x1b[2K updates and clear line cleanly on completion and on error.
+	origIsTTY := isTerminalWriterFunc
+	isTerminalWriterFunc = func(io.Writer) bool { return true }
+	t.Cleanup(func() { isTerminalWriterFunc = origIsTTY })
+
+	out.Reset()
+	errOut.Reset()
+	code = runCLI([]string{
+		"backfill",
+		"--since", "2026-12-08T02:00:00Z",
+		"--lang", "en",
+		"--config", cfgPath,
+	}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("backfill tty en failed: code=%d stderr=%s", code, errOut.String())
+	}
+	ttyStr := errOut.String()
+	if !strings.Contains(ttyStr, "\r\x1b[2K[1/3] Discovering log sources") ||
+		!strings.Contains(ttyStr, "\r\x1b[2K[2/3] Parsing transcripts") ||
+		!strings.Contains(ttyStr, "\r\x1b[2K[3/3] Uploading events") {
+		t.Fatalf("expected TTY single-line ANSI progress updates on stderr, got:\n%q", ttyStr)
+	}
+	if !strings.HasSuffix(ttyStr, "\r\x1b[2K") {
+		t.Fatalf("expected TTY stderr to clear active progress line on completion, got:\n%q", ttyStr)
+	}
+
+	// Error case in TTY mode MUST also clear the progress line before printing the error!
+	failIngest.Store(true)
+	out.Reset()
+	errOut.Reset()
+	code = runCLI([]string{
+		"backfill",
+		"--since", "2026-12-08T02:00:00Z",
+		"--lang", "en",
+		"--config", cfgPath,
+	}, &out, &errOut)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code when Hub returns HTTP 500")
+	}
+	errTTY := errOut.String()
+	if !strings.Contains(errTTY, "\r\x1b[2Kbackfill failed:") {
+		t.Fatalf("expected TTY progress line cleared right before error message, got:\n%q", errTTY)
+	}
+}
+
+func TestBackfillProgressRenderer_TTYThrottling(t *testing.T) {
+	var buf bytes.Buffer
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	r := newBackfillProgressRenderer(&buf, i18n.LangEN, false, true)
+	r.now = func() time.Time { return now }
+
+	// First parse event -> emitted immediately (stage change).
+	r.OnProgress(syncer.BackfillProgress{Stage: syncer.BackfillStageParse, FilesDone: 0, FilesTotal: 10})
+	// Within 80ms -> throttled (not emitted).
+	now = now.Add(30 * time.Millisecond)
+	r.OnProgress(syncer.BackfillProgress{Stage: syncer.BackfillStageParse, FilesDone: 1, FilesTotal: 10})
+	// Still within 80ms -> throttled.
+	now = now.Add(30 * time.Millisecond)
+	r.OnProgress(syncer.BackfillProgress{Stage: syncer.BackfillStageParse, FilesDone: 2, FilesTotal: 10})
+	// Past 80ms -> emitted.
+	now = now.Add(30 * time.Millisecond)
+	r.OnProgress(syncer.BackfillProgress{Stage: syncer.BackfillStageParse, FilesDone: 3, FilesTotal: 10})
+	// Within 80ms, but final file -> emitted immediately!
+	now = now.Add(10 * time.Millisecond)
+	r.OnProgress(syncer.BackfillProgress{Stage: syncer.BackfillStageParse, FilesDone: 10, FilesTotal: 10})
+	r.Finish()
+
+	got := buf.String()
+	if strings.Contains(got, "(1/10 files)") || strings.Contains(got, "(2/10 files)") {
+		t.Fatalf("expected intermediate updates within 80ms to be throttled, got:\n%q", got)
+	}
+	for _, want := range []string{"(0/10 files)", "(3/10 files)", "(10/10 files)"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in throttled TTY output, got:\n%q", want, got)
+		}
+	}
+	if !strings.HasSuffix(got, "\r\x1b[2K") {
+		t.Fatalf("expected Finish() to clear active TTY line, got:\n%q", got)
+	}
+}
+
+func TestCLI_ProxySubcommandAndEnrollProxy(t *testing.T) {
+	t.Setenv("AGY_FAIRSHARE_LANG", "en")
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+
+	// 1. `proxy` before config exists -> auto mode, 0 hubs
+	var out, errOut bytes.Buffer
+	if code := runCLI([]string{"proxy", "--config", cfgPath, "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("proxy --json exited %d: %s", code, errOut.String())
+	}
+	var st struct {
+		Mode     string `json:"mode"`
+		ProxyURL string `json:"proxy_url"`
+		Hubs     []struct {
+			HubURL   string `json:"hub_url"`
+			Source   string `json:"source"`
+			ProxyURL string `json:"proxy_url"`
+		} `json:"hubs"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal proxy --json: %v\n%s", err, out.String())
+	}
+	if st.Mode != "auto" || st.ProxyURL != "" || len(st.Hubs) != 0 {
+		t.Fatalf("unexpected initial proxy status: %+v", st)
+	}
+
+	// 2. Invalid `proxy set` rejections (bad scheme, missing host, missing value)
+	for _, badArgs := range [][]string{
+		{"proxy", "set", "ftp://127.0.0.1:21", "--config", cfgPath},
+		{"proxy", "set", ":7890", "--config", cfgPath},
+		{"proxy", "set", "--config", cfgPath},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := runCLI(badArgs, &out, &errOut); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d (stdout=%q stderr=%q)", badArgs, code, out.String(), errOut.String())
+		}
+	}
+
+	// 3. `proxy set` with credentials strips userinfo in display and persists normalized URL with 0600 perms.
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"proxy", "set", "http://alice:supersecret@127.0.0.1:7890", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("proxy set exited %d: %s", code, errOut.String())
+	}
+	if strings.Contains(out.String(), "alice") || strings.Contains(out.String(), "supersecret") {
+		t.Fatalf("proxy set leaked userinfo in stdout: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "http://127.0.0.1:7890") || !strings.Contains(out.String(), "service restart") {
+		t.Fatalf("expected redacted proxy URL and restart hint in stdout, got: %q", out.String())
+	}
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if cfg.ProxyURL != "http://alice:supersecret@127.0.0.1:7890" {
+		t.Fatalf("unexpected persisted ProxyURL: %q", cfg.ProxyURL)
+	}
+	if runtime.GOOS != "windows" {
+		info, statErr := os.Stat(cfgPath)
+		if statErr != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 permissions on config.json, got %v (err=%v)", info.Mode().Perm(), statErr)
+		}
+	}
+
+	// 4. `proxy status --json` redacts userinfo and reports explicit mode.
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"proxy", "status", "--config", cfgPath, "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("proxy status --json exited %d: %s", code, errOut.String())
+	}
+	if strings.Contains(out.String(), "alice") || strings.Contains(out.String(), "supersecret") {
+		t.Fatalf("proxy status --json leaked userinfo: %s", out.String())
+	}
+	st = struct {
+		Mode     string `json:"mode"`
+		ProxyURL string `json:"proxy_url"`
+		Hubs     []struct {
+			HubURL   string `json:"hub_url"`
+			Source   string `json:"source"`
+			ProxyURL string `json:"proxy_url"`
+		} `json:"hubs"`
+	}{}
+	if err := json.Unmarshal(out.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal proxy status --json: %v", err)
+	}
+	if st.Mode != "explicit" || st.ProxyURL != "http://127.0.0.1:7890" {
+		t.Fatalf("unexpected explicit proxy status: %+v", st)
+	}
+
+	// 5. `proxy set direct` and `proxy clear`
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"proxy", "set", "DIRECT", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("proxy set direct exited %d: %s", code, errOut.String())
+	}
+	cfg, _ = config.LoadConfig(cfgPath)
+	if cfg.ProxyURL != "direct" {
+		t.Fatalf("expected normalized 'direct', got %q", cfg.ProxyURL)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"proxy", "clear", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("proxy clear exited %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "auto mode") {
+		t.Fatalf("expected auto mode confirmation, got %q", out.String())
+	}
+	cfg, _ = config.LoadConfig(cfgPath)
+	if cfg.ProxyURL != "" {
+		t.Fatalf("expected cleared ProxyURL, got %q", cfg.ProxyURL)
+	}
+
+	// 6. `enroll --proxy` invalid value fails fast with exit 2.
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{
+		"enroll",
+		"--hub", "https://hub.example.com",
+		"--code", "enroll-code-123",
+		"--proxy", "ftp://bad:21",
+		"--config", cfgPath,
+	}, &out, &errOut); code != 2 {
+		t.Fatalf("expected exit 2 for invalid enroll --proxy, got %d (stderr=%q)", code, errOut.String())
+	}
+
+	// 7. `enroll --proxy` applies proxy to client immediately and persists proxy_url;
+	// subsequent re-enroll without --proxy preserves existing proxy_url and still uses it on client.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/enroll" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(model.EnrollResponse{
+			GroupID:     "home-ultra",
+			UserID:      "alice",
+			DeviceID:    "alice-mac",
+			DeviceToken: "tok-secret-proxy",
+			EnrolledAt:  "2026-12-08T04:00:00Z",
+		})
+	}))
+	defer srv.Close()
+
+	baseTransport := srv.Client().Transport
+	var observedProxies []string
+	prevFactory := newClientFunc
+	t.Cleanup(func() { newClientFunc = prevFactory })
+	newClientFunc = func() *syncer.Client {
+		c := syncer.NewClient(Version)
+		c.HTTPClient = &http.Client{
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				observedProxies = append(observedProxies, c.ConfigProxy())
+				return baseTransport.RoundTrip(req)
+			}),
+		}
+		return c
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{
+		"enroll",
+		"--hub", srv.URL,
+		"--code", "code-1",
+		"--proxy", "socks5://127.0.0.1:7891",
+		"--non-interactive",
+		"--config", cfgPath,
+	}, &out, &errOut); code != 0 {
+		t.Fatalf("enroll --proxy exited %d: %s", code, errOut.String())
+	}
+	cfg, _ = config.LoadConfig(cfgPath)
+	if cfg.ProxyURL != "socks5://127.0.0.1:7891" {
+		t.Fatalf("expected enroll --proxy to persist socks5://127.0.0.1:7891, got %q", cfg.ProxyURL)
+	}
+	if len(observedProxies) != 1 || observedProxies[0] != "socks5://127.0.0.1:7891" {
+		t.Fatalf("expected enroll request client to use socks5://127.0.0.1:7891, got %v", observedProxies)
+	}
+
+	// Re-enroll WITHOUT --proxy must preserve cfg.ProxyURL and still configure client with it.
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{
+		"enroll",
+		"--hub", srv.URL,
+		"--code", "code-2",
+		"--non-interactive",
+		"--config", cfgPath,
+	}, &out, &errOut); code != 0 {
+		t.Fatalf("re-enroll without --proxy exited %d: %s", code, errOut.String())
+	}
+	cfg, _ = config.LoadConfig(cfgPath)
+	if cfg.ProxyURL != "socks5://127.0.0.1:7891" {
+		t.Fatalf("expected re-enroll without --proxy to preserve ProxyURL, got %q", cfg.ProxyURL)
+	}
+	if len(observedProxies) != 2 || observedProxies[1] != "socks5://127.0.0.1:7891" {
+		t.Fatalf("expected re-enroll request client to inherit socks5://127.0.0.1:7891, got %v", observedProxies)
+	}
+
+	// 8. `proxy` status with enrolled Hub reports per-Hub source=config and supports --lang zh.
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"proxy", "--config", cfgPath, "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("proxy --json with group exited %d: %s", code, errOut.String())
+	}
+	st = struct {
+		Mode     string `json:"mode"`
+		ProxyURL string `json:"proxy_url"`
+		Hubs     []struct {
+			HubURL   string `json:"hub_url"`
+			Source   string `json:"source"`
+			ProxyURL string `json:"proxy_url"`
+		} `json:"hubs"`
+	}{}
+	if err := json.Unmarshal(out.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal proxy --json with group: %v", err)
+	}
+	if len(st.Hubs) != 1 || st.Hubs[0].Source != "direct" {
+		// srv.URL is loopback 127.0.0.1, so ResolveProxyForURLWithConfig must always report source="direct"!
+		t.Fatalf("expected loopback Hub to stay direct, got %+v", st.Hubs)
+	}
+
+	// Verify non-loopback Hub in config reports source=config and works in zh.
+	cfg.Groups[0].HubURL = "https://hub.example.com"
+	if err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := runCLI([]string{"--lang", "zh", "proxy", "--config", cfgPath}, &out, &errOut); code != 0 {
+		t.Fatalf("zh proxy exited %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "当前代理模式：socks5://127.0.0.1:7891") ||
+		!strings.Contains(out.String(), "https://hub.example.com -> socks5://127.0.0.1:7891（来源：config）") {
+		t.Fatalf("unexpected zh proxy output:\n%s", out.String())
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

@@ -993,7 +993,7 @@ func checkHubAndSpool(ctx context.Context, cfg *config.DeviceConfig, _ *config.T
 	}
 
 	if httpClient == nil {
-		if c := syncer.NewClient(""); c != nil && c.HTTPClient != nil {
+		if c := syncer.NewClientWithProxy("", cfg.ProxyURL); c != nil && c.HTTPClient != nil {
 			cloned := *c.HTTPClient
 			cloned.Timeout = 8 * time.Second
 			httpClient = &cloned
@@ -1017,7 +1017,7 @@ func checkHubAndSpool(ctx context.Context, cfg *config.DeviceConfig, _ *config.T
 		}
 		seenHubs[hubURL] = struct{}{}
 
-		proxyLabel := formatHubProxyLabel(hubURL, redact)
+		proxyLabel := formatHubProxyLabel(hubURL, cfg.ProxyURL, redact)
 		displayHub := hubURL
 		if redact {
 			displayHub = redactHubURL(hubURL)
@@ -1123,7 +1123,8 @@ var (
 	redactUnixHomeRe    = regexp.MustCompile(`/(?:Users|home)/[^/\s;,"']+`)
 	redactWindowsHomeRe = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s;,"']+`)
 	redactInlineEmailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+`)
-	redactAnyURLRe      = regexp.MustCompile(`(?i)\b(?:https?|socks5?)://[^\s;,"')><\]]+`)
+	redactAnyURLRe      = regexp.MustCompile(`(?i)\b(?:https?|socks(?:5h?)?)://[^\s;,"')><\]]+`)
+	redactUserinfoRe    = regexp.MustCompile(`(?i)(://)[^/\s?;,"'#)><\]]+@`)
 )
 
 func redactInlineEmails(s string) string {
@@ -1152,11 +1153,23 @@ func isLoopbackHostOrIP(host string) bool {
 func redactHubURL(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		return rawURL
+		if idx := strings.Index(rawURL, "://"); idx > 0 {
+			scheme := strings.ToLower(strings.TrimSpace(rawURL[:idx]))
+			if scheme != "" && !strings.ContainsAny(scheme, ":@/\\ \t\r\n") {
+				return scheme + "://<redacted>"
+			}
+		}
+		return "<redacted>"
 	}
 	host := u.Hostname()
 	if isLoopbackHostOrIP(host) {
+		if u.User != nil {
+			return syncer.RedactProxyURL(u)
+		}
 		return rawURL
+	}
+	if u.Scheme == "" {
+		return "<redacted>"
 	}
 	return u.Scheme + "://<redacted>"
 }
@@ -1268,26 +1281,59 @@ func redactDoctorReport(report *DoctorReport, cfgPath, dataDir, homeDir, pluginD
 
 	var proxyHosts []string
 	seenProxyHost := make(map[string]struct{})
-	addProxyHost := func(h string) {
-		h = strings.TrimSpace(h)
-		if h == "" || len(h) < 3 || isLoopbackHostOrIP(h) {
+	addProxyToken := func(tok string, allowLoopback bool) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" || len(tok) < 3 {
 			return
 		}
-		if _, ok := seenProxyHost[h]; !ok {
-			seenProxyHost[h] = struct{}{}
-			proxyHosts = append(proxyHosts, h)
+		if !allowLoopback && isLoopbackHostOrIP(tok) {
+			return
+		}
+		if _, ok := seenProxyHost[tok]; !ok {
+			seenProxyHost[tok] = struct{}{}
+			proxyHosts = append(proxyHosts, tok)
+		}
+	}
+	addProxyHost := func(h string) {
+		addProxyToken(h, false)
+	}
+	collectProxyURLTokens := func(pu *url.URL) {
+		if pu == nil {
+			return
+		}
+		addProxyHost(pu.Hostname())
+		if pu.Host != "" && !isLoopbackHostOrIP(pu.Hostname()) {
+			addProxyToken(pu.Host, false)
+		}
+		if pu.User != nil {
+			if uName := pu.User.Username(); uName != "" {
+				addProxyToken(uName, true)
+			}
+			if uPass, ok := pu.User.Password(); ok && uPass != "" {
+				addProxyToken(uPass, true)
+			}
 		}
 	}
 	if cfg != nil {
+		if trimmedProxy := strings.TrimSpace(cfg.ProxyURL); trimmedProxy != "" && !strings.EqualFold(trimmedProxy, "direct") {
+			if normalized, err := syncer.ValidateConfigProxy(trimmedProxy); err == nil && normalized != "" {
+				if pu, pErr := url.Parse(normalized); pErr == nil {
+					collectProxyURLTokens(pu)
+				}
+			}
+		}
 		for _, g := range cfg.Groups {
 			if u, err := url.Parse(strings.TrimSpace(g.HubURL)); err == nil && u.Host != "" {
 				addProxyHost(u.Hostname())
-				if p, _, pErr := syncer.ResolveProxyForURL(u); pErr == nil && p != nil {
-					addProxyHost(p.Hostname())
+				if p, _, pErr := syncer.ResolveProxyForURLWithConfig(u, cfg.ProxyURL); pErr == nil && p != nil {
+					collectProxyURLTokens(p)
 				}
 			}
 		}
 	}
+	sort.Slice(proxyHosts, func(i, j int) bool {
+		return len(proxyHosts[i]) > len(proxyHosts[j])
+	})
 
 	scrub := func(s string) string {
 		if s == "" {
@@ -1307,8 +1353,10 @@ func redactDoctorReport(report *DoctorReport, cfgPath, dataDir, homeDir, pluginD
 		s = redactWindowsHomeRe.ReplaceAllString(s, `C:\Users\***`)
 		s = redactTokenRe.ReplaceAllString(s, "***")
 		s = redactBearerRe.ReplaceAllString(s, "Bearer ***")
+		s = redactUserinfoRe.ReplaceAllString(s, "${1}")
 		s = redactInlineEmails(s)
 		s = redactAnyURLRe.ReplaceAllStringFunc(s, redactHubURL)
+		s = redactUserinfoRe.ReplaceAllString(s, "${1}")
 		for _, ph := range proxyHosts {
 			s = strings.ReplaceAll(s, ph, "<redacted>")
 		}
@@ -1349,14 +1397,17 @@ func redactDoctorReport(report *DoctorReport, cfgPath, dataDir, homeDir, pluginD
 	}
 }
 
-func formatHubProxyLabel(hubURL string, redact bool) string {
+func formatHubProxyLabel(hubURL, configProxy string, redact bool) string {
 	u, err := url.Parse(hubURL)
 	if err != nil {
 		return "proxy=direct"
 	}
-	p, source, err := syncer.ResolveProxyForURL(u)
+	p, source, err := syncer.ResolveProxyForURLWithConfig(u, configProxy)
 	if err != nil {
 		return "proxy=invalid"
+	}
+	if source == "config:direct" {
+		return "proxy=config:direct"
 	}
 	if p == nil || source == "direct" {
 		return "proxy=direct"

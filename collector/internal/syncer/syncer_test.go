@@ -2142,7 +2142,12 @@ func TestDaemon_ScanLogsSpoolBackpressurePreservesCursorUntilDrained(t *testing.
 			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
 		}},
 	}
-	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	client := &Client{
+		HTTPClient:            srv.Client(),
+		AgentVersion:          "0.1.0",
+		AllowInsecureLoopback: true,
+		RetryDelays:           []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
+	}
 	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
 		WithClient(client),
 		WithLogger(log.New(io.Discard, "", 0)),
@@ -2256,7 +2261,12 @@ func TestDaemon_BackfillMidBatch401PersistsBackfillIDBeforeError(t *testing.T) {
 			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
 		}},
 	}
-	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	client := &Client{
+		HTTPClient:            srv.Client(),
+		AgentVersion:          "0.1.0",
+		AllowInsecureLoopback: true,
+		RetryDelays:           []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
+	}
 	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
 		WithClient(client),
 		WithBackfillOnly(),
@@ -2411,7 +2421,12 @@ func TestDaemon_SpoolBackpressure_Over10kTranscriptMakesForwardProgress(t *testi
 			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
 		}},
 	}
-	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	client := &Client{
+		HTTPClient:            srv.Client(),
+		AgentVersion:          "0.1.0",
+		AllowInsecureLoopback: true,
+		RetryDelays:           []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
+	}
 	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
 		WithClient(client),
 		WithLogger(log.New(io.Discard, "", 0)),
@@ -2518,7 +2533,12 @@ func TestDaemon_SpoolBackpressure_FullSpoolBlocksWatermarkAdvancement(t *testing
 			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
 		}},
 	}
-	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	client := &Client{
+		HTTPClient:            srv.Client(),
+		AgentVersion:          "0.1.0",
+		AllowInsecureLoopback: true,
+		RetryDelays:           []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
+	}
 	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
 		WithClient(client),
 		WithLogger(log.New(io.Discard, "", 0)),
@@ -2717,7 +2737,12 @@ func TestDaemon_CrossScanLastValidStepKeyDeduplication(t *testing.T) {
 			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
 		}},
 	}
-	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	client := &Client{
+		HTTPClient:            srv.Client(),
+		AgentVersion:          "0.1.0",
+		AllowInsecureLoopback: true,
+		RetryDelays:           []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
+	}
 	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
 		WithClient(client),
 		WithLogger(log.New(io.Discard, "", 0)),
@@ -2816,7 +2841,12 @@ func TestDaemon_BackfillPersistsIDBeforeFirstBatchAndFailsFast(t *testing.T) {
 			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
 		}},
 	}
-	client := &Client{HTTPClient: srv.Client(), AgentVersion: "0.1.0", AllowInsecureLoopback: true}
+	client := &Client{
+		HTTPClient:            srv.Client(),
+		AgentVersion:          "0.1.0",
+		AllowInsecureLoopback: true,
+		RetryDelays:           []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
+	}
 	d1, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, data1,
 		WithClient(client),
 		WithBackfillOnly(),
@@ -2885,5 +2915,164 @@ func TestDaemon_BackfillPersistsIDBeforeFirstBatchAndFailsFast(t *testing.T) {
 	recs := reloadedStore.List("home-ultra")
 	if len(recs) != 1 || recs[0].AcceptedCount != 100 || recs[0].BackfillID != res2.Groups["home-ultra"].BackfillID {
 		t.Fatalf("expected backfill_id durably persisted on disk after batch 2 503, got %+v", recs)
+	}
+}
+
+func TestDaemon_BackfillProgressAndModTimePreSkip(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/ingest" && r.Method == http.MethodPost {
+			var batch model.IngestBatch
+			if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(model.IngestBatchResponse{
+				AcceptedCount: len(batch.Events),
+				Rejected:      []model.IngestRejectedItem{},
+				ServerTimeUTC: "2026-12-08T08:00:00Z",
+				BackfillID:    batch.BackfillID,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	brainApp := filepath.Join(dir, "brain-app")
+	brainCLI := filepath.Join(dir, "brain-cli")
+	dataDir := filepath.Join(dir, "data")
+
+	since := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
+
+	// Source 1: 2 files totaling 150 events (requires 2 batches: 100 + 50).
+	// File 1a (100 events) has mtime at since-30s (within 1-minute safety margin -> MUST NOT be skipped).
+	file1a := filepath.Join(brainApp, "conv-1a", ".system_generated", "logs", "transcript.jsonl")
+	var sb1a strings.Builder
+	for i := 1; i <= 100; i++ {
+		sb1a.WriteString(fmt.Sprintf(`{"step_index":%d,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":10,"output_tokens":5,"event_ts":"2026-12-08T05:10:00Z"}`+"\n", i))
+	}
+	writeTranscript(t, file1a, sb1a.String())
+	marginTime := since.Add(-30 * time.Second)
+	if err := os.Chtimes(file1a, marginTime, marginTime); err != nil {
+		t.Fatalf("chtimes file1a: %v", err)
+	}
+
+	// File 1b (50 events) has current mtime (newer than since -> parsed).
+	file1b := filepath.Join(brainApp, "conv-1b", ".system_generated", "logs", "transcript.jsonl")
+	var sb1b strings.Builder
+	for i := 1; i <= 50; i++ {
+		sb1b.WriteString(fmt.Sprintf(`{"step_index":%d,"source":"MODEL","status":"DONE","model":"gemini-4-carbon","input_tokens":15,"output_tokens":5,"event_ts":"2026-12-08T06:00:00Z"}`+"\n", i))
+	}
+	writeTranscript(t, file1b, sb1b.String())
+
+	// Source 2: 1 file whose mtime is 2 hours before since (e.g. restored backup or clock correction)
+	// MUST still be parsed so its 06:30Z event inside [since, until) is never silently dropped.
+	oldFile := filepath.Join(brainCLI, "conv-old", ".system_generated", "logs", "transcript.jsonl")
+	writeTranscript(t, oldFile, `{"step_index":1,"source":"MODEL","status":"DONE","model":"gemini-4-neon","input_tokens":999,"output_tokens":9,"event_ts":"2026-12-08T06:30:00Z"}`+"\n")
+	staleTime := since.Add(-2 * time.Hour)
+	if err := os.Chtimes(oldFile, staleTime, staleTime); err != nil {
+		t.Fatalf("chtimes oldFile: %v", err)
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		WatchRoots: []config.WatchRoot{
+			{SourceRootID: "agy_app", ClientApp: "antigravity-app", Path: brainApp, Enabled: true},
+			{SourceRootID: "agy_cli", ClientApp: "antigravity-cli", Path: brainCLI, Enabled: true},
+		},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T04:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state-home-ultra.json"),
+			AccountFilter:  config.AccountFilter{Enabled: true, FamilyEmails: []string{"alice@gmail.com"}, IgnoreGcpTosAccounts: true},
+		}},
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}
+
+	d, err := NewDaemon(cfg, tokens, dataDir,
+		WithClient(newTestClient("0.1.0-test")),
+		WithBackfillOnly(),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var events []BackfillProgress
+	res, err := d.Backfill(context.Background(), BackfillOptions{
+		Since: since,
+		OnProgress: func(p BackfillProgress) {
+			events = append(events, p)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Backfill failed: %v", err)
+	}
+	g := res.Groups["home-ultra"]
+	if g == nil || g.MatchedEvents != 151 || g.AcceptedCount != 151 || g.BatchesSent != 2 {
+		t.Fatalf("unexpected backfill group result (expected 151 events including old-mtime transcript): %+v", g)
+	}
+
+	var discovers, parses, uploads []BackfillProgress
+	stageRank := map[BackfillStage]int{
+		BackfillStageDiscover: 1,
+		BackfillStageParse:    2,
+		BackfillStageUpload:   3,
+	}
+	maxRank := 0
+	for _, ev := range events {
+		rank := stageRank[ev.Stage]
+		if rank == 0 || rank < maxRank {
+			t.Fatalf("invalid or out-of-order stage sequence: %+v (all=%+v)", ev, events)
+		}
+		maxRank = rank
+		switch ev.Stage {
+		case BackfillStageDiscover:
+			discovers = append(discovers, ev)
+		case BackfillStageParse:
+			parses = append(parses, ev)
+		case BackfillStageUpload:
+			uploads = append(uploads, ev)
+		}
+	}
+
+	if len(discovers) != 3 { // initial (0/2) + 2 sources
+		t.Fatalf("expected 3 discover progress events, got %+v", discovers)
+	}
+	lastDisc := discovers[len(discovers)-1]
+	if lastDisc.SourcesDone != 2 || lastDisc.SourcesTotal != 2 || lastDisc.FilesTotal != 3 {
+		t.Fatalf("unexpected final discover progress: %+v", lastDisc)
+	}
+
+	if len(parses) != 4 { // initial (0/3) + 3 files
+		t.Fatalf("expected 4 parse progress events, got %+v", parses)
+	}
+	if parses[0].FilesTotal != 3 || parses[0].FilesDone != 0 {
+		t.Fatalf("expected FilesTotal=3 known before parsing file 1, got %+v", parses[0])
+	}
+	lastParse := parses[len(parses)-1]
+	if lastParse.FilesDone != 3 || lastParse.FilesTotal != 3 || lastParse.FilesSkipped != 0 || lastParse.EventsMatched != 151 {
+		t.Fatalf("unexpected final parse progress: %+v", lastParse)
+	}
+
+	if len(uploads) != 3 { // initial (0/2) + batch 1 + batch 2
+		t.Fatalf("expected 3 upload progress events, got %+v", uploads)
+	}
+	if uploads[0].BatchesDone != 0 || uploads[0].BatchesTotal != 2 || uploads[0].EventsUploaded != 0 || uploads[0].EventsTotal != 151 || uploads[0].GroupID != "home-ultra" {
+		t.Fatalf("unexpected initial upload progress: %+v", uploads[0])
+	}
+	if uploads[1].BatchesDone != 1 || uploads[1].BatchesTotal != 2 || uploads[1].EventsUploaded != 100 || uploads[1].EventsTotal != 151 {
+		t.Fatalf("unexpected batch 1 upload progress: %+v", uploads[1])
+	}
+	if uploads[2].BatchesDone != 2 || uploads[2].BatchesTotal != 2 || uploads[2].EventsUploaded != 151 || uploads[2].EventsTotal != 151 {
+		t.Fatalf("unexpected batch 2 upload progress: %+v", uploads[2])
 	}
 }

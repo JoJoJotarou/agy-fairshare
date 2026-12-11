@@ -149,6 +149,7 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
 			d.mu.Unlock()
 		}
 
+		d.syncClientProxy()
 		if _, err := d.client.Anchor(ctx, hubURL, token, *batch); err != nil {
 			if errors.Is(err, ErrUnauthorized) {
 				d.markGroupRevoked(targetKey)
@@ -320,6 +321,7 @@ func (d *Daemon) ProbeCLIQuotaAnchors(ctx context.Context, force bool) error {
 		d.mu.Unlock()
 	}
 
+	d.syncClientProxy()
 	if _, err := d.client.Anchor(ctx, hubURL, token, *batch); err != nil {
 		if errors.Is(err, ErrUnauthorized) {
 			d.markGroupRevoked(targetKey)

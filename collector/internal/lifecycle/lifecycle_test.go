@@ -1224,3 +1224,269 @@ func TestDoctorRedact_CustomDirProxiesAndT3EmailLabel(t *testing.T) {
 		})
 	}
 }
+
+func TestDoctor_ConfigProxyLabelsAndRedaction(t *testing.T) {
+	homeDir := t.TempDir()
+	dataDir := filepath.Join(homeDir, ".agy-fairshare")
+	if err := os.MkdirAll(filepath.Join(dataDir, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "logs", "collector.log"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dataDir, "config.json")
+
+	// Ensure env vars don't interfere with config proxy resolution.
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"ok":true,"version":"2.1.0"}`)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	runWithProxy := func(proxyURL string, redact bool) DoctorReport {
+		cfg := &config.DeviceConfig{
+			SchemaVersion: model.SchemaVersion,
+			OS:            "macos",
+			ProxyURL:      proxyURL,
+			Groups: []config.GroupBinding{
+				{
+					GroupID:        "home-ultra",
+					HubURL:         "https://hub.corp.example.com",
+					UserID:         "alice",
+					DeviceID:       "alice-mac",
+					EnrolledAt:     "2026-12-08T01:00:00Z",
+					StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+					AccountFilter: config.AccountFilter{
+						Enabled:              true,
+						FamilyEmails:         []string{"alice@gmail.com"},
+						IgnoreGcpTosAccounts: true,
+					},
+				},
+			},
+		}
+		if err := config.SaveConfig(cfgPath, cfg); err != nil {
+			t.Fatal(err)
+		}
+		tokens := &config.TokenStore{Tokens: map[string]string{
+			config.BindingKey("https://hub.corp.example.com", "home-ultra"): "agy_dev_secret_proxy_test",
+		}}
+		if err := config.SaveTokens(config.TokensPathForConfig(cfgPath), tokens); err != nil {
+			t.Fatal(err)
+		}
+		return RunDoctor(context.Background(), DoctorOptions{
+			ConfigPath:   cfgPath,
+			DataDir:      dataDir,
+			HomeDir:      homeDir,
+			GOOS:         "darwin",
+			HTTPClient:   httpClient,
+			RedactEmails: redact,
+			Lang:         i18n.LangEN,
+			ServiceDeps: ServiceDeps{
+				GOOS:       "darwin",
+				HomeDir:    homeDir,
+				DataDir:    dataDir,
+				ConfigPath: cfgPath,
+				RunCmd: func(_ context.Context, _ string, _ ...string) (string, error) {
+					return "not loaded", errors.New("exit 1")
+				},
+			},
+		})
+	}
+
+	findHubDetail := func(rep DoctorReport) string {
+		for _, c := range rep.Checks {
+			if c.Name == "hub" {
+				return c.Detail
+			}
+		}
+		return ""
+	}
+
+	// 1. config:direct
+	repDirect := runWithProxy("direct", false)
+	if detail := findHubDetail(repDirect); !strings.Contains(detail, "proxy=config:direct") {
+		t.Fatalf("expected proxy=config:direct in hub detail, got %q", detail)
+	}
+	repDirectRedact := runWithProxy("direct", true)
+	if detail := findHubDetail(repDirectRedact); !strings.Contains(detail, "proxy=config:direct") {
+		t.Fatalf("expected proxy=config:direct in redacted hub detail, got %q", detail)
+	}
+
+	// 2. Explicit config proxy with userinfo -> userinfo ALWAYS stripped even without --redact, host redacted with --redact.
+	repHTTP := runWithProxy("http://proxyuser:supersecret@proxy.corp.local:8080", false)
+	detailHTTP := findHubDetail(repHTTP)
+	if !strings.Contains(detailHTTP, "proxy=config:http://proxy.corp.local:8080") {
+		t.Fatalf("expected proxy=config:http://proxy.corp.local:8080, got %q", detailHTTP)
+	}
+	if strings.Contains(detailHTTP, "proxyuser") || strings.Contains(detailHTTP, "supersecret") {
+		t.Fatalf("doctor leaked proxy credentials in non-redact output: %q", detailHTTP)
+	}
+
+	repHTTPRedact := runWithProxy("http://proxyuser:supersecret@proxy.corp.local:8080", true)
+	detailHTTPRedact := findHubDetail(repHTTPRedact)
+	if !strings.Contains(detailHTTPRedact, "proxy=config:http://<redacted>") {
+		t.Fatalf("expected proxy=config:http://<redacted>, got %q", detailHTTPRedact)
+	}
+	for _, leak := range []string{"proxy.corp.local", "8080", "proxyuser", "supersecret", "hub.corp.example.com"} {
+		if strings.Contains(detailHTTPRedact, leak) {
+			t.Fatalf("doctor --redact leaked %q in hub detail: %q", leak, detailHTTPRedact)
+		}
+	}
+
+	// 3. socks5h config proxy with --redact
+	repSocksRedact := runWithProxy("socks5h://socksuser:sockspass@socks.corp.local:1080", true)
+	detailSocksRedact := findHubDetail(repSocksRedact)
+	if !strings.Contains(detailSocksRedact, "proxy=config:socks5h://<redacted>") {
+		t.Fatalf("expected proxy=config:socks5h://<redacted>, got %q", detailSocksRedact)
+	}
+	for _, leak := range []string{"socks.corp.local", "1080", "socksuser", "sockspass"} {
+		if strings.Contains(detailSocksRedact, leak) {
+			t.Fatalf("doctor --redact leaked %q in socks5h hub detail: %q", leak, detailSocksRedact)
+		}
+	}
+}
+
+func TestDoctorRedact_MalformedAndSocksProxyCredentials(t *testing.T) {
+	// 1. Direct unit checks for fail-closed redactHubURL.
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{raw: "http://bob:S3cret@host:notaport", want: "http://<redacted>"},
+		{raw: "http://bob:S3cret-9k2yq1xw@corp-proxy.example:8080 ", want: "http://<redacted>"},
+		{raw: "socks://bob:S3cret@proxy.example:1080", want: "socks://<redacted>"},
+		{raw: "http://bob:S3cret@", want: "http://<redacted>"},
+		{raw: "//bob:S3cret@host:8080", want: "<redacted>"},
+		{raw: "not-a-url-bob:S3cret", want: "<redacted>"},
+	} {
+		if got := redactHubURL(tc.raw); got != tc.want {
+			t.Fatalf("redactHubURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	homeDir := t.TempDir()
+	dataDir := filepath.Join(homeDir, ".agy-fairshare")
+	if err := os.MkdirAll(filepath.Join(dataDir, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "logs", "collector.log"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dataDir, "config.json")
+
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		Groups: []config.GroupBinding{
+			{
+				GroupID:        "home-ultra",
+				HubURL:         "https://hub.corp.example.com",
+				UserID:         "alice",
+				DeviceID:       "alice-mac",
+				EnrolledAt:     "2026-12-08T01:00:00Z",
+				StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+				AccountFilter: config.AccountFilter{
+					Enabled:              true,
+					FamilyEmails:         []string{"alice@gmail.com"},
+					IgnoreGcpTosAccounts: true,
+				},
+			},
+		},
+	}
+	if err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	tokens := &config.TokenStore{Tokens: map[string]string{
+		config.BindingKey("https://hub.corp.example.com", "home-ultra"): "agy_dev_secret_malformed_proxy",
+	}}
+	if err := config.SaveTokens(config.TokensPathForConfig(cfgPath), tokens); err != nil {
+		t.Fatal(err)
+	}
+
+	assertNoSecretLeak := func(t *testing.T, rep DoctorReport) {
+		t.Helper()
+		var textBuf bytes.Buffer
+		rep.RenderText(&textBuf)
+		var verboseBuf bytes.Buffer
+		rep.RenderTextVerbose(&verboseBuf, true)
+		jsonBytes, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badToks := []string{"bob", "S3cret", "S3cret-9k2yq1xw", "proxy.example", "corp-proxy.example", "hub.corp.example.com"}
+		for _, c := range rep.Checks {
+			for _, field := range []string{c.Summary, c.Detail, c.FixHint} {
+				for _, bad := range badToks {
+					if strings.Contains(field, bad) {
+						t.Fatalf("doctor --redact leaked %q in check %s (%q)", bad, c.Name, field)
+					}
+				}
+			}
+		}
+		for _, out := range []string{textBuf.String(), verboseBuf.String(), string(jsonBytes)} {
+			for _, bad := range badToks {
+				if strings.Contains(out, bad) {
+					t.Fatalf("doctor --redact leaked %q in output:\n%s", bad, out)
+				}
+			}
+		}
+	}
+
+	svcDeps := ServiceDeps{
+		GOOS:       "darwin",
+		HomeDir:    homeDir,
+		DataDir:    dataDir,
+		ConfigPath: cfgPath,
+		RunCmd: func(_ context.Context, _ string, _ ...string) (string, error) {
+			return "not loaded", errors.New("exit 1")
+		},
+	}
+
+	// 2. Real client path with malformed credential-bearing HTTPS_PROXY (fails in proxy resolver without network IO).
+	t.Run("real_client_malformed_HTTPS_PROXY", func(t *testing.T) {
+		t.Setenv("HTTPS_PROXY", "http://bob:S3cret@host:notaport")
+		rep := RunDoctor(context.Background(), DoctorOptions{
+			ConfigPath:   cfgPath,
+			DataDir:      dataDir,
+			HomeDir:      homeDir,
+			GOOS:         "darwin",
+			RedactEmails: true,
+			Lang:         i18n.LangEN,
+			ServiceDeps:  svcDeps,
+		})
+		assertNoSecretLeak(t, rep)
+	})
+
+	// 3. socks:// credential-bearing proxy + transport error echoing raw malformed and socks:// URLs.
+	t.Run("socks_scheme_and_transport_error_with_credentials", func(t *testing.T) {
+		t.Setenv("HTTPS_PROXY", "socks://bob:S3cret@proxy.example:1080")
+		errClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return nil, errors.New(`proxyconnect tcp: socks://bob:S3cret@proxy.example:1080; bad="http://bob:S3cret-9k2yq1xw@corp-proxy.example:8080 "; fallback="ftp://bob:S3cret@proxy.example:21"`)
+			}),
+		}
+		rep := RunDoctor(context.Background(), DoctorOptions{
+			ConfigPath:   cfgPath,
+			DataDir:      dataDir,
+			HomeDir:      homeDir,
+			GOOS:         "darwin",
+			HTTPClient:   errClient,
+			RedactEmails: true,
+			Lang:         i18n.LangEN,
+			ServiceDeps:  svcDeps,
+		})
+		assertNoSecretLeak(t, rep)
+	})
+}

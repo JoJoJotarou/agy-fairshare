@@ -35,6 +35,7 @@ const (
 	KeyUsageCmdStatus        Key = "cli.usage_cmd_status"
 	KeyUsageCmdDoctor        Key = "cli.usage_cmd_doctor"
 	KeyUsageCmdService       Key = "cli.usage_cmd_service"
+	KeyUsageCmdProxy         Key = "cli.usage_cmd_proxy"
 	KeyUsageCmdBackfill      Key = "cli.usage_cmd_backfill"
 	KeyUsageCmdBackfillList  Key = "cli.usage_cmd_backfill_list"
 	KeyUsageCmdBackfillRb    Key = "cli.usage_cmd_backfill_rb"
@@ -115,49 +116,54 @@ const (
 	KeyServiceNoLogs           Key = "service.no_logs"
 
 	// Backfill
-	KeyBackfillErrListAndRb       Key = "backfill.err_list_and_rb"
-	KeyBackfillErrCombo           Key = "backfill.err_combo"
-	KeyBackfillErrSinceAndDays    Key = "backfill.err_since_and_days"
-	KeyBackfillErrSinceReq        Key = "backfill.err_since_req"
-	KeyBackfillErrInvalidDays     Key = "backfill.err_invalid_days"
-	KeyBackfillErrInvalidSince    Key = "backfill.err_invalid_since"
-	KeyBackfillErrInvalidUntil    Key = "backfill.err_invalid_until"
-	KeyBackfillErrUntilAfterSince Key = "backfill.err_until_after_since"
-	KeyBackfillErrInitDaemon      Key = "backfill.err_init_daemon"
-	KeyBackfillErrRollback        Key = "backfill.err_rollback"
-	KeyBackfillErrRun             Key = "backfill.err_run"
-	KeyBackfillErrEncodeJSON      Key = "backfill.err_encode_json"
-	KeyBackfillListEmpty          Key = "backfill.list_empty"
-	KeyBackfillListHeader         Key = "backfill.list_header"
-	KeyBackfillListStatusActive   Key = "backfill.list_status_active"
-	KeyBackfillListStatusRolled   Key = "backfill.list_status_rolled"
-	KeyBackfillListItem           Key = "backfill.list_item"
-	KeyBackfillRollbackDone       Key = "backfill.rollback_done"
-	KeyBackfillDryRunHeader       Key = "backfill.dry_run_header"
-	KeyBackfillDoneHeader         Key = "backfill.done_header"
-	KeyBackfillNoEvents           Key = "backfill.no_events"
-	KeyBackfillDryRunGroup        Key = "backfill.dry_run_group"
-	KeyBackfillRevokedGroup       Key = "backfill.revoked_group"
-	KeyBackfillGroupSummary       Key = "backfill.group_summary"
-	KeyBackfillGroupExtraCounts   Key = "backfill.group_extra_counts"
-	KeyBackfillUndoHint           Key = "backfill.undo_hint"
-	KeyBackfillSourceItem         Key = "backfill.source_item"
-	KeyBackfillSourcesLine        Key = "backfill.sources_line"
-	KeyBackfillSkippedFiles       Key = "backfill.skipped_files"
-	KeyBackfillSkippedSources     Key = "backfill.skipped_sources"
-	KeyBackfillRangeSince         Key = "backfill.range_since"
-	KeyBackfillSourceAll          Key = "backfill.source_all"
-	KeyBackfillReasonUnmatched    Key = "backfill.reason_unmatched"
-	KeyBackfillReasonGcpTos       Key = "backfill.reason_gcp_tos"
-	KeyBackfillReasonCLIToken     Key = "backfill.reason_cli_token"
-	KeyBackfillReasonT3Token      Key = "backfill.reason_t3_token"
-	KeyBackfillReasonNotLoggedIn  Key = "backfill.reason_not_logged_in"
-	KeyBackfillReasonGroupFilter  Key = "backfill.reason_group_filtered"
-	KeyBackfillReasonNoTranscript Key = "backfill.reason_no_transcripts"
+	KeyBackfillErrListAndRb         Key = "backfill.err_list_and_rb"
+	KeyBackfillErrCombo             Key = "backfill.err_combo"
+	KeyBackfillErrSinceAndDays      Key = "backfill.err_since_and_days"
+	KeyBackfillErrSinceReq          Key = "backfill.err_since_req"
+	KeyBackfillErrInvalidDays       Key = "backfill.err_invalid_days"
+	KeyBackfillErrInvalidSince      Key = "backfill.err_invalid_since"
+	KeyBackfillErrInvalidUntil      Key = "backfill.err_invalid_until"
+	KeyBackfillErrUntilAfterSince   Key = "backfill.err_until_after_since"
+	KeyBackfillErrInitDaemon        Key = "backfill.err_init_daemon"
+	KeyBackfillErrRollback          Key = "backfill.err_rollback"
+	KeyBackfillErrRun               Key = "backfill.err_run"
+	KeyBackfillErrEncodeJSON        Key = "backfill.err_encode_json"
+	KeyBackfillListEmpty            Key = "backfill.list_empty"
+	KeyBackfillListHeader           Key = "backfill.list_header"
+	KeyBackfillListStatusActive     Key = "backfill.list_status_active"
+	KeyBackfillListStatusRolled     Key = "backfill.list_status_rolled"
+	KeyBackfillListItem             Key = "backfill.list_item"
+	KeyBackfillRollbackDone         Key = "backfill.rollback_done"
+	KeyBackfillDryRunHeader         Key = "backfill.dry_run_header"
+	KeyBackfillDoneHeader           Key = "backfill.done_header"
+	KeyBackfillNoEvents             Key = "backfill.no_events"
+	KeyBackfillDryRunGroup          Key = "backfill.dry_run_group"
+	KeyBackfillRevokedGroup         Key = "backfill.revoked_group"
+	KeyBackfillGroupSummary         Key = "backfill.group_summary"
+	KeyBackfillGroupExtraCounts     Key = "backfill.group_extra_counts"
+	KeyBackfillUndoHint             Key = "backfill.undo_hint"
+	KeyBackfillSourceItem           Key = "backfill.source_item"
+	KeyBackfillSourcesLine          Key = "backfill.sources_line"
+	KeyBackfillSkippedFiles         Key = "backfill.skipped_files"
+	KeyBackfillSkippedSources       Key = "backfill.skipped_sources"
+	KeyBackfillRangeSince           Key = "backfill.range_since"
+	KeyBackfillSourceAll            Key = "backfill.source_all"
+	KeyBackfillReasonUnmatched      Key = "backfill.reason_unmatched"
+	KeyBackfillReasonGcpTos         Key = "backfill.reason_gcp_tos"
+	KeyBackfillReasonCLIToken       Key = "backfill.reason_cli_token"
+	KeyBackfillReasonT3Token        Key = "backfill.reason_t3_token"
+	KeyBackfillReasonNotLoggedIn    Key = "backfill.reason_not_logged_in"
+	KeyBackfillReasonGroupFilter    Key = "backfill.reason_group_filtered"
+	KeyBackfillReasonNoTranscript   Key = "backfill.reason_no_transcripts"
+	KeyBackfillProgressDiscover     Key = "backfill.progress_discover"
+	KeyBackfillProgressParse        Key = "backfill.progress_parse"
+	KeyBackfillProgressParseSkipped Key = "backfill.progress_parse_skipped"
+	KeyBackfillProgressUpload       Key = "backfill.progress_upload"
 
 	// Enroll
 	KeyEnrollErrRequired      Key = "enroll.err_required"
 	KeyEnrollErrInvalidHub    Key = "enroll.err_invalid_hub"
+	KeyEnrollErrInvalidProxy  Key = "enroll.err_invalid_proxy"
 	KeyEnrollErrFailed        Key = "enroll.err_failed"
 	KeyEnrollErrEmailConflict Key = "enroll.err_email_conflict"
 	KeyEnrollErrCLIConflict   Key = "enroll.err_cli_conflict"
@@ -219,6 +225,28 @@ const (
 	KeyRunOnceDone      Key = "run.once_done"
 	KeyRunDaemonStart   Key = "run.daemon_start"
 	KeyRunDaemonStop    Key = "run.daemon_stop"
+
+	// Proxy
+	KeyProxyUsage              Key = "proxy.usage"
+	KeyProxyErrUnknownAction   Key = "proxy.err_unknown_action"
+	KeyProxyErrSetRequiresVal  Key = "proxy.err_set_requires_val"
+	KeyProxyErrExtraArgs       Key = "proxy.err_extra_args"
+	KeyProxyErrInvalidProxy    Key = "proxy.err_invalid_proxy"
+	KeyProxyErrLock            Key = "proxy.err_lock"
+	KeyProxyErrEncodeJSON      Key = "proxy.err_encode_json"
+	KeyProxyStatusModeAuto     Key = "proxy.status_mode_auto"
+	KeyProxyStatusModeDirect   Key = "proxy.status_mode_direct"
+	KeyProxyStatusModeExplicit Key = "proxy.status_mode_explicit"
+	KeyProxyStatusModeInvalid  Key = "proxy.status_mode_invalid"
+	KeyProxyStatusNoHubs       Key = "proxy.status_no_hubs"
+	KeyProxyStatusHubsHeader   Key = "proxy.status_hubs_header"
+	KeyProxyStatusHubDirect    Key = "proxy.status_hub_direct"
+	KeyProxyStatusHubProxy     Key = "proxy.status_hub_proxy"
+	KeyProxyStatusHubError     Key = "proxy.status_hub_error"
+	KeyProxySetDoneDirect      Key = "proxy.set_done_direct"
+	KeyProxySetDoneURL         Key = "proxy.set_done_url"
+	KeyProxyClearDone          Key = "proxy.clear_done"
+	KeyProxyRestartHint        Key = "proxy.restart_hint"
 
 	// Doctor
 	KeyDoctorErrEncodeJSON       Key = "doctor.err_encode_json"
@@ -317,10 +345,11 @@ var catalog = map[Lang]map[Key]string{
 		KeyUsageHeader:           "agy-fairshare — Zero-CGO Antigravity Family Fairshare Collector & CLI",
 		KeyUsageSubheader:        "Usage:\n  agy-fairshare [--lang zh|en] <command> [options]",
 		KeyUsageCommandsTitle:    "Commands:",
-		KeyUsageCmdEnroll:        "  agy-fairshare enroll           --hub <url> --code <code> [--device-id <id>] [--non-interactive] [--trust-cli] [--config <path>]",
+		KeyUsageCmdEnroll:        "  agy-fairshare enroll           --hub <url> --code <code> [--device-id <id>] [--proxy <url|direct>] [--non-interactive] [--trust-cli] [--config <path>]",
 		KeyUsageCmdStatus:        "  agy-fairshare status           [--config <path>] [--group <id>] [--verbose|-v] [--json]",
 		KeyUsageCmdDoctor:        "  agy-fairshare doctor           [--config <path>] [--redact] [--verbose|-v] [--json]",
 		KeyUsageCmdService:       "  agy-fairshare service          <install|uninstall|start|stop|restart|status|logs> [--config <path>] [-n <lines>] [--json]",
+		KeyUsageCmdProxy:         "  agy-fairshare proxy            [status|set <url|direct>|clear] [--config <path>] [--json]",
 		KeyUsageCmdBackfill:      "  agy-fairshare backfill         --since <RFC3339> | --days <n> [--until <RFC3339>] [--source <s1,s2>] [--group <id>] [--owned-only] [--dry-run] [--json] [--config <path>]",
 		KeyUsageCmdBackfillList:  "  agy-fairshare backfill         --list [--group <id>] [--json] [--config <path>]",
 		KeyUsageCmdBackfillRb:    "  agy-fairshare backfill         --rollback <backfill_id> [--group <id>] [--json] [--config <path>]",
@@ -398,48 +427,53 @@ var catalog = map[Lang]map[Key]string{
 		KeyServiceStatusHint:       "Hint: %s",
 		KeyServiceNoLogs:           "No logs found at %s",
 
-		KeyBackfillErrListAndRb:       "error: --list and --rollback cannot be used together",
-		KeyBackfillErrCombo:           "error: --list/--rollback cannot be combined with --since, --days, --until, --source, --owned-only, or --dry-run",
-		KeyBackfillErrSinceAndDays:    "error: --since and --days cannot be used together",
-		KeyBackfillErrSinceReq:        "error: --since <RFC3339> or --days <n> is required (or use --list / --rollback <backfill_id>)",
-		KeyBackfillErrInvalidDays:     "error: --days must be an integer between 1 and 3650",
-		KeyBackfillErrInvalidSince:    "invalid --since timestamp %q (expected RFC3339): %v",
-		KeyBackfillErrInvalidUntil:    "invalid --until timestamp %q (expected RFC3339): %v",
-		KeyBackfillErrUntilAfterSince: "error: --until must be after --since",
-		KeyBackfillErrInitDaemon:      "init daemon failed: %v",
-		KeyBackfillErrRollback:        "rollback failed: %v",
-		KeyBackfillErrRun:             "backfill failed: %v",
-		KeyBackfillErrEncodeJSON:      "encode backfill json: %v",
-		KeyBackfillListEmpty:          "No local backfill history found.",
-		KeyBackfillListHeader:         "Local backfill history (%d record(s)):",
-		KeyBackfillListStatusActive:   "active",
-		KeyBackfillListStatusRolled:   "rolled back (%s, deleted %d)",
-		KeyBackfillListItem:           "  %s  group=%s  %s  sources=%s  uploaded=%d existed=%d ignored=%d  created=%s  status=%s",
-		KeyBackfillRollbackDone:       "Rolled back backfill %s for group %s (deleted %d events, server time %s)",
-		KeyBackfillDryRunHeader:       "[DRY RUN] Backfill %s (no data uploaded)",
-		KeyBackfillDoneHeader:         "Backfill complete %s",
-		KeyBackfillNoEvents:           "  No matching events found.",
-		KeyBackfillDryRunGroup:        "  Group %s: scanned %d events (%s .. %s)",
-		KeyBackfillRevokedGroup:       "  Group %s: scanned %d events — device token revoked (HTTP 401)",
-		KeyBackfillGroupSummary:       "  Group %s — Scanned %d events: %d uploaded, %d already existed (skipped)",
-		KeyBackfillGroupExtraCounts:   " (ignored %d, rejected %d)",
-		KeyBackfillUndoHint:           "    Undo this backfill: agy-fairshare backfill --rollback %s",
-		KeyBackfillSourceItem:         "%s=%d (%d conversations, %d owned / %d unowned)",
-		KeyBackfillSourcesLine:        "    Sources: %s",
-		KeyBackfillSkippedFiles:       "  Skipped files: conflict=%d, owned-only=%d",
-		KeyBackfillSkippedSources:     "  Skipped sources: %s",
-		KeyBackfillRangeSince:         "since %s",
-		KeyBackfillSourceAll:          "all",
-		KeyBackfillReasonUnmatched:    "account unmatched",
-		KeyBackfillReasonGcpTos:       "GCP ToS ignored",
-		KeyBackfillReasonCLIToken:     "CLI token missing",
-		KeyBackfillReasonT3Token:      "T3 token missing",
-		KeyBackfillReasonNotLoggedIn:  "not logged in",
-		KeyBackfillReasonGroupFilter:  "filtered by group",
-		KeyBackfillReasonNoTranscript: "no transcripts",
+		KeyBackfillErrListAndRb:         "error: --list and --rollback cannot be used together",
+		KeyBackfillErrCombo:             "error: --list/--rollback cannot be combined with --since, --days, --until, --source, --owned-only, or --dry-run",
+		KeyBackfillErrSinceAndDays:      "error: --since and --days cannot be used together",
+		KeyBackfillErrSinceReq:          "error: --since <RFC3339> or --days <n> is required (or use --list / --rollback <backfill_id>)",
+		KeyBackfillErrInvalidDays:       "error: --days must be an integer between 1 and 3650",
+		KeyBackfillErrInvalidSince:      "invalid --since timestamp %q (expected RFC3339): %v",
+		KeyBackfillErrInvalidUntil:      "invalid --until timestamp %q (expected RFC3339): %v",
+		KeyBackfillErrUntilAfterSince:   "error: --until must be after --since",
+		KeyBackfillErrInitDaemon:        "init daemon failed: %v",
+		KeyBackfillErrRollback:          "rollback failed: %v",
+		KeyBackfillErrRun:               "backfill failed: %v",
+		KeyBackfillErrEncodeJSON:        "encode backfill json: %v",
+		KeyBackfillListEmpty:            "No local backfill history found.",
+		KeyBackfillListHeader:           "Local backfill history (%d record(s)):",
+		KeyBackfillListStatusActive:     "active",
+		KeyBackfillListStatusRolled:     "rolled back (%s, deleted %d)",
+		KeyBackfillListItem:             "  %s  group=%s  %s  sources=%s  uploaded=%d existed=%d ignored=%d  created=%s  status=%s",
+		KeyBackfillRollbackDone:         "Rolled back backfill %s for group %s (deleted %d events, server time %s)",
+		KeyBackfillDryRunHeader:         "[DRY RUN] Backfill %s (no data uploaded)",
+		KeyBackfillDoneHeader:           "Backfill complete %s",
+		KeyBackfillNoEvents:             "  No matching events found.",
+		KeyBackfillDryRunGroup:          "  Group %s: scanned %d events (%s .. %s)",
+		KeyBackfillRevokedGroup:         "  Group %s: scanned %d events — device token revoked (HTTP 401)",
+		KeyBackfillGroupSummary:         "  Group %s — Scanned %d events: %d uploaded, %d already existed (skipped)",
+		KeyBackfillGroupExtraCounts:     " (ignored %d, rejected %d)",
+		KeyBackfillUndoHint:             "    Undo this backfill: agy-fairshare backfill --rollback %s",
+		KeyBackfillSourceItem:           "%s=%d (%d conversations, %d owned / %d unowned)",
+		KeyBackfillSourcesLine:          "    Sources: %s",
+		KeyBackfillSkippedFiles:         "  Skipped files: conflict=%d, owned-only=%d",
+		KeyBackfillSkippedSources:       "  Skipped sources: %s",
+		KeyBackfillRangeSince:           "since %s",
+		KeyBackfillSourceAll:            "all",
+		KeyBackfillReasonUnmatched:      "account unmatched",
+		KeyBackfillReasonGcpTos:         "GCP ToS ignored",
+		KeyBackfillReasonCLIToken:       "CLI token missing",
+		KeyBackfillReasonT3Token:        "T3 token missing",
+		KeyBackfillReasonNotLoggedIn:    "not logged in",
+		KeyBackfillReasonGroupFilter:    "filtered by group",
+		KeyBackfillReasonNoTranscript:   "no transcripts",
+		KeyBackfillProgressDiscover:     "[%d/%d] Discovering log sources (%d/%d) · %d transcript file(s) found...",
+		KeyBackfillProgressParse:        "[%d/%d] Parsing transcripts (%d/%d files) · %d event(s) matched...",
+		KeyBackfillProgressParseSkipped: "[%d/%d] Parsing transcripts (%d/%d files, %d skipped) · %d event(s) matched...",
+		KeyBackfillProgressUpload:       "[%d/%d] Uploading events (%d/%d batches · %d/%d events)...",
 
 		KeyEnrollErrRequired:      "error: --hub and --code are required",
 		KeyEnrollErrInvalidHub:    "error: invalid --hub URL: %v",
+		KeyEnrollErrInvalidProxy:  "error: invalid --proxy value: %v",
 		KeyEnrollErrFailed:        "enroll failed: %v",
 		KeyEnrollErrEmailConflict: "error: Google email %q is already bound to group %q (%s); a single Google account can only belong to one family group",
 		KeyEnrollErrCLIConflict:   "error: antigravity-cli is already trusted by group %q (%s)",
@@ -497,6 +531,27 @@ var catalog = map[Lang]map[Key]string{
 		KeyRunOnceDone:      "Sync pass completed.",
 		KeyRunDaemonStart:   "[agy-fairshare] starting collector daemon for %d group(s)",
 		KeyRunDaemonStop:    "daemon stopped: %v",
+
+		KeyProxyUsage:              "Usage:\n  agy-fairshare proxy [status] [--config <path>] [--json]\n  agy-fairshare proxy set <url|direct> [--config <path>] [--json]\n  agy-fairshare proxy clear [--config <path>] [--json]",
+		KeyProxyErrUnknownAction:   "unknown proxy action %q (expected status|set|clear)",
+		KeyProxyErrSetRequiresVal:  "error: `proxy set` requires <url|direct> (e.g. http://127.0.0.1:7890, socks5://127.0.0.1:7891, or direct)",
+		KeyProxyErrExtraArgs:       "error: unexpected extra positional arguments",
+		KeyProxyErrInvalidProxy:    "error: invalid proxy value: %v",
+		KeyProxyErrLock:            "error: %v (if the collector service is running, stop it first via `agy-fairshare service stop`)",
+		KeyProxyErrEncodeJSON:      "encode proxy json: %v",
+		KeyProxyStatusModeAuto:     "Proxy mode: auto (env -> OS system proxy -> direct)",
+		KeyProxyStatusModeDirect:   "Proxy mode: direct (bypasses OS system proxy; env proxy still applies if set)",
+		KeyProxyStatusModeExplicit: "Proxy mode: %s (env proxy still takes precedence if set)",
+		KeyProxyStatusModeInvalid:  "Proxy mode: invalid (check `proxy_url` in config.json)",
+		KeyProxyStatusNoHubs:       "Enrolled Hubs: none",
+		KeyProxyStatusHubsHeader:   "Effective proxy per Hub:",
+		KeyProxyStatusHubDirect:    "  %s -> direct (source: %s)",
+		KeyProxyStatusHubProxy:     "  %s -> %s (source: %s)",
+		KeyProxyStatusHubError:     "  %s -> invalid (%v)",
+		KeyProxySetDoneDirect:      "Saved config proxy mode: direct (OS system proxy bypassed).",
+		KeyProxySetDoneURL:         "Saved config proxy URL: %s",
+		KeyProxyClearDone:          "Cleared config proxy override; restored auto mode (env -> OS system proxy -> direct).",
+		KeyProxyRestartHint:        "Note: If the background service is running, run `agy-fairshare service restart` to apply changes.",
 
 		KeyDoctorErrEncodeJSON:       "encode doctor json: %v",
 		KeyDoctorStatusAllOK:         "All checks passed",
@@ -592,10 +647,11 @@ var catalog = map[Lang]map[Key]string{
 		KeyUsageHeader:           "agy-fairshare — 零依赖 Antigravity 家庭组配额分摊采集器与命令行工具",
 		KeyUsageSubheader:        "用法：\n  agy-fairshare [--lang zh|en] <子命令> [参数]",
 		KeyUsageCommandsTitle:    "可用子命令：",
-		KeyUsageCmdEnroll:        "  agy-fairshare enroll           --hub <url> --code <code> [--device-id <id>] [--non-interactive] [--trust-cli] [--config <path>]   绑定设备到家庭组",
+		KeyUsageCmdEnroll:        "  agy-fairshare enroll           --hub <url> --code <code> [--device-id <id>] [--proxy <url|direct>] [--non-interactive] [--trust-cli] [--config <path>]   绑定设备到家庭组",
 		KeyUsageCmdStatus:        "  agy-fairshare status           [--config <path>] [--group <id>] [--verbose|-v] [--json]                                         查看个人与全池配额进度",
 		KeyUsageCmdDoctor:        "  agy-fairshare doctor           [--config <path>] [--redact] [--verbose|-v] [--json]                                              全面体检配置、账号归属与服务状态",
 		KeyUsageCmdService:       "  agy-fairshare service          <install|uninstall|start|stop|restart|status|logs> [--config <path>] [-n <lines>] [--json]        管理后台自动同步服务",
+		KeyUsageCmdProxy:         "  agy-fairshare proxy            [status|set <url|direct>|clear] [--config <path>] [--json]                                        查看或配置显式代理",
 		KeyUsageCmdBackfill:      "  agy-fairshare backfill         --since <RFC3339> | --days <n> [--until <RFC3339>] [--source <s1,s2>] [--group <id>] [--owned-only] [--dry-run] [--json] [--config <path>]   补传历史用量",
 		KeyUsageCmdBackfillList:  "  agy-fairshare backfill         --list [--group <id>] [--json] [--config <path>]                                                  查看本地补传历史",
 		KeyUsageCmdBackfillRb:    "  agy-fairshare backfill         --rollback <backfill_id> [--group <id>] [--json] [--config <path>]                                撤销指定补传",
@@ -673,48 +729,53 @@ var catalog = map[Lang]map[Key]string{
 		KeyServiceStatusHint:       "提示：%s",
 		KeyServiceNoLogs:           "暂无日志文件（路径：%s）",
 
-		KeyBackfillErrListAndRb:       "参数错误：--list 与 --rollback 不能同时使用",
-		KeyBackfillErrCombo:           "参数错误：--list / --rollback 不能与 --since、--days、--until、--source、--owned-only 或 --dry-run 同时使用",
-		KeyBackfillErrSinceAndDays:    "参数错误：--since 与 --days 不能同时使用",
-		KeyBackfillErrSinceReq:        "参数错误：请指定 --since <RFC3339> 或 --days <天数>（或使用 --list / --rollback <backfill_id>）",
-		KeyBackfillErrInvalidDays:     "参数错误：--days 必须为 1 到 3650 之间的整数",
-		KeyBackfillErrInvalidSince:    "--since 时间格式无效 %q（需为 RFC3339 格式）：%v",
-		KeyBackfillErrInvalidUntil:    "--until 时间格式无效 %q（需为 RFC3339 格式）：%v",
-		KeyBackfillErrUntilAfterSince: "参数错误：--until 必须晚于 --since",
-		KeyBackfillErrInitDaemon:      "初始化采集器失败：%v",
-		KeyBackfillErrRollback:        "撤销补传失败：%v",
-		KeyBackfillErrRun:             "补传失败：%v",
-		KeyBackfillErrEncodeJSON:      "输出补传 JSON 失败：%v",
-		KeyBackfillListEmpty:          "暂无本地补传记录。",
-		KeyBackfillListHeader:         "本地补传记录（共 %d 条）：",
-		KeyBackfillListStatusActive:   "已生效",
-		KeyBackfillListStatusRolled:   "已撤销（%s，已删除 %d 条）",
-		KeyBackfillListItem:           "  %s  家庭组=%s  %s  来源=%s  新传=%d 已存在=%d 忽略=%d  时间=%s  状态=%s",
-		KeyBackfillRollbackDone:       "已撤销补传 %s（家庭组 %s · 已删除 %d 条记录 · 服务端时间 %s）",
-		KeyBackfillDryRunHeader:       "[预览模式] 补传范围 %s（不会上传任何数据）",
-		KeyBackfillDoneHeader:         "补传完成 %s",
-		KeyBackfillNoEvents:           "  未扫描到符合条件的用量记录。",
-		KeyBackfillDryRunGroup:        "  家庭组 %s：共扫描到 %d 条待补传记录（时间范围 %s .. %s）",
-		KeyBackfillRevokedGroup:       "  家庭组 %s：扫描到 %d 条记录 — 设备凭证已吊销（HTTP 401）",
-		KeyBackfillGroupSummary:       "  家庭组 %s — 共扫描到 %d 条记录：新补传 %d 条，已存在跳过 %d 条",
-		KeyBackfillGroupExtraCounts:   "（忽略 %d 条，拒绝 %d 条）",
-		KeyBackfillUndoHint:           "    撤销本次补传：agy-fairshare backfill --rollback %s",
-		KeyBackfillSourceItem:         "%s=%d 条（%d 个会话，已确认归属 %d 条 / 未标记 %d 条）",
-		KeyBackfillSourcesLine:        "    数据来源：%s",
-		KeyBackfillSkippedFiles:       "  已跳过文件：账号冲突=%d，仅限已归属=%d",
-		KeyBackfillSkippedSources:     "  已跳过数据源：%s",
-		KeyBackfillRangeSince:         "自 %s 起",
-		KeyBackfillSourceAll:          "全部",
-		KeyBackfillReasonUnmatched:    "账号未匹配",
-		KeyBackfillReasonGcpTos:       "已忽略 GCP ToS 账号",
-		KeyBackfillReasonCLIToken:     "缺少 CLI 凭证",
-		KeyBackfillReasonT3Token:      "缺少 T3 凭证",
-		KeyBackfillReasonNotLoggedIn:  "未登录",
-		KeyBackfillReasonGroupFilter:  "已被家庭组过滤",
-		KeyBackfillReasonNoTranscript: "无对话记录",
+		KeyBackfillErrListAndRb:         "参数错误：--list 与 --rollback 不能同时使用",
+		KeyBackfillErrCombo:             "参数错误：--list / --rollback 不能与 --since、--days、--until、--source、--owned-only 或 --dry-run 同时使用",
+		KeyBackfillErrSinceAndDays:      "参数错误：--since 与 --days 不能同时使用",
+		KeyBackfillErrSinceReq:          "参数错误：请指定 --since <RFC3339> 或 --days <天数>（或使用 --list / --rollback <backfill_id>）",
+		KeyBackfillErrInvalidDays:       "参数错误：--days 必须为 1 到 3650 之间的整数",
+		KeyBackfillErrInvalidSince:      "--since 时间格式无效 %q（需为 RFC3339 格式）：%v",
+		KeyBackfillErrInvalidUntil:      "--until 时间格式无效 %q（需为 RFC3339 格式）：%v",
+		KeyBackfillErrUntilAfterSince:   "参数错误：--until 必须晚于 --since",
+		KeyBackfillErrInitDaemon:        "初始化采集器失败：%v",
+		KeyBackfillErrRollback:          "撤销补传失败：%v",
+		KeyBackfillErrRun:               "补传失败：%v",
+		KeyBackfillErrEncodeJSON:        "输出补传 JSON 失败：%v",
+		KeyBackfillListEmpty:            "暂无本地补传记录。",
+		KeyBackfillListHeader:           "本地补传记录（共 %d 条）：",
+		KeyBackfillListStatusActive:     "已生效",
+		KeyBackfillListStatusRolled:     "已撤销（%s，已删除 %d 条）",
+		KeyBackfillListItem:             "  %s  家庭组=%s  %s  来源=%s  新传=%d 已存在=%d 忽略=%d  时间=%s  状态=%s",
+		KeyBackfillRollbackDone:         "已撤销补传 %s（家庭组 %s · 已删除 %d 条记录 · 服务端时间 %s）",
+		KeyBackfillDryRunHeader:         "[预览模式] 补传范围 %s（不会上传任何数据）",
+		KeyBackfillDoneHeader:           "补传完成 %s",
+		KeyBackfillNoEvents:             "  未扫描到符合条件的用量记录。",
+		KeyBackfillDryRunGroup:          "  家庭组 %s：共扫描到 %d 条待补传记录（时间范围 %s .. %s）",
+		KeyBackfillRevokedGroup:         "  家庭组 %s：扫描到 %d 条记录 — 设备凭证已吊销（HTTP 401）",
+		KeyBackfillGroupSummary:         "  家庭组 %s — 共扫描到 %d 条记录：新补传 %d 条，已存在跳过 %d 条",
+		KeyBackfillGroupExtraCounts:     "（忽略 %d 条，拒绝 %d 条）",
+		KeyBackfillUndoHint:             "    撤销本次补传：agy-fairshare backfill --rollback %s",
+		KeyBackfillSourceItem:           "%s=%d 条（%d 个会话，已确认归属 %d 条 / 未标记 %d 条）",
+		KeyBackfillSourcesLine:          "    数据来源：%s",
+		KeyBackfillSkippedFiles:         "  已跳过文件：账号冲突=%d，仅限已归属=%d",
+		KeyBackfillSkippedSources:       "  已跳过数据源：%s",
+		KeyBackfillRangeSince:           "自 %s 起",
+		KeyBackfillSourceAll:            "全部",
+		KeyBackfillReasonUnmatched:      "账号未匹配",
+		KeyBackfillReasonGcpTos:         "已忽略 GCP ToS 账号",
+		KeyBackfillReasonCLIToken:       "缺少 CLI 凭证",
+		KeyBackfillReasonT3Token:        "缺少 T3 凭证",
+		KeyBackfillReasonNotLoggedIn:    "未登录",
+		KeyBackfillReasonGroupFilter:    "已被家庭组过滤",
+		KeyBackfillReasonNoTranscript:   "无对话记录",
+		KeyBackfillProgressDiscover:     "[%d/%d] 扫描日志源 (%d/%d) · 已发现 %d 个记录文件...",
+		KeyBackfillProgressParse:        "[%d/%d] 解析日志 (%d/%d 文件) · 已匹配 %d 条...",
+		KeyBackfillProgressParseSkipped: "[%d/%d] 解析日志 (%d/%d 文件，跳过 %d) · 已匹配 %d 条...",
+		KeyBackfillProgressUpload:       "[%d/%d] 上传数据 (%d/%d 批 · %d/%d 条)...",
 
 		KeyEnrollErrRequired:      "参数错误：必须提供 --hub 和 --code",
 		KeyEnrollErrInvalidHub:    "参数错误：无效的 --hub 地址：%v",
+		KeyEnrollErrInvalidProxy:  "参数错误：无效的 --proxy 配置：%v",
 		KeyEnrollErrFailed:        "设备绑定失败：%v",
 		KeyEnrollErrEmailConflict: "错误：Google 邮箱 %q 已绑定到家庭组 %q（%s）；同一 Google 账号只能加入一个家庭组",
 		KeyEnrollErrCLIConflict:   "错误：antigravity-cli 已被家庭组 %q（%s）设为信任单账号客户端",
@@ -772,6 +833,27 @@ var catalog = map[Lang]map[Key]string{
 		KeyRunOnceDone:      "单次同步已完成。",
 		KeyRunDaemonStart:   "[agy-fairshare] 正在启动后台采集器，共监听 %d 个家庭组",
 		KeyRunDaemonStop:    "后台采集器已退出：%v",
+
+		KeyProxyUsage:              "用法：\n  agy-fairshare proxy [status] [--config <path>] [--json]\n  agy-fairshare proxy set <url|direct> [--config <path>] [--json]\n  agy-fairshare proxy clear [--config <path>] [--json]",
+		KeyProxyErrUnknownAction:   "未知 proxy 操作 %q（可选 status|set|clear）",
+		KeyProxyErrSetRequiresVal:  "参数错误：`proxy set` 需要指定 <url|direct>（例如 http://127.0.0.1:7890、socks5://127.0.0.1:7891 或 direct）",
+		KeyProxyErrExtraArgs:       "参数错误：存在多余的位置参数",
+		KeyProxyErrInvalidProxy:    "参数错误：无效的代理地址：%v",
+		KeyProxyErrLock:            "错误：%v（若后台采集服务正在运行，请先执行 `agy-fairshare service stop`）",
+		KeyProxyErrEncodeJSON:      "输出 proxy JSON 失败：%v",
+		KeyProxyStatusModeAuto:     "当前代理模式：auto（环境变量 -> 系统代理 -> 直连）",
+		KeyProxyStatusModeDirect:   "当前代理模式：direct（跳过系统代理；若已设置代理环境变量仍优先使用环境变量）",
+		KeyProxyStatusModeExplicit: "当前代理模式：%s（若已设置代理环境变量仍优先使用环境变量）",
+		KeyProxyStatusModeInvalid:  "当前代理模式：无效配置（请检查 config.json 中的 proxy_url）",
+		KeyProxyStatusNoHubs:       "已绑定 Hub：暂无",
+		KeyProxyStatusHubsHeader:   "各 Hub 实际生效代理：",
+		KeyProxyStatusHubDirect:    "  %s -> 直连（来源：%s）",
+		KeyProxyStatusHubProxy:     "  %s -> %s（来源：%s）",
+		KeyProxyStatusHubError:     "  %s -> 无效（%v）",
+		KeyProxySetDoneDirect:      "已保存代理模式：direct（跳过 OS 系统代理）。",
+		KeyProxySetDoneURL:         "已保存代理地址：%s",
+		KeyProxyClearDone:          "已清除配置代理，恢复为 auto 自动模式（环境变量 -> 系统代理 -> 直连）。",
+		KeyProxyRestartHint:        "提示：若后台采集服务正在运行，请执行 `agy-fairshare service restart` 使新代理配置生效。",
 
 		KeyDoctorErrEncodeJSON:       "输出体检 JSON 失败：%v",
 		KeyDoctorStatusAllOK:         "全部正常",

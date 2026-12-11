@@ -29,6 +29,7 @@ type DeviceConfig struct {
 	SchemaVersion   string                `json:"schema_version"`
 	OS              string                `json:"os"`
 	Lang            string                `json:"lang,omitempty"`
+	ProxyURL        string                `json:"proxy_url,omitempty"`
 	Upload          UploadConfig          `json:"upload"`
 	QuotaProbe      QuotaProbeConfig      `json:"quota_probe"`
 	T3AutoDiscovery T3AutoDiscoveryConfig `json:"t3_auto_discovery"`

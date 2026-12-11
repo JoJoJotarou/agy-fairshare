@@ -204,6 +204,7 @@ type Daemon struct {
 	bindingKeyByOriginGroup map[string]string
 	anchorCacheSeen         map[string]time.Time // cachePath -> last modtime submitted
 	lastMaintenanceAt       time.Time
+	lastConfigProxy         string
 }
 
 // DaemonOption customizes Daemon construction.
@@ -362,7 +363,7 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 		backfills:               bfStore,
 		turnAccounts:            turnAccounts,
 		identity:                identity.NewResolver(),
-		client:                  NewClient(model.DefaultAgentVersion),
+		client:                  NewClientWithProxy(model.DefaultAgentVersion, cfg.ProxyURL),
 		logger:                  log.New(os.Stderr, "[agy-fairshare] ", log.LstdFlags),
 		nowFunc:                 func() time.Time { return time.Now().UTC() },
 		scanInterval:            defaultScanInterval,
@@ -373,6 +374,7 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 		groupOrder:              make([]string, 0, len(cfg.Groups)),
 		bindingKeyByOriginGroup: make(map[string]string, len(cfg.Groups)),
 		anchorCacheSeen:         make(map[string]time.Time),
+		lastConfigProxy:         strings.TrimSpace(cfg.ProxyURL),
 	}
 	d.cmdRunner = func(ctx context.Context, binaryPath string, args ...string) ([]byte, error) {
 		return runCommandWithEnv(ctx, cliTokenEnvForAgy(os.Environ(), d.hasCLIOAuthTokenFile()), binaryPath, args...)
@@ -382,6 +384,9 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 		if opt != nil {
 			opt(d)
 		}
+	}
+	if d.client != nil && d.client.ConfigProxy() == "" && strings.TrimSpace(cfg.ProxyURL) != "" {
+		d.client.SetConfigProxy(cfg.ProxyURL)
 	}
 
 	groupIDCounts := make(map[string]int, len(cfg.Groups))
@@ -462,6 +467,25 @@ func (d *Daemon) snapshotConfig() config.DeviceConfig {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return cloneDeviceConfig(d.cfg)
+}
+
+func (d *Daemon) syncClientProxy() {
+	if d == nil || d.client == nil {
+		return
+	}
+	d.mu.Lock()
+	cur := ""
+	if d.cfg != nil {
+		cur = strings.TrimSpace(d.cfg.ProxyURL)
+	}
+	changed := cur != d.lastConfigProxy
+	if changed {
+		d.lastConfigProxy = cur
+	}
+	d.mu.Unlock()
+	if changed {
+		d.client.SetConfigProxy(cur)
+	}
 }
 
 func cloneDeviceConfig(src *config.DeviceConfig) config.DeviceConfig {
@@ -684,6 +708,7 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 // FlushDueGroups uploads spooled events for groups whose debounce/max-batch window has elapsed (or all if force=true).
 // Returns an aggregated error if any upload, malformed HTTP 200 response, or spool acknowledgement fails.
 func (d *Daemon) FlushDueGroups(ctx context.Context, force bool) error {
+	d.syncClientProxy()
 	now := d.now()
 	debounce := time.Duration(d.cfg.Upload.DebounceSeconds) * time.Second
 	if debounce <= 0 {
@@ -1027,6 +1052,7 @@ func (d *Daemon) PollStates(ctx context.Context, force bool) {
 }
 
 func (d *Daemon) pollStatesInternal(ctx context.Context, force bool) bool {
+	d.syncClientProxy()
 	pollEvery := time.Duration(d.cfg.Upload.StatePollSeconds) * time.Second
 	if pollEvery <= 0 {
 		pollEvery = time.Duration(config.DefaultStatePollSeconds) * time.Second

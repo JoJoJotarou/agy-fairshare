@@ -580,3 +580,43 @@ func TestDaemon_DefaultScanIntervalAndHistoricalFileSkip(t *testing.T) {
 		t.Fatalf("expected freshly modified file within safety window NOT to be skipped")
 	}
 }
+
+func TestDaemon_SyncClientProxyDynamicReload(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		ProxyURL:      "http://127.0.0.1:7890",
+	}
+
+	// Default client inherits cfg.ProxyURL.
+	d, err := NewDaemon(cfg, nil, filepath.Join(dir, "data1"), WithLogger(log.New(io.Discard, "", 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.client.ConfigProxy(); got != "http://127.0.0.1:7890" {
+		t.Fatalf("expected NewDaemon default client proxy http://127.0.0.1:7890, got %q", got)
+	}
+
+	// Mutating cfg.ProxyURL updates client dynamically on syncClientProxy() without touching Transport.
+	d.mu.Lock()
+	d.cfg.ProxyURL = "direct"
+	d.mu.Unlock()
+	d.syncClientProxy()
+	if got := d.client.ConfigProxy(); got != "direct" {
+		t.Fatalf("expected dynamic proxy update to 'direct', got %q", got)
+	}
+
+	// WithClient(NewClient(...)) also receives cfg.ProxyURL on NewDaemon.
+	customClient := NewClient("0.1.0")
+	d2, err := NewDaemon(cfg, nil, filepath.Join(dir, "data2"),
+		WithClient(customClient),
+		WithLogger(log.New(io.Discard, "", 0)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d2.client.ConfigProxy(); got != "direct" {
+		t.Fatalf("expected WithClient to inherit cfg.ProxyURL 'direct', got %q", got)
+	}
+}

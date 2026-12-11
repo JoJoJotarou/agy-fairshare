@@ -19,14 +19,40 @@ import (
 
 var validBackfillIDRe = regexp.MustCompile(`^bf_[A-Za-z0-9_-]{8,48}$`)
 
+// BackfillStage identifies the current execution phase of Daemon.Backfill.
+type BackfillStage string
+
+const (
+	BackfillStageDiscover BackfillStage = "discover"
+	BackfillStageParse    BackfillStage = "parse"
+	BackfillStageUpload   BackfillStage = "upload"
+)
+
+// BackfillProgress reports real-time progress across Backfill stages.
+type BackfillProgress struct {
+	Stage          BackfillStage
+	SourcesDone    int
+	SourcesTotal   int
+	FilesDone      int
+	FilesTotal     int
+	FilesSkipped   int
+	EventsMatched  int
+	GroupID        string
+	BatchesDone    int
+	BatchesTotal   int
+	EventsUploaded int
+	EventsTotal    int
+}
+
 // BackfillOptions controls manual historical backfill (`agy-fairshare backfill`).
 type BackfillOptions struct {
-	Since     time.Time
-	Until     *time.Time
-	Sources   []string
-	GroupID   string
-	DryRun    bool
-	OwnedOnly bool
+	Since      time.Time
+	Until      *time.Time
+	Sources    []string
+	GroupID    string
+	DryRun     bool
+	OwnedOnly  bool
+	OnProgress func(BackfillProgress)
 }
 
 // SourceBackfillStats breaks down matched backfill events for a single local watch source.
@@ -103,6 +129,11 @@ func newBackfillID(now time.Time) string {
 // and either previews detailed breakdowns (DryRun=true, zero HTTP calls) or uploads chunks tagged
 // with a shared backfill_id and is_backfill=true.
 func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if opts.Since.IsZero() {
 		return nil, errors.New("backfill requires non-zero Since timestamp")
 	}
@@ -148,7 +179,42 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 	totalSkippedOwnedOnly := 0
 	totalSkippedConflict := 0
 
-	for _, src := range selectedSources {
+	emitProgress := func(p BackfillProgress) {
+		if opts.OnProgress != nil {
+			opts.OnProgress(p)
+		}
+	}
+
+	type discoveredSource struct {
+		src                      logSource
+		normHintEmail            string
+		target                   *config.GroupBinding
+		verified                 bool
+		sourceTargetKey          string
+		sourceMatchesGroupFilter bool
+		files                    []string
+	}
+
+	sourcesTotal := len(selectedSources)
+	activeSources := make([]discoveredSource, 0, sourcesTotal)
+	filesTotal := 0
+
+	if sourcesTotal > 0 {
+		emitProgress(BackfillProgress{
+			Stage:        BackfillStageDiscover,
+			SourcesDone:  0,
+			SourcesTotal: sourcesTotal,
+			FilesTotal:   0,
+		})
+	}
+
+	// Stage 1: Discover transcript files across all selected sources upfront so FilesTotal is known before parsing.
+	for idx, src := range selectedSources {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		hint := d.resolveIdentity(src)
 		target, verified := rt.RouteVerified(src.clientApp, hint.AccountEmail, hint.T3InstanceID, hint.IsGcpTos)
 
@@ -156,6 +222,11 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 		anyFileHasMarkers := false
 		if discoverErr == nil && src.clientApp != "t3-code" && d.turnAccounts != nil {
 			for _, f := range files {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
 				if d.turnAccounts.HasMarkers(f) {
 					anyFileHasMarkers = true
 					break
@@ -163,6 +234,7 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 			}
 		}
 
+		skipSource := false
 		if (target == nil || !verified) && !anyFileHasMarkers {
 			reason := "account_unmatched"
 			switch {
@@ -180,12 +252,12 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 				ClientApp: src.clientApp,
 				Reason:    reason,
 			})
-			continue
+			skipSource = true
 		}
 
 		var sourceTargetKey string
 		sourceMatchesGroupFilter := false
-		if target != nil && verified {
+		if !skipSource && target != nil && verified {
 			sourceTargetKey = d.keyForBinding(target)
 			groupDisplayID[sourceTargetKey] = target.GroupID
 			sourceMatchesGroupFilter = groupFilter == "" || target.GroupID == groupFilter || sourceTargetKey == groupFilter
@@ -195,24 +267,74 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 					ClientApp: src.clientApp,
 					Reason:    "group_filtered",
 				})
-				continue
+				skipSource = true
 			}
 		}
 
-		if discoverErr != nil || len(files) == 0 {
+		if !skipSource && (discoverErr != nil || len(files) == 0) {
 			skippedSources = append(skippedSources, SkippedSourceInfo{
 				RootID:    src.rootID,
 				ClientApp: src.clientApp,
 				Reason:    "no_transcripts",
 			})
-			continue
+			skipSource = true
 		}
 
-		normHintEmail := strings.ToLower(strings.TrimSpace(hint.AccountEmail))
+		if !skipSource {
+			filesTotal += len(files)
+			activeSources = append(activeSources, discoveredSource{
+				src:                      src,
+				normHintEmail:            strings.ToLower(strings.TrimSpace(hint.AccountEmail)),
+				target:                   target,
+				verified:                 verified,
+				sourceTargetKey:          sourceTargetKey,
+				sourceMatchesGroupFilter: sourceMatchesGroupFilter,
+				files:                    files,
+			})
+		}
 
-		for _, filePath := range files {
+		emitProgress(BackfillProgress{
+			Stage:        BackfillStageDiscover,
+			SourcesDone:  idx + 1,
+			SourcesTotal: sourcesTotal,
+			FilesTotal:   filesTotal,
+		})
+	}
+
+	// Stage 2: Parse discovered transcript files (always honor record timestamps rather than file mtime).
+	filesDone := 0
+	filesSkipped := 0
+	eventsMatched := 0
+
+	emitParseProgress := func() {
+		emitProgress(BackfillProgress{
+			Stage:         BackfillStageParse,
+			SourcesDone:   sourcesTotal,
+			SourcesTotal:  sourcesTotal,
+			FilesDone:     filesDone,
+			FilesTotal:    filesTotal,
+			FilesSkipped:  filesSkipped,
+			EventsMatched: eventsMatched,
+		})
+	}
+
+	if filesTotal > 0 {
+		emitParseProgress()
+	}
+
+	for _, ds := range activeSources {
+		src := ds.src
+		for _, filePath := range ds.files {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			hasMarkers := src.clientApp != "t3-code" && d.turnAccounts != nil && d.turnAccounts.HasMarkers(filePath)
-			if !hasMarkers && (target == nil || !verified || !sourceMatchesGroupFilter) {
+			if !hasMarkers && (ds.target == nil || !ds.verified || !ds.sourceMatchesGroupFilter) {
+				filesDone++
+				filesSkipped++
+				emitParseProgress()
 				continue
 			}
 
@@ -222,16 +344,22 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 
 			if !hasMarkers {
 				// Always reject explicit owner conflicts in state/scan.json.
-				if hasOwner && ownerConflicts(owner, sourceTargetKey, normHintEmail) {
-					groupSkippedConflict[sourceTargetKey]++
+				if hasOwner && ownerConflicts(owner, ds.sourceTargetKey, ds.normHintEmail) {
+					groupSkippedConflict[ds.sourceTargetKey]++
 					totalSkippedConflict++
+					filesDone++
+					filesSkipped++
+					emitParseProgress()
 					continue
 				}
 
 				isOwned := hasOwner && owner.VerifiedAt != ""
 				if opts.OwnedOnly && !isOwned {
-					groupSkippedOwnedOnly[sourceTargetKey]++
+					groupSkippedOwnedOnly[ds.sourceTargetKey]++
 					totalSkippedOwnedOnly++
+					filesDone++
+					filesSkipped++
+					emitParseProgress()
 					continue
 				}
 			}
@@ -246,6 +374,9 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 				Until:          untilUTC,
 			})
 			if err != nil {
+				filesDone++
+				filesSkipped++
+				emitParseProgress()
 				continue
 			}
 
@@ -255,10 +386,10 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 				filePath:         filePath,
 				hasMarkers:       hasMarkers,
 				transientErr:     false,
-				normHintEmail:    normHintEmail,
-				fallbackTarget:   target,
-				fallbackVerified: verified && sourceMatchesGroupFilter,
-				fallbackKey:      sourceTargetKey,
+				normHintEmail:    ds.normHintEmail,
+				fallbackTarget:   ds.target,
+				fallbackVerified: ds.verified && ds.sourceMatchesGroupFilter,
+				fallbackKey:      ds.sourceTargetKey,
 				owner:            owner,
 				hasOwner:         hasOwner,
 				requireVerified:  true,
@@ -276,14 +407,14 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 				switch tr.outcome {
 				case turnOwnerConflict:
 					if !countedPreMarkerConflict {
-						groupSkippedConflict[sourceTargetKey]++
+						groupSkippedConflict[ds.sourceTargetKey]++
 						totalSkippedConflict++
 						countedPreMarkerConflict = true
 					}
 					continue
 				case turnOwnerUnownedSkipped:
 					if !countedPreMarkerOwnedOnly {
-						groupSkippedOwnedOnly[sourceTargetKey]++
+						groupSkippedOwnedOnly[ds.sourceTargetKey]++
 						totalSkippedOwnedOnly++
 						countedPreMarkerOwnedOnly = true
 					}
@@ -318,6 +449,7 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 				}
 				seenIdxByID[evTargetKey][ev.EventID] = len(grouped[evTargetKey])
 				grouped[evTargetKey] = append(grouped[evTargetKey], ev)
+				eventsMatched++
 
 				acc := groupSourceStats[evTargetKey][src.rootID]
 				if acc == nil {
@@ -344,6 +476,9 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 					acc.stats.LatestTS = ev.EventTS
 				}
 			}
+
+			filesDone++
+			emitParseProgress()
 		}
 	}
 
@@ -366,6 +501,11 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 	sort.Strings(groupKeys)
 
 	for _, gid := range groupKeys {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+		}
 		events := grouped[gid]
 		sort.Slice(events, func(i, j int) bool {
 			if events[i].EventTS == events[j].EventTS {
@@ -442,7 +582,25 @@ func (d *Daemon) Backfill(ctx context.Context, opts BackfillOptions) (*BackfillR
 		}
 
 		// P1-6: Backfill uploads send last confirmed live flush watermark (NEVER advance live watermark).
-		summary, err := d.client.IngestEventsWithBackfillID(ctx, hubURL, token, events, confirmedWM, true, backfillID)
+		d.syncClientProxy()
+		summary, err := d.client.IngestEventsWithBackfillIDProgress(ctx, hubURL, token, events, confirmedWM, true, backfillID,
+			func(done, total, eventsSent, eventsTotal int) {
+				emitProgress(BackfillProgress{
+					Stage:          BackfillStageUpload,
+					SourcesDone:    sourcesTotal,
+					SourcesTotal:   sourcesTotal,
+					FilesDone:      filesTotal,
+					FilesTotal:     filesTotal,
+					FilesSkipped:   filesSkipped,
+					EventsMatched:  eventsMatched,
+					GroupID:        displayGroupID,
+					BatchesDone:    done,
+					BatchesTotal:   total,
+					EventsUploaded: eventsSent,
+					EventsTotal:    eventsTotal,
+				})
+			},
+		)
 		if summary != nil {
 			gres.UploadedEvents = summary.EventsSent
 			gres.AcceptedCount = summary.AcceptedCount
@@ -568,6 +726,12 @@ func (d *Daemon) RollbackBackfill(ctx context.Context, backfillID, groupID strin
 	totalDeleted := 0
 	var lastResp *model.BackfillRollbackResponse
 	for iter := 0; iter < maxRollbackPaginationIterations; iter++ {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		d.syncClientProxy()
 		resp, err := d.client.RollbackBackfill(ctx, hubURL, token, cleanID)
 		if err != nil {
 			if errors.Is(err, ErrUnauthorized) {

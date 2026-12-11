@@ -35,6 +35,7 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 		enrollCode     string
 		groupID        string
 		deviceID       string
+		proxyFlag      string
 		configFlag     string
 		emails         csvFlag
 		t3Instances    csvFlag
@@ -45,6 +46,7 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 	fs.StringVar(&enrollCode, "code", "", "Single-use enroll code issued by group admin")
 	fs.StringVar(&groupID, "group", "", "Optional explicit group_id")
 	fs.StringVar(&deviceID, "device-id", "", "Unique device_id (defaults to sanitized hostname)")
+	fs.StringVar(&proxyFlag, "proxy", "", "Optional explicit proxy URL (http/https/socks5/socks5h) or 'direct' to bypass OS system proxy")
 	fs.Var(&emails, "email", "Local family email allowlist (comma-separated or repeated; never uploaded)")
 	fs.Var(&t3Instances, "t3-instance", "Local T3 Code provider instance ID allowlist (comma-separated or repeated)")
 	fs.StringVar(&configFlag, "config", "", "Path to config.json")
@@ -55,6 +57,22 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 		return 2
 	}
 	lang := resolveLang(flagLang, configFlag)
+
+	proxyFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "proxy" {
+			proxyFlagSet = true
+		}
+	})
+	var normalizedProxy string
+	if proxyFlagSet {
+		var proxyErr error
+		normalizedProxy, proxyErr = syncer.ValidateConfigProxy(proxyFlag)
+		if proxyErr != nil {
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrInvalidProxy, proxyErr))
+			return 2
+		}
+	}
 
 	if strings.TrimSpace(hubURL) == "" || strings.TrimSpace(enrollCode) == "" {
 		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyEnrollErrRequired))
@@ -98,6 +116,27 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 		homeDir = configDir
 	}
 
+	// Load existing config or initialize cross-platform defaults before enrolling so
+	// an existing proxy_url (from `proxy set` or a prior enroll) applies immediately
+	// to the enroll HTTP call when --proxy is omitted.
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			def := config.DefaultConfig(homeDir, runtime.GOOS)
+			cfg = &def
+		} else {
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrLoadConfig, err))
+			return 1
+		}
+	}
+	lang = resolveLangWithConfig(flagLang, cfg)
+
+	effectiveProxy := cfg.ProxyURL
+	if proxyFlagSet {
+		effectiveProxy = normalizedProxy
+	}
+	client.SetConfigProxy(effectiveProxy)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -114,18 +153,9 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 		return 1
 	}
 
-	// Load existing config or initialize cross-platform defaults.
-	cfg, err := config.LoadConfig(cfgPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			def := config.DefaultConfig(homeDir, runtime.GOOS)
-			cfg = &def
-		} else {
-			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyErrLoadConfig, err))
-			return 1
-		}
+	if proxyFlagSet {
+		cfg.ProxyURL = normalizedProxy
 	}
-	lang = resolveLangWithConfig(flagLang, cfg)
 
 	// Automatically include member's Google email returned by Hub (no manual --email needed!)
 	if strings.TrimSpace(resp.GoogleEmail) != "" {

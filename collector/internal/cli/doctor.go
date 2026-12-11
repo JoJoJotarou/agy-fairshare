@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/i18n"
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/lifecycle"
 )
@@ -50,6 +51,9 @@ func cmdDoctor(args []string, flagLang string, stdout, stderr io.Writer) int {
 
 	var httpClient *http.Client
 	if c := newClientFunc(); c != nil && c.HTTPClient != nil {
+		if cfg, loadErr := config.LoadConfig(cfgPath); loadErr == nil && cfg != nil {
+			c.SetConfigProxy(cfg.ProxyURL)
+		}
 		cloned := *c.HTTPClient
 		cloned.Timeout = 8 * time.Second
 		httpClient = &cloned

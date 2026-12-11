@@ -24,6 +24,9 @@ type systemProxyConfig struct {
 	Bypass     []string
 }
 
+// ErrInvalidProxyConfig indicates a malformed or unsupported proxy URL configuration.
+var ErrInvalidProxyConfig = errors.New("invalid proxy configuration")
+
 var (
 	// Injectable hooks for deterministic unit tests.
 	loadSystemProxyFunc = loadSystemProxy
@@ -40,13 +43,43 @@ var (
 // DefaultProxyFunc returns an http.Transport.Proxy callback that resolves explicit
 // environment proxy variables first, then falls back to OS system proxy settings.
 func DefaultProxyFunc() func(*http.Request) (*url.URL, error) {
+	return ProxyFuncWithConfig(nil)
+}
+
+// ProxyFuncWithConfig returns an http.Transport.Proxy callback that resolves explicit
+// environment proxy variables first, then an optional config-level proxy (via getConfigProxy),
+// and finally falls back to OS system proxy settings.
+func ProxyFuncWithConfig(getConfigProxy func() string) func(*http.Request) (*url.URL, error) {
 	return func(req *http.Request) (*url.URL, error) {
 		if req == nil || req.URL == nil {
 			return nil, nil
 		}
-		p, _, err := ResolveProxyForURL(req.URL)
+		var configProxy string
+		if getConfigProxy != nil {
+			configProxy = getConfigProxy()
+		}
+		p, _, err := ResolveProxyForURLWithConfig(req.URL, configProxy)
 		return p, err
 	}
+}
+
+// ValidateConfigProxy validates and normalizes a config-level proxy setting.
+// Empty string returns ("", nil) for auto mode; case-insensitive "direct" returns
+// ("direct", nil); otherwise parses http/https/socks5/socks5h or scheme-less host:port
+// (defaulting to http://) and returns the normalized URL string.
+func ValidateConfigProxy(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.EqualFold(trimmed, "direct") {
+		return "direct", nil
+	}
+	parsed, err := parseProxyURL(trimmed, "http")
+	if err != nil {
+		return "", err
+	}
+	return parsed.String(), nil
 }
 
 // RedactProxyURL formats a proxy URL as scheme://host, stripping userinfo, path, and query.
@@ -62,14 +95,20 @@ func RedactProxyURL(u *url.URL) string {
 }
 
 // ResolveProxyForURL determines the proxy URL (and source: "env", "system", or "direct")
-// for target URL u using the precedence:
+// for target URL u using auto mode (no config-level proxy override).
+func ResolveProxyForURL(u *url.URL) (proxyURL *url.URL, source string, err error) {
+	return ResolveProxyForURLWithConfig(u, "")
+}
+
+// ResolveProxyForURLWithConfig determines the proxy URL (and source: "env", "config",
+// "config:direct", "system", or "direct") for target URL u using the precedence:
 //  1. nil/empty host -> direct
 //  2. loopback host -> always direct
 //  3. NO_PROXY / no_proxy match (supports host:port, CIDR, domains, wildcards) -> direct
 //  4. explicit proxy env vars for u.Scheme (HTTPS_PROXY/HTTP_PROXY/ALL_PROXY) -> env
-//     (if only HTTP_PROXY is set and u is https://, falls back to OS system proxy!)
-//  5. OS system proxy settings (5s TTL cache, subject to Bypass rules) -> system (or direct)
-func ResolveProxyForURL(u *url.URL) (proxyURL *url.URL, source string, err error) {
+//  5. configProxy (when non-empty: "direct" -> config:direct; valid proxy URL -> config)
+//  6. OS system proxy settings (5s TTL cache, subject to Bypass rules) -> system (or direct)
+func ResolveProxyForURLWithConfig(u *url.URL, configProxy string) (proxyURL *url.URL, source string, err error) {
 	if u == nil || strings.TrimSpace(u.Host) == "" {
 		return nil, "direct", nil
 	}
@@ -87,6 +126,17 @@ func ResolveProxyForURL(u *url.URL) (proxyURL *url.URL, source string, err error
 			return envProxy, "env", nil
 		}
 		return nil, "direct", nil
+	}
+
+	if trimmedCfg := strings.TrimSpace(configProxy); trimmedCfg != "" {
+		if strings.EqualFold(trimmedCfg, "direct") {
+			return nil, "config:direct", nil
+		}
+		parsed, parseErr := parseProxyURL(trimmedCfg, "http")
+		if parseErr != nil {
+			return nil, "config", parseErr
+		}
+		return parsed, "config", nil
 	}
 
 	cfg := getCachedSystemProxy()
@@ -200,7 +250,7 @@ func getCachedSystemProxy() systemProxyConfig {
 func parseProxyURL(raw, defaultScheme string) (*url.URL, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return nil, errors.New("empty proxy url")
+		return nil, fmt.Errorf("%w: empty proxy url", ErrInvalidProxyConfig)
 	}
 	if !strings.Contains(trimmed, "://") {
 		if defaultScheme == "" {
@@ -210,7 +260,7 @@ func parseProxyURL(raw, defaultScheme string) (*url.URL, error) {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("invalid proxy url: %w", err)
+		return nil, sanitizeProxyParseError(err)
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if scheme == "socks" {
@@ -220,12 +270,34 @@ func parseProxyURL(raw, defaultScheme string) (*url.URL, error) {
 	switch scheme {
 	case "http", "https", "socks5", "socks5h":
 	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
+		return nil, fmt.Errorf("%w: unsupported proxy scheme %q", ErrInvalidProxyConfig, u.Scheme)
 	}
-	if strings.TrimSpace(u.Host) == "" {
-		return nil, errors.New("proxy url missing host")
+	if strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return nil, fmt.Errorf("%w: proxy url missing host", ErrInvalidProxyConfig)
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port <= 0 || port > 65535 {
+			return nil, fmt.Errorf("%w: invalid proxy port %q", ErrInvalidProxyConfig, portStr)
+		}
 	}
 	return u, nil
+}
+
+func sanitizeProxyParseError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		msg := urlErr.Err.Error()
+		// Defense in depth: never echo raw userinfo or URL strings in error messages.
+		if strings.Contains(msg, "@") || strings.Contains(msg, "://") {
+			return fmt.Errorf("%w: malformed proxy url", ErrInvalidProxyConfig)
+		}
+		return fmt.Errorf("%w: %s", ErrInvalidProxyConfig, msg)
+	}
+	return fmt.Errorf("%w: malformed proxy url", ErrInvalidProxyConfig)
 }
 
 // parseMacOSScutilProxy parses `scutil --proxy` stdout into a systemProxyConfig.

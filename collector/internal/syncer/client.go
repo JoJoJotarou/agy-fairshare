@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/fsutil"
@@ -24,8 +26,16 @@ const (
 	MaxIngestBatchEvents = 100
 	MaxIngestBatchBytes  = 256 * 1024
 
-	maxErrorBodyBytes = 512
+	defaultHTTPTimeout = 45 * time.Second
+	maxRetryDelay      = 30 * time.Second
+	maxErrorBodyBytes  = 512
 )
+
+var defaultRetryDelays = []time.Duration{
+	1 * time.Second,
+	3 * time.Second,
+	6 * time.Second,
+}
 
 var (
 	// ErrUnauthorized indicates HTTP 401 (revoked device token or removed member).
@@ -49,6 +59,7 @@ var (
 type HTTPStatusError struct {
 	StatusCode int
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -82,14 +93,23 @@ type Client struct {
 	HTTPClient            *http.Client
 	AgentVersion          string
 	NowFunc               func() time.Time
-	AllowInsecureLoopback bool // Strictly for unit tests against local httptest.Server.
+	RetryDelays           []time.Duration // Optional per-retry backoff delays for IngestEvents*; nil defaults to [1s, 3s, 6s].
+	AllowInsecureLoopback bool            // Strictly for unit tests against local httptest.Server.
 	caCertErr             error
+	configProxyMu         sync.RWMutex
+	configProxy           string
 }
 
 // NewClient creates a Hub HTTP client with sensible timeouts and strict same-origin redirect policy.
 // If AGY_FAIRSHARE_CA_CERT is set to a PEM file path, that CA bundle is appended to the system root pool;
 // read or parse failures are recorded (accessible via CACertError and surfaced on requests) and logged.
 func NewClient(agentVersion string) *Client {
+	return NewClientWithProxy(agentVersion, "")
+}
+
+// NewClientWithProxy creates a Hub HTTP client configured with an optional explicit config-level proxy
+// (empty for auto, "direct" to bypass OS system proxy, or a proxy URL).
+func NewClientWithProxy(agentVersion, configProxy string) *Client {
 	if agentVersion == "" {
 		agentVersion = model.DefaultAgentVersion
 	}
@@ -99,7 +119,6 @@ func NewClient(agentVersion string) *Client {
 	} else {
 		tr = &http.Transport{}
 	}
-	tr.Proxy = DefaultProxyFunc()
 
 	var caCertErr error
 	if caPath := strings.TrimSpace(os.Getenv("AGY_FAIRSHARE_CA_CERT")); caPath != "" {
@@ -115,17 +134,41 @@ func NewClient(agentVersion string) *Client {
 		}
 	}
 
-	httpClient := &http.Client{
-		Timeout:       30 * time.Second,
-		Transport:     tr,
-		CheckRedirect: sameOriginRedirectPolicy,
-	}
-	return &Client{
-		HTTPClient:   httpClient,
+	c := &Client{
 		AgentVersion: agentVersion,
 		NowFunc:      func() time.Time { return time.Now().UTC() },
 		caCertErr:    caCertErr,
+		configProxy:  strings.TrimSpace(configProxy),
 	}
+	tr.Proxy = ProxyFuncWithConfig(c.ConfigProxy)
+	c.HTTPClient = &http.Client{
+		Timeout:       defaultHTTPTimeout,
+		Transport:     tr,
+		CheckRedirect: sameOriginRedirectPolicy,
+	}
+	return c
+}
+
+// SetConfigProxy updates the config-level proxy setting used by the client's transport
+// without mutating http.Transport concurrently.
+func (c *Client) SetConfigProxy(proxyURL string) {
+	if c == nil {
+		return
+	}
+	c.configProxyMu.Lock()
+	c.configProxy = strings.TrimSpace(proxyURL)
+	c.configProxyMu.Unlock()
+}
+
+// ConfigProxy returns the currently configured config-level proxy setting.
+func (c *Client) ConfigProxy() string {
+	if c == nil {
+		return ""
+	}
+	c.configProxyMu.RLock()
+	p := c.configProxy
+	c.configProxyMu.RUnlock()
+	return p
 }
 
 // CACertError returns any error encountered while reading or parsing AGY_FAIRSHARE_CA_CERT.
@@ -269,7 +312,7 @@ func (c *Client) httpClient() *http.Client {
 		return c.HTTPClient
 	}
 	return &http.Client{
-		Timeout:       30 * time.Second,
+		Timeout:       defaultHTTPTimeout,
 		CheckRedirect: sameOriginRedirectPolicy,
 	}
 }
@@ -290,6 +333,40 @@ func (c *Client) agentVersion() string {
 
 func (c *Client) allowInsecureLoopback() bool {
 	return c != nil && c.AllowInsecureLoopback
+}
+
+func (c *Client) retryDelays() []time.Duration {
+	if c != nil && c.RetryDelays != nil {
+		return c.RetryDelays
+	}
+	return defaultRetryDelays
+}
+
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		if secs >= int(maxRetryDelay/time.Second) {
+			return maxRetryDelay
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		d := t.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxRetryDelay {
+			return maxRetryDelay
+		}
+		return d
+	}
+	return 0
 }
 
 type jsonRequestOpts struct {
@@ -381,7 +458,11 @@ func (c *Client) doJSON(ctx context.Context, opts jsonRequestOpts) (*jsonRespons
 	case opts.Handle413 && resp.StatusCode == http.StatusRequestEntityTooLarge:
 		return nil, ErrPayloadTooLarge
 	case resp.StatusCode != http.StatusOK:
-		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, Body: truncateErrorBody(respBytes)}
+		return nil, &HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Body:       truncateErrorBody(respBytes),
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
+		}
 	}
 
 	if opts.Out != nil {
@@ -535,6 +616,12 @@ func (c *Client) IngestEvents(ctx context.Context, hubURL, token string, events 
 // IngestEventsWithBackfillID uploads chunked events while tagging all chunks of a manual backfill
 // with a shared backfillID so the entire run can be rolled back atomically via DELETE /v1/backfill/:id.
 func (c *Client) IngestEventsWithBackfillID(ctx context.Context, hubURL, token string, events []model.UsageEvent, logsFlushedUntil time.Time, isBackfill bool, backfillID string) (*IngestSummary, error) {
+	return c.IngestEventsWithBackfillIDProgress(ctx, hubURL, token, events, logsFlushedUntil, isBackfill, backfillID, nil)
+}
+
+// IngestEventsWithBackfillIDProgress uploads chunked events with a shared backfillID and
+// optionally invokes onBatch before uploading (0, total, 0, len(events)) and after each chunk succeeds.
+func (c *Client) IngestEventsWithBackfillIDProgress(ctx context.Context, hubURL, token string, events []model.UsageEvent, logsFlushedUntil time.Time, isBackfill bool, backfillID string, onBatch func(done, total, eventsSent, eventsTotal int)) (*IngestSummary, error) {
 	summary := &IngestSummary{}
 	if len(events) == 0 {
 		return summary, nil
@@ -566,15 +653,39 @@ func (c *Client) IngestEventsWithBackfillID(ctx context.Context, hubURL, token s
 		return summary, err
 	}
 
+	if onBatch != nil {
+		onBatch(0, len(chunks), 0, len(events))
+	}
+
+	delays := c.retryDelays()
 	var sendChunk func(chunk []model.UsageEvent) error
 	sendChunk = func(chunk []model.UsageEvent) error {
 		batch := template
 		batch.BatchID = model.DeterministicBatchID(chunk)
-		batch.ClientSentAt = c.now().Format("2006-01-02T15:04:05Z")
 		batch.Events = chunk
 
-		resp, err := c.IngestBatch(ctx, hubURL, token, batch)
-		if err != nil {
+		var lastErr error
+		for attempt := 0; attempt <= len(delays); attempt++ {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			batch.ClientSentAt = c.now().Format("2006-01-02T15:04:05Z")
+
+			resp, err := c.IngestBatch(ctx, hubURL, token, batch)
+			if err == nil {
+				summary.BatchesSent++
+				summary.EventsSent += len(chunk)
+				summary.AcceptedCount += resp.AcceptedCount
+				summary.DuplicateCount += resp.DuplicateCount
+				summary.IgnoredCount += resp.IgnoredCount
+				summary.Rejected = append(summary.Rejected, resp.Rejected...)
+				summary.ServerTimeUTC = resp.ServerTimeUTC
+				summary.ClockSkewMs = resp.ClockSkewMs
+				if resp.BackfillID != "" {
+					summary.BackfillID = resp.BackfillID
+				}
+				return nil
+			}
 			if errors.Is(err, ErrPayloadTooLarge) && len(chunk) > 1 {
 				mid := len(chunk) / 2
 				if err := sendChunk(chunk[:mid]); err != nil {
@@ -582,29 +693,124 @@ func (c *Client) IngestEventsWithBackfillID(ctx context.Context, hubURL, token s
 				}
 				return sendChunk(chunk[mid:])
 			}
-			return err
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastErr = err
+			retryable, retryAfter := isRetryableIngestError(ctx, err)
+			if !retryable || attempt >= len(delays) {
+				return lastErr
+			}
+
+			delay := delays[attempt]
+			if retryAfter > delay {
+				delay = retryAfter
+			}
+			if delay > maxRetryDelay {
+				delay = maxRetryDelay
+			}
+			if delay > 0 {
+				if err := sleepWithContext(ctx, delay); err != nil {
+					return err
+				}
+			}
 		}
-		summary.BatchesSent++
-		summary.EventsSent += len(chunk)
-		summary.AcceptedCount += resp.AcceptedCount
-		summary.DuplicateCount += resp.DuplicateCount
-		summary.IgnoredCount += resp.IgnoredCount
-		summary.Rejected = append(summary.Rejected, resp.Rejected...)
-		summary.ServerTimeUTC = resp.ServerTimeUTC
-		summary.ClockSkewMs = resp.ClockSkewMs
-		if resp.BackfillID != "" {
-			summary.BackfillID = resp.BackfillID
-		}
-		return nil
+		return lastErr
 	}
 
-	for _, chunk := range chunks {
+	for i, chunk := range chunks {
 		if err := sendChunk(chunk); err != nil {
 			return summary, err
+		}
+		if onBatch != nil {
+			onBatch(i+1, len(chunks), summary.EventsSent, len(events))
 		}
 	}
 
 	return summary, nil
+}
+
+func isRetryableIngestError(ctx context.Context, err error) (bool, time.Duration) {
+	if err == nil {
+		return false, 0
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false, 0
+	}
+	if errors.Is(err, ErrUnauthorized) ||
+		errors.Is(err, ErrPayloadTooLarge) ||
+		errors.Is(err, ErrInsecureHubURL) ||
+		errors.Is(err, ErrRedirectBlocked) ||
+		errors.Is(err, ErrInvalidIngestResponse) ||
+		errors.Is(err, ErrInvalidProxyConfig) {
+		return false, 0
+	}
+	var (
+		certInvalid    x509.CertificateInvalidError
+		unknownAuth    x509.UnknownAuthorityError
+		hostnameErr    x509.HostnameError
+		sysRootsErr    x509.SystemRootsError
+		insecureAlgErr x509.InsecureAlgorithmError
+		tlsVerifyErr   *tls.CertificateVerificationError
+	)
+	if errors.As(err, &certInvalid) ||
+		errors.As(err, &unknownAuth) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &sysRootsErr) ||
+		errors.As(err, &insecureAlgErr) ||
+		errors.As(err, &tlsVerifyErr) {
+		return false, 0
+	}
+	var httpErr *HTTPStatusError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case http.StatusRequestTimeout,
+			http.StatusTooManyRequests,
+			http.StatusBadGateway,
+			http.StatusServiceUnavailable,
+			http.StatusGatewayTimeout:
+			return true, httpErr.RetryAfter
+		default:
+			return false, 0
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true, 0
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true, 0
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true, 0
+	}
+	return false, 0
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	if ctx == nil {
+		<-timer.C
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // RollbackBackfill deletes one bounded page of backfill usage_segments (and atomically subtracts

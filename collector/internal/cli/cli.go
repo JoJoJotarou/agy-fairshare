@@ -99,6 +99,8 @@ func RunWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		return cmdUninstallPlugin(rest[1:], flagLang, stdout, stderr)
 	case "service":
 		return cmdService(rest[1:], flagLang, stdout, stderr)
+	case "proxy":
+		return cmdProxy(rest[1:], flagLang, stdout, stderr)
 	case "doctor":
 		return cmdDoctor(rest[1:], flagLang, stdout, stderr)
 	case "trust":
@@ -127,7 +129,7 @@ func flagTakesSeparateValue(arg string) bool {
 	name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
 	switch name {
 	case "config", "group", "t3", "since", "days", "until", "source", "rollback",
-		"plugin-dir", "hub", "code", "device-id", "email", "t3-instance", "n":
+		"plugin-dir", "hub", "code", "device-id", "email", "t3-instance", "n", "proxy":
 		return true
 	default:
 		return false
@@ -243,6 +245,7 @@ func printUsage(w io.Writer, lang i18n.Lang) {
 		i18n.KeyUsageCmdStatus,
 		i18n.KeyUsageCmdDoctor,
 		i18n.KeyUsageCmdService,
+		i18n.KeyUsageCmdProxy,
 		i18n.KeyUsageCmdBackfill,
 		i18n.KeyUsageCmdBackfillList,
 		i18n.KeyUsageCmdBackfillRb,

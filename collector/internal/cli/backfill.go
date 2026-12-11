@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/JoJoJotarou/agy-fairshare/collector/internal/config"
@@ -136,10 +140,13 @@ func cmdBackfill(args []string, flagLang string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	client := newClientFunc()
+	client.SetConfigProxy(cfg.ProxyURL)
+
 	// Backfill/list/rollback never mutate live checkpoints, spool, or watermarks, so run
 	// in backfill-only mode without contending with a background `agy-fairshare run` lock.
 	daemon, err := syncer.NewDaemon(cfg, tokens, dataDir,
-		syncer.WithClient(newClientFunc()),
+		syncer.WithClient(client),
 		syncer.WithLogger(log.New(stderr, "[agy-fairshare] ", log.LstdFlags)),
 		syncer.WithBackfillOnly(),
 	)
@@ -180,9 +187,10 @@ func cmdBackfill(args []string, flagLang string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if rollbackID != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
 		rb, err := daemon.RollbackBackfill(ctx, rollbackID, groupID)
 		if err != nil {
 			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyBackfillErrRollback, err))
@@ -196,17 +204,25 @@ func cmdBackfill(args []string, flagLang string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	var onProgress func(syncer.BackfillProgress)
+	var progressRenderer *backfillProgressRenderer
+	if !jsonOut {
+		progressRenderer = newBackfillProgressRenderer(stderr, lang, dryRun, isTerminalWriterFunc(stderr))
+		onProgress = progressRenderer.OnProgress
+	}
 
 	res, err := daemon.Backfill(ctx, syncer.BackfillOptions{
-		Since:     since.UTC(),
-		Until:     until,
-		Sources:   sources,
-		GroupID:   groupID,
-		DryRun:    dryRun,
-		OwnedOnly: ownedOnly,
+		Since:      since.UTC(),
+		Until:      until,
+		Sources:    sources,
+		GroupID:    groupID,
+		DryRun:     dryRun,
+		OwnedOnly:  ownedOnly,
+		OnProgress: onProgress,
 	})
+	if progressRenderer != nil {
+		progressRenderer.Finish()
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyBackfillErrRun, err))
 		return 1
@@ -324,5 +340,130 @@ func localizeSkippedReason(lang i18n.Lang, reason string) string {
 		return i18n.T(lang, i18n.KeyBackfillReasonNoTranscript)
 	default:
 		return reason
+	}
+}
+
+const backfillProgressThrottle = 80 * time.Millisecond
+
+var isTerminalWriterFunc = isTerminalWriter
+
+func isTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return st.Mode()&os.ModeCharDevice != 0
+}
+
+type backfillProgressRenderer struct {
+	mu           sync.Mutex
+	w            io.Writer
+	lang         i18n.Lang
+	totalStages  int
+	isTTY        bool
+	now          func() time.Time
+	lastStage    syncer.BackfillStage
+	lastGroupID  string
+	lastEmitAt   time.Time
+	lastLine     string
+	hasActiveTTY bool
+}
+
+func newBackfillProgressRenderer(w io.Writer, lang i18n.Lang, dryRun, isTTY bool) *backfillProgressRenderer {
+	totalStages := 3
+	if dryRun {
+		totalStages = 2
+	}
+	return &backfillProgressRenderer{
+		w:           w,
+		lang:        lang,
+		totalStages: totalStages,
+		isTTY:       isTTY,
+		now:         nowFunc,
+	}
+}
+
+func (r *backfillProgressRenderer) OnProgress(p syncer.BackfillProgress) {
+	if r == nil || r.w == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	msg := formatBackfillProgress(r.lang, r.totalStages, p)
+	if msg == "" {
+		return
+	}
+
+	stageChanged := p.Stage != r.lastStage || (p.Stage == syncer.BackfillStageUpload && p.GroupID != r.lastGroupID)
+	final := isBackfillStageFinal(p)
+
+	if r.isTTY {
+		now := r.now()
+		if !stageChanged && !final && !r.lastEmitAt.IsZero() && now.Sub(r.lastEmitAt) < backfillProgressThrottle {
+			return
+		}
+		fmt.Fprintf(r.w, "\r\x1b[2K%s", msg)
+		r.hasActiveTTY = true
+		r.lastEmitAt = now
+		r.lastStage = p.Stage
+		r.lastGroupID = p.GroupID
+		return
+	}
+
+	if !stageChanged && !final {
+		return
+	}
+	r.lastStage = p.Stage
+	r.lastGroupID = p.GroupID
+	if msg == r.lastLine {
+		return
+	}
+	r.lastLine = msg
+	fmt.Fprintln(r.w, msg)
+}
+
+func (r *backfillProgressRenderer) Finish() {
+	if r == nil || r.w == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.isTTY && r.hasActiveTTY {
+		fmt.Fprint(r.w, "\r\x1b[2K")
+		r.hasActiveTTY = false
+	}
+}
+
+func isBackfillStageFinal(p syncer.BackfillProgress) bool {
+	switch p.Stage {
+	case syncer.BackfillStageDiscover:
+		return p.SourcesTotal > 0 && p.SourcesDone >= p.SourcesTotal
+	case syncer.BackfillStageParse:
+		return p.FilesTotal > 0 && p.FilesDone >= p.FilesTotal
+	case syncer.BackfillStageUpload:
+		return p.BatchesTotal > 0 && p.BatchesDone >= p.BatchesTotal
+	default:
+		return false
+	}
+}
+
+func formatBackfillProgress(lang i18n.Lang, totalStages int, p syncer.BackfillProgress) string {
+	switch p.Stage {
+	case syncer.BackfillStageDiscover:
+		return i18n.T(lang, i18n.KeyBackfillProgressDiscover, 1, totalStages, p.SourcesDone, p.SourcesTotal, p.FilesTotal)
+	case syncer.BackfillStageParse:
+		if p.FilesSkipped > 0 {
+			return i18n.T(lang, i18n.KeyBackfillProgressParseSkipped, 2, totalStages, p.FilesDone, p.FilesTotal, p.FilesSkipped, p.EventsMatched)
+		}
+		return i18n.T(lang, i18n.KeyBackfillProgressParse, 2, totalStages, p.FilesDone, p.FilesTotal, p.EventsMatched)
+	case syncer.BackfillStageUpload:
+		return i18n.T(lang, i18n.KeyBackfillProgressUpload, 3, totalStages, p.BatchesDone, p.BatchesTotal, p.EventsUploaded, p.EventsTotal)
+	default:
+		return ""
 	}
 }

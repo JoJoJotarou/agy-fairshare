@@ -66,9 +66,12 @@ func cmdRun(args []string, flagLang string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	client := newClientFunc()
+	client.SetConfigProxy(cfg.ProxyURL)
+
 	logPath := filepath.Join(dataDir, "logs", "collector.log")
 	daemon, err := syncer.NewDaemon(cfg, tokens, dataDir,
-		syncer.WithClient(newClientFunc()),
+		syncer.WithClient(client),
 		syncer.WithLogFile(logPath, syncer.DefaultMaxLogBytes),
 		syncer.WithConfigPath(cfgPath),
 	)
