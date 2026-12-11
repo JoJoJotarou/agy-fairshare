@@ -140,6 +140,34 @@ resolve_latest_tag() {
     return 0
   fi
 
+  # Fallback for prerelease-only repositories (e.g. v0.1.0-beta.1 before first stable release):
+  # releases.atom works even when unauthenticated api.github.com is rate-limited.
+  atom_url="https://github.com/${REPO}/releases.atom"
+  atom_xml=""
+  if command -v curl >/dev/null 2>&1; then
+    atom_xml="$(curl -fsSL "$atom_url" 2>/dev/null || true)"
+  elif command -v wget >/dev/null 2>&1; then
+    atom_xml="$(wget -qO - "$atom_url" 2>/dev/null || true)"
+  fi
+  tag="$(printf '%s' "$atom_xml" | sed -n 's/.*\/releases\/tag\/\([^"/?#<]*\).*/\1/p' | head -n 1)"
+  if [ -n "$tag" ]; then
+    printf '%s' "$tag"
+    return 0
+  fi
+
+  list_api_url="https://api.github.com/repos/${REPO}/releases?per_page=1"
+  list_json=""
+  if command -v curl >/dev/null 2>&1; then
+    list_json="$(curl -fsSL "$list_api_url" 2>/dev/null || true)"
+  elif command -v wget >/dev/null 2>&1; then
+    list_json="$(wget -qO - "$list_api_url" 2>/dev/null || true)"
+  fi
+  tag="$(printf '%s' "$list_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  if [ -n "$tag" ]; then
+    printf '%s' "$tag"
+    return 0
+  fi
+
   printf 'error: could not resolve latest release tag for %s\n' "$REPO" >&2
   exit 1
 }

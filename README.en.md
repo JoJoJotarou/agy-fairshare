@@ -14,6 +14,9 @@
 
 </div>
 
+> [!NOTE]
+> Currently in public **Beta** (`v0.1.0-beta.1`). Core features are ready for everyday use; bug reports and feedback are welcome via [Issues](https://github.com/JoJoJotarou/agy-fairshare/issues).
+
 ---
 
 ## Background
@@ -158,7 +161,7 @@ Open your deployed URL and sign in with `ADMIN_TOKENS`: create a family group wi
 
 ### 2. Member Setup (3 Steps per Machine)
 
-**Install the collector** (set `AGY_FAIRSHARE_VERSION=v0.1.0` or PowerShell `-Version v0.1.0` to pin a version; defaults to latest release):
+**Install the collector** (set `AGY_FAIRSHARE_VERSION=v0.1.0-beta.1` or PowerShell `-Version v0.1.0-beta.1` to pin a version; defaults to latest release):
 
 - **macOS / Linux / Remote SSH** (if `agy-fairshare` is not found right after install, run `export PATH="$HOME/.local/bin:$PATH"` or open a new shell):
   ```sh

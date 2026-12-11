@@ -2,9 +2,9 @@
 
 All notable changes to `agy-fairshare` will be documented in this file.
 
-## [v0.1.0] - 2026-12-11
+## [v0.1.0-beta.1] - 2026-12-11
 
-First public release of `agy-fairshare` for 2–6 member Google Antigravity family groups.
+First public beta release of `agy-fairshare` for 2–6 member Google Antigravity family groups.
 
 ### Highlights
 

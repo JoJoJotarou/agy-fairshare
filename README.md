@@ -14,6 +14,9 @@
 
 </div>
 
+> [!NOTE]
+> 当前处于公开 **Beta** 阶段（`v0.1.0-beta.1`），核心功能已完整可用，欢迎试用并通过 [Issues](https://github.com/JoJoJotarou/agy-fairshare/issues) 反馈问题。
+
 ---
 
 ## 背景
@@ -158,7 +161,7 @@ pnpm exec wrangler deploy -c wrangler.local.jsonc
 
 ### 2. 成员接入（每台电脑 3 步）
 
-**安装采集器**（可通过 `AGY_FAIRSHARE_VERSION=v0.1.0` 或 PowerShell `-Version v0.1.0` 指定版本，默认安装最新 Release）：
+**安装采集器**（可通过 `AGY_FAIRSHARE_VERSION=v0.1.0-beta.1` 或 PowerShell `-Version v0.1.0-beta.1` 指定版本，默认安装最新 Release）：
 
 - **macOS / Linux / Remote SSH**（首次安装后若提示找不到命令，请执行 `export PATH="$HOME/.local/bin:$PATH"` 或重开终端）：
   ```sh

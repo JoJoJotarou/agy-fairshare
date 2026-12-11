@@ -28,6 +28,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,10 +75,15 @@ jobs:
 
           COMMIT_SHA="$(git rev-parse HEAD)"
           VERSION="${TAG#v}"
+          IS_PRERELEASE="false"
+          case "${TAG%%+*}" in
+            *-*) IS_PRERELEASE="true" ;;
+          esac
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
           echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
 
       - uses: pnpm/action-setup@v4
 
@@ -183,6 +189,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.verify.outputs.tag }}
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: |
             dist/agy-fairshare-darwin-arm64

@@ -77,6 +77,26 @@ function Resolve-LatestReleaseTag {
             return $apiResp.tag_name.Trim()
         }
     } catch {
+        # Fall back to prerelease-capable endpoints below when no stable release exists yet.
+    }
+
+    try {
+        $atomResp = Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$RepoSlug/releases.atom"
+        if ($atomResp -and $atomResp.Content -match '/releases/tag/([^"/?#<]+)') {
+            return [System.Uri]::UnescapeDataString($Matches[1]).Trim()
+        }
+    } catch {
+        # Fall back to GitHub Releases list API below.
+    }
+
+    try {
+        $listResp = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$RepoSlug/releases?per_page=1"
+        if ($listResp -is [System.Array] -and $listResp.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($listResp[0].tag_name)) {
+            return $listResp[0].tag_name.Trim()
+        } elseif ($listResp -and -not [string]::IsNullOrWhiteSpace($listResp.tag_name)) {
+            return $listResp.tag_name.Trim()
+        }
+    } catch {
         throw "Could not resolve latest release tag for ${RepoSlug}: $_"
     }
 
