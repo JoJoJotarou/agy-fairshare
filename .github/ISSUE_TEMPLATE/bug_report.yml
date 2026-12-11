@@ -39,4 +39,4 @@ body:
     id: reproduce
     attributes:
       label: 复现步骤或上下文 / Reproduction or Context
-      description: 请附上相关文件路径、报错信息或脱敏后的样本数据（`agy-fairshare doctor --redact`）。
+      description: 请附上报错信息或脱敏后的排查输出（优先使用 `agy-fairshare doctor --redact`），提交前请务必隐去本地用户名/绝对路径、真实邮箱与任何 Token。

@@ -26,7 +26,7 @@ When 2–6 people share a Google One (AI Pro / AI Ultra) Antigravity subscriptio
 
 ### Operator Hub Setup (1 Cloudflare Workers + D1 deployment hosts N groups)
 
-> Prerequisites: **Node.js ≥ 22.12.0**, **pnpm 10**, and a free Cloudflare account.
+> Prerequisites: **Node.js ≥ 22.13.0**, **pnpm 10**, and a free Cloudflare account.
 
 1. **Install dependencies & prepare config**: Clone the repository, run `pnpm install --frozen-lockfile` at the repo root, and copy `cp apps/server/wrangler.toml.example apps/server/wrangler.toml` (never commit your personal `database_id`).
 2. **Create D1, migrate & set secret**: Inside `apps/server/`, run `pnpm exec wrangler d1 create agy-fairshare`, paste the `database_id` into `wrangler.toml`, run `pnpm exec wrangler d1 migrations apply agy-fairshare --remote`, and set an admin secret (`>= 16` chars) with `pnpm exec wrangler secret put ADMIN_TOKENS`.
@@ -37,7 +37,7 @@ When 2–6 people share a Google One (AI Pro / AI Ultra) Antigravity subscriptio
 ### Member Setup (3 steps per computer, `v0.1.0`)
 
 1. **Install the collector** (set `AGY_FAIRSHARE_VERSION=v0.1.0` or PowerShell `-Version v0.1.0` to pin a release; defaults to latest):
-   - macOS / Linux / Remote SSH:
+   - macOS / Linux / Remote SSH (if `agy-fairshare` is not found right after install, run `export PATH="$HOME/.local/bin:$PATH"` or open a new shell):
      ```sh
      curl -fsSL https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/install.sh | sh
      ```

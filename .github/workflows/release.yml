@@ -26,7 +26,7 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
-      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v4
@@ -48,19 +48,18 @@ jobs:
             echo "::error::A release tag (e.g. v0.1.0) is required when dispatching manually from a branch."
             exit 1
           fi
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "::error::Invalid release tag '${TAG}'. Expected SemVer tag matching ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$."
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
+          if ! printf '%s' "$TAG" | grep -Eq "${SEMVER_RE}"; then
+            echo "::error::Invalid release tag '${TAG}'. Expected valid SemVer 2.0 tag prefixed with 'v' (e.g. v0.1.0)."
             exit 1
           fi
 
-          CHECKOUT_REF="${GITHUB_REF}"
           SHOULD_PUBLISH="false"
           if [ "${EVENT_NAME}" = "push" ]; then
             SHOULD_PUBLISH="true"
           else
             if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-              CHECKOUT_REF="refs/tags/${TAG}"
-              git checkout -q "${CHECKOUT_REF}"
+              git checkout -q "refs/tags/${TAG}"
               if [ "${INPUT_PUBLISH}" = "true" ]; then
                 SHOULD_PUBLISH="true"
               fi
@@ -73,10 +72,11 @@ jobs:
             fi
           fi
 
+          COMMIT_SHA="$(git rev-parse HEAD)"
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "checkout_ref=${CHECKOUT_REF}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
           echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
 
       - uses: pnpm/action-setup@v4
@@ -104,6 +104,12 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.12.2
+          working-directory: collector
+
   build:
     name: Build Collector Binaries
     needs: verify
@@ -111,7 +117,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.verify.outputs.checkout_ref }}
+          ref: ${{ needs.verify.outputs.commit_sha }}
 
       - uses: actions/setup-go@v5
         with:

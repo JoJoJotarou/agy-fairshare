@@ -9,7 +9,7 @@
   },
   "homepage": "https://github.com/JoJoJotarou/agy-fairshare#readme",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "dev:server": "pnpm --filter @agy-fairshare/server dev",

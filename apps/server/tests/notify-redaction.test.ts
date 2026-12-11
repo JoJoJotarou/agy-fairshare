@@ -170,4 +170,83 @@ describe('Notification Error Redaction (sendTestNotifications & POST /v1/admin/n
     expect(bodyText).toContain('[redacted-url]');
     expect(bodyText).toContain('bot[redacted]');
   });
+
+  it('redacts credentials and bare Telegram tokens in HTTP 200 provider error bodies and transport errors', async () => {
+    const groupId = 'home-ultra';
+    const prefix = groupNotifierEnvPrefix(groupId);
+    const bareToken = '123456789:ABCdefGHIjklMNOpqrsTUVwxyz';
+    const cfg = createDefaultGroupConfig('Home Ultra', 'ultra_5x', groupId);
+    cfg.notifiers = {
+      wecom_webhook: { enabled: true, webhook_url_env: `${prefix}WECOM_WEBHOOK_URL` },
+      feishu_webhook: { enabled: true, webhook_url_env: `${prefix}FEISHU_WEBHOOK_URL` },
+      telegram_bot: {
+        enabled: true,
+        bot_token_env: `${prefix}TELEGRAM_BOT_TOKEN`,
+        chat_id: '10001',
+      },
+      generic_webhook: { enabled: true, url_env: `${prefix}GENERIC_WEBHOOK_URL` },
+    };
+
+    const env: Env = {
+      DB: createTestD1(),
+      ADMIN_TOKENS: ADMIN_TOKEN,
+      [`${prefix}WECOM_WEBHOOK_URL`]: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=sec-w',
+      [`${prefix}FEISHU_WEBHOOK_URL`]: 'https://open.feishu.cn/open-apis/bot/v2/hook/sec-f',
+      [`${prefix}TELEGRAM_BOT_TOKEN`]: bareToken,
+      [`${prefix}TELEGRAM_CHAT_IDS`]: '10001',
+      [`${prefix}GENERIC_WEBHOOK_URL`]: 'https://hooks.example.test/notify?token=sec-g',
+    };
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('qyapi.weixin.qq.com')) {
+        return new Response(
+          JSON.stringify({
+            errcode: 93000,
+            errmsg: 'invalid webhook https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=sec-w',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('open.feishu.cn')) {
+        return new Response(
+          JSON.stringify({
+            code: 19021,
+            msg: 'bad hook key=sec-f at https://open.feishu.cn/open-apis/bot/v2/hook/sec-f',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('api.telegram.org')) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            description: `Unauthorized for token ${bareToken}`,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`transport rejected bare token ${bareToken} and token=sec-g`);
+    };
+
+    const results = await sendTestNotifications(
+      groupId,
+      cfg,
+      env,
+      '2026-12-11T00:00:00Z',
+      mockFetch,
+    );
+
+    expect(results).toHaveLength(4);
+    for (const r of results) {
+      expect(r.ok).toBe(false);
+      expect(r.error).toBeTruthy();
+      expect(r.error).not.toContain('sec-w');
+      expect(r.error).not.toContain('sec-f');
+      expect(r.error).not.toContain('sec-g');
+      expect(r.error).not.toContain(bareToken);
+      expect(r.error).not.toMatch(/https?:\/\//i);
+    }
+  });
 });

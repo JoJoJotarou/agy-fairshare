@@ -8,7 +8,7 @@
 
 1. 一个已注册的 [Cloudflare 账号](https://dash.cloudflare.com/)（免费版即可创建 Workers 与 D1）。
 2. 本机已安装：
-   - **Node.js ≥ 22.12.0**（锁定的 `wrangler` 4.x 要求此最低版本）
+   - **Node.js ≥ 22.13.0**（满足 `wrangler` 4.x 与内置 `node:sqlite` 测试要求）
    - **pnpm 10**（可通过 `corepack enable` 或 `npm install -g pnpm` 启用）
    - **Git**
 

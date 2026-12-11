@@ -217,6 +217,8 @@ export function sanitizeNotifyError(rawError: string | null | undefined): string
   return rawError
     .replace(/https?:\/\/[^\s'"]+/gi, '[redacted-url]')
     .replace(/\bbot\d+:[A-Za-z0-9_-]+/g, 'bot[redacted]')
+    .replace(/\b\d{6,}:[A-Za-z0-9_-]{20,}\b/g, '[redacted-token]')
+    .replace(/\b(key|token|secret|access_token)=[^&\s'"}\]]+/gi, '$1=[redacted]')
     .slice(0, 200);
 }
 
@@ -1172,7 +1174,9 @@ async function inspectChannelResponse(
   if (channel === 'wecom_webhook' && typeof parsed.errcode === 'number' && parsed.errcode !== 0) {
     return {
       ok: false,
-      error: `WeCom errcode ${parsed.errcode}${typeof parsed.errmsg === 'string' ? `: ${parsed.errmsg}` : ''}`,
+      error: sanitizeNotifyError(
+        `WeCom errcode ${parsed.errcode}${typeof parsed.errmsg === 'string' ? `: ${parsed.errmsg}` : ''}`,
+      ),
     };
   }
   if (channel === 'feishu_webhook') {
@@ -1189,13 +1193,18 @@ async function inspectChannelResponse(
           : typeof parsed.StatusMessage === 'string'
             ? parsed.StatusMessage
             : '';
-      return { ok: false, error: `Feishu code ${code}${msg ? `: ${msg}` : ''}` };
+      return {
+        ok: false,
+        error: sanitizeNotifyError(`Feishu code ${code}${msg ? `: ${msg}` : ''}`),
+      };
     }
   }
   if (channel === 'telegram_bot' && parsed.ok === false) {
     return {
       ok: false,
-      error: `Telegram API error${typeof parsed.description === 'string' ? `: ${parsed.description}` : ''}`,
+      error: sanitizeNotifyError(
+        `Telegram API error${typeof parsed.description === 'string' ? `: ${parsed.description}` : ''}`,
+      ),
     };
   }
   return { ok: true, error: null };

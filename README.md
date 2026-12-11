@@ -26,7 +26,7 @@
 
 ### 运维者部署 Hub（只需部署 1 份，免费 Cloudflare Workers + D1）
 
-> 环境要求：**Node.js ≥ 22.12.0**、**pnpm 10**、免费 Cloudflare 账号。
+> 环境要求：**Node.js ≥ 22.13.0**、**pnpm 10**、免费 Cloudflare 账号。
 
 1. **安装依赖并准备配置**：克隆仓库后在根目录执行 `pnpm install --frozen-lockfile`，复制 `cp apps/server/wrangler.toml.example apps/server/wrangler.toml`（切勿提交含个人 `database_id` 的配置）。
 2. **建库、迁移与设置口令**：进入 `apps/server/`，运行 `pnpm exec wrangler d1 create agy-fairshare` 并填入 `database_id`，执行 `pnpm exec wrangler d1 migrations apply agy-fairshare --remote` 应用初始基线结构，再用 `pnpm exec wrangler secret put ADMIN_TOKENS` 设置至少 16 位的管理员口令。
@@ -37,7 +37,7 @@
 ### 家庭成员接入（每台电脑 3 步，`v0.1.0`）
 
 1. **安装采集程序**（支持通过 `AGY_FAIRSHARE_VERSION=v0.1.0` 或 PowerShell `-Version v0.1.0` 指定发布版本，默认安装最新 Release）：
-   - macOS / Linux / Remote SSH：
+   - macOS / Linux / Remote SSH（若首次安装后提示找不到命令，请先执行 `export PATH="$HOME/.local/bin:$PATH"` 或重开终端）：
      ```sh
      curl -fsSL https://raw.githubusercontent.com/JoJoJotarou/agy-fairshare/main/scripts/install.sh | sh
      ```
