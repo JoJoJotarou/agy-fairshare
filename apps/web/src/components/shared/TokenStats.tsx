@@ -85,7 +85,7 @@ export function TokenBar({ stats }: { stats: TokenStats }) {
         seg.pct > 0.2 ? (
           <div
             key={seg.key}
-            className="h-full transition-[width] duration-300"
+            className="h-full transition-[width] duration-300 motion-reduce:transition-none"
             style={{ width: `${seg.pct}%`, background: seg.color }}
           />
         ) : null,

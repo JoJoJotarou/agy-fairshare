@@ -24,6 +24,7 @@ import {
 } from '@/components/ui/select';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { type ThemeMode, useTheme } from '@/hooks/useTheme';
+import { useOptionalUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n, type MessageKey } from '@/i18n';
 import { cn } from '@/lib/utils';
 import type { PlanTier } from '@/types';
@@ -306,7 +307,7 @@ export interface UserAvatarProps {
   isAdmin?: boolean;
   showAdminBadge?: boolean;
   statusTone?: 'ok' | 'warn' | 'muted';
-  size?: 'sm' | 'default' | 'lg';
+  size?: 'xs' | 'sm' | 'default' | 'lg';
   className?: string;
 }
 
@@ -331,7 +332,9 @@ export function UserAvatar({
           <Shield
             fill="currentColor"
             strokeWidth={0}
-            className={size === 'sm' ? 'size-1.5' : size === 'lg' ? 'size-2' : 'size-1.75'}
+            className={
+              size === 'xs' || size === 'sm' ? 'size-1.5' : size === 'lg' ? 'size-2' : 'size-1.75'
+            }
           />
         </AvatarBadge>
       ) : null}
@@ -384,10 +387,21 @@ const THEME_OPTIONS: ReadonlyArray<{
 
 export function ThemeSwitcher() {
   const { mode, setMode } = useTheme();
+  const prefs = useOptionalUserPreferences();
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
 
-  const ActiveIcon = mode === 'light' ? Sun : mode === 'dark' ? Moon : Monitor;
+  const activeMode = prefs?.themeMode ?? mode;
+  const ActiveIcon = activeMode === 'light' ? Sun : activeMode === 'dark' ? Moon : Monitor;
+
+  function selectTheme(next: ThemeMode) {
+    if (prefs) {
+      void prefs.updatePreferences({ theme: next });
+    } else {
+      setMode(next);
+    }
+    setOpen(false);
+  }
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -413,15 +427,12 @@ export function ThemeSwitcher() {
       <PopoverContent align="end" className="w-40">
         {THEME_OPTIONS.map((opt) => {
           const Icon = opt.icon;
-          const active = mode === opt.value;
+          const active = activeMode === opt.value;
           return (
             <PopoverItem
               key={opt.value}
               variant={active ? 'active' : 'default'}
-              onClick={() => {
-                setMode(opt.value);
-                setOpen(false);
-              }}
+              onClick={() => selectTheme(opt.value)}
             >
               <span className="flex items-center gap-2">
                 <Icon className="size-3.5 text-muted-foreground" />
@@ -577,6 +588,7 @@ export interface SimpleSelectProps {
   options: ReadonlyArray<SelectOption>;
   onValueChange: (value: string) => void;
   ariaLabel?: string;
+  ariaLabelledBy?: string;
   placeholder?: string;
   variant?: 'field' | 'compact';
   disabled?: boolean;
@@ -589,6 +601,7 @@ export function SimpleSelect({
   options,
   onValueChange,
   ariaLabel,
+  ariaLabelledBy,
   placeholder,
   variant = 'field',
   disabled = false,
@@ -609,6 +622,7 @@ export function SimpleSelect({
         id={id}
         size={variant === 'compact' ? 'sm' : 'default'}
         aria-label={ariaLabel}
+        aria-labelledby={ariaLabelledBy}
         className={cn(variant === 'field' ? 'w-full' : 'w-auto', className)}
       >
         <SelectValue>

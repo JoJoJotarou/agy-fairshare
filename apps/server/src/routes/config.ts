@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { SQL_GROUP_MEMBERS_WITH_PERSON } from '../db/queries.js';
 import { normalizePlanTier, toUtcIso, validateGroupConfig } from '../defaults.js';
 import {
   buildAdminSessionGuardClause,
@@ -63,14 +64,7 @@ export function createConfigRoutes(deps: RouteDeps) {
     const groupId = groupRes.groupId;
 
     const [membersRes, devicesRes, windowsRes, groupConfig, modelRates] = await Promise.all([
-      c.env.DB.prepare(
-        `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
-         FROM members
-         WHERE group_id = ?
-         ORDER BY joined_at ASC, user_id ASC`,
-      )
-        .bind(groupId)
-        .all<MemberDbRow>(),
+      c.env.DB.prepare(SQL_GROUP_MEMBERS_WITH_PERSON).bind(groupId).all<MemberDbRow>(),
       c.env.DB.prepare(
         `SELECT device_id, device_name, user_id, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms
          FROM devices

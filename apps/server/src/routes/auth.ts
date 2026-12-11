@@ -1,4 +1,4 @@
-import { DeviceOSSchema, GROUP_OR_DEVICE_ID_RE } from '@agy-fairshare/shared';
+import { DeviceOSSchema, GROUP_OR_DEVICE_ID_RE, OPERATOR_PERSON_ID } from '@agy-fairshare/shared';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import {
@@ -13,10 +13,10 @@ import {
   sha256Hex,
   verifyCsrf,
 } from '../auth.js';
-import { SQL_MEMBER_WEB_TOKEN_LOOKUP } from '../db/queries.js';
+import { SQL_PERSON_ACTIVE_MEMBER_SESSIONS, SQL_PERSON_WEB_TOKEN_LOOKUP } from '../db/queries.js';
 import { toUtcIso } from '../defaults.js';
 import { jsonError, parseJsonBody, SESSION_TTL_SECONDS, type RouteDeps } from '../middleware.js';
-import type { Env, MemberRole } from '../types.js';
+import type { Env, MemberRole, MemberStatus } from '../types.js';
 
 const EnrollRequestSchema = z.strictObject({
   group_id: z.string().regex(GROUP_OR_DEVICE_ID_RE, 'Invalid group_id format').optional(),
@@ -86,10 +86,14 @@ export function createAuthRoutes(deps: RouteDeps) {
     const requestedGroupId = body.group_id?.trim() || null;
     const credentialHash = await sha256Hex(body.token);
 
+    let sessionPersonId: string;
     let sessionGroupId: string | null;
     let sessionUserId: string | null;
     let sessionRole: MemberRole;
     let authMethod: 'admin_token' | 'member_link';
+
+    const existingCookieToken = parseCookie(c.req.header('cookie') ?? null, SESSION_COOKIE_NAME);
+    const oldSessionHash = existingCookieToken ? await sha256Hex(existingCookieToken) : null;
 
     if (await isAdminBearerToken(c.env, body.token)) {
       let boundGroupId: string | null = null;
@@ -109,46 +113,88 @@ export function createAuthRoutes(deps: RouteDeps) {
         boundUserId = adminMember?.user_id ?? null;
       }
 
+      sessionPersonId = OPERATOR_PERSON_ID;
       sessionGroupId = boundGroupId;
       sessionUserId = boundUserId;
       sessionRole = 'admin';
       authMethod = 'admin_token';
     } else {
-      const memberRow = await c.env.DB.prepare(SQL_MEMBER_WEB_TOKEN_LOOKUP)
+      const personRow = await c.env.DB.prepare(SQL_PERSON_WEB_TOKEN_LOOKUP)
         .bind(credentialHash)
-        .first<{ group_id: string; user_id: string; role: MemberRole }>();
+        .first<{
+          person_id: string;
+          display_name: string;
+          is_operator: number;
+          web_token_hash: string | null;
+        }>();
 
-      if (!memberRow || memberRow.role === 'admin') {
+      if (!personRow || personRow.is_operator !== 0 || !personRow.web_token_hash) {
         return jsonError(c, 401, 'unauthorized', 'Invalid token or removed member');
       }
-      sessionGroupId = memberRow.group_id;
-      sessionUserId = memberRow.user_id;
-      sessionRole = memberRow.role;
+
+      const membershipsRes = await c.env.DB.prepare(SQL_PERSON_ACTIVE_MEMBER_SESSIONS)
+        .bind(personRow.person_id)
+        .all<{
+          group_id: string;
+          user_id: string;
+          role: MemberRole;
+          member_status: MemberStatus;
+        }>();
+      const memberships = membershipsRes.results ?? [];
+      if (memberships.length === 0) {
+        return jsonError(c, 401, 'unauthorized', 'Invalid token or removed member');
+      }
+
+      const first = memberships[0]!;
+      sessionPersonId = personRow.person_id;
+      sessionGroupId = first.group_id;
+      sessionUserId = first.user_id;
+      sessionRole = first.role;
       authMethod = 'member_link';
     }
 
     const sessionToken = randomTokenHex(32);
     const sessionHash = await sha256Hex(sessionToken);
 
-    await c.env.DB.prepare(
-      `INSERT INTO web_sessions (session_hash, group_id, user_id, auth_method, credential_hash, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
+    const stmts: D1PreparedStatement[] = [];
+    if (authMethod === 'admin_token') {
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT OR IGNORE INTO persons (person_id, display_name, is_operator, name_customized, web_token_hash, prefs_json, created_at, updated_at)
+           VALUES (?, '管理员', 1, 0, NULL, '{}', ?, ?)`,
+        ).bind(OPERATOR_PERSON_ID, nowIso, nowIso),
+      );
+    }
+    if (oldSessionHash) {
+      stmts.push(
+        c.env.DB.prepare(`DELETE FROM web_sessions WHERE session_hash = ?`).bind(oldSessionHash),
+      );
+    }
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO web_sessions (session_hash, person_id, group_id, user_id, auth_method, credential_hash, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
         sessionHash,
+        sessionPersonId,
         sessionGroupId,
         sessionUserId,
         authMethod,
         credentialHash,
         expiresAt,
         nowIso,
-      )
-      .run();
+      ),
+    );
+    await c.env.DB.batch(stmts);
 
     const isSecure = new URL(c.req.url).protocol === 'https:';
     c.header('Set-Cookie', buildSessionCookieHeader(sessionToken, SESSION_TTL_SECONDS, isSecure));
 
     return c.json({
+      ok: true,
+      auth_method: authMethod,
+      person_id: sessionPersonId,
+      group_id: sessionGroupId,
       user_id: sessionUserId,
       role: sessionRole,
       expires_at: expiresAt,

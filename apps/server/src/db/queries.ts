@@ -73,13 +73,13 @@ export function buildQ2RollupsItemsSql(excludeHourCount = 0): string {
 export function buildQ2RollupsDailySql(excludeHourCount = 0): string {
   const excludeClause =
     excludeHourCount > 0 ? ` AND bucket_hour NOT IN (${sqlPlaceholders(excludeHourCount)})` : '';
-  return `SELECT bucket_hour,
+  return `SELECT bucket_hour, user_id,
         SUM(api_nano_usd) AS api_nano_usd,
         SUM(quota_nano_usd) AS quota_nano_usd,
         SUM(input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens) AS total_tokens
  FROM usage_rollups
  WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ? AND bucket_hour < ?${excludeClause}
- GROUP BY bucket_hour`;
+ GROUP BY bucket_hour, user_id`;
 }
 
 export const SQL_Q2_ROLLUPS_ITEMS = buildQ2RollupsItemsSql(0);
@@ -94,6 +94,8 @@ export const GROUP_WRITE_TOKEN_GUARD_SQL = ` AND EXISTS (
 )`;
 
 export const SQL_GLOBAL_KV_GET = `SELECT value_json FROM global_kv WHERE key = ?`;
+
+export const SQL_GLOBAL_KV_DELETE = `DELETE FROM global_kv WHERE key = ?`;
 
 export const SQL_GLOBAL_KV_UPSERT = `INSERT INTO global_kv (key, value_json, updated_at)
  VALUES (?, ?, ?)
@@ -140,7 +142,7 @@ export const SQL_HAS_USAGE_AFTER_SEGMENTS = `SELECT events_json FROM usage_segme
 // Q5: Authenticate DeviceBearerAuth token & enforce active member/group
 export const SQL_Q5_AUTH_DEVICE = `SELECT d.group_id, d.device_id, d.user_id, d.status AS device_status,
         d.os, d.last_seen_at, d.logs_flushed_until, d.clock_skew_ms,
-        m.status AS member_status, m.role, g.name AS group_name
+        m.person_id, m.status AS member_status, m.role, g.name AS group_name
  FROM devices d
  JOIN members m ON m.group_id = d.group_id AND m.user_id = d.user_id
  JOIN groups g  ON g.group_id = d.group_id
@@ -149,12 +151,11 @@ export const SQL_Q5_AUTH_DEVICE = `SELECT d.group_id, d.device_id, d.user_id, d.
    AND m.status != 'removed'
    AND g.status = 'active'`;
 
-// Q6: Authenticate WebSessionCookieAuth cookie & load credential binding
-export const SQL_Q6_AUTH_WEB_SESSION = `SELECT s.group_id, s.user_id, s.auth_method, s.credential_hash, s.expires_at,
-        m.status AS member_status, m.role, m.web_token_hash, g.status AS group_status
+// Q6: Authenticate WebSessionCookieAuth cookie & load person credential binding
+export const SQL_Q6_AUTH_WEB_SESSION = `SELECT s.person_id, s.group_id, s.user_id, s.auth_method, s.credential_hash, s.expires_at,
+        p.is_operator AS person_is_operator, p.web_token_hash AS person_web_token_hash
  FROM web_sessions s
- LEFT JOIN members m ON m.group_id = s.group_id AND m.user_id = s.user_id
- LEFT JOIN groups g  ON g.group_id = s.group_id
+ LEFT JOIN persons p ON p.person_id = s.person_id
  WHERE s.session_hash = ?
    AND s.expires_at > ?`;
 
@@ -235,16 +236,222 @@ export const SQL_GROUPS_LIST_OPERATOR_ALL = `SELECT g.group_id, g.name AS group_
  GROUP BY g.group_id, g.name, g.plan_tier, g.status, kv.value_json
  ORDER BY g.created_at ASC, g.group_id ASC`;
 
+export const SQL_GROUP_SUMMARY_BY_ID = `SELECT g.group_id, g.name AS group_name, g.plan_tier, g.status,
+        COUNT(DISTINCT CASE WHEN m.status != 'removed' THEN m.user_id END) AS member_count,
+        COUNT(DISTINCT CASE WHEN d.status = 'active' THEN d.device_id END) AS device_count,
+        kv.value_json AS group_config_json
+ FROM groups g
+ LEFT JOIN members m ON m.group_id = g.group_id
+ LEFT JOIN devices d ON d.group_id = g.group_id
+ LEFT JOIN config_kv kv ON kv.group_id = g.group_id AND kv.key = 'group_config'
+ WHERE g.group_id = ? AND g.status = 'active'
+ GROUP BY g.group_id, g.name, g.plan_tier, g.status, kv.value_json`;
+
 export const SQL_GROUP_FIRST_ACTIVE = `SELECT group_id FROM groups WHERE status = 'active' ORDER BY created_at ASC, group_id ASC LIMIT 1`;
 
 export const SQL_ENROLL_LOOKUP_BY_KEY = `SELECT group_id, value_json FROM config_kv WHERE key = ? LIMIT 1`;
 
-export const SQL_MEMBER_WEB_TOKEN_LOOKUP = `SELECT m.group_id, m.user_id, m.role
+// Persons & single-link authentication queries (all 0-SCAN via PK / idx_persons_list / idx_members_person_status / idx_members_email)
+export const SQL_PERSON_BY_ID = `SELECT person_id, display_name, is_operator, name_customized, web_token_hash, prefs_json, created_at, updated_at
+ FROM persons
+ WHERE person_id = ?`;
+
+export const SQL_PERSON_WEB_TOKEN_LOOKUP = `SELECT person_id, display_name, is_operator, web_token_hash
+ FROM persons
+ WHERE web_token_hash = ? AND is_operator = 0`;
+
+export const SQL_PERSON_ACTIVE_MEMBER_SESSIONS = `SELECT m.group_id, m.user_id, m.role, m.status AS member_status, g.created_at AS group_created_at
  FROM members m
  JOIN groups g ON g.group_id = m.group_id
- WHERE m.web_token_hash = ? AND m.status != 'removed' AND m.role != 'admin' AND g.status = 'active'`;
+ WHERE m.person_id = ?
+   AND m.status IN ('active', 'paused')
+   AND m.role != 'admin'
+   AND g.status = 'active'
+ ORDER BY g.created_at ASC, g.group_id ASC`;
 
-export const SQL_WEB_SESSIONS_DELETE_USER = `DELETE FROM web_sessions WHERE group_id = ? AND user_id = ?`;
+export const SQL_PERSON_ACTIVE_GROUP_IDS = `SELECT DISTINCT m.group_id
+ FROM members m
+ JOIN groups g ON g.group_id = m.group_id
+ WHERE m.person_id = ?
+   AND m.status IN ('active', 'paused')
+   AND g.status = 'active'`;
+
+export const SQL_PERSON_ALL_SEATS = `SELECT group_id, user_id, status, role, google_email
+ FROM members
+ WHERE person_id = ?
+   AND status IN ('active', 'paused', 'removed')`;
+
+export const SQL_PERSONS_LIST = `SELECT person_id, display_name, is_operator, name_customized, web_token_hash, prefs_json, created_at, updated_at
+ FROM persons
+ WHERE is_operator IN (0, 1)
+ ORDER BY is_operator DESC, created_at ASC, person_id ASC`;
+
+export const SQL_PERSONS_ALL_EMAILS = `SELECT pe.person_id, pe.email, pe.created_at
+ FROM persons p
+ JOIN person_emails pe ON pe.person_id = p.person_id
+ WHERE p.is_operator IN (0, 1)
+ ORDER BY p.is_operator DESC, p.created_at ASC, p.person_id ASC, pe.created_at ASC, pe.email ASC`;
+
+export const SQL_PERSONS_ALL_NON_REMOVED_MEMBERSHIPS = `SELECT m.person_id, m.group_id, m.user_id, m.google_email, m.role, m.status, m.share_weight,
+        g.name AS group_name, g.status AS group_status
+ FROM persons p
+ JOIN members m ON m.person_id = p.person_id
+ JOIN groups g ON g.group_id = m.group_id
+ WHERE p.is_operator IN (0, 1)
+   AND m.status IN ('active', 'paused')
+ ORDER BY g.created_at ASC, g.group_id ASC, m.joined_at ASC, m.user_id ASC`;
+
+export const SQL_PERSON_EMAILS_BY_PERSON = `SELECT email, created_at
+ FROM person_emails
+ WHERE person_id = ?
+ ORDER BY created_at ASC, email ASC`;
+
+export const SQL_PERSON_NON_REMOVED_MEMBERSHIPS = `SELECT m.person_id, m.group_id, m.user_id, m.google_email, m.role, m.status, m.share_weight,
+        g.name AS group_name, g.status AS group_status
+ FROM members m
+ JOIN groups g ON g.group_id = m.group_id
+ WHERE m.person_id = ?
+   AND m.status IN ('active', 'paused')
+ ORDER BY g.created_at ASC, g.group_id ASC, m.joined_at ASC, m.user_id ASC`;
+
+export function buildGroupActiveWeightsSumSql(groupCount: number): string {
+  return `SELECT group_id,
+        COALESCE(SUM(CASE WHEN status = 'active' AND share_weight > 0 THEN share_weight ELSE 0 END), 0) AS active_weight_sum
+ FROM members
+ WHERE group_id IN (${sqlPlaceholders(groupCount)})
+ GROUP BY group_id`;
+}
+
+export const SQL_PERSON_EMAIL_OWNER = `SELECT email, person_id FROM person_emails WHERE email = ?`;
+
+export function buildPersonEmailsOwnerInSql(emailCount: number): string {
+  return `SELECT email, person_id FROM person_emails WHERE email IN (${sqlPlaceholders(emailCount)})`;
+}
+
+export const SQL_ACTIVE_EMAIL_CONFLICT = `SELECT m.group_id, m.user_id, g.name AS group_name
+ FROM members m
+ JOIN groups g ON g.group_id = m.group_id
+ WHERE m.google_email = ?
+   AND m.status != 'removed'
+   AND g.status = 'active'
+   AND NOT (m.group_id = ? AND m.user_id = ?)
+ LIMIT 1`;
+
+export const SQL_GROUP_RESTORE_EMAIL_CONFLICT = `SELECT m_self.google_email, m_other.group_id AS conflict_group_id, g_other.name AS conflict_group_name
+ FROM members m_self
+ JOIN members m_other ON m_other.google_email = m_self.google_email
+ JOIN groups g_other ON g_other.group_id = m_other.group_id
+ WHERE m_self.group_id = ?
+   AND m_self.status != 'removed'
+   AND m_self.google_email IS NOT NULL
+   AND m_other.group_id != ?
+   AND m_other.status != 'removed'
+   AND g_other.status = 'active'
+ LIMIT 1`;
+
+export function buildActiveEmailExclusivityGuard(
+  email: string | null,
+  excludeGroupId: string,
+  excludeUserId: string,
+): { sql: string; binds: unknown[] } {
+  if (!email) return { sql: '', binds: [] };
+  return {
+    sql: ` AND NOT EXISTS (
+      SELECT 1 FROM members m_em
+      JOIN groups g_em ON g_em.group_id = m_em.group_id
+      WHERE m_em.google_email = ?
+        AND m_em.status != 'removed'
+        AND g_em.status = 'active'
+        AND NOT (m_em.group_id = ? AND m_em.user_id = ?)
+    )`,
+    binds: [email, excludeGroupId, excludeUserId],
+  };
+}
+
+export function buildPersonEmailOwnershipGuard(
+  email: string | null,
+  personId: string,
+): { sql: string; binds: unknown[] } {
+  if (!email) return { sql: '', binds: [] };
+  return {
+    sql: ` AND NOT EXISTS (
+      SELECT 1 FROM person_emails pe_own
+      WHERE pe_own.email = ? AND pe_own.person_id != ?
+    )`,
+    binds: [email, personId],
+  };
+}
+
+export function buildGroupRestoreEmailGuard(groupId: string): { sql: string; binds: unknown[] } {
+  return {
+    sql: ` AND NOT EXISTS (
+      SELECT 1 FROM members m_self
+      JOIN members m_other ON m_other.google_email = m_self.google_email
+      JOIN groups g_other ON g_other.group_id = m_other.group_id
+      WHERE m_self.group_id = ?
+        AND m_self.status != 'removed'
+        AND m_self.google_email IS NOT NULL
+        AND m_other.group_id != ?
+        AND m_other.status != 'removed'
+        AND g_other.status = 'active'
+    )`,
+    binds: [groupId, groupId],
+  };
+}
+
+export const SQL_GROUP_MEMBERS_WITH_PERSON = `SELECT m.group_id, m.user_id, m.person_id, m.display_name, m.google_email,
+        m.role, m.status, m.share_weight,
+        CASE WHEN p.is_operator = 0 THEN p.web_token_hash ELSE NULL END AS web_token_hash,
+        m.joined_at, m.created_at
+ FROM members m
+ JOIN persons p ON p.person_id = m.person_id
+ WHERE m.group_id = ?
+ ORDER BY m.joined_at ASC, m.user_id ASC`;
+
+export const SQL_MEMBER_WITH_PERSON_SINGLE = `SELECT m.group_id, m.user_id, m.person_id, m.display_name, m.google_email,
+        m.role, m.status, m.share_weight,
+        CASE WHEN p.is_operator = 0 THEN p.web_token_hash ELSE NULL END AS web_token_hash,
+        m.joined_at, m.created_at
+ FROM members m
+ JOIN persons p ON p.person_id = m.person_id
+ WHERE m.group_id = ? AND m.user_id = ?`;
+
+export const SQL_MEMBER_BY_GROUP_PERSON_ACTIVE = `SELECT user_id
+ FROM members
+ WHERE group_id = ? AND person_id = ? AND status != 'removed'`;
+
+export const SQL_MEMBERS_MIRROR_DISPLAY_NAME_BY_PERSON = `UPDATE members
+ SET display_name = ?
+ WHERE person_id = ? AND status IN ('active', 'paused')`;
+
+export const SQL_WEB_SESSIONS_DELETE_PERSON_MEMBER_LINKS = `DELETE FROM web_sessions
+ WHERE person_id = ? AND auth_method = 'member_link'`;
+
+export const SQL_WEB_SESSIONS_DELETE_PERSON_IF_NO_ACTIVE_LINKS = `DELETE FROM web_sessions
+ WHERE person_id = ? AND auth_method = 'member_link'
+   AND NOT EXISTS (
+     SELECT 1 FROM members m
+     JOIN groups g ON g.group_id = m.group_id
+     WHERE m.person_id = ? AND m.status IN ('active', 'paused') AND m.role != 'admin' AND g.status = 'active'
+   )`;
+
+export const SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP = `UPDATE web_sessions
+ SET group_id = NULL, user_id = NULL
+ WHERE person_id = 'operator' AND group_id = ? AND auth_method = 'admin_token'`;
+
+export const SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP_USER = `UPDATE web_sessions
+ SET group_id = NULL, user_id = NULL
+ WHERE person_id = 'operator' AND group_id = ? AND user_id = ? AND auth_method = 'admin_token'`;
+
+export const SQL_MEMBER_HAS_ROLLUP_USAGE = `SELECT 1 AS ok
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id IN ('gemini', '3p') AND user_id = ?
+ LIMIT 1`;
+
+export const SQL_MEMBER_HAS_DEVICE = `SELECT 1 AS ok
+ FROM devices
+ WHERE group_id = ? AND user_id = ?
+ LIMIT 1`;
 
 export const SQL_ALERT_KV_USER_RANGE = `SELECT key, value_json FROM config_kv WHERE group_id = ? AND key >= ? AND key < ?`;
 
@@ -291,11 +498,38 @@ export function buildRollbackCleanupRollupsSql(hourCount: number, guardSql = '')
 export const SQL_MEMBER_HAS_USAGE = `SELECT 1 AS ok FROM usage_segments WHERE group_id = ? AND user_id = ? LIMIT 1`;
 export const SQL_DEVICE_HAS_USAGE = `SELECT 1 AS ok FROM usage_segments WHERE group_id = ? AND device_id = ? LIMIT 1`;
 
+export const SQL_PERSON_REMOVED_SEAT_HAS_USAGE = `SELECT 1 FROM members m
+ WHERE m.person_id = ? AND m.status = 'removed'
+   AND EXISTS (
+     SELECT 1 FROM usage_segments u
+     WHERE u.group_id = m.group_id AND u.user_id = m.user_id
+   )
+ LIMIT 1`;
+
+export const SQL_PERSON_REMOVED_SEAT_HAS_ROLLUP_USAGE = `SELECT 1 FROM members m
+ WHERE m.person_id = ? AND m.status = 'removed'
+   AND EXISTS (
+     SELECT 1 FROM usage_rollups r
+     WHERE r.group_id = m.group_id AND r.user_id = m.user_id
+   )
+ LIMIT 1`;
+
+export const SQL_PERSON_REMOVED_SEAT_HAS_DEVICE = `SELECT 1 FROM members m
+ WHERE m.person_id = ? AND m.status = 'removed'
+   AND EXISTS (
+     SELECT 1 FROM devices d
+     WHERE d.group_id = m.group_id AND d.user_id = m.user_id
+   )
+ LIMIT 1`;
+
+export const SQL_PERSON_DELETE_REMOVED_SEATS = `DELETE FROM members
+ WHERE person_id = ? AND status = 'removed'`;
+
 export const SQL_CONFIG_KV_INVALIDATE_ALL_CACHES = `DELETE FROM config_kv
  WHERE group_id = ? AND (key = 'state_cache' OR (key >= 'breakdown_cache' AND key < 'breakdown_cachf'))`;
 
 export const SQL_CONFIG_KV_INVALIDATE_STATE_AND_7D = `DELETE FROM config_kv
- WHERE group_id = ? AND key IN ('state_cache', 'breakdown_cache')`;
+ WHERE group_id = ? AND key IN ('state_cache', 'breakdown_cache', 'breakdown_cache:c0')`;
 
 export const SQL_GROUP_MEMBER_DISPLAY_NAMES = `SELECT user_id, display_name FROM members WHERE group_id = ?`;
 
@@ -337,3 +571,101 @@ export const SQL_RECENT_SEGMENTS_USER_HOUR_NEXT = `SELECT ${RECENT_SEGMENTS_COLS
  WHERE group_id = ? AND user_id = ? AND bucket_hour = ? AND batch_id < ?
  ORDER BY batch_id DESC
  LIMIT ?`;
+
+export const SQL_RECENT_POOL_HOURS = `SELECT DISTINCT bucket_hour
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ? AND bucket_hour <= ?
+ ORDER BY bucket_hour DESC
+ LIMIT ?`;
+
+export const SQL_RECENT_POOL_USER_HOURS = `SELECT DISTINCT bucket_hour
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ? AND bucket_hour <= ? AND user_id = ?
+ ORDER BY bucket_hour DESC
+ LIMIT ?`;
+
+export function buildRecentSegmentsGroupByHoursSql(hourCount: number): string {
+  return `SELECT ${RECENT_SEGMENTS_COLS}
+ FROM usage_segments
+ WHERE group_id = ? AND bucket_hour IN (${sqlPlaceholders(hourCount)})
+ ORDER BY bucket_hour DESC, batch_id DESC
+ LIMIT ?`;
+}
+
+export function buildRecentSegmentsUserByHoursSql(hourCount: number): string {
+  return `SELECT ${RECENT_SEGMENTS_COLS}
+ FROM usage_segments
+ WHERE group_id = ? AND user_id = ? AND bucket_hour IN (${sqlPlaceholders(hourCount)})
+ ORDER BY bucket_hour DESC, batch_id DESC
+ LIMIT ?`;
+}
+
+// Earliest usage rollup bucket_hour per pool (uses PK prefix (group_id, pool_id, bucket_hour))
+export const SQL_EARLIEST_POOL_USAGE_HOUR = `SELECT MIN(bucket_hour) AS min_hour
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ?`;
+
+// Self-service profile & preferences queries (0-SCAN PK lookups)
+export const SQL_GROUP_MEMBERS_FOR_PROFILE = `SELECT user_id, person_id, display_name, google_email, role, status, share_weight, joined_at
+ FROM members
+ WHERE group_id = ?
+ ORDER BY joined_at ASC, user_id ASC`;
+
+export const SQL_MEMBER_PROFILE_STATUS = `SELECT m.user_id, m.person_id, m.display_name, m.google_email, m.role, m.status, m.share_weight, m.joined_at, g.status AS group_status
+ FROM members m
+ JOIN groups g ON g.group_id = m.group_id
+ WHERE m.group_id = ? AND m.user_id = ?`;
+
+export const SQL_RESOLVE_GROUP_ADMIN_PROFILE = `SELECT m.user_id, m.person_id, m.display_name, m.google_email, m.role, m.status, m.share_weight, m.joined_at
+ FROM members m
+ JOIN groups g ON g.group_id = m.group_id
+ WHERE m.group_id = ? AND g.status = 'active' AND m.role = 'admin' AND m.status != 'removed'
+ ORDER BY m.joined_at ASC, m.user_id ASC
+ LIMIT 1`;
+
+export const SQL_PERSON_SELF_RENAME = `UPDATE persons
+ SET display_name = ?, name_customized = 1, updated_at = ?
+ WHERE person_id = ?
+   AND EXISTS (
+     SELECT 1 FROM members m
+     JOIN groups g ON g.group_id = m.group_id
+     WHERE m.group_id = ? AND m.user_id = ? AND m.person_id = persons.person_id
+       AND m.status != 'removed' AND g.status = 'active'
+   )`;
+
+export const SQL_PERSON_SELF_PREFS = `UPDATE persons
+ SET prefs_json = ?, updated_at = ?
+ WHERE person_id = ?
+   AND EXISTS (
+     SELECT 1 FROM members m
+     JOIN groups g ON g.group_id = m.group_id
+     WHERE m.group_id = ? AND m.user_id = ? AND m.person_id = persons.person_id
+       AND m.status != 'removed' AND g.status = 'active'
+   )`;
+
+export function buildConfigKvUpsertWithGuardSql(guardSql = ''): string {
+  return `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+ SELECT g.group_id, ?, ?, ?
+ FROM groups g
+ WHERE g.group_id = ?${guardSql}
+ ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`;
+}
+
+export function buildCycleHistoryCasUpdateSql(deviceExistsSql = ''): string {
+  return `UPDATE config_kv
+ SET value_json = ?, updated_at = ?
+ WHERE group_id = ? AND key = 'cycle_history_7d'
+   AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
+   AND EXISTS (
+     SELECT 1 FROM quota_windows
+     WHERE group_id = ? AND pool_id = ? AND window_type = '7d' AND observed_at = ?
+   )${deviceExistsSql}`;
+}
+
+export function buildCycleHistoryCasInsertSql(deviceExistsSql = ''): string {
+  return `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+ SELECT qw.group_id, 'cycle_history_7d', ?, ?
+ FROM quota_windows qw
+ WHERE qw.group_id = ? AND qw.pool_id = ? AND qw.window_type = '7d' AND qw.observed_at = ?${deviceExistsSql}
+ ON CONFLICT(group_id, key) DO NOTHING`;
+}

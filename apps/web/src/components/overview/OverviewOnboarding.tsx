@@ -23,13 +23,9 @@ export function OverviewSkeleton() {
   return (
     <div className="flex flex-col gap-5" aria-busy="true" aria-label={t('overview.loading')}>
       <h1 className="sr-only">{t('overview.title')}</h1>
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 sm:hidden">
         <div className="h-9 w-48 rounded-full bg-muted" />
-        <div className="h-5 w-44 rounded bg-muted" />
-      </div>
-      <div className="grid grid-cols-2 gap-3">
-        <div className="h-24 rounded-2xl bg-muted/60" />
-        <div className="h-24 rounded-2xl bg-muted/60" />
+        <div className="h-9 w-24 rounded-full bg-muted" />
       </div>
       <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
         <div className="h-60 rounded-2xl bg-card" />
@@ -85,7 +81,7 @@ export function AdminOnboardingCard({
       </div>
 
       <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
-        <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-background p-4">
+        <div className="flex flex-col justify-between gap-3 rounded-xl bg-background p-4">
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center gap-2">
               <span className="tnum inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-secondary text-xs font-semibold text-foreground">
@@ -108,7 +104,7 @@ export function AdminOnboardingCard({
           )}
         </div>
 
-        <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-background p-4">
+        <div className="flex flex-col justify-between gap-3 rounded-xl bg-background p-4">
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center gap-2">
               <span className="tnum inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-secondary text-xs font-semibold text-foreground">
@@ -131,7 +127,7 @@ export function AdminOnboardingCard({
           )}
         </div>
 
-        <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-background p-4">
+        <div className="flex flex-col justify-between gap-3 rounded-xl bg-background p-4">
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center gap-2">
               <span className="tnum inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-secondary text-xs font-semibold text-foreground">

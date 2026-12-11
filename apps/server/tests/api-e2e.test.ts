@@ -669,7 +669,14 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
         api_usd: number;
         quota_usd: number;
       }>;
-      daily: Array<{ day: string; pool_id: string; total_tokens: number }>;
+      daily: Array<{
+        day_index: number;
+        slot_start: string;
+        slot_end: string;
+        pool_id: string;
+        user_id: string;
+        total_tokens: number;
+      }>;
       model_rates: { models: Record<string, { quota_multiplier: number }> };
     };
     expect(bd.group_id).toBe('home-ultra');
@@ -680,8 +687,11 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
     expect(bd.items[0].quota_usd).toBeCloseTo(bd.items[0].api_usd * 3, 2);
     expect(bd.daily).toEqual([
       expect.objectContaining({
-        day: '2026-12-07',
+        day_index: 2,
+        slot_start: '2026-12-07T08:07:13Z',
+        slot_end: '2026-12-08T08:07:13Z',
         pool_id: 'gemini',
+        user_id: 'alice',
         total_tokens: 650_000,
       }),
     ]);
@@ -854,8 +864,8 @@ describe('Hub API end-to-end against real SQLite D1 schema', () => {
 
     await db
       .prepare(
-        `INSERT INTO web_sessions (session_hash, group_id, user_id, auth_method, expires_at)
-         VALUES ('expired_sess_hash', 'home-ultra', 'alice', 'member_link', '2026-12-01T00:00:00Z')`,
+        `INSERT INTO web_sessions (session_hash, person_id, group_id, user_id, auth_method, expires_at)
+         VALUES ('expired_sess_hash', 'operator', 'home-ultra', 'alice', 'member_link', '2026-12-01T00:00:00Z')`,
       )
       .run();
 

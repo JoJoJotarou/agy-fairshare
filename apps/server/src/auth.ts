@@ -1,13 +1,24 @@
+import { OPERATOR_PERSON_ID } from '@agy-fairshare/shared';
 import {
   SQL_ENROLL_LOOKUP_BY_KEY,
+  SQL_PERSON_ACTIVE_MEMBER_SESSIONS,
   SQL_Q5_AUTH_DEVICE,
   SQL_Q6_AUTH_WEB_SESSION,
   SQL_Q9_CONFIG_KV_GET,
 } from './db/queries.js';
-import type { AuthContext, DeviceOS, Env, MemberRole, MemberStatus } from './types.js';
+import { buildBumpStateVersionStatements } from './state.js';
+import type {
+  AuthContext,
+  DeviceOS,
+  Env,
+  MemberRole,
+  MemberSessionBinding,
+  MemberStatus,
+} from './types.js';
 
 export const SESSION_COOKIE_NAME = 'agy_session';
 export const MIN_ADMIN_TOKEN_LENGTH = 16;
+export const MAX_SESSION_MEMBERSHIPS = 20;
 
 async function sha256Bytes(input: string): Promise<Uint8Array> {
   const bytes = new TextEncoder().encode(input);
@@ -164,6 +175,7 @@ export async function authenticateDevice(
     group_id: string;
     device_id: string;
     user_id: string;
+    person_id: string;
     device_status: string;
     os: DeviceOS;
     last_seen_at: string;
@@ -178,6 +190,7 @@ export async function authenticateDevice(
   return {
     kind: 'device',
     role: row.role,
+    personId: row.person_id,
     groupId: row.group_id,
     userId: row.user_id,
     deviceId: row.device_id,
@@ -191,8 +204,10 @@ export async function authenticateDevice(
 }
 
 /**
- * Q6: Authenticate WebSessionCookieAuth cookie, verify member/group active,
- * AND bind session to its issuing credential hash (member web_token_hash or current ADMIN_TOKENS).
+ * Q6: Authenticate WebSessionCookieAuth cookie against persons + live memberships.
+ * - admin_token: verifies credential_hash against current ADMIN_TOKENS and binds personId='operator'.
+ * - member_link: verifies persons.web_token_hash === credential_hash (is_operator = 0) and
+ *   dynamically loads all active non-admin memberships for that person across active groups.
  */
 export async function authenticateWebSession(
   db: D1Database,
@@ -202,55 +217,84 @@ export async function authenticateWebSession(
 ): Promise<AuthContext | null> {
   const sessionHash = await sha256Hex(sessionToken);
   const row = await db.prepare(SQL_Q6_AUTH_WEB_SESSION).bind(sessionHash, nowIso).first<{
+    person_id: string | null;
     group_id: string | null;
     user_id: string | null;
     auth_method: 'admin_token' | 'member_link';
     credential_hash: string;
     expires_at: string;
-    member_status: MemberStatus | null;
-    role: MemberRole | null;
-    web_token_hash: string | null;
-    group_status: string | null;
+    person_is_operator: number | null;
+    person_web_token_hash: string | null;
   }>();
 
   if (!row) return null;
-  if (row.auth_method === 'member_link') {
-    if (
-      !row.group_id ||
-      !row.user_id ||
-      !row.member_status ||
-      row.member_status === 'removed' ||
-      row.role === 'admin' ||
-      row.group_status !== 'active' ||
-      !row.credential_hash ||
-      !row.web_token_hash ||
-      row.credential_hash !== row.web_token_hash
-    ) {
-      return null;
-    }
-  } else if (row.auth_method === 'admin_token') {
+
+  if (row.auth_method === 'admin_token') {
     if (!env || !(await isAdminTokenHash(env, row.credential_hash))) {
       return null;
     }
-    // If bound to a specific member, still require that member not be removed when non-null
-    if (
-      row.group_id &&
-      row.user_id &&
-      (row.member_status === 'removed' || row.group_status === 'archived')
-    ) {
-      return null;
-    }
+    return {
+      kind: 'web_session',
+      role: 'admin',
+      personId: row.person_id ?? OPERATOR_PERSON_ID,
+      groupId: row.group_id,
+      userId: row.user_id,
+      sessionHash,
+      credentialHash: row.credential_hash,
+      authMethod: 'admin_token',
+    };
   }
 
+  if (
+    !row.person_id ||
+    row.person_is_operator !== 0 ||
+    !row.credential_hash ||
+    !row.person_web_token_hash ||
+    row.credential_hash !== row.person_web_token_hash
+  ) {
+    return null;
+  }
+
+  const membershipsRes = await db
+    .prepare(SQL_PERSON_ACTIVE_MEMBER_SESSIONS)
+    .bind(row.person_id)
+    .all<{
+      group_id: string;
+      user_id: string;
+      role: MemberRole;
+      member_status: MemberStatus;
+    }>();
+
+  const memberships: MemberSessionBinding[] = [];
+  const seenGroups = new Set<string>();
+  for (const m of membershipsRes.results ?? []) {
+    if (seenGroups.has(m.group_id)) continue;
+    seenGroups.add(m.group_id);
+    memberships.push({
+      groupId: m.group_id,
+      userId: m.user_id,
+      role: m.role,
+      memberStatus: m.member_status,
+    });
+    if (memberships.length >= MAX_SESSION_MEMBERSHIPS) break;
+  }
+
+  if (memberships.length === 0) {
+    return null;
+  }
+
+  const primary = memberships[0]!;
   return {
     kind: 'web_session',
-    role: row.auth_method === 'admin_token' ? 'admin' : (row.role ?? 'member'),
-    groupId: row.group_id,
-    userId: row.user_id,
+    role: primary.role,
+    personId: row.person_id,
+    groupId: primary.groupId,
+    userId: primary.userId,
     sessionHash,
     credentialHash: row.credential_hash,
-    authMethod: row.auth_method,
-    memberStatus: row.member_status ?? undefined,
+    authMethod: 'member_link',
+    memberStatus: primary.memberStatus,
+    memberships,
   };
 }
 
@@ -268,6 +312,7 @@ export async function authenticateAny(
       return {
         kind: 'admin_bearer',
         role: 'admin',
+        personId: OPERATOR_PERSON_ID,
         groupId: null,
         userId: null,
       };
@@ -369,6 +414,12 @@ export async function redeemEnrollCodeAtomic(
   const deviceToken = `agy_dev_${randomTokenHex(32)}`;
   const deviceTokenHash = await sha256Hex(deviceToken);
 
+  const enrolledDeviceGuardSql = ` AND EXISTS (
+    SELECT 1 FROM devices
+    WHERE group_id = ? AND device_id = ? AND token_hash = ?
+  )`;
+  const enrolledDeviceGuardBinds = [groupId, params.deviceId, deviceTokenHash];
+
   try {
     const results = await db.batch([
       db
@@ -419,13 +470,17 @@ export async function redeemEnrollCodeAtomic(
       db
         .prepare(
           `DELETE FROM config_kv
-           WHERE group_id = ? AND key = ?
-             AND EXISTS (
-               SELECT 1 FROM devices
-               WHERE group_id = ? AND device_id = ? AND token_hash = ?
-             )`,
+           WHERE group_id = ? AND key = ?${enrolledDeviceGuardSql}`,
         )
-        .bind(groupId, enrollKey, groupId, params.deviceId, deviceTokenHash),
+        .bind(groupId, enrollKey, ...enrolledDeviceGuardBinds),
+      ...buildBumpStateVersionStatements(
+        db,
+        groupId,
+        params.nowIso,
+        'state_only',
+        enrolledDeviceGuardSql,
+        enrolledDeviceGuardBinds,
+      ),
     ]);
 
     const insertedChanges = results[0]?.meta?.changes ?? 0;

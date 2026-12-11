@@ -78,9 +78,12 @@ export function SurplusSharingCard({
       </div>
 
       {tail7dOn && (
-        <div className="flex flex-col gap-1.5 border-t border-border pt-3.5">
+        <div className="flex flex-col gap-1.5 rounded-xl bg-background/75 px-4 py-3 dark:bg-background/45">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <label htmlFor={tailHoursId} className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor={tailHoursId}
+              className="w-fit text-xs font-medium text-muted-foreground"
+            >
               {t('settings.surplus.hoursLabel')}
             </label>
             <NumberInput
@@ -108,7 +111,7 @@ export function SurplusSharingCard({
         </div>
       )}
 
-      <div className="flex justify-end border-t border-border pt-3.5">
+      <div className="flex justify-end pt-2">
         <Button type="submit" size="sm" disabled={surplusBusy || !hasSurplusChanges}>
           {surplusBusy ? t('settings.surplus.saving') : t('settings.surplus.save')}
         </Button>

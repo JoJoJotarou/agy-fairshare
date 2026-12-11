@@ -1,0 +1,850 @@
+import {
+  UpdateMeProfileInputSchema,
+  type BreakdownResponse,
+  type GroupsListResponse,
+  type MeProfile,
+  type RecentEventsResponse,
+} from '@agy-fairshare/shared';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  CYCLE_HISTORY_7D_KEY,
+  reconcilePool7dCycleLedger,
+  type Pool7dCycleLedger,
+} from '../src/cycleHistory.js';
+import { parseUserPreferences } from '../src/routes/profile.js';
+import {
+  ADMIN_TOKEN,
+  createServerTestHarness,
+  insertTestSegment,
+  makeEventId,
+  makeTestUsageEvent,
+  SAME_ORIGIN_HEADERS,
+  type ServerTestHarness,
+} from './test-helpers.js';
+
+describe('7D Cycle Ledger, Zero-Overlap Breakdown, and Self-Service Profile/Preferences Sync', () => {
+  let h: ServerTestHarness;
+
+  beforeEach(() => {
+    h = createServerTestHarness({ nowIso: '2026-12-01T08:00:00Z' });
+  });
+
+  afterEach(() => {
+    h.close();
+  });
+
+  async function loginSession(token: string, groupId?: string): Promise<string> {
+    const res = await h.req('/v1/auth/session', {
+      method: 'POST',
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify(groupId ? { token, group_id: groupId } : { token }),
+    });
+    expect(res.status).toBe(200);
+    return (res.headers.get('set-cookie') ?? '').split(';')[0]!;
+  }
+
+  async function post7dAnchor(
+    deviceToken: string,
+    poolId: 'gemini' | '3p',
+    remainingPct: number,
+    resetAt: string | null,
+    observedAtIso: string,
+  ) {
+    const res = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: deviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: observedAtIso,
+        anchors: [
+          {
+            pool_id: poolId,
+            window_type: '7d',
+            remaining_pct: remainingPct,
+            reset_at: resetAt,
+            observed_at: observedAtIso,
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(res.status).toBe(200);
+  }
+
+  it('fresh group first cycle returns min_cycle === 0 and comparison === null (including boundary-hour cycle-0 usage)', async () => {
+    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // Unanchored fresh group -> min_cycle === 0, comparison === null, has_anchor === false
+    const unanchoredBd = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(unanchoredBd.min_cycle).toBe(0);
+    expect(unanchoredBd.cycle).toBe(0);
+    expect(unanchoredBd.comparison).toBeNull();
+    expect(unanchoredBd.pools.gemini.min_cycle).toBe(0);
+    expect(unanchoredBd.pools.gemini.has_anchor).toBe(false);
+    expect(unanchoredBd.pools['3p'].min_cycle).toBe(0);
+    expect(unanchoredBd.pools['3p'].has_anchor).toBe(false);
+
+    // Anchor gemini at non-hour-aligned reset_at: D1 07:05 -> D8 07:05
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      95,
+      '2026-12-08T07:05:00Z',
+      '2026-12-01T08:00:00Z',
+    );
+
+    // Ingest an event inside cycle 0 in the boundary hour (07:10:00Z >= 07:05:00Z, bucket_hour=07:00:00Z)
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-01T08:00:00Z',
+      events: [
+        {
+          eventId: makeEventId(10),
+          eventTs: '2026-12-01T07:10:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 1000,
+          outputTokens: 200,
+          apiUsd: 3.0,
+          quotaUsd: 3.0,
+        },
+      ],
+    });
+
+    // Must STILL have min_cycle === 0 and comparison === null (no false synthetic cycle -1!)
+    const anchoredBd = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(anchoredBd.cycle).toBe(0);
+    expect(anchoredBd.min_cycle).toBe(0);
+    expect(anchoredBd.comparison).toBeNull();
+    expect(anchoredBd.pools.gemini.has_anchor).toBe(true);
+    expect(anchoredBd.pools.gemini.end_reason).toBe('active');
+    expect(anchoredBd.pools.gemini.is_truncated).toBe(false);
+    expect(anchoredBd.items[0]?.quota_usd).toBeCloseTo(3.0, 2);
+  });
+
+  it('guards dual-pool launch gap against false ghost synthetic cycle -1 while preserving genuine backfill', async () => {
+    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // Brand-new group: Gemini anchored at D1 02:07Z -> D8 02:07Z, 3P anchored ~9h later at D1 11:20Z -> D8 11:20Z
+    h.setNowMs(Date.parse('2026-12-01T12:00:00Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      99,
+      '2026-12-08T02:07:00Z',
+      '2026-12-01T12:00:00Z',
+    );
+    await post7dAnchor(aliceDeviceToken, '3p', 99, '2026-12-08T11:20:00Z', '2026-12-01T12:00:00Z');
+
+    // 3P launch-gap usage after Gemini started (02:07Z) but before 3P anchored (11:20Z),
+    // including an event inside Gemini's start boundary hour (02:30Z >= 02:07Z) and one at 05:00Z
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-01T06:00:00Z',
+      events: [
+        {
+          eventId: makeEventId(501),
+          eventTs: '2026-12-01T02:30:00Z',
+          model: 'claude-4.5-sonnet',
+          poolId: '3p',
+          inputTokens: 100,
+          outputTokens: 50,
+          apiUsd: 0.04,
+          quotaUsd: 0.04,
+        },
+        {
+          eventId: makeEventId(502),
+          eventTs: '2026-12-01T05:00:00Z',
+          model: 'claude-4.5-sonnet',
+          poolId: '3p',
+          inputTokens: 200,
+          outputTokens: 100,
+          apiUsd: 0.1,
+          quotaUsd: 0.1,
+        },
+      ],
+    });
+
+    const launchGapBd = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(launchGapBd.cycle).toBe(0);
+    expect(launchGapBd.min_cycle).toBe(0);
+    expect(launchGapBd.pools.gemini.min_cycle).toBe(0);
+    expect(launchGapBd.pools['3p'].min_cycle).toBe(0);
+    expect(launchGapBd.comparison).toBeNull();
+
+    // Genuine backfill strictly before group's earliest anchor (D1 02:07Z) still synthesizes cycle -1
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-01T12:05:00Z',
+      events: [
+        {
+          eventId: makeEventId(503),
+          eventTs: '2026-11-28T10:00:00Z',
+          model: 'claude-4.5-sonnet',
+          poolId: '3p',
+          inputTokens: 500,
+          outputTokens: 200,
+          apiUsd: 1.5,
+          quotaUsd: 1.5,
+        },
+      ],
+    });
+    h.db.sqlite
+      .prepare(
+        `DELETE FROM config_kv WHERE group_id = 'home-ultra' AND key LIKE 'breakdown_cache:%'`,
+      )
+      .run();
+
+    const backfillBd = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(backfillBd.cycle).toBe(-1);
+    expect(backfillBd.min_cycle).toBe(-1);
+    expect(backfillBd.pools.gemini.min_cycle).toBe(0);
+    expect(backfillBd.pools['3p'].min_cycle).toBe(-1);
+    expect(backfillBd.pools['3p'].end_reason).toBe('synthetic');
+    // Synthetic cycle -1 covers [2026-11-24T11:20Z, 2026-12-01T11:20Z): includes 1.50 backfill + 0.04 + 0.10 pre-anchor launch-gap events
+    expect(backfillBd.items.reduce((s, i) => s + i.quota_usd, 0)).toBeCloseTo(1.64, 2);
+  });
+
+  it('handles Day-4 early reset (D1 07:00 -> D4 14:00) with zero overlap, exact truncation metadata, and honest comparison', async () => {
+    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // Cycle 1 starts D1 07:00, scheduled end D8 07:00
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      98,
+      '2026-12-08T07:00:00Z',
+      '2026-12-01T08:00:00Z',
+    );
+
+    // Events in Cycle 1: $10 at D1 12:00, $5 at D4 13:59:59 (1s before early reset)
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-01T12:05:00Z',
+      events: [
+        {
+          eventId: makeEventId(101),
+          eventTs: '2026-12-01T12:00:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 1000,
+          outputTokens: 200,
+          apiUsd: 10.0,
+          quotaUsd: 10.0,
+        },
+      ],
+    });
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-04T14:00:00Z',
+      events: [
+        {
+          eventId: makeEventId(102),
+          eventTs: '2026-12-04T13:59:59Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 1000,
+          outputTokens: 200,
+          apiUsd: 5.0,
+          quotaUsd: 5.0,
+        },
+      ],
+    });
+
+    // Early reset on Day 4 at 14:00 -> new reset_at = D11 14:00
+    h.setNowMs(Date.parse('2026-12-04T14:05:00Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      99,
+      '2026-12-11T14:00:00Z',
+      '2026-12-04T14:05:00Z',
+    );
+
+    // Exact boundary event at D4 14:00:00 belongs ONLY to cycle=0, NEVER cycle=-1
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-04T14:05:00Z',
+      events: [
+        {
+          eventId: makeEventId(103),
+          eventTs: '2026-12-04T14:00:00Z',
+          model: 'gemini-4-hydrogen',
+          poolId: 'gemini',
+          inputTokens: 1000,
+          outputTokens: 200,
+          apiUsd: 8.0,
+          quotaUsd: 8.0,
+        },
+      ],
+    });
+
+    // Verify ledger persisted in config_kv
+    const ledgerRow = h.db.sqlite
+      .prepare(`SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = ?`)
+      .get(CYCLE_HISTORY_7D_KEY) as { value_json: string } | undefined;
+    expect(ledgerRow).toBeDefined();
+    const ledger = JSON.parse(ledgerRow!.value_json) as Pool7dCycleLedger;
+    expect(ledger.pools.gemini).toEqual([
+      {
+        start_at: '2026-12-01T07:00:00Z',
+        scheduled_end_at: '2026-12-08T07:00:00Z',
+        ended_at: '2026-12-04T14:00:00Z',
+        end_reason: 'early_reset',
+      },
+      {
+        start_at: '2026-12-04T14:00:00Z',
+        scheduled_end_at: '2026-12-11T14:00:00Z',
+        ended_at: null,
+        end_reason: 'active',
+      },
+    ]);
+
+    // At D5 14:00 (curElapsed = 1d < prevDuration 3d 7h = 284,400s): same_pace compares first 24h ($10)
+    h.setNowMs(Date.parse('2026-12-05T14:00:00Z'));
+    const c0Pace = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c0Pace.min_cycle).toBe(-1);
+    expect(c0Pace.window_start).toBe('2026-12-04T14:00:00Z');
+    expect(c0Pace.items.reduce((s, i) => s + i.quota_usd, 0)).toBeCloseTo(8.0, 2);
+    expect(c0Pace.comparison).not.toBeNull();
+    expect(c0Pace.comparison!.mode).toBe('same_pace');
+    expect(c0Pace.comparison!.compared_seconds).toBe(86_400);
+    expect(c0Pace.comparison!.prev_duration_seconds).toBe(284_400);
+    expect(c0Pace.comparison!.prev_truncated).toBe(true);
+    expect(c0Pace.comparison!.items.reduce((s, i) => s + i.quota_usd, 0)).toBeCloseTo(10.0, 2);
+    expect((c0Pace.comparison!.full_items ?? []).reduce((s, i) => s + i.quota_usd, 0)).toBeCloseTo(
+      15.0,
+      2,
+    );
+
+    // Cycle -1 exact bounds and truncation metadata
+    const c1 = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c1.window_start).toBe('2026-12-01T07:00:00Z');
+    expect(c1.window_end).toBe('2026-12-04T14:00:00Z');
+    expect(c1.duration_seconds).toBe(284_400);
+    expect(c1.pools.gemini.end_reason).toBe('early_reset');
+    expect(c1.pools.gemini.scheduled_end).toBe('2026-12-08T07:00:00Z');
+    expect(c1.pools.gemini.is_truncated).toBe(true);
+    expect(c1.items.reduce((s, i) => s + i.quota_usd, 0)).toBeCloseTo(15.0, 2);
+    expect(c1.comparison).toBeNull();
+
+    // Recent events enforce strict half-open boundary at D4 14:00:00Z
+    const ev0 = (await (
+      await h.req('/v1/events/recent?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as RecentEventsResponse;
+    expect(ev0.events.map((e) => e.event_id)).toEqual([makeEventId(103)]);
+
+    const evPrev = (await (
+      await h.req('/v1/events/recent?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as RecentEventsResponse;
+    expect(evPrev.events.map((e) => e.event_id)).toEqual([makeEventId(102), makeEventId(101)]);
+
+    // At D9 14:00 (curElapsed = 5d > prevDuration 3d 7h): mode switches to truncated_overlap
+    h.setNowMs(Date.parse('2026-12-09T14:00:00Z'));
+    const c0Overlap = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c0Overlap.comparison).not.toBeNull();
+    expect(c0Overlap.comparison!.mode).toBe('truncated_overlap');
+    expect(c0Overlap.comparison!.compared_seconds).toBe(284_400);
+    expect(c0Overlap.comparison!.prev_duration_seconds).toBe(284_400);
+    expect(c0Overlap.comparison!.prev_truncated).toBe(true);
+  });
+
+  it('expiry + 8h idle gap preserves full [D1 07:00, D8 07:00) previous cycle without chopping hours, and ±2m jitter updates in-place', async () => {
+    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // Cycle 1: [D1 07:00, D8 07:00)
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      90,
+      '2026-12-08T07:00:00Z',
+      '2026-12-01T08:00:00Z',
+    );
+    // Usage during first 8h of Cycle 1 (D1 08:00) that used to get chopped off!
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-01T08:05:00Z',
+      events: [
+        {
+          eventId: makeEventId(201),
+          eventTs: '2026-12-01T08:00:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 1000,
+          outputTokens: 200,
+          apiUsd: 12.0,
+          quotaUsd: 12.0,
+        },
+      ],
+    });
+
+    // Cycle 1 expires at D8 07:00; 8h idle gap; new cycle starts at D8 15:00 -> reset_at D15 15:00
+    h.setNowMs(Date.parse('2026-12-08T15:05:00Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      99,
+      '2026-12-15T15:00:00Z',
+      '2026-12-08T15:05:00Z',
+    );
+
+    // Minor +2m jitter on D10 without remaining jump -> must NOT split a fake cycle!
+    h.setNowMs(Date.parse('2026-12-10T12:00:00Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      95,
+      '2026-12-15T15:02:00Z',
+      '2026-12-10T12:00:00Z',
+    );
+
+    const ledgerRow = h.db.sqlite
+      .prepare(`SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = ?`)
+      .get(CYCLE_HISTORY_7D_KEY) as { value_json: string };
+    const ledger = JSON.parse(ledgerRow.value_json) as Pool7dCycleLedger;
+    expect(ledger.pools.gemini).toEqual([
+      {
+        start_at: '2026-12-01T07:00:00Z',
+        scheduled_end_at: '2026-12-08T07:00:00Z',
+        ended_at: '2026-12-08T07:00:00Z',
+        end_reason: 'expired',
+      },
+      {
+        start_at: '2026-12-08T15:02:00Z',
+        scheduled_end_at: '2026-12-15T15:02:00Z',
+        ended_at: null,
+        end_reason: 'active',
+      },
+    ]);
+
+    const c1 = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c1.window_start).toBe('2026-12-01T07:00:00Z');
+    expect(c1.window_end).toBe('2026-12-08T07:00:00Z');
+    expect(c1.pools.gemini.end_reason).toBe('expired');
+    expect(c1.pools.gemini.is_truncated).toBe(false);
+    expect(c1.pools.gemini.duration_seconds).toBe(604_800);
+    expect(c1.items.reduce((s, i) => s + i.quota_usd, 0)).toBeCloseTo(12.0, 2);
+
+    // Pure ledger jitter unit check: when prevClosed ended right at D8 07:00 and active jitter moves -2m,
+    // active.start_at stays clamped >= prevClosed.ended_at (zero overlap!)
+    const jitterClamp = reconcilePool7dCycleLedger(
+      [
+        {
+          start_at: '2026-12-01T07:00:00Z',
+          scheduled_end_at: '2026-12-08T07:00:00Z',
+          ended_at: '2026-12-08T07:00:00Z',
+          end_reason: 'expired',
+        },
+        {
+          start_at: '2026-12-08T07:00:00Z',
+          scheduled_end_at: '2026-12-15T07:00:00Z',
+          ended_at: null,
+          end_reason: 'active',
+        },
+      ],
+      {
+        prevResetAt: '2026-12-15T07:00:00Z',
+        prevRemainingPct: 80,
+        nextResetAt: '2026-12-15T06:58:00Z',
+        nextRemainingPct: 78,
+        observedAtIso: '2026-12-10T12:00:00Z',
+        nowMs: Date.parse('2026-12-10T12:00:00Z'),
+      },
+    );
+    expect(jitterClamp.changed).toBe(true);
+    expect(jitterClamp.next).toHaveLength(2);
+    expect(jitterClamp.next[1]!.start_at).toBe('2026-12-08T07:00:00Z');
+    expect(jitterClamp.next[1]!.scheduled_end_at).toBe('2026-12-15T06:58:00Z');
+  });
+
+  it('dual-pool 9h misalignment keeps top-level window_start..window_end non-overlapping across cycle=0 and cycle=-1 and handles manual 7D reset', async () => {
+    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // Seed two cycles for both pools with 9h misalignment:
+    // - gemini: D-6 07:00..D1 07:00 (expired), D1 07:00..D8 07:00 (active)
+    // - 3p:     D-6 16:00..D1 16:00 (expired), D1 16:00..D8 16:00 (active)
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      85,
+      '2026-12-01T07:00:00Z',
+      '2026-11-26T08:00:00Z',
+    );
+    await post7dAnchor(aliceDeviceToken, '3p', 85, '2026-12-01T16:00:00Z', '2026-11-26T17:00:00Z');
+
+    h.setNowMs(Date.parse('2026-12-03T18:00:00Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      90,
+      '2026-12-08T07:00:00Z',
+      '2026-12-03T18:00:00Z',
+    );
+    await post7dAnchor(aliceDeviceToken, '3p', 90, '2026-12-08T16:00:00Z', '2026-12-03T18:00:00Z');
+
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-03T18:00:00Z',
+      events: [
+        {
+          eventId: makeEventId(301),
+          eventTs: '2026-12-02T10:00:00Z',
+          model: 'claude-sonnet-5-5',
+          poolId: '3p',
+          inputTokens: 1000,
+          outputTokens: 200,
+          apiUsd: 6.0,
+          quotaUsd: 6.0,
+        },
+      ],
+    });
+
+    const c0 = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    const c1 = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+
+    // Top-level tracks primary anchored pool (gemini), so cycle -1 ends EXACTLY where cycle 0 starts!
+    expect(c0.window_start).toBe('2026-12-01T07:00:00Z');
+    expect(c0.cycle_end).toBe('2026-12-08T07:00:00Z');
+    expect(c1.window_start).toBe('2026-11-24T07:00:00Z');
+    expect(c1.window_end).toBe('2026-12-01T07:00:00Z');
+    expect(c1.window_end <= c0.window_start).toBe(true);
+
+    // Individual pool meta still preserves 3p's 9h offset and queries 3p usage accurately
+    expect(c0.pools['3p'].cycle_start).toBe('2026-12-01T16:00:00Z');
+    expect(c0.pools['3p'].cycle_end).toBe('2026-12-08T16:00:00Z');
+    expect(c1.pools['3p'].cycle_start).toBe('2026-11-24T16:00:00Z');
+    expect(c1.pools['3p'].cycle_end).toBe('2026-12-01T16:00:00Z');
+    expect(c0.items.find((i) => i.pool_id === '3p')?.quota_usd).toBeCloseTo(6.0, 2);
+
+    // Admin manual 7D reset splits active cycle at nowIso with end_reason = 'manual_reset' and invalidates caches
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-1')).toBe(true);
+    h.setNowMs(Date.parse('2026-12-04T10:00:00Z'));
+    const resetRes = await h.req('/v1/admin/windows/gemini/7d/reset?group_id=home-ultra', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+    });
+    expect(resetRes.status).toBe(200);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(false);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-1')).toBe(false);
+
+    const afterManual = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(afterManual.pools.gemini.end_reason).toBe('manual_reset');
+    expect(afterManual.pools.gemini.is_truncated).toBe(true);
+    expect(afterManual.pools.gemini.cycle_start).toBe('2026-12-01T07:00:00Z');
+    expect(afterManual.pools.gemini.cycle_end).toBe('2026-12-04T10:00:00Z');
+  });
+
+  it('supports GET/PATCH /v1/me/profile, hydrates /v1/groups me, invalidates caches on rename, rejects self-escalation & unknown preference keys, enforces 403 on removed member, and persists operator prefs & global name in persons', async () => {
+    expect(
+      parseUserPreferences(
+        JSON.stringify({ display_timezone: 'Asia/Shanghai', locale: 'en', theme: 'dark' }),
+      ),
+    ).toEqual({ locale: 'en', theme: 'dark' });
+
+    expect(
+      UpdateMeProfileInputSchema.safeParse({
+        display_name: 'NewName',
+        google_email: 'evil@gmail.com',
+      }).success,
+    ).toBe(false);
+    expect(
+      UpdateMeProfileInputSchema.safeParse({
+        preferences: { display_timezone: 'Asia/Shanghai' },
+      }).success,
+    ).toBe(false);
+
+    const { bobWebToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+    const bobCookie = await loginSession(bobWebToken);
+    const opCookie = await loginSession(ADMIN_TOKEN);
+
+    // Seed an event for Bob so we can verify /v1/events/recent & /v1/state & /v1/dashboard reflect rename
+    insertTestSegment(h.db, {
+      userId: 'bob',
+      deviceId: aliceDeviceId, // FK check requires existing device; let's enroll bob's device or use bob's user_id via enroll
+      ingestedAt: '2026-12-01T08:00:00Z',
+      events: [],
+    });
+    // Actually insertTestSegment requires device_id belonging to group, let's check with an event via alice or enroll bob
+    const { bobEnrollCode } = await (async () => {
+      const res = await h.req('/v1/admin/members/bob/enroll-code?group_id=home-ultra', {
+        method: 'POST',
+        bearer: ADMIN_TOKEN,
+        body: JSON.stringify({ ttl_minutes: 60 }),
+      });
+      expect(res.status).toBe(200);
+      return { bobEnrollCode: ((await res.json()) as { enroll_code: string }).enroll_code };
+    })();
+    const bobEnrollRes = await h.req('/v1/enroll', {
+      method: 'POST',
+      body: JSON.stringify({
+        enroll_code: bobEnrollCode,
+        device_id: 'bob-mac-1',
+        os: 'macos',
+        agent_version: '2.1.0',
+      }),
+    });
+    expect(bobEnrollRes.status).toBe(200);
+    const bobDevToken = ((await bobEnrollRes.json()) as { device_token: string }).device_token;
+
+    await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: bobDevToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: '2026-12-01T08:00:00Z',
+        logs_flushed_until: '2026-12-01T08:00:00Z',
+        agent_version: '2.1.0',
+        is_backfill: false,
+        events: [makeTestUsageEvent(701, 'gemini-4-neon', 5000, '2026-12-01T07:50:00Z')],
+      }),
+    });
+
+    // 1. Hydrated GET /v1/groups and GET /v1/me/profile for Bob
+    const gBob = (await (
+      await h.req('/v1/groups', { cookie: bobCookie })
+    ).json()) as GroupsListResponse;
+    expect(gBob.me).toMatchObject({
+      user_id: 'bob',
+      display_name: 'Bob',
+      role: 'member',
+      is_operator: false,
+      status: 'active',
+      share_pct: 50,
+      preferences: { locale: null, theme: null },
+    });
+    expect(typeof gBob.me.joined_at).toBe('string');
+
+    const meRes = await h.req('/v1/me/profile', { cookie: bobCookie });
+    expect(meRes.status).toBe(200);
+    expect((await meRes.json()) as MeProfile).toEqual(gBob.me);
+
+    // 2. Warm caches before preference update & rename
+    expect((await h.req('/v1/state?group_id=home-ultra', { cookie: bobCookie })).status).toBe(200);
+    expect((await h.req('/v1/breakdown?group_id=home-ultra', { cookie: bobCookie })).status).toBe(
+      200,
+    );
+    expect(h.hasKv('home-ultra', 'state_cache')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(true);
+
+    // 3. Reject self-escalation fields & unknown preference keys (including display_timezone) with 400; reject missing CSRF / device token with 403
+    for (const badPayload of [
+      { google_email: 'hacker@gmail.com' },
+      { role: 'admin' },
+      { status: 'paused' },
+      { share_weight: 0.99 },
+      { display_name: '   ' },
+      { display_name: 'x'.repeat(33) },
+      { preferences: { display_timezone: 'Asia/Shanghai' } },
+      { preferences: { display_timezone: null } },
+      { preferences: { theme: 'neon' } },
+      { preferences: { locale: 'fr' } },
+      { preferences: { unknown_key: 123 } },
+    ]) {
+      const badRes = await h.req('/v1/me/profile', {
+        method: 'PATCH',
+        cookie: bobCookie,
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify(badPayload),
+      });
+      expect(badRes.status, `Expected 400 for ${JSON.stringify(badPayload)}`).toBe(400);
+    }
+
+    expect(
+      (
+        await h.req('/v1/me/profile', {
+          method: 'PATCH',
+          cookie: bobCookie,
+          body: JSON.stringify({ display_name: 'NoCsrf' }),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await h.req('/v1/me/profile', {
+          method: 'PATCH',
+          bearer: bobDevToken,
+          body: JSON.stringify({ display_name: 'DeviceToken' }),
+        })
+      ).status,
+    ).toBe(403);
+    expect((await h.req('/v1/me/profile')).status).toBe(401);
+
+    // 4. Preferences-only PATCH persists in config_kv and does NOT invalidate state_cache / breakdown_cache
+    const prefRes = await h.req('/v1/me/profile', {
+      method: 'PATCH',
+      cookie: bobCookie,
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({
+        preferences: { locale: 'en', theme: 'dark' },
+      }),
+    });
+    expect(prefRes.status).toBe(200);
+    const prefBody = (await prefRes.json()) as MeProfile;
+    expect(prefBody.preferences).toEqual({
+      locale: 'en',
+      theme: 'dark',
+    });
+    expect(h.hasKv('home-ultra', 'state_cache')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(true);
+
+    // Explicit null resets locale back to auto while keeping theme
+    const resetLocaleRes = await h.req('/v1/me/profile', {
+      method: 'PATCH',
+      cookie: bobCookie,
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ preferences: { locale: null } }),
+    });
+    expect(resetLocaleRes.status).toBe(200);
+    expect(((await resetLocaleRes.json()) as MeProfile).preferences).toEqual({
+      locale: null,
+      theme: 'dark',
+    });
+
+    // 5. Rename self bumps state_version, invalidates state_cache & breakdown_cache:*, and propagates everywhere
+    const renameRes = await h.req('/v1/me/profile', {
+      method: 'PATCH',
+      cookie: bobCookie,
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ display_name: 'Bobby Zhang' }),
+    });
+    expect(renameRes.status).toBe(200);
+    expect(((await renameRes.json()) as MeProfile).display_name).toBe('Bobby Zhang');
+    expect(h.hasKv('home-ultra', 'state_cache')).toBe(false);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(false);
+
+    const gAfter = (await (
+      await h.req('/v1/groups', { cookie: bobCookie })
+    ).json()) as GroupsListResponse;
+    expect(gAfter.me.display_name).toBe('Bobby Zhang');
+    expect(gAfter.me.preferences).toEqual({
+      locale: null,
+      theme: 'dark',
+    });
+
+    const dashAfter = (await (
+      await h.req('/v1/dashboard?group_id=home-ultra', { cookie: bobCookie })
+    ).json()) as { state: { members_online: Array<{ user_id: string; display_name: string }> } };
+    expect(dashAfter.state.members_online.find((m) => m.user_id === 'bob')?.display_name).toBe(
+      'Bobby Zhang',
+    );
+
+    const evAfter = (await (
+      await h.req('/v1/events/recent?group_id=home-ultra', { cookie: bobCookie })
+    ).json()) as RecentEventsResponse;
+    expect(evAfter.events[0]?.display_name).toBe('Bobby Zhang');
+
+    // 6. Removed member rejected with 403 (simulate mid-request removal after session auth)
+    const origPrepare = h.db.prepare.bind(h.db);
+    let flippedToRemoved = false;
+    h.db.prepare = ((sql: string) => {
+      if (!flippedToRemoved && sql.includes('SELECT m.user_id, m.person_id, m.display_name')) {
+        flippedToRemoved = true;
+        h.db.sqlite
+          .prepare(
+            `UPDATE members SET status = 'removed' WHERE group_id = 'home-ultra' AND user_id = 'bob'`,
+          )
+          .run();
+      }
+      return origPrepare(sql);
+    }) as typeof h.db.prepare;
+    const removedPatchRes = await h.req('/v1/me/profile', {
+      method: 'PATCH',
+      cookie: bobCookie,
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ display_name: 'ShouldFail' }),
+    });
+    h.db.prepare = origPrepare;
+    expect(removedPatchRes.status).toBe(403);
+
+    // 7. Operator preferences & global display_name persisted in persons (even without group_id!)
+    const opPatchNoGroup = await h.req('/v1/me/profile', {
+      method: 'PATCH',
+      cookie: opCookie,
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({
+        preferences: { locale: 'zh-CN', theme: 'light' },
+      }),
+    });
+    expect(opPatchNoGroup.status).toBe(200);
+    expect(((await opPatchNoGroup.json()) as MeProfile).preferences).toEqual({
+      locale: 'zh-CN',
+      theme: 'light',
+    });
+    const opPersonRow = h.db.sqlite
+      .prepare(`SELECT prefs_json FROM persons WHERE person_id = 'operator'`)
+      .get() as { prefs_json: string } | undefined;
+    expect(opPersonRow).toBeDefined();
+    expect(JSON.parse(opPersonRow!.prefs_json)).toEqual({
+      locale: 'zh-CN',
+      theme: 'light',
+    });
+
+    const opRenameUnbound = await h.req('/v1/me/profile', {
+      method: 'PATCH',
+      cookie: opCookie,
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ display_name: 'Op Global' }),
+    });
+    expect(opRenameUnbound.status).toBe(200);
+    expect(await opRenameUnbound.json()).toMatchObject({
+      person_id: 'operator',
+      display_name: 'Op Global',
+      operator_named: true,
+    });
+
+    const opRenameBound = await h.req('/v1/me/profile', {
+      method: 'PATCH',
+      cookie: opCookie,
+      headers: SAME_ORIGIN_HEADERS,
+      body: JSON.stringify({ group_id: 'home-ultra', display_name: 'Alice Admin' }),
+    });
+    expect(opRenameBound.status).toBe(200);
+    const opBoundProfile = (await opRenameBound.json()) as MeProfile;
+    expect(opBoundProfile.person_id).toBe('operator');
+    expect(opBoundProfile.user_id).toBe('alice');
+    expect(opBoundProfile.display_name).toBe('Alice Admin');
+    expect(opBoundProfile.is_operator).toBe(true);
+    expect(opBoundProfile.operator_named).toBe(true);
+    expect(opBoundProfile.preferences).toEqual({
+      locale: 'zh-CN',
+      theme: 'light',
+    });
+
+    const opGetBound = (await (
+      await h.req('/v1/me/profile?group_id=home-ultra', { cookie: opCookie })
+    ).json()) as MeProfile;
+    expect(opGetBound.display_name).toBe('Alice Admin');
+  });
+});

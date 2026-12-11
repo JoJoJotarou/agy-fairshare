@@ -154,12 +154,17 @@ export function WindowCapsCard({
           <p className="mt-0.5 text-xs text-muted-foreground">{t('settings.caps.desc')}</p>
         </div>
 
-        <div className="overflow-x-auto rounded-xl border border-border bg-background">
+        <div
+          tabIndex={0}
+          role="region"
+          aria-label={t('settings.caps.tableAria')}
+          className="overflow-x-auto rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        >
           <table className="w-full min-w-155 border-collapse text-left text-sm">
             <thead>
-              <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-                <th className="px-4 py-2.5 font-medium">{t('settings.caps.colPool')}</th>
-                <th className="px-4 py-2.5 font-medium">
+              <tr className="text-xs font-medium text-muted-foreground">
+                <th className="px-3 py-2 font-medium">{t('settings.caps.colPool')}</th>
+                <th className="px-3 py-2 font-medium">
                   <span className="inline-flex items-center gap-1">
                     <span>{t('settings.caps.colSource')}</span>
                     <InfoTip
@@ -168,13 +173,13 @@ export function WindowCapsCard({
                     />
                   </span>
                 </th>
-                <th className="px-4 py-2.5 font-medium">{t('settings.caps.colCap')}</th>
-                <th className="px-4 py-2.5 text-right font-medium">
+                <th className="px-3 py-2 font-medium">{t('settings.caps.colCap')}</th>
+                <th className="px-3 py-2 text-right font-medium">
                   {t('settings.caps.colActions')}
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-border">
+            <tbody>
               {windows.map((w) => {
                 const key = `${w.pool_id}:${w.window_type}`;
                 const busy = winBusyKey === key;
@@ -186,8 +191,8 @@ export function WindowCapsCard({
                   capRaw !== String(w.cap_usd) &&
                   (!Number.isFinite(capParsed) || capParsed !== w.cap_usd);
                 return (
-                  <tr key={key} className="transition-colors hover:bg-muted/40">
-                    <td className="px-4 py-3 font-medium text-foreground">
+                  <tr key={key} className="transition-colors hover:bg-secondary/65">
+                    <td className="px-3 py-2.5 font-medium text-foreground first:rounded-l-xl">
                       <div className="flex items-center gap-2">
                         <PoolBrandIcon poolId={w.pool_id} className="size-4" />
                         <span>
@@ -196,10 +201,10 @@ export function WindowCapsCard({
                         </span>
                       </div>
                     </td>
-                    <td className="px-4 py-3">
+                    <td className="px-3 py-2.5">
                       <Badge variant="muted">{capSourceLabel(w.cap_source)}</Badge>
                     </td>
-                    <td className="px-4 py-3">
+                    <td className="px-3 py-2.5">
                       <div className="flex flex-col gap-1">
                         <div className="flex items-center gap-2">
                           <NumberInput
@@ -221,7 +226,7 @@ export function WindowCapsCard({
                             step="any"
                             prefix="$"
                             compact
-                            className="w-28"
+                            className="w-28 bg-background dark:bg-secondary/80"
                             ariaLabel={t('settings.caps.capAria', {
                               pool: w.pool_id === 'gemini' ? 'Gemini' : '3P',
                               window: w.window_type,
@@ -246,7 +251,7 @@ export function WindowCapsCard({
                         )}
                       </div>
                     </td>
-                    <td className="px-4 py-3 text-right">
+                    <td className="px-3 py-2.5 text-right last:rounded-r-xl">
                       <div className="inline-flex items-center justify-end gap-1">
                         <ActionIconButton
                           label={t('settings.caps.reset')}

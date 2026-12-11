@@ -1,33 +1,82 @@
 import {
+  capSourceLabel,
+  computeGroupLoggedSpendUsd,
   formatShareHeadline,
   stateBadge,
+  type Tone,
   toneBarClass,
   toneDotClass,
   toneTextClass,
 } from '@/components/overview/overviewHelpers';
 import { InfoTip } from '@/components/shared/AppPrimitives';
 import { SEG_COLORS } from '@/components/shared/TokenStats';
+import { Badge } from '@/components/ui/badge';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 import type { FamilyMemberPoolRow, WindowSnapshot, WindowType } from '@/types';
 import { formatCountdown, formatRelativeTime, formatUsd } from '@/utils';
 
+function tonePillBgClass(tone: Tone): string {
+  switch (tone) {
+    case 'ok':
+      return 'bg-success/10 dark:bg-success/15';
+    case 'warn':
+      return 'bg-warning/10 dark:bg-warning/15';
+    case 'danger':
+      return 'bg-destructive/10 dark:bg-destructive/15';
+    case 'tail':
+      return 'bg-tail/12 dark:bg-tail/15';
+    default:
+      return 'bg-secondary';
+  }
+}
+
 export function HeroQuotaCard({
   activeSnap,
+  w7dSnap,
   activeRows,
   win,
   nowMs,
 }: {
   activeSnap: WindowSnapshot;
+  w7dSnap: WindowSnapshot;
   activeRows: FamilyMemberPoolRow[];
   win: WindowType;
   nowMs: number;
 }) {
   const { locale, t } = useI18n();
+  const winLabel = t(win === '5h' ? 'overview.pool.window5h' : 'overview.pool.window7d');
   const heroState = stateBadge(t, activeSnap.status, activeSnap.remaining_reason);
   const heroHeadline = formatShareHeadline(t, activeSnap);
   const myFairUsd = (activeSnap.cap_usd * activeSnap.user_fair_share_pct) / 100;
+  const personalUsedColorClass = heroHeadline.isOver
+    ? 'text-destructive'
+    : heroHeadline.isPaused || heroHeadline.usedPct === null
+      ? 'text-muted-foreground'
+      : heroState.tone === 'warn'
+        ? 'text-warning'
+        : 'text-foreground';
+  const personalUsedText =
+    heroHeadline.isPaused || heroHeadline.usedPct === null
+      ? '—'
+      : `${heroHeadline.usedPct.toFixed(1)}%`;
+
+  const is5hCappedBy7d =
+    win === '5h' &&
+    w7dSnap.remaining_reason === 'pool_squeezed' &&
+    activeSnap.user_remaining_quota_usd <= w7dSnap.user_remaining_quota_usd + 0.02;
+  const basisSnap = is5hCappedBy7d ? w7dSnap : activeSnap;
+  const hasUncertainBasis =
+    (basisSnap.unexplained_pct !== null && basisSnap.unexplained_pct >= 5) ||
+    basisSnap.cap_source === 'preset';
+  const poolSqueezedNoteKey = is5hCappedBy7d
+    ? hasUncertainBasis
+      ? 'overview.hero.notePoolSqueezed5hUncertain'
+      : 'overview.hero.notePoolSqueezed5h'
+    : hasUncertainBasis
+      ? 'overview.hero.notePoolSqueezedUncertain'
+      : 'overview.hero.notePoolSqueezed';
 
   const heroNote =
     activeSnap.remaining_reason === 'paused_or_zero_weight' || activeSnap.status === 'N_A'
@@ -37,12 +86,17 @@ export function HeroQuotaCard({
             usd: formatUsd(activeSnap.shared_borrow_usd),
             reset: formatCountdown(activeSnap.reset_at, nowMs, locale),
           })
-        : '';
+        : activeSnap.remaining_reason === 'personal_7d_exhausted'
+          ? t(
+              win === '5h'
+                ? 'overview.hero.noteWeekExhausted5h'
+                : 'overview.hero.noteWeekExhausted7d',
+            )
+          : activeSnap.remaining_reason === 'pool_squeezed'
+            ? t(poolSqueezedNoteKey)
+            : '';
 
-  const progressFillWidth =
-    heroHeadline.usedPct === null || heroHeadline.isPaused
-      ? 0
-      : Math.min(100, Math.max(0, heroHeadline.usedPct));
+  const progressFillWidth = heroHeadline.barFillPct;
 
   return (
     <section className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
@@ -50,12 +104,13 @@ export function HeroQuotaCard({
       <div className="flex flex-col justify-between gap-5 rounded-2xl bg-card p-5 sm:p-6">
         <div>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium text-muted-foreground">
-              {t('overview.hero.personalTitle')}
-            </span>
+            <h2 className="text-sm font-medium text-muted-foreground">
+              {t('overview.hero.personalTitle', { win: winLabel })}
+            </h2>
             <span
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-0.5 text-xs font-medium',
+                'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium',
+                tonePillBgClass(heroState.tone),
                 toneTextClass(heroState.tone),
               )}
             >
@@ -71,11 +126,13 @@ export function HeroQuotaCard({
             <div
               className={cn(
                 'tnum text-4xl font-semibold tracking-tight sm:text-5xl',
-                heroHeadline.isOver
+                heroHeadline.isOver || heroHeadline.isConstrainedZero
                   ? 'text-destructive'
-                  : heroHeadline.isPaused || heroHeadline.usedPct === null
-                    ? 'text-muted-foreground'
-                    : 'text-foreground',
+                  : activeSnap.remaining_reason === 'pool_squeezed'
+                    ? 'text-warning'
+                    : heroHeadline.isPaused || heroHeadline.usedPct === null
+                      ? 'text-muted-foreground'
+                      : 'text-foreground',
               )}
             >
               {heroHeadline.text}
@@ -87,36 +144,20 @@ export function HeroQuotaCard({
             >
               <div
                 className={cn(
-                  'h-full rounded-full transition-[width] duration-300',
-                  toneBarClass(heroState.tone),
+                  'h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none',
+                  heroHeadline.isConstrainedZero ? 'bg-destructive' : toneBarClass(heroState.tone),
                 )}
                 style={{ width: `${progressFillWidth}%` }}
               />
             </div>
 
-            <div className="tnum mt-3 flex flex-col gap-1">
-              <div className="text-sm font-medium text-muted-foreground">
-                {myFairUsd > 0 && !heroHeadline.isPaused
-                  ? t('overview.hero.estimateLeft', {
-                      left: formatUsd(activeSnap.user_remaining_quota_usd),
-                      fair: formatUsd(myFairUsd),
-                    })
-                  : t('overview.hero.notParticipating')}
-              </div>
-              <div className="text-xs text-muted-foreground">
-                {heroHeadline.isPaused
-                  ? t('overview.hero.pausedPoolPct', {
-                      pct: activeSnap.user_pool_pct.toFixed(1),
-                    })
-                  : heroHeadline.usedPct !== null
-                    ? t('overview.hero.usedPoolPct', {
-                        used: heroHeadline.usedPct.toFixed(1),
-                        pool: activeSnap.user_pool_pct.toFixed(1),
-                      })
-                    : t('overview.hero.noDataPoolPct', {
-                        pct: activeSnap.user_pool_pct.toFixed(1),
-                      })}
-              </div>
+            <div className="tnum mt-3 text-sm font-medium text-muted-foreground">
+              {myFairUsd > 0 && !heroHeadline.isPaused
+                ? t('overview.hero.estimateLeft', {
+                    left: formatUsd(activeSnap.user_remaining_quota_usd),
+                    fair: formatUsd(myFairUsd),
+                  })
+                : t('overview.hero.notParticipating')}
             </div>
             {heroNote && (
               <p className="tnum mt-3 text-xs leading-relaxed text-muted-foreground">{heroNote}</p>
@@ -124,38 +165,23 @@ export function HeroQuotaCard({
           </div>
         </div>
 
-        <div className="tnum grid grid-cols-3 gap-3 border-t border-border pt-4">
-          <div className="flex flex-col gap-0.5">
-            <span className="text-xs text-muted-foreground">{t('overview.hero.fairShare')}</span>
-            <span className="text-sm font-semibold text-foreground">
-              {Number.isInteger(activeSnap.user_fair_share_pct)
-                ? `${activeSnap.user_fair_share_pct}%`
-                : `${activeSnap.user_fair_share_pct.toFixed(1)}%`}
-            </span>
-          </div>
+        <div className="tnum grid grid-cols-3 gap-3 pt-1">
           <div className="flex flex-col gap-0.5">
             <span className="text-xs text-muted-foreground">{t('overview.hero.used')}</span>
-            <span
-              className={cn(
-                'text-sm font-semibold',
-                heroHeadline.isOver
-                  ? 'text-destructive'
-                  : heroHeadline.isPaused || heroHeadline.usedPct === null
-                    ? 'text-muted-foreground'
-                    : heroState.tone === 'warn'
-                      ? 'text-warning'
-                      : 'text-foreground',
-              )}
-            >
-              {heroHeadline.isPaused || heroHeadline.usedPct === null
-                ? '—'
-                : `${heroHeadline.usedPct.toFixed(1)}%`}
+            <span className={cn('text-sm font-semibold', personalUsedColorClass)}>
+              {personalUsedText}
             </span>
           </div>
           <div className="flex flex-col gap-0.5">
-            <span className="text-xs text-muted-foreground">{t('overview.hero.windowSpent')}</span>
+            <span className="text-xs text-muted-foreground">{t('overview.hero.poolShare')}</span>
             <span className="text-sm font-semibold text-foreground">
-              ~{formatUsd(activeSnap.user_quota_usd)}
+              {activeSnap.user_pool_pct.toFixed(1)}%
+            </span>
+          </div>
+          <div className="flex flex-col gap-0.5">
+            <span className="text-xs text-muted-foreground">{t('overview.hero.windowQuota')}</span>
+            <span className="text-sm font-semibold text-foreground">
+              {formatUsd(activeSnap.user_quota_usd)}
             </span>
           </div>
         </div>
@@ -165,29 +191,43 @@ export function HeroQuotaCard({
       <div className="flex flex-col justify-between gap-5 rounded-2xl bg-card p-5 sm:p-6">
         <div>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium text-muted-foreground">
-              {t('overview.hero.groupPoolTitle')}
-            </span>
-            <span className="tnum text-xs text-muted-foreground">
-              {t('overview.hero.officialSnapshot', {
-                time: formatRelativeTime(activeSnap.observed_at, nowMs, locale),
-              })}
+            <h2 className="text-sm font-medium text-muted-foreground">
+              {t('overview.hero.groupPoolTitle', { win: winLabel })}
+            </h2>
+            <span className="tnum flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+              <span>{formatCountdown(activeSnap.reset_at, nowMs, locale)}</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {t('overview.hero.snapshotShort', {
+                  time: formatRelativeTime(activeSnap.observed_at, nowMs, locale),
+                })}
+              </span>
             </span>
           </div>
 
-          <div className="mt-4 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <div className="mt-4 flex flex-wrap items-baseline gap-x-3 gap-y-1.5">
             <span className="tnum text-4xl font-semibold tracking-tight text-foreground sm:text-5xl">
               {activeSnap.official_remaining_pct === null
                 ? t('overview.hero.pendingRefresh')
                 : `${activeSnap.official_remaining_pct.toFixed(1)}%`}
             </span>
-            <span className="tnum text-sm text-muted-foreground">
-              {activeSnap.official_remaining_pct !== null
-                ? t('overview.hero.poolLeftEstimate', {
-                    left: formatUsd((activeSnap.cap_usd * activeSnap.official_remaining_pct) / 100),
-                    cap: formatUsd(activeSnap.cap_usd),
-                  })
-                : t('overview.hero.poolCapEstimate', { cap: formatUsd(activeSnap.cap_usd) })}
+            <span className="tnum inline-flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground">
+              <span>
+                {activeSnap.official_remaining_pct !== null
+                  ? t('overview.hero.poolLeftEstimate', {
+                      left: formatUsd(
+                        (activeSnap.cap_usd * activeSnap.official_remaining_pct) / 100,
+                      ),
+                      cap: formatUsd(activeSnap.cap_usd),
+                    })
+                  : t('overview.hero.poolCapEstimate', { cap: formatUsd(activeSnap.cap_usd) })}
+              </span>
+              <Badge variant="muted">{capSourceLabel(t, activeSnap.cap_source)}</Badge>
+              <InfoTip
+                content={t('overview.pool.capTip')}
+                label={t('overview.pool.capTipLabel')}
+                align="right"
+              />
             </span>
           </div>
 
@@ -209,7 +249,7 @@ export function HeroQuotaCard({
                       <div
                         tabIndex={0}
                         aria-label={segLabel}
-                        className="h-full transition-[width] duration-300 focus-visible:outline-none"
+                        className="h-full transition-[width] duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-1 motion-reduce:transition-none"
                         style={{
                           width: `${Math.min(100, pct)}%`,
                           background: SEG_COLORS[i % SEG_COLORS.length],
@@ -230,7 +270,7 @@ export function HeroQuotaCard({
                       aria-label={t('overview.hero.unexplained', {
                         pct: activeSnap.unexplained_pct.toFixed(1),
                       })}
-                      className="bg-unexplained-stripe h-full transition-[width] duration-300 focus-visible:outline-none"
+                      className="bg-unexplained-stripe h-full transition-[width] duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-1 motion-reduce:transition-none"
                       style={{ width: `${Math.min(100, activeSnap.unexplained_pct)}%` }}
                     />
                   }
@@ -254,7 +294,7 @@ export function HeroQuotaCard({
                     style={{ background: SEG_COLORS[i % SEG_COLORS.length] }}
                   />
                   <span>{r.display_name}</span>
-                  <span className="text-muted-foreground">{pct.toFixed(0)}%</span>
+                  <span className="text-muted-foreground">{pct.toFixed(1)}%</span>
                 </span>
               );
             })}
@@ -266,13 +306,13 @@ export function HeroQuotaCard({
               </span>
             )}
             <span className="inline-flex items-center gap-1.5">
-              <span className="size-2 shrink-0 rounded-full border border-input bg-accent" />
+              <span className="size-2 shrink-0 rounded-full bg-foreground/15" />
               <span>{t('overview.hero.remainingLegend')}</span>
             </span>
           </div>
         </div>
 
-        <div className="tnum grid grid-cols-3 gap-3 border-t border-border pt-4">
+        <div className="tnum grid grid-cols-3 gap-3 pt-1">
           <div className="flex flex-col gap-0.5">
             <span className="text-xs text-muted-foreground">{t('overview.hero.groupLogged')}</span>
             <span className="text-sm font-semibold text-foreground">
@@ -316,9 +356,11 @@ export function HeroQuotaCard({
             </div>
           ) : (
             <div className="flex flex-col gap-0.5">
-              <span className="text-xs text-muted-foreground">{t('overview.hero.toReset')}</span>
+              <span className="text-xs text-muted-foreground">
+                {t('overview.hero.windowSpent')}
+              </span>
               <span className="text-sm font-semibold text-foreground">
-                {formatCountdown(activeSnap.reset_at, nowMs, locale)}
+                {formatUsd(computeGroupLoggedSpendUsd(activeSnap, activeRows, win))}
               </span>
             </div>
           )}

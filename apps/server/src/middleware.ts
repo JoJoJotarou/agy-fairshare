@@ -11,7 +11,15 @@ import {
 import { calibrationKvKey } from './calibration.js';
 import { SQL_GROUP_FIRST_ACTIVE } from './db/queries.js';
 import { POOLS, round2, TIER_PRESETS, WINDOWS } from './defaults.js';
-import type { AuthContext, Env, ErrorCode, MemberDbRow, MemberRecord, PlanTier } from './types.js';
+import type {
+  AuthContext,
+  Env,
+  ErrorCode,
+  MemberDbRow,
+  MemberRecord,
+  MemberSessionBinding,
+  PlanTier,
+} from './types.js';
 
 export interface RouteDeps {
   getNow: () => Date;
@@ -121,13 +129,18 @@ export async function resolveTargetGroupId(
   }
 
   if (auth.kind === 'web_session' && auth.authMethod !== 'admin_token') {
-    if (reqId && reqId !== auth.groupId) {
-      return {
-        ok: false,
-        status: 403,
-        error: 'forbidden',
-        message: 'Member session is scoped to its assigned group',
-      };
+    if (reqId) {
+      const authorized =
+        auth.memberships?.some((m) => m.groupId === reqId) || reqId === auth.groupId;
+      if (!authorized) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'forbidden',
+          message: 'Member session is not authorized for requested group',
+        };
+      }
+      return { ok: true, groupId: reqId };
     }
     return { ok: true, groupId: auth.groupId! };
   }
@@ -160,6 +173,23 @@ export async function resolveTargetGroupId(
     };
   }
   return { ok: true, groupId: firstGroup.group_id };
+}
+
+export function resolveMemberBinding(
+  auth: AuthContext,
+  groupId: string,
+): MemberSessionBinding | null {
+  const fromMemberships = auth.memberships?.find((m) => m.groupId === groupId);
+  if (fromMemberships) return fromMemberships;
+  if (auth.groupId === groupId && auth.userId) {
+    return {
+      groupId: auth.groupId,
+      userId: auth.userId,
+      role: auth.role,
+      memberStatus: auth.memberStatus ?? 'active',
+    };
+  }
+  return null;
 }
 
 export async function requireAdmin(
@@ -244,13 +274,14 @@ export function toMemberRecord(row: MemberDbRow, activeWeightSum = 0): MemberRec
       : 0;
   return {
     user_id: row.user_id,
+    person_id: row.person_id,
     display_name: row.display_name,
     google_email: row.google_email ?? null,
     role: row.role,
     status: row.status,
     share_weight: row.share_weight,
     effective_share_pct: effectiveSharePct,
-    has_web_link: Boolean(row.web_token_hash),
+    has_web_link: row.role !== 'admin' && Boolean(row.web_token_hash),
     joined_at: row.joined_at,
   };
 }
@@ -271,6 +302,10 @@ export function generateGroupId(): string {
 
 export function generateUserId(): string {
   return `usr_${randomTokenHex(4)}`;
+}
+
+export function generatePersonId(): string {
+  return `per_${randomTokenHex(6)}`;
 }
 
 /**

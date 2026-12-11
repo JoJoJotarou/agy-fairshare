@@ -1,21 +1,18 @@
 import {
-  BreakdownRangeSchema,
+  BreakdownCycleSchema,
   RecentEventsResponseSchema,
   type BreakdownResponse,
+  type NotificationEvent,
   type RecentEventItem,
   type RecentEventsResponse,
 } from '@agy-fairshare/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  formatUtcDateInTimezone,
-  getLocalMidnightMs,
-  getNextLocalMidnightMs,
-  toUtcIso,
-} from '../src/defaults.js';
+import { createDefaultGroupConfig, toUtcIso } from '../src/defaults.js';
 import { buildBumpStateVersionStatements } from '../src/state.js';
 import {
   ADMIN_TOKEN,
   createServerTestHarness,
+  HOME_PREFIX,
   insertTestSegment,
   makeEventId,
   makeTestUsageEvent,
@@ -23,7 +20,7 @@ import {
   type ServerTestHarness,
 } from './test-helpers.js';
 
-describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
+describe('7D-Cycle Breakdown, Period-over-Period Comparison & Cursor-Paginated Recent Events API', () => {
   let h: ServerTestHarness;
 
   beforeEach(() => {
@@ -88,19 +85,417 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
     });
   }
 
-  it('supports 5h, today, 7d, and 30d breakdown ranges with Asia/Shanghai timezone boundaries, 400 validation, and per-range cache invalidation', async () => {
-    expect(BreakdownRangeSchema.options).toEqual(['5h', 'today', '7d', '30d']);
+  it('supports 7D cycle pagination (cycle=0,-1,-2), Day 1..7 alignment on non-hour-aligned reset_at, user_id in daily[], same_pace & full_cycle comparison, and rollover non-double-counting', async () => {
+    expect(BreakdownCycleSchema.safeParse(0).success).toBe(true);
+    expect(BreakdownCycleSchema.safeParse(-12).success).toBe(true);
+    expect(BreakdownCycleSchema.safeParse(1).success).toBe(false);
+    expect(BreakdownCycleSchema.safeParse(-13).success).toBe(false);
 
-    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+    const { aliceDeviceId, bobEnrollCode } = await h.seedGroupWithMembers('home-ultra');
+    const bobEnroll = await h.req('/v1/enroll', {
+      method: 'POST',
+      body: JSON.stringify({
+        enroll_code: bobEnrollCode,
+        device_id: 'home-ultra-bob-mac',
+        os: 'macos',
+        agent_version: '2.1.0',
+      }),
+    });
+    expect(bobEnroll.status).toBe(200);
 
-    // Now = 2026-12-08T18:00:00Z -> Asia/Shanghai = 2026-12-09 02:00:00
-    // Local today midnight = 2026-12-09 00:00:00+08:00 = 2026-12-08T16:00:00Z
-    // Local 30d start (29 days ago) = 2026-11-10 00:00:00+08:00 = 2026-11-09T16:00:00Z
-    // Rolling 5h start = 2026-12-08T13:00:00Z
+    // Now = 2026-12-08T18:00:00Z
+    // Set both pools 7d reset_at = 2026-12-13T14:23:10Z (non-hour-aligned!)
+    // -> cycle=0:  [2026-12-06T14:23:10Z, 2026-12-13T14:23:10Z), elapsed = 2d 3h 36m 50s = 185810s
+    // -> cycle=-1: [2026-11-29T14:23:10Z, 2026-12-06T14:23:10Z)
+    //    same_pace window for cycle=0: [2026-11-29T14:23:10Z, 2026-12-01T18:00:00Z)
+    // -> cycle=-2: [2026-11-22T14:23:10Z, 2026-11-29T14:23:10Z)
+    await h.db
+      .prepare(
+        `UPDATE quota_windows
+         SET reset_at = '2026-12-13T14:23:10Z', observed_at = '2026-12-08T17:00:00Z'
+         WHERE group_id = 'home-ultra' AND window_type = '7d'`,
+      )
+      .run();
 
-    // 1. Inside 5h & today (2026-12-08T17:00:00Z)
+    // --- Cycle 0 events ---
+    // Exact rollover second (2026-12-06T14:23:10Z) -> belongs ONLY to cycle=0 Day 1 (NEVER cycle=-1!)
     insertUsageEventRow({
       eventId: makeEventId(1),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 3.0,
+      quotaMultiplier: 1.0,
+      quotaUsd: 3.0,
+      eventTs: '2026-12-06T14:23:10Z', // Cycle 0 Day 1 start
+    });
+    // Cross-day boundary UTC hour 2026-12-07T14:00:00Z: 14:23:09Z -> Day 1, 14:23:10Z -> Day 2
+    insertUsageEventRow({
+      eventId: makeEventId(2),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 2.0,
+      quotaMultiplier: 1.0,
+      quotaUsd: 2.0,
+      eventTs: '2026-12-07T14:23:09Z', // Cycle 0 Day 1 last second
+    });
+    insertUsageEventRow({
+      eventId: makeEventId(3),
+      userId: 'bob',
+      deviceId: 'home-ultra-bob-mac',
+      model: 'claude-sonnet-5-5',
+      poolId: '3p',
+      apiUsd: 6.0,
+      quotaMultiplier: 1.0,
+      quotaUsd: 6.0,
+      eventTs: '2026-12-07T14:23:10Z', // Cycle 0 Day 2 first second
+    });
+    insertUsageEventRow({
+      eventId: makeEventId(4),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-hydrogen',
+      poolId: 'gemini',
+      apiUsd: 4.0,
+      quotaMultiplier: 1.0,
+      quotaUsd: 4.0,
+      eventTs: '2026-12-08T16:00:00Z', // Cycle 0 Day 3
+    });
+
+    // --- Cycle -1 events ---
+    // Inside same_pace window (< 2026-12-01T18:00:00Z): Day 2
+    insertUsageEventRow({
+      eventId: makeEventId(11),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 5.0,
+      quotaMultiplier: 1.0,
+      quotaUsd: 5.0,
+      eventTs: '2026-11-30T15:00:00Z', // Cycle -1 Day 2 (inside same_pace!)
+    });
+    // Outside same_pace window (>= 2026-12-01T18:00:00Z) but inside full cycle -1: Day 6
+    insertUsageEventRow({
+      eventId: makeEventId(12),
+      userId: 'bob',
+      deviceId: 'home-ultra-bob-mac',
+      model: 'claude-sonnet-5-5',
+      poolId: '3p',
+      apiUsd: 12.0,
+      quotaMultiplier: 1.0,
+      quotaUsd: 12.0,
+      eventTs: '2026-12-04T20:00:00Z', // Cycle -1 Day 6 (only in full_items & prev daily!)
+    });
+    // 1 second before rollover (2026-12-06T14:23:09Z) -> belongs to cycle=-1 Day 7
+    insertUsageEventRow({
+      eventId: makeEventId(13),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 1.5,
+      quotaMultiplier: 1.0,
+      quotaUsd: 1.5,
+      eventTs: '2026-12-06T14:23:09Z', // Cycle -1 Day 7 last second
+    });
+
+    // --- Cycle -2 events ---
+    insertUsageEventRow({
+      eventId: makeEventId(21),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-carbon',
+      poolId: 'gemini',
+      apiUsd: 3.0,
+      quotaMultiplier: 3.0,
+      quotaUsd: 9.0,
+      eventTs: '2026-11-25T10:00:00Z', // Cycle -2 Day 3
+    });
+
+    // 400 validation for invalid cycle values
+    for (const bad of ['1', '-13', 'abc', '', '0.5', '-0']) {
+      expect(
+        (
+          await h.req(`/v1/breakdown?group_id=home-ultra&cycle=${encodeURIComponent(bad)}`, {
+            bearer: ADMIN_TOKEN,
+          })
+        ).status,
+        `Expected 400 for cycle=${bad}`,
+      ).toBe(400);
+    }
+
+    // 1. Default omitted cycle -> cycle=0 with same_pace comparison
+    const c0Res = await h.req('/v1/breakdown?group_id=home-ultra', { bearer: ADMIN_TOKEN });
+    expect(c0Res.status).toBe(200);
+    const c0 = (await c0Res.json()) as BreakdownResponse;
+    expect(c0.cycle).toBe(0);
+    expect(c0.min_cycle).toBe(-2);
+    expect(c0.retention_days).toBe(30);
+    expect(c0.window_start).toBe('2026-12-06T14:23:10Z');
+    expect(c0.window_end).toBe('2026-12-08T18:00:00Z');
+    expect(c0.cycle_end).toBe('2026-12-13T14:23:10Z');
+    expect(c0.elapsed_seconds).toBe(185_810);
+    expect(c0.duration_seconds).toBe(604_800);
+    expect(c0.pools.gemini.cycle_start).toBe('2026-12-06T14:23:10Z');
+    expect(c0.pools.gemini.cycle_end).toBe('2026-12-13T14:23:10Z');
+
+    // Cycle 0 items: alice neon ($5 = $3 + $2), alice hydrogen ($4), bob claude ($6)
+    expect(
+      c0.items.find((i) => i.user_id === 'alice' && i.model === 'gemini-4-neon')?.quota_usd,
+    ).toBeCloseTo(5.0, 2);
+    expect(
+      c0.items.find((i) => i.user_id === 'alice' && i.model === 'gemini-4-hydrogen')?.quota_usd,
+    ).toBeCloseTo(4.0, 2);
+    expect(
+      c0.items.find((i) => i.user_id === 'bob' && i.model === 'claude-sonnet-5-5')?.quota_usd,
+    ).toBeCloseTo(6.0, 2);
+
+    // Cycle 0 daily[] has Day 1, Day 2, Day 3 with exact slot_start/slot_end & user_id!
+    expect(c0.daily).toEqual([
+      expect.objectContaining({
+        day_index: 1,
+        slot_start: '2026-12-06T14:23:10Z',
+        slot_end: '2026-12-07T14:23:10Z',
+        pool_id: 'gemini',
+        user_id: 'alice',
+        quota_usd: 5.0,
+      }),
+      expect.objectContaining({
+        day_index: 2,
+        slot_start: '2026-12-07T14:23:10Z',
+        slot_end: '2026-12-08T14:23:10Z',
+        pool_id: '3p',
+        user_id: 'bob',
+        quota_usd: 6.0,
+      }),
+      expect.objectContaining({
+        day_index: 3,
+        slot_start: '2026-12-08T14:23:10Z',
+        slot_end: '2026-12-09T14:23:10Z',
+        pool_id: 'gemini',
+        user_id: 'alice',
+        quota_usd: 4.0,
+      }),
+    ]);
+
+    // Cycle 0 comparison: mode='same_pace', items has ONLY $5 (alice before 2026-12-01T18:00:00Z),
+    // full_items has ALL $18.50 of cycle -1, daily has full Day 2, Day 6, Day 7!
+    expect(c0.comparison).not.toBeNull();
+    expect(c0.comparison!.cycle).toBe(-1);
+    expect(c0.comparison!.mode).toBe('same_pace');
+    expect(c0.comparison!.window_start).toBe('2026-11-29T14:23:10Z');
+    expect(c0.comparison!.window_end).toBe('2026-12-01T18:00:00Z');
+    expect(c0.comparison!.items).toHaveLength(1);
+    expect(c0.comparison!.items[0]!.quota_usd).toBeCloseTo(5.0, 2);
+    const fullSum = (c0.comparison!.full_items ?? []).reduce((acc, i) => acc + i.quota_usd, 0);
+    expect(fullSum).toBeCloseTo(18.5, 2);
+    expect(c0.comparison!.daily).toEqual([
+      expect.objectContaining({
+        day_index: 2,
+        pool_id: 'gemini',
+        user_id: 'alice',
+        quota_usd: 5.0,
+      }),
+      expect.objectContaining({ day_index: 6, pool_id: '3p', user_id: 'bob', quota_usd: 12.0 }),
+      expect.objectContaining({
+        day_index: 7,
+        pool_id: 'gemini',
+        user_id: 'alice',
+        quota_usd: 1.5,
+      }),
+    ]);
+
+    // 2. Cycle -1: full_cycle comparison against Cycle -2, no full_items, rollover-second event NOT double-counted!
+    const c1Res = await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(c1Res.status).toBe(200);
+    const c1 = (await c1Res.json()) as BreakdownResponse;
+    expect(c1.cycle).toBe(-1);
+    expect(c1.window_start).toBe('2026-11-29T14:23:10Z');
+    expect(c1.window_end).toBe('2026-12-06T14:23:10Z');
+    expect(c1.elapsed_seconds).toBe(604_800);
+    const c1Total = c1.items.reduce((acc, i) => acc + i.quota_usd, 0);
+    expect(c1Total).toBeCloseTo(18.5, 2); // Excludes 2026-12-06T14:23:10Z ($3)!
+    expect(c1.comparison).not.toBeNull();
+    expect(c1.comparison!.cycle).toBe(-2);
+    expect(c1.comparison!.mode).toBe('full_cycle');
+    expect(c1.comparison!.full_items).toBeUndefined();
+    expect(c1.comparison!.items).toHaveLength(1);
+    expect(c1.comparison!.items[0]!.quota_usd).toBeCloseTo(9.0, 2);
+    expect(c1.comparison!.daily).toEqual([
+      expect.objectContaining({
+        day_index: 3,
+        pool_id: 'gemini',
+        user_id: 'alice',
+        quota_usd: 9.0,
+      }),
+    ]);
+
+    // 3. Cycle -2
+    const c2Res = await h.req('/v1/breakdown?group_id=home-ultra&cycle=-2', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(c2Res.status).toBe(200);
+    const c2 = (await c2Res.json()) as BreakdownResponse;
+    expect(c2.cycle).toBe(-2);
+    expect(c2.items.reduce((acc, i) => acc + i.quota_usd, 0)).toBeCloseTo(9.0, 2);
+
+    // 4. At min_cycle (-2) or below (clamped from -6 to -2): comparison is null!
+    const cMinRes = await h.req('/v1/breakdown?group_id=home-ultra&cycle=-6', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(cMinRes.status).toBe(200);
+    const cMin = (await cMinRes.json()) as BreakdownResponse;
+    expect(cMin.cycle).toBe(-2);
+    expect(cMin.min_cycle).toBe(-2);
+    expect(cMin.comparison).toBeNull();
+
+    // Repeated out-of-range clamped cycle request hits breakdown_cache:c-6 instead of recomputing
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-6')).toBe(true);
+    h.advanceNowMs(5_000);
+    const cMinCachedRes = await h.req('/v1/breakdown?group_id=home-ultra&cycle=-6', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(cMinCachedRes.status).toBe(200);
+    const cMinCached = (await cMinCachedRes.json()) as BreakdownResponse;
+    expect(cMinCached.computed_at).toBe(cMin.computed_at);
+    expect(cMinCached.cycle).toBe(-2);
+
+    // Verify per-cycle cache keys exist in config_kv
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-1')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-2')).toBe(true);
+
+    // Explicit buildBumpStateVersionStatements(..., 'all') clears ALL breakdown_cache:c* keys
+    await h.db.batch(
+      buildBumpStateVersionStatements(h.db, 'home-ultra', toUtcIso(h.getNowMs()), 'all'),
+    );
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(false);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-1')).toBe(false);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-2')).toBe(false);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-6')).toBe(false);
+  });
+
+  it('includes +120s clock-skew events ingested at now+60s immediately in GET /v1/breakdown?cycle=0 and GET /v1/events/recent?cycle=0 without poisoning cache', async () => {
+    const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra');
+    const nowMs = h.getNowMs();
+    const skewedTs = toUtcIso(nowMs + 60_000); // +60s within +120s ingest skew tolerance
+    const normalTs = toUtcIso(nowMs - 30_000);
+
+    // Warm breakdown_cache:c0 BEFORE ingest
+    const beforeBd = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(beforeBd.items).toHaveLength(0);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(true);
+
+    // Live ingest with one normal event and one +60s clock-skewed event
+    const ingRes = await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: skewedTs,
+        logs_flushed_until: skewedTs,
+        agent_version: '2.1.0',
+        is_backfill: false,
+        events: [
+          makeTestUsageEvent(101, 'gemini-4-neon', 1000, normalTs),
+          makeTestUsageEvent(102, 'gemini-4-hydrogen', 2000, skewedTs),
+        ],
+      }),
+    });
+    expect(ingRes.status).toBe(200);
+    const ingBody = (await ingRes.json()) as { accepted_count: number };
+    expect(ingBody.accepted_count).toBe(2);
+
+    // Live ingest bumped state_version -> breakdown_cache:c0 IMMEDIATELY recomputes & includes the +60s event!
+    const bdRes = await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN });
+    expect(bdRes.status).toBe(200);
+    const bd = (await bdRes.json()) as BreakdownResponse;
+    expect(bd.state_version).toBeGreaterThan(beforeBd.state_version);
+    expect(bd.window_end).toBe(toUtcIso(nowMs)); // Reported window_end stays nowIso!
+    expect(bd.items.map((i) => i.model).sort()).toEqual(['gemini-4-hydrogen', 'gemini-4-neon']);
+    expect(bd.daily.every((d) => d.day_index >= 1 && d.day_index <= 7)).toBe(true);
+
+    // GET /v1/events/recent?cycle=0 ALSO sees the +60s event AND cursor pagination across it works!
+    const p1Res = await h.req('/v1/events/recent?group_id=home-ultra&cycle=0&limit=1', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(p1Res.status).toBe(200);
+    const p1 = (await p1Res.json()) as RecentEventsResponse;
+    expect(p1.window_end).toBe(toUtcIso(nowMs));
+    expect(p1.events).toHaveLength(1);
+    expect(p1.events[0]!.event_ts).toBe(skewedTs);
+    expect(p1.has_more).toBe(true);
+    expect(p1.next_cursor).toBeTruthy();
+
+    const p2Res = await h.req(
+      `/v1/events/recent?group_id=home-ultra&cycle=0&limit=1&cursor=${encodeURIComponent(p1.next_cursor!)}`,
+      { bearer: ADMIN_TOKEN },
+    );
+    expect(p2Res.status).toBe(200);
+    const p2 = (await p2Res.json()) as RecentEventsResponse;
+    expect(p2.events).toHaveLength(1);
+    expect(p2.events[0]!.event_ts).toBe(normalTs);
+    expect(p2.has_more).toBe(false);
+  });
+
+  it('POST /v1/enroll immediately bumps state_version and invalidates state_cache', async () => {
+    const { bobEnrollCode } = await h.seedGroupWithMembers('home-ultra');
+
+    // Warm state_cache before Bob enrolls any device
+    const s1Res = await h.req('/v1/state?group_id=home-ultra&user_id=alice', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(s1Res.status).toBe(200);
+    const s1 = (await s1Res.json()) as {
+      state_version: number;
+      members_online: Array<{ user_id: string; last_seen_at: string | null }>;
+    };
+    expect(h.hasKv('home-ultra', 'state_cache')).toBe(true);
+    expect(s1.members_online.find((m) => m.user_id === 'bob')?.last_seen_at).toBeNull();
+
+    // Bob enrolls a device -> MUST immediately bump state_version and delete state_cache
+    h.advanceNowMs(5_000);
+    const enrollRes = await h.req('/v1/enroll', {
+      method: 'POST',
+      body: JSON.stringify({
+        enroll_code: bobEnrollCode,
+        device_id: 'home-ultra-bob-laptop',
+        os: 'macos',
+        agent_version: '2.1.0',
+      }),
+    });
+    expect(enrollRes.status).toBe(200);
+    expect(h.hasKv('home-ultra', 'state_cache')).toBe(false);
+
+    // Next /v1/state immediately sees higher state_version and Bob's newly enrolled device online!
+    const s2Res = await h.req('/v1/state?group_id=home-ultra&user_id=alice', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(s2Res.status).toBe(200);
+    const s2 = (await s2Res.json()) as {
+      state_version: number;
+      members_online: Array<{ user_id: string; last_seen_at: string | null }>;
+    };
+    expect(s2.state_version).toBeGreaterThan(s1.state_version);
+    expect(s2.members_online.find((m) => m.user_id === 'bob')?.last_seen_at).toBe(
+      toUtcIso(h.getNowMs()),
+    );
+  });
+
+  it('live POST /v1/ingest invalidates breakdown_cache:c0 via state_version while keeping historical breakdown_cache:c-1 cached until backfill', async () => {
+    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // Seed one historical event in cycle -1 so min_cycle <= -1
+    insertUsageEventRow({
+      eventId: makeEventId(499),
       userId: 'alice',
       deviceId: aliceDeviceId,
       model: 'gemini-4-neon',
@@ -108,209 +503,75 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
       apiUsd: 1.0,
       quotaMultiplier: 1.0,
       quotaUsd: 1.0,
-      eventTs: '2026-12-08T17:00:00Z',
-    });
-    // 2. Inside 5h (4h ago = 14:00Z), BEFORE local midnight (16:00Z) -> in 5h/7d/30d, NOT in today!
-    insertUsageEventRow({
-      eventId: makeEventId(2),
-      userId: 'alice',
-      deviceId: aliceDeviceId,
-      model: 'gemini-4-hydrogen',
-      poolId: 'gemini',
-      apiUsd: 2.0,
-      quotaMultiplier: 1.0,
-      quotaUsd: 2.0,
-      eventTs: '2026-12-08T14:00:00Z',
-    });
-    // 3. 3 days ago -> in 7d & 30d, NOT in 5h or today
-    insertUsageEventRow({
-      eventId: makeEventId(3),
-      userId: 'alice',
-      deviceId: aliceDeviceId,
-      model: 'claude-sonnet-5-5',
-      poolId: '3p',
-      apiUsd: 4.0,
-      quotaMultiplier: 1.0,
-      quotaUsd: 4.0,
-      eventTs: '2026-12-05T10:00:00Z',
-    });
-    // 4. 20 days ago -> in 30d ONLY
-    insertUsageEventRow({
-      eventId: makeEventId(4),
-      userId: 'alice',
-      deviceId: aliceDeviceId,
-      model: 'gemini-4-carbon',
-      poolId: 'gemini',
-      apiUsd: 5.0,
-      quotaMultiplier: 3.0,
-      quotaUsd: 15.0,
-      eventTs: '2026-11-18T12:00:00Z',
-    });
-    // 5. Just before 30d boundary (2026-11-09T15:59:59Z = 2026-11-09 23:59:59+08:00) -> excluded from all
-    insertUsageEventRow({
-      eventId: makeEventId(5),
-      userId: 'alice',
-      deviceId: aliceDeviceId,
-      model: 'gemini-4-argon',
-      poolId: 'gemini',
-      apiUsd: 9.0,
-      quotaMultiplier: 1.0,
-      quotaUsd: 9.0,
-      eventTs: '2026-11-09T15:59:59Z',
+      eventTs: toUtcIso(h.getNowMs() - 10 * 86400_000),
     });
 
-    // Invalid range -> 400
-    expect(
-      (await h.req('/v1/breakdown?group_id=home-ultra&range=1y', { bearer: ADMIN_TOKEN })).status,
-    ).toBe(400);
-    expect(
-      (await h.req('/v1/breakdown?group_id=home-ultra&range=', { bearer: ADMIN_TOKEN })).status,
-    ).toBe(400);
+    // Warm cycle=0 and cycle=-1
+    const c0Warm = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    const c1Warm = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-1')).toBe(true);
 
-    // Default omitted range -> '7d'
-    const bd7dRes = await h.req('/v1/breakdown?group_id=home-ultra', { bearer: ADMIN_TOKEN });
-    expect(bd7dRes.status).toBe(200);
-    const bd7d = (await bd7dRes.json()) as BreakdownResponse;
-    expect(bd7d.range).toBe('7d');
-    expect(bd7d.window_start).toBe('2026-12-01T18:00:00Z');
-    expect(bd7d.window_end).toBe('2026-12-08T18:00:00Z');
-    expect(bd7d.items.map((i) => i.model).sort()).toEqual([
-      'claude-sonnet-5-5',
-      'gemini-4-hydrogen',
-      'gemini-4-neon',
-    ]);
-
-    // 5h range
-    const bd5hRes = await h.req('/v1/breakdown?group_id=home-ultra&range=5h', {
-      bearer: ADMIN_TOKEN,
-    });
-    expect(bd5hRes.status).toBe(200);
-    const bd5h = (await bd5hRes.json()) as BreakdownResponse;
-    expect(bd5h.range).toBe('5h');
-    expect(bd5h.window_start).toBe('2026-12-08T13:00:00Z');
-    expect(bd5h.window_end).toBe('2026-12-08T18:00:00Z');
-    expect(bd5h.items.map((i) => i.model).sort()).toEqual(['gemini-4-hydrogen', 'gemini-4-neon']);
-
-    // today range (Asia/Shanghai midnight = 2026-12-08T16:00:00Z)
-    const bdTodayRes = await h.req('/v1/breakdown?group_id=home-ultra&range=today', {
-      bearer: ADMIN_TOKEN,
-    });
-    expect(bdTodayRes.status).toBe(200);
-    const bdToday = (await bdTodayRes.json()) as BreakdownResponse;
-    expect(bdToday.range).toBe('today');
-    expect(bdToday.window_start).toBe('2026-12-08T16:00:00Z');
-    expect(bdToday.window_end).toBe('2026-12-08T18:00:00Z');
-    expect(bdToday.items.map((i) => i.model)).toEqual(['gemini-4-neon']);
-
-    // 30d range (29 days ago midnight in Asia/Shanghai = 2026-11-09T16:00:00Z)
-    const bd30dRes = await h.req('/v1/breakdown?group_id=home-ultra&range=30d', {
-      bearer: ADMIN_TOKEN,
-    });
-    expect(bd30dRes.status).toBe(200);
-    const bd30d = (await bd30dRes.json()) as BreakdownResponse;
-    expect(bd30d.range).toBe('30d');
-    expect(bd30d.window_start).toBe('2026-11-09T16:00:00Z');
-    expect(bd30d.window_end).toBe('2026-12-08T18:00:00Z');
-    expect(bd30d.items.map((i) => i.model).sort()).toEqual([
-      'claude-sonnet-5-5',
-      'gemini-4-carbon',
-      'gemini-4-hydrogen',
-      'gemini-4-neon',
-    ]);
-
-    // Verify per-range cache keys in config_kv
-    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(true);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:5h')).toBe(true);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:today')).toBe(true);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:30d')).toBe(true);
-
-    // Warm state_cache too
-    expect((await h.req('/v1/state?group_id=home-ultra', { bearer: ADMIN_TOKEN })).status).toBe(
-      200,
-    );
-    expect(h.hasKv('home-ultra', 'state_cache')).toBe(true);
-
-    // 5h-only anchor invalidates state_cache ONLY, preserving ALL breakdown_cache* keys
+    // Live ingest bumps state_version -> cycle=0 recomputes immediately, cycle=-1 hits 3600s cache!
     const t1 = h.advanceNowMs(10_000);
-    const a5 = await h.req('/v1/anchor', {
-      method: 'POST',
-      bearer: aliceDeviceToken,
-      body: JSON.stringify({
-        schema_version: '2.1.0',
-        logs_flushed_until: toUtcIso(t1),
-        anchors: [
-          {
-            pool_id: 'gemini',
-            window_type: '5h',
-            remaining_pct: 80,
-            reset_at: toUtcIso(t1 + 4 * 3600_000),
-            observed_at: toUtcIso(t1),
-            source: 't3_cache',
-            account_verified: true,
-          },
-        ],
-      }),
-    });
-    expect(a5.status).toBe(200);
-    expect(h.hasKv('home-ultra', 'state_cache')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(true);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:5h')).toBe(true);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:today')).toBe(true);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:30d')).toBe(true);
+    expect(
+      (
+        await h.req('/v1/ingest', {
+          method: 'POST',
+          bearer: aliceDeviceToken,
+          body: JSON.stringify({
+            schema_version: '2.1.0',
+            client_sent_at: toUtcIso(t1),
+            logs_flushed_until: toUtcIso(t1),
+            agent_version: '2.1.0',
+            is_backfill: false,
+            events: [makeTestUsageEvent(501, 'gemini-4-neon', 20_000, toUtcIso(t1 - 2000))],
+          }),
+        })
+      ).status,
+    ).toBe(200);
 
-    // Backfill ingest invalidates ALL breakdown_cache* keys across ranges
+    const c0AfterLive = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c0AfterLive.state_version).toBeGreaterThan(c0Warm.state_version);
+    expect(c0AfterLive.items).toHaveLength(1);
+
+    const c1AfterLive = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c1AfterLive.computed_at).toBe(c1Warm.computed_at);
+
+    // Backfill ingest invalidates ALL breakdown_cache:c* keys including cycle=-1
     const t2 = h.advanceNowMs(10_000);
-    const ingRes = await h.req('/v1/ingest', {
-      method: 'POST',
-      bearer: aliceDeviceToken,
-      body: JSON.stringify({
-        schema_version: '2.1.0',
-        client_sent_at: toUtcIso(t2),
-        logs_flushed_until: toUtcIso(t2),
-        agent_version: '2.1.0',
-        is_backfill: true,
-        backfill_id: 'bf_ranges_invalidate_test',
-        events: [makeTestUsageEvent(99, 'gemini-4-neon', 1000, toUtcIso(t2 - 5000))],
-      }),
-    });
-    expect(ingRes.status).toBe(200);
-    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:5h')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:today')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:30d')).toBe(false);
-
-    // Also test explicit buildBumpStateVersionStatements(..., 'all')
-    await h.req('/v1/breakdown?group_id=home-ultra&range=5h', { bearer: ADMIN_TOKEN });
-    await h.req('/v1/breakdown?group_id=home-ultra&range=today', { bearer: ADMIN_TOKEN });
-    await h.req('/v1/breakdown?group_id=home-ultra&range=30d', { bearer: ADMIN_TOKEN });
-    await h.req('/v1/breakdown?group_id=home-ultra&range=7d', { bearer: ADMIN_TOKEN });
-    await h.db.batch(buildBumpStateVersionStatements(h.db, 'home-ultra', toUtcIso(t2), 'all'));
-    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:5h')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:today')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:30d')).toBe(false);
-
-    // Local midnight cache boundary: at 2026-12-08T15:58:00Z (23:58:00 Asia/Shanghai),
-    // today's valid_until clamps to 2026-12-08T16:00:00Z so crossing midnight refreshes immediately.
-    h.setNowMs(Date.parse('2026-12-08T15:58:00Z'));
-    const preMidnightRes = await h.req('/v1/breakdown?group_id=home-ultra&range=today', {
-      bearer: ADMIN_TOKEN,
-    });
-    expect(preMidnightRes.status).toBe(200);
-    const preMidnight = (await preMidnightRes.json()) as BreakdownResponse;
-    expect(preMidnight.window_start).toBe('2026-12-07T16:00:00Z');
-    expect(preMidnight.valid_until).toBe('2026-12-08T16:00:00Z');
-
-    h.setNowMs(Date.parse('2026-12-08T16:01:00Z'));
-    const postMidnightRes = await h.req('/v1/breakdown?group_id=home-ultra&range=today', {
-      bearer: ADMIN_TOKEN,
-    });
-    expect(postMidnightRes.status).toBe(200);
-    const postMidnight = (await postMidnightRes.json()) as BreakdownResponse;
-    expect(postMidnight.window_start).toBe('2026-12-08T16:00:00Z');
+    expect(
+      (
+        await h.req('/v1/ingest', {
+          method: 'POST',
+          bearer: aliceDeviceToken,
+          body: JSON.stringify({
+            schema_version: '2.1.0',
+            client_sent_at: toUtcIso(t2),
+            logs_flushed_until: toUtcIso(t2),
+            agent_version: '2.1.0',
+            is_backfill: true,
+            backfill_id: 'bf_invalidate_all_cycles',
+            events: [
+              makeTestUsageEvent(502, 'gemini-4-neon', 20_000, toUtcIso(t2 - 9 * 86400_000)),
+            ],
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(false);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-1')).toBe(false);
   });
 
-  it('paginates GET /v1/events/recent across 65 events with identical-timestamp tie-breaking, filters, auth rules, and validation', async () => {
+  it('paginates GET /v1/events/recent across 65 events with identical-timestamp tie-breaking, filters, cycle=-1 half-open exclusion, auth rules, and validation', async () => {
     const { bobWebToken, aliceDeviceToken, aliceDeviceId, bobEnrollCode } =
       await h.seedGroupWithMembers('home-ultra');
     await h.seedGroupWithMembers('other-group', 'pro_1x');
@@ -327,9 +588,9 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
     });
     expect(bobEnrollRes.status).toBe(200);
 
-    // Seed 65 events in home-ultra:
-    // - 55 distinct timestamps (1 min apart)
-    // - 10 additional events sharing IDENTICAL timestamp right across the page-1/page-2 boundary (indices 20..31!)
+    // Seed 65 events in home-ultra (all within current 7D cycle):
+    // - 53 distinct timestamps (1 min apart)
+    // - 12 events sharing IDENTICAL timestamp right across the page-1/page-2 boundary (indices 20..31!)
     const baseMs = h.getNowMs() - 60_000;
     const expectedIdsDesc: string[] = [];
     const seededRows: Array<{
@@ -345,10 +606,8 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
     }> = [];
 
     for (let i = 0; i < 65; i++) {
-      // Events 20..31 (12 events total) share the exact same timestamp!
       const tsOffsetSec = i >= 20 && i <= 31 ? 25 * 60 : i * 60;
       const eventTs = toUtcIso(baseMs - tsOffsetSec * 1000);
-      // Mix event_id prefixes so lexicographical order is non-trivial across ties
       const eventId = makeEventId(1000 + ((i * 37) % 100));
       const isBob = i % 3 === 0;
       const is3p = i % 4 === 0;
@@ -400,7 +659,9 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
 
     // 3. Validation errors -> 400
     for (const badQuery of [
-      'range=invalid',
+      'cycle=1',
+      'cycle=-13',
+      'cycle=abc',
       'limit=0',
       'limit=101',
       'limit=abc',
@@ -410,8 +671,8 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
       'cursor=not-valid-base64!!!',
       `cursor=${Buffer.from('{"event_ts":"bad","event_id":"123"}').toString('base64url')}`,
       `cursor=${Buffer.from('{"event_ts":"2026-12-08T17:00:00Z","event_id":"123"}').toString('base64url')}`,
-      `cursor=${Buffer.from('{"event_ts":"2026-12-08T17:00:00Z","event_id":"123","window_start":"2026-12-08T18:00:00Z","window_end":"2026-12-08T17:00:00Z","range":"today"}').toString('base64url')}`,
-      `cursor=${Buffer.from('{"event_ts":"2026-12-08T17:00:00Z","event_id":"123","window_start":"2026-12-08T16:00:00Z","window_end":"2026-12-08T18:00:00Z","range":"7d"}').toString('base64url')}&range=today`,
+      `cursor=${Buffer.from('{"group_id":"home-ultra","cycle":0,"user_id":null,"pool_id":null,"window_start":"2026-12-08T18:00:00Z","window_end":"2026-12-08T17:00:00Z","query_end":"2026-12-08T17:00:00Z","end_inclusive":true,"bucket_hour":"2026-12-08T17:00:00Z","event_ts":"2026-12-08T17:00:00Z","event_id":"123"}').toString('base64url')}`,
+      `cursor=${Buffer.from('{"group_id":"home-ultra","cycle":-1,"user_id":null,"pool_id":null,"window_start":"2026-11-24T18:00:00Z","window_end":"2026-12-01T18:00:00Z","query_end":"2026-12-01T18:00:00Z","end_inclusive":false,"bucket_hour":"2026-11-30T17:00:00Z","event_ts":"2026-11-30T17:00:00Z","event_id":"123"}').toString('base64url')}&cycle=0`,
     ]) {
       const badRes = await h.req(`/v1/events/recent?group_id=home-ultra&${badQuery}`, {
         bearer: ADMIN_TOKEN,
@@ -427,8 +688,8 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
 
     for (let page = 0; page < 5; page++) {
       const url = cursor
-        ? `/v1/events/recent?group_id=home-ultra&range=5h&limit=25&cursor=${encodeURIComponent(cursor)}`
-        : '/v1/events/recent?group_id=home-ultra&range=5h&limit=25';
+        ? `/v1/events/recent?group_id=home-ultra&cycle=0&limit=25&cursor=${encodeURIComponent(cursor)}`
+        : '/v1/events/recent?group_id=home-ultra&cycle=0&limit=25';
       const res = await h.req(url, { cookie: bobCookie });
       expect(res.status).toBe(200);
       expect(res.headers.get('cache-control')).toBe('no-store');
@@ -436,7 +697,7 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
       const body = (await res.json()) as RecentEventsResponse;
       expect(RecentEventsResponseSchema.safeParse(body).success).toBe(true);
       expect(body.group_id).toBe('home-ultra');
-      expect(body.range).toBe('5h');
+      expect(body.cycle).toBe(0);
 
       collected.push(...body.events);
       pageCounts.push(body.events.length);
@@ -457,7 +718,6 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
     expect(collected.map((e) => e.event_id)).toEqual(expectedIdsDesc);
     expect(new Set(collected.map((e) => e.event_id)).size).toBe(65);
 
-    // Check display_name, os, quota_multiplier mapping on Alice & Bob events
     const bobSample = collected.find((e) => e.user_id === 'bob')!;
     expect(bobSample.display_name).toBe('Bob');
     expect(bobSample.os).toBe('linux');
@@ -471,7 +731,7 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
     });
     expect(filteredRes.status).toBe(200);
     const filtered = (await filteredRes.json()) as RecentEventsResponse;
-    expect(filtered.range).toBe('7d');
+    expect(filtered.cycle).toBe(0);
     const expectedBob3p = seededRows.filter((r) => r.userId === 'bob' && r.poolId === '3p');
     expect(filtered.events).toHaveLength(expectedBob3p.length);
     expect(filtered.events.every((e) => e.user_id === 'bob' && e.pool_id === '3p')).toBe(true);
@@ -479,76 +739,19 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
     expect(filtered.next_cursor).toBeNull();
   });
 
-  it('resolves DST spring-forward midnight skip (America/Santiago 2026-09-06 -> 04:00:00Z) in getLocalMidnightMs and getNextLocalMidnightMs', () => {
-    // In America/Santiago, 2026-09-05 23:59:59 (UTC-4, 2026-09-06T03:59:59Z) jumps to 2026-09-06 01:00:00 (UTC-3, 2026-09-06T04:00:00Z)
-    const duringDayMs = Date.parse('2026-09-06T12:00:00Z');
-    const resolvedMidnightMs = getLocalMidnightMs(duringDayMs, 'America/Santiago');
-    expect(new Date(resolvedMidnightMs).toISOString()).toBe('2026-09-06T04:00:00.000Z');
-    expect(formatUtcDateInTimezone(toUtcIso(resolvedMidnightMs), 'America/Santiago')).toBe(
-      '2026-09-06',
-    );
-    expect(formatUtcDateInTimezone(toUtcIso(resolvedMidnightMs - 1000), 'America/Santiago')).toBe(
-      '2026-09-05',
-    );
-
-    // Pre-midnight on 2026-09-05 local (2026-09-06T03:30:00Z is 2026-09-05 23:30 in Santiago)
-    const beforeSkipMs = Date.parse('2026-09-06T03:30:00Z');
-    const nextMidnightMs = getNextLocalMidnightMs(beforeSkipMs, 'America/Santiago');
-    expect(new Date(nextMidnightMs).toISOString()).toBe('2026-09-06T04:00:00.000Z');
-
-    // Backward DST rollback across midnight (Antarctica/Casey 2010-03-05 starts at 2010-03-04T13:00Z,
-    // rolls back to March 4 at 15:00Z, then restarts March 5 at 16:00Z): must pick FIRST start (13:00Z)
-    const caseyMar5Ms = Date.parse('2010-03-05T06:00:00Z');
-    expect(new Date(getLocalMidnightMs(caseyMar5Ms, 'Antarctica/Casey', 0)).toISOString()).toBe(
-      '2010-03-04T13:00:00.000Z',
-    );
-    const caseyMar4Ms = Date.parse('2010-03-04T12:00:00Z');
-    expect(new Date(getNextLocalMidnightMs(caseyMar4Ms, 'Antarctica/Casey')).toISOString()).toBe(
-      '2010-03-04T13:00:00.000Z',
-    );
-  });
-
-  it('excludes +2s future-skewed events across local midnight from today breakdown and daily[]', async () => {
-    // 2026-12-08T15:59:59Z = 2026-12-08 23:59:59 in Asia/Shanghai (local day 2026-12-08)
-    h.setNowMs(Date.parse('2026-12-08T15:59:59Z'));
-    const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra');
-
-    // Ingest one event inside today (15:59:50Z -> local 2026-12-08) and one +2s across midnight (16:00:01Z -> local 2026-12-09)
-    const ingRes = await h.req('/v1/ingest', {
-      method: 'POST',
-      bearer: aliceDeviceToken,
-      body: JSON.stringify({
-        schema_version: '2.1.0',
-        client_sent_at: '2026-12-08T15:59:59Z',
-        logs_flushed_until: '2026-12-08T15:59:59Z',
-        agent_version: '2.1.0',
-        is_backfill: false,
-        events: [
-          makeTestUsageEvent(101, 'gemini-4-neon', 1000, '2026-12-08T15:59:50Z'),
-          makeTestUsageEvent(102, 'gemini-4-hydrogen', 2000, '2026-12-08T16:00:01Z'),
-        ],
-      }),
-    });
-    expect(ingRes.status).toBe(200);
-
-    const bdRes = await h.req('/v1/breakdown?group_id=home-ultra&range=today', {
-      bearer: ADMIN_TOKEN,
-    });
-    expect(bdRes.status).toBe(200);
-    const bd = (await bdRes.json()) as BreakdownResponse;
-    expect(bd.window_start).toBe('2026-12-07T16:00:00Z');
-    expect(bd.window_end).toBe('2026-12-08T15:59:59Z');
-    expect(bd.items.map((i) => i.model)).toEqual(['gemini-4-neon']);
-    expect(bd.daily.map((d) => d.day)).toEqual(['2026-12-08']);
-  });
-
-  it('freezes window bounds inside GET /v1/events/recent cursor across local midnight', async () => {
+  it('freezes cycle window bounds inside GET /v1/events/recent cursor across cycle rollover', async () => {
     const { aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
 
-    // 2026-12-08T15:59:59Z = 1 second before Asia/Shanghai midnight (2026-12-08T16:00:00Z)
+    // Anchor 7D reset_at at 2026-12-08T16:00:00Z; query at 15:59:59Z (1s before rollover)
+    await h.db
+      .prepare(
+        `UPDATE quota_windows
+         SET reset_at = '2026-12-08T16:00:00Z', observed_at = '2026-12-08T15:00:00Z'
+         WHERE group_id = 'home-ultra' AND window_type = '7d'`,
+      )
+      .run();
     h.setNowMs(Date.parse('2026-12-08T15:59:59Z'));
 
-    // Seed 3 events in local 2026-12-08 (between 14:00Z and 15:59:58Z)
     insertUsageEventRow({
       eventId: makeEventId(201),
       userId: 'alice',
@@ -583,43 +786,42 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
       eventTs: '2026-12-08T15:00:00Z',
     });
 
-    // Page 1 fetched 1s before midnight with limit=2 -> has_more: true
-    const p1Res = await h.req('/v1/events/recent?group_id=home-ultra&range=today&limit=2', {
+    const p1Res = await h.req('/v1/events/recent?group_id=home-ultra&cycle=0&limit=2', {
       bearer: ADMIN_TOKEN,
     });
     expect(p1Res.status).toBe(200);
     const p1 = (await p1Res.json()) as RecentEventsResponse;
     expect(p1.events.map((e) => e.event_id)).toEqual([makeEventId(201), makeEventId(202)]);
     expect(p1.has_more).toBe(true);
-    expect(p1.next_cursor).toBeTruthy();
-    expect(p1.window_start).toBe('2026-12-07T16:00:00Z');
+    expect(p1.window_start).toBe('2026-12-01T16:00:00Z');
     expect(p1.window_end).toBe('2026-12-08T15:59:59Z');
 
-    // Advance clock past midnight (2026-12-08T16:00:05Z -> new today starts at 16:00:00Z)
+    // Advance clock past rollover (2026-12-08T16:00:05Z -> new cycle starts at 16:00:00Z)
     h.setNowMs(Date.parse('2026-12-08T16:00:05Z'));
 
-    // Page 2 using next_cursor still freezes the original window and returns the remaining row!
+    // Page 2 using next_cursor still freezes the original cycle bounds and returns event 203!
     const p2Res = await h.req(
-      `/v1/events/recent?group_id=home-ultra&range=today&limit=2&cursor=${encodeURIComponent(p1.next_cursor!)}`,
+      `/v1/events/recent?group_id=home-ultra&cycle=0&limit=2&cursor=${encodeURIComponent(p1.next_cursor!)}`,
       { bearer: ADMIN_TOKEN },
     );
     expect(p2Res.status).toBe(200);
     const p2 = (await p2Res.json()) as RecentEventsResponse;
     expect(p2.events.map((e) => e.event_id)).toEqual([makeEventId(203)]);
     expect(p2.has_more).toBe(false);
-    expect(p2.next_cursor).toBeNull();
-    expect(p2.window_start).toBe('2026-12-07T16:00:00Z');
+    expect(p2.window_start).toBe('2026-12-01T16:00:00Z');
     expect(p2.window_end).toBe('2026-12-08T15:59:59Z');
   });
 
-  it('recomputes legacy breakdown_cache entries missing range/window_start/window_end', async () => {
-    await h.seedGroupWithMembers('home-ultra');
-    const nowIso = toUtcIso(h.getNowMs());
-    const futureValidUntil = toUtcIso(h.getNowMs() + 300_000);
+  it('recomputes legacy breakdown_cache entries and formats pool_low alerts with countdown + UTC (zero group_timezone)', async () => {
+    const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra');
+    const nowMs = h.getNowMs();
+    const nowIso = toUtcIso(nowMs);
+    const futureValidUntil = toUtcIso(nowMs + 300_000);
 
-    // Seed pre-upgrade breakdown_cache payload lacking range, window_start, and window_end
+    // Seed pre-upgrade breakdown_cache:c0 payload lacking cycle/min_cycle/pools
     const legacyPayload = {
       group_id: 'home-ultra',
+      range: '7d',
       computed_at: nowIso,
       valid_until: futureValidUntil,
       items: [],
@@ -629,19 +831,709 @@ describe('Breakdown Time Ranges & Cursor-Paginated Recent Events API', () => {
     await h.db
       .prepare(
         `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-         VALUES ('home-ultra', 'breakdown_cache:today', ?, ?)
+         VALUES ('home-ultra', 'breakdown_cache:c0', ?, ?)
          ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
       )
       .bind(JSON.stringify(legacyPayload), nowIso)
       .run();
 
-    const res = await h.req('/v1/breakdown?group_id=home-ultra&range=today', {
+    const bdRes = await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', {
       bearer: ADMIN_TOKEN,
     });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as BreakdownResponse;
-    expect(body.range).toBe('today');
-    expect(body.window_start).toBe('2026-12-08T16:00:00Z');
-    expect(body.window_end).toBe('2026-12-08T18:00:00Z');
+    expect(bdRes.status).toBe(200);
+    const bd = (await bdRes.json()) as BreakdownResponse;
+    expect(bd.cycle).toBe(0);
+    expect(bd.min_cycle).toBe(0);
+    expect(bd.pools.gemini).toBeDefined();
+
+    // Verify pool_low alert resetText uses countdown + compact UTC without group_timezone
+    const cfg = createDefaultGroupConfig('Home Ultra', 'ultra_5x', 'home-ultra');
+    cfg.notifiers.generic_webhook = {
+      enabled: true,
+      url_env: `${HOME_PREFIX}GENERIC_WEBHOOK_URL`,
+    };
+    cfg.notifiers.wecom_webhook = {
+      enabled: true,
+      webhook_url_env: `${HOME_PREFIX}WECOM_WEBHOOK_URL`,
+    };
+    expect(
+      (
+        await h.req('/v1/admin/config?group_id=home-ultra', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ group_config: cfg }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const resetAt = '2026-12-10T08:50:00Z';
+    const anchorRes = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: nowIso,
+        anchors: [
+          {
+            pool_id: 'gemini',
+            window_type: '7d',
+            remaining_pct: 15,
+            reset_at: resetAt,
+            observed_at: nowIso,
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(anchorRes.status).toBe(200);
+    expect(h.webhooks.length).toBeGreaterThanOrEqual(2);
+
+    const genericHook = h.webhooks.find((w) => w.url.includes('generic'))!;
+    const canonical = genericHook.body as NotificationEvent;
+    expect(canonical.summary_markdown).toContain('后重置（2026-12-10 08:50 UTC）');
+    expect(canonical.summary_markdown).toContain(`- Time (UTC): ${nowIso}`);
+    expect(canonical.summary_markdown).not.toContain('Asia/Shanghai');
+
+    const wecomHook = h.webhooks.find((w) => w.url.includes('wecom'))!;
+    const wecomText = (wecomHook.body as { markdown: { content: string } }).markdown.content;
+    expect(wecomText).toContain('后重置（2026-12-10 08:50 UTC）');
+    expect(wecomText).toContain('时间（UTC）：2026-12-08 18:00 UTC');
+  });
+
+  it('P1 #2: GET /v1/events/recent enforces per-pool cycle bounds when both pools are selected and persists pool_bounds across cursor pages', async () => {
+    const { aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+    // Now = 2026-12-08T18:00:00Z
+    // Stagger the two pools' 7D cycles:
+    // - gemini: reset_at = 2026-12-10T18:00:00Z
+    //   -> cycle=0:  [2026-12-03T18:00:00Z, 2026-12-10T18:00:00Z)
+    //   -> cycle=-1: [2026-11-26T18:00:00Z, 2026-12-03T18:00:00Z)
+    // - 3p:     reset_at = 2026-12-14T18:00:00Z
+    //   -> cycle=0:  [2026-12-07T18:00:00Z, 2026-12-14T18:00:00Z)
+    //   -> cycle=-1: [2026-11-30T18:00:00Z, 2026-12-07T18:00:00Z)
+    await h.db
+      .prepare(
+        `UPDATE quota_windows
+         SET reset_at = '2026-12-10T18:00:00Z', observed_at = '2026-12-08T17:00:00Z'
+         WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND window_type = '7d'`,
+      )
+      .run();
+    await h.db
+      .prepare(
+        `UPDATE quota_windows
+         SET reset_at = '2026-12-14T18:00:00Z', observed_at = '2026-12-08T17:00:00Z'
+         WHERE group_id = 'home-ultra' AND pool_id = '3p' AND window_type = '7d'`,
+      )
+      .run();
+
+    // Events for cycle=0:
+    // In-cycle 3p (2026-12-08T15:00:00Z >= 3p start 12-07T18:00Z)
+    insertUsageEventRow({
+      eventId: makeEventId(301),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'claude-sonnet-5-5',
+      poolId: '3p',
+      apiUsd: 1,
+      quotaMultiplier: 1,
+      quotaUsd: 1,
+      eventTs: '2026-12-08T15:00:00Z',
+    });
+    // In-cycle gemini (2026-12-08T12:00:00Z >= gemini start 12-03T18:00Z)
+    insertUsageEventRow({
+      eventId: makeEventId(302),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 1,
+      quotaMultiplier: 1,
+      quotaUsd: 1,
+      eventTs: '2026-12-08T12:00:00Z',
+    });
+    // OUT-OF-CYCLE 3p for cycle=0 (2026-12-05T12:00:00Z is inside gemini's cycle=0, BEFORE 3p's cycle=0 start!)
+    // Also IN-CYCLE 3p for cycle=-1!
+    insertUsageEventRow({
+      eventId: makeEventId(303),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'claude-sonnet-5-5',
+      poolId: '3p',
+      apiUsd: 2,
+      quotaMultiplier: 1,
+      quotaUsd: 2,
+      eventTs: '2026-12-05T12:00:00Z',
+    });
+    // In-cycle gemini for cycle=0 (2026-12-04T12:00:00Z >= gemini start 12-03T18:00Z)
+    // Also OUT-OF-CYCLE gemini for cycle=-1 (>= gemini cycle=-1 end 12-03T18:00Z, inside 3p cycle=-1 envelope!)
+    insertUsageEventRow({
+      eventId: makeEventId(304),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 3,
+      quotaMultiplier: 1,
+      quotaUsd: 3,
+      eventTs: '2026-12-04T12:00:00Z',
+    });
+    // In-cycle 3p for cycle=-1 (2026-12-01T10:00:00Z)
+    insertUsageEventRow({
+      eventId: makeEventId(305),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'claude-sonnet-5-5',
+      poolId: '3p',
+      apiUsd: 4,
+      quotaMultiplier: 1,
+      quotaUsd: 4,
+      eventTs: '2026-12-01T10:00:00Z',
+    });
+    // In-cycle gemini for cycle=-1 (2026-11-28T10:00:00Z)
+    // Also OUT-OF-CYCLE 3p if it were 3p — add a 3p event at 2026-11-28T09:00:00Z (< 3p cycle=-1 start 11-30T18:00Z)!
+    insertUsageEventRow({
+      eventId: makeEventId(306),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 5,
+      quotaMultiplier: 1,
+      quotaUsd: 5,
+      eventTs: '2026-11-28T10:00:00Z',
+    });
+    insertUsageEventRow({
+      eventId: makeEventId(307),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'claude-sonnet-5-5',
+      poolId: '3p',
+      apiUsd: 6,
+      quotaMultiplier: 1,
+      quotaUsd: 6,
+      eventTs: '2026-11-28T09:00:00Z',
+    });
+
+    async function collectAllPages(query: string): Promise<string[]> {
+      const ids: string[] = [];
+      let cursor: string | null = null;
+      for (let i = 0; i < 10; i++) {
+        const url = cursor
+          ? `/v1/events/recent?group_id=home-ultra&${query}&limit=1&cursor=${encodeURIComponent(cursor)}`
+          : `/v1/events/recent?group_id=home-ultra&${query}&limit=1`;
+        const res = await h.req(url, { bearer: ADMIN_TOKEN });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as RecentEventsResponse;
+        ids.push(...body.events.map((e) => e.event_id));
+        if (!body.has_more) break;
+        expect(body.next_cursor).toBeTruthy();
+        cursor = body.next_cursor;
+      }
+      return ids;
+    }
+
+    // cycle=0 All-Pools paginated (limit=1) MUST NOT leak 303 (3p before 3p cycle start)!
+    const c0All = await collectAllPages('cycle=0');
+    const c0Gem = await collectAllPages('cycle=0&pool_id=gemini');
+    const c03p = await collectAllPages('cycle=0&pool_id=3p');
+    expect(c0All).toEqual([makeEventId(301), makeEventId(302), makeEventId(304)]);
+    expect(c0Gem).toEqual([makeEventId(302), makeEventId(304)]);
+    expect(c03p).toEqual([makeEventId(301)]);
+
+    // cycle=-1 All-Pools paginated (limit=1) MUST NOT leak 304 (gemini >= gemini cycle=-1 end)
+    // AND MUST NOT leak 307 (3p < 3p cycle=-1 start)!
+    const c1All = await collectAllPages('cycle=-1');
+    const c1Gem = await collectAllPages('cycle=-1&pool_id=gemini');
+    const c13p = await collectAllPages('cycle=-1&pool_id=3p');
+    expect(c1All).toEqual([makeEventId(303), makeEventId(305), makeEventId(306)]);
+    expect(c1Gem).toEqual([makeEventId(306)]);
+    expect(c13p).toEqual([makeEventId(303), makeEventId(305)]);
+
+    // Tampered All-Pools cursor omitting pool_bounds must be rejected with 400
+    const forgedCursor = Buffer.from(
+      JSON.stringify({
+        group_id: 'home-ultra',
+        cycle: 0,
+        user_id: null,
+        pool_id: null,
+        window_start: '2026-12-03T18:00:00Z',
+        window_end: '2026-12-08T18:00:00Z',
+        query_end: '2026-12-08T18:02:00Z',
+        end_inclusive: true,
+        bucket_hour: '2026-12-08T15:00:00Z',
+        event_ts: '2026-12-08T15:00:00Z',
+        event_id: makeEventId(301),
+      }),
+    ).toString('base64url');
+    expect(
+      (
+        await h.req(
+          `/v1/events/recent?group_id=home-ultra&cycle=0&cursor=${encodeURIComponent(forgedCursor)}`,
+          { bearer: ADMIN_TOKEN },
+        )
+      ).status,
+    ).toBe(400);
+  });
+
+  it('P1 #3: clamps +120s clock-skew queryEnd to half-open reset_at so boundary events are never double-counted across rollover', async () => {
+    const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra');
+    const resetAt = '2026-12-08T18:00:00Z';
+    const beforeRolloverMs = Date.parse('2026-12-08T17:59:30Z'); // 30s before reset_at
+    const afterRolloverMs = Date.parse('2026-12-08T18:00:05Z'); // 5s after reset_at
+    const lastSecBeforeReset = '2026-12-08T17:59:59Z'; // +29s skew, strictly < reset_at
+
+    await h.db
+      .prepare(
+        `UPDATE quota_windows
+         SET reset_at = ?, observed_at = '2026-12-08T17:00:00Z'
+         WHERE group_id = 'home-ultra' AND window_type = '7d'`,
+      )
+      .bind(resetAt)
+      .run();
+    h.setNowMs(beforeRolloverMs);
+
+    // Ingest two clock-skewed events at reset_at - 1s and exact reset_at (both within +120s ingest skew)
+    const ingRes = await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: resetAt,
+        logs_flushed_until: resetAt,
+        agent_version: '2.1.0',
+        is_backfill: false,
+        events: [
+          makeTestUsageEvent(401, 'gemini-4-neon', 10_000, lastSecBeforeReset),
+          makeTestUsageEvent(402, 'gemini-4-hydrogen', 20_000, resetAt),
+        ],
+      }),
+    });
+    expect(ingRes.status).toBe(200);
+    expect(((await ingRes.json()) as { accepted_count: number }).accepted_count).toBe(2);
+
+    // Before rollover (17:59:30Z): cycle=0 MUST include 17:59:59Z (Day 7) and EXCLUDE exact reset_at (18:00:00Z)!
+    const bdBefore = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(bdBefore.items.map((i) => i.model)).toEqual(['gemini-4-neon']);
+
+    const evBefore = (await (
+      await h.req('/v1/events/recent?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as RecentEventsResponse;
+    expect(evBefore.events.map((e) => e.event_ts)).toEqual([lastSecBeforeReset]);
+
+    // After rollover (18:00:05Z):
+    // - new cycle=0 MUST include ONLY exact reset_at (18:00:00Z, Day 1)
+    // - cycle=-1 MUST include ONLY 17:59:59Z (Day 7) and NEVER exact reset_at
+    h.setNowMs(afterRolloverMs);
+    const bdNewC0 = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(bdNewC0.items.map((i) => i.model)).toEqual(['gemini-4-hydrogen']);
+
+    const bdNewC1 = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(bdNewC1.items.map((i) => i.model)).toEqual(['gemini-4-neon']);
+
+    const evNewC0 = (await (
+      await h.req('/v1/events/recent?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as RecentEventsResponse;
+    expect(evNewC0.events.map((e) => e.event_ts)).toEqual([resetAt]);
+
+    const evNewC1 = (await (
+      await h.req('/v1/events/recent?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as RecentEventsResponse;
+    expect(evNewC1.events.map((e) => e.event_ts)).toEqual([lastSecBeforeReset]);
+  });
+
+  it('P1 #4: clamps historical breakdown_cache:c-1 valid_until to soonest 7D rollover and invalidates all breakdown_cache:c* on 7D anchor shift', async () => {
+    const { aliceDeviceId, aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra');
+    const resetAt = '2026-12-08T18:10:00Z'; // 10 minutes after initial now (18:00:00Z)
+    await h.db
+      .prepare(
+        `UPDATE quota_windows
+         SET reset_at = ?, observed_at = '2026-12-08T17:00:00Z'
+         WHERE group_id = 'home-ultra' AND window_type = '7d'`,
+      )
+      .bind(resetAt)
+      .run();
+
+    // Seed one event in the soon-to-end current week (12-01T18:10Z .. 12-08T18:10Z)
+    // and one event in the previous week (11-24T18:10Z .. 12-01T18:10Z)
+    insertUsageEventRow({
+      eventId: makeEventId(451),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 10,
+      quotaMultiplier: 1,
+      quotaUsd: 10,
+      eventTs: '2026-12-05T12:00:00Z',
+    });
+    insertUsageEventRow({
+      eventId: makeEventId(452),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-hydrogen',
+      poolId: 'gemini',
+      apiUsd: 4,
+      quotaMultiplier: 1,
+      quotaUsd: 4,
+      eventTs: '2026-11-28T12:00:00Z',
+    });
+
+    // At 18:00:00Z (10m before reset_at), cycle=-1 cache valid_until MUST clamp to 18:10:00Z (NOT 19:00:00Z)!
+    const c1Before = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c1Before.valid_until).toBe(resetAt);
+    expect(c1Before.window_end).toBe('2026-12-01T18:10:00Z');
+    expect(c1Before.items.map((i) => i.model)).toEqual(['gemini-4-hydrogen']);
+
+    // Advance 10m + 5s past rollover -> cycle=-1 MUST expire and immediately serve the newly completed week!
+    h.setNowMs(Date.parse('2026-12-08T18:10:05Z'));
+    const c1AfterRollover = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c1AfterRollover.window_end).toBe(resetAt);
+    expect(c1AfterRollover.items.map((i) => i.model)).toEqual(['gemini-4-neon']);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-1')).toBe(true);
+
+    // Now send a 7D anchor that shifts/rolls over reset_at -> MUST immediately delete breakdown_cache:c-1!
+    const anchorNowIso = toUtcIso(h.advanceNowMs(10_000));
+    const shiftedResetAt = '2026-12-15T20:00:00Z';
+    const anchorRes = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: anchorNowIso,
+        anchors: [
+          {
+            pool_id: 'gemini',
+            window_type: '7d',
+            remaining_pct: 99,
+            reset_at: shiftedResetAt,
+            observed_at: anchorNowIso,
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(anchorRes.status).toBe(200);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-1')).toBe(false);
+  });
+
+  it('P1 #5a: mid-cycle accounting_started_at reset uses observed elapsed_seconds and compares matching time-of-week slice in same_pace', async () => {
+    const { aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+    // Now = 2026-12-08T18:00:00Z (Day 5 of cycle)
+    // reset_at = 2026-12-10T18:00:00Z -> cycleStart = 2026-12-03T18:00:00Z (5d elapsed from cycleStart)
+    // Admin reset accounting 1h ago: accounting_started_at = 2026-12-08T17:00:00Z!
+    // Expected:
+    // - elapsed_seconds = 3600 (1h)
+    // - same_pace slice in cycle -1: [2026-12-01T17:00:00Z, 2026-12-01T18:00:00Z)
+    // - full_items in cycle -1: full [2026-11-26T18:00:00Z, 2026-12-03T18:00:00Z)
+    await h.db
+      .prepare(
+        `UPDATE quota_windows
+         SET reset_at = '2026-12-10T18:00:00Z',
+             accounting_started_at = '2026-12-08T17:00:00Z',
+             observed_at = '2026-12-08T17:30:00Z'
+         WHERE group_id = 'home-ultra' AND window_type = '7d'`,
+      )
+      .run();
+
+    // Current cycle BEFORE accounting reset (excluded from cycle=0)
+    insertUsageEventRow({
+      eventId: makeEventId(511),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 50,
+      quotaMultiplier: 1,
+      quotaUsd: 50,
+      eventTs: '2026-12-05T12:00:00Z',
+    });
+    // Current cycle AFTER accounting reset (included: $4 in last 1h)
+    insertUsageEventRow({
+      eventId: makeEventId(512),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 4,
+      quotaMultiplier: 1,
+      quotaUsd: 4,
+      eventTs: '2026-12-08T17:30:00Z',
+    });
+
+    // Previous cycle BEFORE the matching 1h slice (excluded from same_pace items, included in full_items)
+    insertUsageEventRow({
+      eventId: makeEventId(513),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 30,
+      quotaMultiplier: 1,
+      quotaUsd: 30,
+      eventTs: '2026-11-28T12:00:00Z',
+    });
+    // Previous cycle INSIDE the matching 1h slice [12-01T17:00Z, 12-01T18:00Z) (included in same_pace items: $2!)
+    insertUsageEventRow({
+      eventId: makeEventId(514),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 2,
+      quotaMultiplier: 1,
+      quotaUsd: 2,
+      eventTs: '2026-12-01T17:20:00Z',
+    });
+    // Previous cycle AFTER the matching 1h slice (excluded from same_pace items, included in full_items)
+    insertUsageEventRow({
+      eventId: makeEventId(515),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 15,
+      quotaMultiplier: 1,
+      quotaUsd: 15,
+      eventTs: '2026-12-02T12:00:00Z',
+    });
+
+    const bdRes = await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(bdRes.status).toBe(200);
+    const bd = (await bdRes.json()) as BreakdownResponse;
+    expect(bd.elapsed_seconds).toBe(3600);
+    expect(bd.pools.gemini.elapsed_seconds).toBe(3600);
+    expect(bd.window_start).toBe('2026-12-08T17:00:00Z');
+    expect(bd.items.reduce((s, i) => s + i.quota_usd, 0)).toBeCloseTo(4, 2);
+
+    expect(bd.comparison).not.toBeNull();
+    expect(bd.comparison!.mode).toBe('same_pace');
+    expect(bd.comparison!.window_start).toBe('2026-12-01T17:00:00Z');
+    expect(bd.comparison!.window_end).toBe('2026-12-01T18:00:00Z');
+    expect(bd.comparison!.items.reduce((s, i) => s + i.quota_usd, 0)).toBeCloseTo(2, 2);
+    expect((bd.comparison!.full_items ?? []).reduce((s, i) => s + i.quota_usd, 0)).toBeCloseTo(
+      47,
+      2,
+    );
+  });
+
+  it('P1 #5b: returns comparison=null when previous cycle starts before retention_days cutoff to prevent truncated comparisons', async () => {
+    const { aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+    // Seed an early usage event inside cycle -4 so cycles 0..-4 exist, while cycle -4 starts before 30d cutoff
+    insertUsageEventRow({
+      eventId: makeEventId(590),
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      model: 'gemini-4-neon',
+      poolId: 'gemini',
+      apiUsd: 1,
+      quotaMultiplier: 1,
+      quotaUsd: 1,
+      eventTs: '2026-11-05T12:00:00Z',
+    });
+    // Now = 2026-12-08T18:00:00Z; default retention_days = 30 -> cutoff = 2026-11-08T18:00:00Z
+    // Set reset_at = 2026-12-09T18:00:00Z (6 days elapsed in cycle=0):
+    // - cycle=0:  prev (-1) starts 13d ago (>= 30d cutoff) -> comparison non-null
+    // - cycle=-1: prev (-2) starts 20d ago (>= 30d cutoff) -> comparison non-null
+    // - cycle=-2: prev (-3) starts 27d ago (>= 30d cutoff) -> comparison non-null
+    // - cycle=-3: prev (-4) starts 34d ago (<  30d cutoff) -> comparison MUST be null!
+    await h.db
+      .prepare(
+        `UPDATE quota_windows
+         SET reset_at = '2026-12-09T18:00:00Z', observed_at = '2026-12-08T17:00:00Z'
+         WHERE group_id = 'home-ultra' AND window_type = '7d'`,
+      )
+      .run();
+
+    const c0 = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c0.comparison).not.toBeNull();
+    expect(c0.comparison!.cycle).toBe(-1);
+
+    const c1 = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c1.comparison).not.toBeNull();
+    expect(c1.comparison!.cycle).toBe(-2);
+
+    const c2 = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-2', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c2.comparison).not.toBeNull();
+    expect(c2.comparison!.cycle).toBe(-3);
+
+    const c3 = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-3', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c3.cycle).toBe(-3);
+    expect(c3.min_cycle).toBe(-4);
+    expect(c3.comparison).toBeNull();
+
+    // Also verify retention_days = 7 with 6 days elapsed: cycle=0 prev (-1) starts 13d ago < 7d cutoff -> comparison=null!
+    const cfg = createDefaultGroupConfig('Home Ultra', 'ultra_5x', 'home-ultra');
+    cfg.retention_days = 7;
+    expect(
+      (
+        await h.req('/v1/admin/config?group_id=home-ultra', {
+          method: 'PUT',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ group_config: cfg }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const c0ShortRet = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
+    ).json()) as BreakdownResponse;
+    expect(c0ShortRet.retention_days).toBe(7);
+    expect(c0ShortRet.min_cycle).toBe(-1);
+    expect(c0ShortRet.comparison).toBeNull();
+  });
+
+  it('returns older pool_id=3p events on the very first page without empty pages even when > RECENT_EVENTS_SCAN_BUDGET newer Gemini-only segments exist, and paginates cleanly', async () => {
+    const { aliceDeviceId, bobEnrollCode } = await h.seedGroupWithMembers('home-ultra');
+    const bobEnroll = await h.req('/v1/enroll', {
+      method: 'POST',
+      body: JSON.stringify({
+        enroll_code: bobEnrollCode,
+        device_id: 'home-ultra-bob-mac',
+        os: 'macos',
+        agent_version: '2.1.0',
+      }),
+    });
+    expect(bobEnroll.status).toBe(200);
+    const bobDeviceId = 'home-ultra-bob-mac';
+
+    // Now = 2026-12-08T18:00:00Z; set reset_at = 2026-12-10T18:00:00Z -> cycle=0 starts 2026-12-03T18:00:00Z
+    await h.db
+      .prepare(
+        `UPDATE quota_windows
+         SET reset_at = '2026-12-10T18:00:00Z', observed_at = '2026-12-08T17:00:00Z'
+         WHERE group_id = 'home-ultra' AND window_type = '7d'`,
+      )
+      .run();
+
+    // Seed 5 older 3P segments ~2-3 days earlier across distinct hours (3 for alice, 2 for bob)
+    const older3pSpecs = [
+      { idx: 1, userId: 'alice', deviceId: aliceDeviceId, ts: '2026-12-05T10:15:00Z' },
+      { idx: 2, userId: 'bob', deviceId: bobDeviceId, ts: '2026-12-05T14:20:00Z' },
+      { idx: 3, userId: 'alice', deviceId: aliceDeviceId, ts: '2026-12-05T18:05:00Z' },
+      { idx: 4, userId: 'bob', deviceId: bobDeviceId, ts: '2026-12-06T02:10:00Z' },
+      { idx: 5, userId: 'alice', deviceId: aliceDeviceId, ts: '2026-12-06T04:45:00Z' },
+    ] as const;
+    for (const s of older3pSpecs) {
+      insertUsageEventRow({
+        eventId: makeEventId(900 + s.idx),
+        userId: s.userId,
+        deviceId: s.deviceId,
+        model: 'claude-sonnet-4-6',
+        poolId: '3p',
+        apiUsd: 1.2,
+        quotaMultiplier: 1.5,
+        quotaUsd: 1.8,
+        eventTs: s.ts,
+      });
+    }
+
+    // Seed 264 (> RECENT_EVENTS_SCAN_BUDGET=240) recent Gemini-only segments across 55 newer hours
+    const baseNewerMs = Date.parse('2026-12-06T11:00:00Z');
+    let seq = 1000;
+    for (let hOffset = 0; hOffset < 55; hOffset++) {
+      const hourMs = baseNewerMs + hOffset * 3600 * 1000;
+      for (let segIdx = 0; segIdx < 5; segIdx++) {
+        seq += 1;
+        const evTs = toUtcIso(hourMs + segIdx * 60_000);
+        insertUsageEventRow({
+          eventId: makeEventId(seq),
+          userId: segIdx % 2 === 0 ? 'alice' : 'bob',
+          deviceId: segIdx % 2 === 0 ? aliceDeviceId : bobDeviceId,
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          apiUsd: 0.5,
+          quotaMultiplier: 1,
+          quotaUsd: 0.5,
+          eventTs: evTs,
+        });
+      }
+    }
+
+    // 1) First page with pool_id=3p&limit=30 MUST immediately return all 5 3P events (no empty page!)
+    const firstRes = await h.req(
+      '/v1/events/recent?group_id=home-ultra&cycle=0&pool_id=3p&limit=30',
+      {
+        bearer: ADMIN_TOKEN,
+      },
+    );
+    expect(firstRes.status).toBe(200);
+    const firstBody = (await firstRes.json()) as RecentEventsResponse;
+    expect(RecentEventsResponseSchema.safeParse(firstBody).success).toBe(true);
+    expect(firstBody.events.map((e) => e.event_id)).toEqual([
+      makeEventId(905),
+      makeEventId(904),
+      makeEventId(903),
+      makeEventId(902),
+      makeEventId(901),
+    ]);
+    expect(firstBody.has_more).toBe(false);
+    expect(firstBody.next_cursor).toBeNull();
+
+    // 2) Cursor pagination across pool_id=3p with limit=2 returns 2 -> 2 -> 1 without duplicates or gaps
+    const collected3p: RecentEventItem[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 5; page++) {
+      const url = cursor
+        ? `/v1/events/recent?group_id=home-ultra&cycle=0&pool_id=3p&limit=2&cursor=${encodeURIComponent(cursor)}`
+        : '/v1/events/recent?group_id=home-ultra&cycle=0&pool_id=3p&limit=2';
+      const pRes = await h.req(url, { bearer: ADMIN_TOKEN });
+      expect(pRes.status).toBe(200);
+      const pBody = (await pRes.json()) as RecentEventsResponse;
+      collected3p.push(...pBody.events);
+      if (!pBody.has_more) {
+        expect(pBody.next_cursor).toBeNull();
+        break;
+      }
+      expect(pBody.next_cursor).not.toBeNull();
+      cursor = pBody.next_cursor;
+    }
+    expect(collected3p.map((e) => e.event_id)).toEqual([
+      makeEventId(905),
+      makeEventId(904),
+      makeEventId(903),
+      makeEventId(902),
+      makeEventId(901),
+    ]);
+
+    // 3) Combined user_id + pool_id=3p uses SQL_RECENT_POOL_USER_HOURS and paginates cleanly
+    const bobFirst = (await (
+      await h.req('/v1/events/recent?group_id=home-ultra&cycle=0&user_id=bob&pool_id=3p&limit=1', {
+        bearer: ADMIN_TOKEN,
+      })
+    ).json()) as RecentEventsResponse;
+    expect(bobFirst.events.map((e) => e.event_id)).toEqual([makeEventId(904)]);
+    expect(bobFirst.has_more).toBe(true);
+    expect(bobFirst.next_cursor).not.toBeNull();
+
+    const bobSecond = (await (
+      await h.req(
+        `/v1/events/recent?group_id=home-ultra&cycle=0&user_id=bob&pool_id=3p&limit=1&cursor=${encodeURIComponent(bobFirst.next_cursor!)}`,
+        { bearer: ADMIN_TOKEN },
+      )
+    ).json()) as RecentEventsResponse;
+    expect(bobSecond.events.map((e) => e.event_id)).toEqual([makeEventId(902)]);
+    expect(bobSecond.has_more).toBe(false);
+    expect(bobSecond.next_cursor).toBeNull();
   });
 });

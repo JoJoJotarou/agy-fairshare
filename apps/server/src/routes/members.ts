@@ -5,15 +5,30 @@ import {
   MAX_INVITED_MEMBERS,
   UpdateMemberInputSchema,
 } from '@agy-fairshare/shared';
-import { SQL_WEB_SESSIONS_DELETE_USER } from '../db/queries.js';
 import { Hono, type Context } from 'hono';
 import { randomTokenHex, sha256Hex } from '../auth.js';
-import { SQL_MEMBER_HAS_USAGE } from '../db/queries.js';
+import {
+  buildActiveEmailExclusivityGuard,
+  buildPersonEmailOwnershipGuard,
+  SQL_ACTIVE_EMAIL_CONFLICT,
+  SQL_GROUP_MEMBERS_WITH_PERSON,
+  SQL_MEMBER_BY_GROUP_PERSON_ACTIVE,
+  SQL_MEMBER_HAS_USAGE,
+  SQL_MEMBER_WITH_PERSON_SINGLE,
+  SQL_MEMBERS_MIRROR_DISPLAY_NAME_BY_PERSON,
+  SQL_PERSON_ACTIVE_GROUP_IDS,
+  SQL_PERSON_BY_ID,
+  SQL_PERSON_EMAIL_OWNER,
+  SQL_WEB_SESSIONS_DELETE_PERSON_IF_NO_ACTIVE_LINKS,
+  SQL_WEB_SESSIONS_DELETE_PERSON_MEMBER_LINKS,
+  SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP_USER,
+} from '../db/queries.js';
 import { normalizeGoogleEmail, round4, toUtcIso } from '../defaults.js';
 import {
   buildAdminSessionGuardClause,
   buildAdminSessionVerifyStmt,
   ENROLL_TTL_SECONDS,
+  generatePersonId,
   generateUserId,
   isForeignKeyConstraintError,
   isUniqueConstraintError,
@@ -35,49 +50,27 @@ import type {
   MemberStatus,
 } from '../types.js';
 
+interface PersonSummaryRow {
+  person_id: string;
+  display_name: string;
+  is_operator: number;
+  web_token_hash: string | null;
+}
+
 async function fetchMemberRow(
   db: D1Database,
   groupId: string,
   userId: string,
 ): Promise<MemberDbRow | null> {
-  return db
-    .prepare(
-      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
-       FROM members
-       WHERE group_id = ? AND user_id = ?`,
-    )
-    .bind(groupId, userId)
-    .first<MemberDbRow>();
+  return db.prepare(SQL_MEMBER_WITH_PERSON_SINGLE).bind(groupId, userId).first<MemberDbRow>();
 }
 
 async function fetchNormalizedGroupMembers(
   db: D1Database,
   groupId: string,
 ): Promise<MemberRecord[]> {
-  const res = await db
-    .prepare(
-      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
-       FROM members
-       WHERE group_id = ?`,
-    )
-    .bind(groupId)
-    .all<MemberDbRow>();
+  const res = await db.prepare(SQL_GROUP_MEMBERS_WITH_PERSON).bind(groupId).all<MemberDbRow>();
   return toMemberRecordsWithNormalizedShares(res.results ?? []);
-}
-
-async function hasDuplicateGoogleEmail(
-  db: D1Database,
-  groupId: string,
-  googleEmail: string,
-  excludeUserId: string,
-): Promise<boolean> {
-  const dup = await db
-    .prepare(
-      `SELECT user_id FROM members WHERE group_id = ? AND google_email = ? AND user_id != ? AND status != 'removed'`,
-    )
-    .bind(groupId, googleEmail, excludeUserId)
-    .first<{ user_id: string }>();
-  return Boolean(dup);
 }
 
 async function assertAtLeastOneActiveWeightedMember(
@@ -206,6 +199,8 @@ function resolveMemberBatchRejection(
     hasAdminGuard: boolean;
     hasSeatGuard: boolean;
     hasPromoteNotRemovedGuard?: boolean;
+    hasEmailGuard?: boolean;
+    email?: string | null;
     diagRow: MemberBatchDiagRow | undefined;
   },
 ): Response {
@@ -216,6 +211,8 @@ function resolveMemberBatchRejection(
     hasAdminGuard,
     hasSeatGuard,
     hasPromoteNotRemovedGuard,
+    hasEmailGuard,
+    email,
     diagRow,
   } = opts;
   if (checkTargetExists && !diagRow?.target_exists) {
@@ -233,6 +230,14 @@ function resolveMemberBatchRejection(
       (role === 'member' && Number(diagRow?.other_regular ?? 0) >= MAX_INVITED_MEMBERS))
   ) {
     return jsonError(c, 409, 'family_seat_limit_reached', FAMILY_SEAT_LIMIT_ERROR_MSG);
+  }
+  if (hasEmailGuard && Boolean(diagRow?.has_other_active)) {
+    return jsonError(
+      c,
+      409,
+      'conflict',
+      `Google email '${email ?? ''}' already belongs to another person or is active in another family group`,
+    );
   }
   return jsonError(
     c,
@@ -325,12 +330,9 @@ const ADMIN_REMOVAL_ERROR_MSG =
   '组长账号固定占用 1 个家庭席位，不能移出家庭组；如不使用请切换为不参与配额';
 
 function isSelfMemberSession(auth: AuthContext, groupId: string, userId: string): boolean {
-  return (
-    auth.kind === 'web_session' &&
-    auth.authMethod === 'member_link' &&
-    auth.groupId === groupId &&
-    auth.userId === userId
-  );
+  if (auth.kind !== 'web_session' || auth.authMethod !== 'member_link') return false;
+  if (auth.groupId === groupId && auth.userId === userId) return true;
+  return Boolean(auth.memberships?.some((m) => m.groupId === groupId && m.userId === userId));
 }
 
 function isProtectedAdminMutation(
@@ -362,11 +364,13 @@ function buildNotProtectedAdminGuard(
   return { sql: '', binds: [] };
 }
 
-function buildSingleAdminCleanupStatements(
+export function buildSingleAdminCleanupStatements(
   db: D1Database,
   groupId: string,
   userId: string,
+  personId: string,
   status: MemberStatus,
+  nowIso: string,
   sessionGuard: { sql: string; binds: unknown[] },
 ): D1PreparedStatement[] {
   const stmts: D1PreparedStatement[] = [
@@ -379,17 +383,25 @@ function buildSingleAdminCleanupStatements(
       .bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
   ];
   if (status !== 'removed') {
+    // Clear personal magic link & member_link sessions ONLY if promoted person has no regular member seats left in any active group.
+    // Even if they remain a regular member in another group, authenticateWebSession filters m.role != 'admin' so this admin seat is never accessible via member_link.
     stmts.push(
       db
         .prepare(
-          `DELETE FROM web_sessions
-           WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
-             AND EXISTS (
-               SELECT 1 FROM members
-               WHERE group_id = ? AND user_id = ? AND role = 'admin' AND status != 'removed' AND web_token_hash IS NULL
+          `UPDATE persons
+           SET web_token_hash = NULL, updated_at = ?
+           WHERE person_id = ? AND is_operator = 0
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND role = 'admin' AND status != 'removed')
+             AND NOT EXISTS (
+               SELECT 1 FROM members m
+               JOIN groups g ON g.group_id = m.group_id
+               WHERE m.person_id = ? AND m.status IN ('active', 'paused') AND m.role != 'admin' AND g.status = 'active'
              )${sessionGuard.sql}`,
         )
-        .bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
+        .bind(nowIso, personId, groupId, userId, personId, ...sessionGuard.binds),
+      db
+        .prepare(`${SQL_WEB_SESSIONS_DELETE_PERSON_IF_NO_ACTIVE_LINKS}${sessionGuard.sql}`)
+        .bind(personId, personId, ...sessionGuard.binds),
     );
   }
   return stmts;
@@ -399,6 +411,7 @@ function buildRemovedMemberCleanupStatements(
   db: D1Database,
   groupId: string,
   userId: string,
+  personId: string,
   sessionGuard: { sql: string; binds: unknown[] },
 ): D1PreparedStatement[] {
   return [
@@ -411,25 +424,56 @@ function buildRemovedMemberCleanupStatements(
       .bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
     db
       .prepare(
-        `UPDATE web_sessions SET group_id = NULL, user_id = NULL
-         WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'
+        `${SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP_USER}
            AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')${sessionGuard.sql}`,
       )
       .bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
     db
       .prepare(
-        `DELETE FROM web_sessions
-         WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
+        `${SQL_WEB_SESSIONS_DELETE_PERSON_IF_NO_ACTIVE_LINKS}
            AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')${sessionGuard.sql}`,
       )
-      .bind(groupId, userId, groupId, userId, ...sessionGuard.binds),
+      .bind(personId, personId, groupId, userId, ...sessionGuard.binds),
   ];
+}
+
+async function checkEmailAvailability(
+  db: D1Database,
+  email: string,
+  targetPersonId: string | null,
+  groupId: string,
+  userId: string,
+  checkActiveExclusivity: boolean,
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const owner = await db
+    .prepare(SQL_PERSON_EMAIL_OWNER)
+    .bind(email)
+    .first<{ email: string; person_id: string }>();
+  if (owner && owner.person_id !== targetPersonId) {
+    return {
+      ok: false,
+      message: `Google email '${email}' already belongs to another person`,
+    };
+  }
+  if (checkActiveExclusivity) {
+    const activeConflict = await db
+      .prepare(SQL_ACTIVE_EMAIL_CONFLICT)
+      .bind(email, groupId, userId)
+      .first<{ group_id: string; user_id: string; group_name: string }>();
+    if (activeConflict) {
+      return {
+        ok: false,
+        message: `Google email '${email}' is already assigned to an active seat in group '${activeConflict.group_name}'`,
+      };
+    }
+  }
+  return { ok: true };
 }
 
 export function createMemberRoutes(deps: RouteDeps) {
   const router = new Hono<{ Bindings: Env }>();
 
-  // POST /v1/admin/members (upsert member + optional enroll_code / web_token)
+  // POST /v1/admin/members (upsert member seat + optional person link / inline person / enroll_code / rotate_web_token)
   router.post('/v1/admin/members', async (c) => {
     const nowMs = deps.getNow().getTime();
     const nowIso = toUtcIso(nowMs);
@@ -452,7 +496,6 @@ export function createMemberRoutes(deps: RouteDeps) {
 
     const userId =
       body.user_id && body.user_id.trim() !== '' ? body.user_id.trim() : generateUserId();
-    const cleanDisplayName = body.display_name.trim();
     const emailCheck = normalizeGoogleEmail(body.google_email);
     if (!emailCheck.ok) {
       return jsonError(c, 400, 'bad_request', emailCheck.message);
@@ -461,6 +504,58 @@ export function createMemberRoutes(deps: RouteDeps) {
     const hasExplicitRole = body.role !== undefined;
     const role: MemberRole = body.role ?? existing?.role ?? 'member';
     const status: MemberStatus = body.status ?? 'active';
+
+    // Resolve person identity: existing seat, explicit person_id, or inline new person
+    const requestedPersonId = body.person_id?.trim() || null;
+    let targetPersonId: string;
+    let targetPersonRow: PersonSummaryRow | null = null;
+    let isNewPerson = false;
+    let cleanDisplayName: string;
+    let shouldSyncGlobalName = false;
+
+    if (existing) {
+      if (requestedPersonId && requestedPersonId !== existing.person_id) {
+        return jsonError(c, 400, 'bad_request', 'Cannot change person_id of an existing seat');
+      }
+      targetPersonId = existing.person_id;
+      targetPersonRow = await c.env.DB.prepare(SQL_PERSON_BY_ID)
+        .bind(targetPersonId)
+        .first<PersonSummaryRow>();
+      cleanDisplayName =
+        body.display_name?.trim() || targetPersonRow?.display_name || existing.display_name;
+      shouldSyncGlobalName =
+        body.display_name !== undefined &&
+        cleanDisplayName !== (targetPersonRow?.display_name ?? existing.display_name);
+    } else if (requestedPersonId) {
+      targetPersonId = requestedPersonId;
+      targetPersonRow = await c.env.DB.prepare(SQL_PERSON_BY_ID)
+        .bind(targetPersonId)
+        .first<PersonSummaryRow>();
+      if (!targetPersonRow) {
+        return jsonError(c, 404, 'not_found', `Person '${targetPersonId}' not found`);
+      }
+      if (targetPersonRow.is_operator === 1 && role !== 'admin') {
+        return jsonError(c, 400, 'bad_request', 'Operator cannot be added as a regular member');
+      }
+      if (status !== 'removed') {
+        const dupPersonSeat = await c.env.DB.prepare(SQL_MEMBER_BY_GROUP_PERSON_ACTIVE)
+          .bind(groupId, targetPersonId)
+          .first<{ user_id: string }>();
+        if (dupPersonSeat) {
+          return jsonError(
+            c,
+            409,
+            'conflict',
+            `Person '${targetPersonId}' already has an active or paused seat in this group`,
+          );
+        }
+      }
+      cleanDisplayName = targetPersonRow.display_name;
+    } else {
+      targetPersonId = generatePersonId();
+      cleanDisplayName = body.display_name!.trim();
+      isNewPerson = true;
+    }
 
     if (status === 'removed' && isSelfMemberSession(guard.auth, groupId, userId)) {
       return jsonError(c, 400, 'bad_request', 'Cannot remove your own active member account');
@@ -490,17 +585,18 @@ export function createMemberRoutes(deps: RouteDeps) {
     const finalGoogleEmail =
       body.google_email !== undefined ? emailCheck.value : (existing?.google_email ?? null);
 
-    if (
-      finalGoogleEmail &&
-      status !== 'removed' &&
-      (await hasDuplicateGoogleEmail(c.env.DB, groupId, finalGoogleEmail, userId))
-    ) {
-      return jsonError(
-        c,
-        409,
-        'conflict',
-        `Google email '${finalGoogleEmail}' is already assigned to another member in this group`,
+    if (finalGoogleEmail) {
+      const emailAvail = await checkEmailAvailability(
+        c.env.DB,
+        finalGoogleEmail,
+        isNewPerson ? null : targetPersonId,
+        groupId,
+        userId,
+        status !== 'removed',
       );
+      if (!emailAvail.ok) {
+        return jsonError(c, 409, 'conflict', emailAvail.message);
+      }
     }
 
     const allowZeroActiveForPausedAdmin = role === 'admin' && status === 'paused';
@@ -520,15 +616,32 @@ export function createMemberRoutes(deps: RouteDeps) {
       );
     }
 
-    const shouldRotateWebToken =
-      body.rotate_web_token === true && status !== 'removed' && role !== 'admin';
-    let rotatedWebTokenHash: string | null = null;
+    const targetIsOperator = targetPersonRow?.is_operator === 1;
+    const shouldIssueNewPersonLink = isNewPerson && role !== 'admin' && status !== 'removed';
+    const shouldRotateExistingPersonLink =
+      !isNewPerson &&
+      body.rotate_web_token === true &&
+      !targetIsOperator &&
+      role !== 'admin' &&
+      status !== 'removed';
+
+    let issuedWebTokenHash: string | null = null;
     let webLoginUrl: string | null = null;
-    if (shouldRotateWebToken) {
+    if (shouldIssueNewPersonLink || shouldRotateExistingPersonLink) {
       const rawWebToken = `agy_web_${randomTokenHex(24)}`;
-      rotatedWebTokenHash = await sha256Hex(rawWebToken);
+      issuedWebTokenHash = await sha256Hex(rawWebToken);
       const origin = new URL(c.req.url).origin;
       webLoginUrl = `${origin}/#token=${rawWebToken}`;
+    }
+
+    let otherActiveGroupIdsForRename: string[] = [];
+    if (shouldSyncGlobalName) {
+      const grpRes = await c.env.DB.prepare(SQL_PERSON_ACTIVE_GROUP_IDS)
+        .bind(targetPersonId)
+        .all<{ group_id: string }>();
+      otherActiveGroupIdsForRename = (grpRes.results ?? [])
+        .map((r) => r.group_id)
+        .filter((gid) => gid !== groupId);
     }
 
     const activeGuard =
@@ -555,14 +668,22 @@ export function createMemberRoutes(deps: RouteDeps) {
       status,
       !needsSeatLimitCheck,
     );
+    const emailOwnerGuard = buildPersonEmailOwnershipGuard(finalGoogleEmail, targetPersonId);
+    const emailActiveGuard =
+      status !== 'removed'
+        ? buildActiveEmailExclusivityGuard(finalGoogleEmail, groupId, userId)
+        : { sql: '', binds: [] };
+
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
-    const combinedGuardSql = `${sessionGuard.sql}${activeGuard.sql}${adminRemovalGuard.sql}${seatLimitGuard.sql}`;
+    const combinedGuardSql = `${sessionGuard.sql}${activeGuard.sql}${adminRemovalGuard.sql}${seatLimitGuard.sql}${emailOwnerGuard.sql}${emailActiveGuard.sql}`;
     const combinedGuardBinds = [
       ...sessionGuard.binds,
       ...activeGuard.binds,
       ...adminRemovalGuard.binds,
       ...seatLimitGuard.binds,
+      ...emailOwnerGuard.binds,
+      ...emailActiveGuard.binds,
     ];
 
     let enrollCode: string | null = null;
@@ -570,12 +691,32 @@ export function createMemberRoutes(deps: RouteDeps) {
     const stmts: D1PreparedStatement[] = [];
     if (sessionVerify) stmts.push(sessionVerify);
 
+    if (isNewPerson) {
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT INTO persons (
+             person_id, display_name, is_operator, name_customized, web_token_hash, prefs_json, created_at, updated_at
+           )
+           SELECT ?, ?, 0, 1, ?, '{}', ?, ?
+           FROM (SELECT 1)
+           WHERE 1 = 1${combinedGuardSql}`,
+        ).bind(
+          targetPersonId,
+          cleanDisplayName,
+          issuedWebTokenHash,
+          nowIso,
+          nowIso,
+          ...combinedGuardBinds,
+        ),
+      );
+    }
+
     stmts.push(
       ...buildBumpStateVersionStatements(
         c.env.DB,
         groupId,
         nowIso,
-        true,
+        shouldSyncGlobalName ? 'all' : true,
         combinedGuardSql,
         combinedGuardBinds,
       ),
@@ -606,17 +747,6 @@ export function createMemberRoutes(deps: RouteDeps) {
     }
 
     const upsertRoleSql = hasExplicitRole ? `role = excluded.role` : `role = members.role`;
-    const effectiveRoleRef = hasExplicitRole ? 'excluded.role' : 'members.role';
-    const upsertConflictWebTokenSql = shouldRotateWebToken
-      ? `web_token_hash = CASE
-           WHEN ${effectiveRoleRef} = 'admin' OR excluded.status = 'removed' THEN NULL
-           ELSE excluded.web_token_hash
-         END`
-      : `web_token_hash = CASE
-           WHEN ${effectiveRoleRef} = 'admin' OR excluded.status = 'removed' THEN NULL
-           ELSE members.web_token_hash
-         END`;
-
     const useLiveModeShareWeight = customReactivationWeight !== null;
     const insertShareWeightExpr = useLiveModeShareWeight
       ? SQL_SHARE_MODE_REACTIVATION_WEIGHT_EXPR
@@ -635,9 +765,9 @@ export function createMemberRoutes(deps: RouteDeps) {
     stmts.push(
       c.env.DB.prepare(
         `INSERT INTO members (
-           group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
+           group_id, user_id, person_id, display_name, google_email, role, status, share_weight, joined_at, created_at
          )
-         SELECT ?, ?, ?, ?, ?, ?, ${insertShareWeightExpr}, ?, ?, ?
+         SELECT ?, ?, ?, ?, ?, ?, ?, ${insertShareWeightExpr}, ?, ?
          FROM (SELECT 1)
          WHERE 1 = 1${combinedGuardSql}
          ON CONFLICT(group_id, user_id) DO UPDATE SET
@@ -645,53 +775,114 @@ export function createMemberRoutes(deps: RouteDeps) {
            google_email = excluded.google_email,
            ${upsertRoleSql},
            status = excluded.status,
-           ${upsertShareWeightSql},
-           ${upsertConflictWebTokenSql}`,
+           ${upsertShareWeightSql}`,
       ).bind(
         groupId,
         userId,
+        targetPersonId,
         cleanDisplayName,
         finalGoogleEmail,
         insertRole,
         status,
         ...insertShareWeightBinds,
-        rotatedWebTokenHash,
         existing?.joined_at ?? nowIso,
         existing?.created_at ?? nowIso,
         ...combinedGuardBinds,
       ),
     );
 
+    if (finalGoogleEmail) {
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT OR IGNORE INTO person_emails (email, person_id, created_at)
+           SELECT ?, ?, ?
+           FROM (SELECT 1)
+           WHERE EXISTS (
+             SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND google_email = ?
+           )${sessionGuard.sql}`,
+        ).bind(
+          finalGoogleEmail,
+          targetPersonId,
+          nowIso,
+          groupId,
+          userId,
+          finalGoogleEmail,
+          ...sessionGuard.binds,
+        ),
+      );
+    }
+
+    if (!isNewPerson && shouldSyncGlobalName) {
+      stmts.push(
+        c.env.DB.prepare(
+          `UPDATE persons
+           SET display_name = ?, name_customized = 1, updated_at = ?
+           WHERE person_id = ?
+             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ?)${sessionGuard.sql}`,
+        ).bind(cleanDisplayName, nowIso, targetPersonId, groupId, userId, ...sessionGuard.binds),
+        c.env.DB.prepare(
+          `${SQL_MEMBERS_MIRROR_DISPLAY_NAME_BY_PERSON}
+             AND EXISTS (SELECT 1 FROM members m_ok WHERE m_ok.group_id = ? AND m_ok.user_id = ?)${sessionGuard.sql}`,
+        ).bind(cleanDisplayName, targetPersonId, groupId, userId, ...sessionGuard.binds),
+      );
+      for (const otherGid of otherActiveGroupIdsForRename) {
+        stmts.push(
+          ...buildBumpStateVersionStatements(
+            c.env.DB,
+            otherGid,
+            nowIso,
+            'all',
+            sessionGuard.sql,
+            sessionGuard.binds,
+          ),
+        );
+      }
+    }
+
+    if (shouldRotateExistingPersonLink && issuedWebTokenHash) {
+      stmts.push(
+        c.env.DB.prepare(
+          `UPDATE persons
+           SET web_token_hash = ?, updated_at = ?
+           WHERE person_id = ? AND is_operator = 0
+             AND EXISTS (
+               SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status != 'removed' AND role != 'admin'
+             )${sessionGuard.sql}`,
+        ).bind(issuedWebTokenHash, nowIso, targetPersonId, groupId, userId, ...sessionGuard.binds),
+        c.env.DB.prepare(
+          `${SQL_WEB_SESSIONS_DELETE_PERSON_MEMBER_LINKS}
+             AND credential_hash != ?
+             AND EXISTS (SELECT 1 FROM persons WHERE person_id = ? AND web_token_hash = ?)${sessionGuard.sql}`,
+        ).bind(
+          targetPersonId,
+          issuedWebTokenHash,
+          targetPersonId,
+          issuedWebTokenHash,
+          ...sessionGuard.binds,
+        ),
+      );
+    }
+
     if (hasExplicitRole && role === 'admin') {
       stmts.push(
-        ...buildSingleAdminCleanupStatements(c.env.DB, groupId, userId, status, sessionGuard),
+        ...buildSingleAdminCleanupStatements(
+          c.env.DB,
+          groupId,
+          userId,
+          targetPersonId,
+          status,
+          nowIso,
+          sessionGuard,
+        ),
       );
     }
 
     if (status === 'removed') {
       stmts.push(
-        ...buildRemovedMemberCleanupStatements(c.env.DB, groupId, userId, {
+        ...buildRemovedMemberCleanupStatements(c.env.DB, groupId, userId, targetPersonId, {
           sql: `${sessionGuard.sql}${adminRemovalGuard.sql}`,
           binds: [...sessionGuard.binds, ...adminRemovalGuard.binds],
         }),
-      );
-    }
-
-    if (rotatedWebTokenHash) {
-      stmts.push(
-        c.env.DB.prepare(
-          `DELETE FROM web_sessions
-           WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link' AND credential_hash != ?
-             AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND web_token_hash = ?)${sessionGuard.sql}`,
-        ).bind(
-          groupId,
-          userId,
-          rotatedWebTokenHash,
-          groupId,
-          userId,
-          rotatedWebTokenHash,
-          ...sessionGuard.binds,
-        ),
       );
     }
 
@@ -707,7 +898,7 @@ export function createMemberRoutes(deps: RouteDeps) {
           c,
           409,
           'conflict',
-          `Google email '${finalGoogleEmail ?? ''}' is already assigned to another member in this group`,
+          `Person or Google email '${finalGoogleEmail ?? ''}' is already assigned in this group`,
         );
       }
       throw err;
@@ -722,6 +913,8 @@ export function createMemberRoutes(deps: RouteDeps) {
         role: insertRole,
         hasAdminGuard: Boolean(adminRemovalGuard.sql),
         hasSeatGuard: Boolean(seatLimitGuard.sql),
+        hasEmailGuard: Boolean(emailOwnerGuard.sql || emailActiveGuard.sql),
+        email: finalGoogleEmail,
         diagRow,
       });
     }
@@ -763,7 +956,7 @@ export function createMemberRoutes(deps: RouteDeps) {
       return jsonError(c, 404, 'not_found', `Member '${userId}' not found`);
     }
 
-    const displayName = body.display_name ?? existing.display_name;
+    const personId = existing.person_id;
     let googleEmail = existing.google_email ?? null;
     if (body.google_email !== undefined) {
       const emailCheck = normalizeGoogleEmail(body.google_email);
@@ -777,6 +970,31 @@ export function createMemberRoutes(deps: RouteDeps) {
     const hasExplicitWeight = body.share_weight !== undefined;
     const role: MemberRole = body.role ?? existing.role;
     const status: MemberStatus = body.status ?? existing.status;
+
+    const isReactivatingFromRemoved = existing.status === 'removed' && status !== 'removed';
+    if (isReactivatingFromRemoved) {
+      const dupPersonSeat = await c.env.DB.prepare(SQL_MEMBER_BY_GROUP_PERSON_ACTIVE)
+        .bind(groupId, personId)
+        .first<{ user_id: string }>();
+      if (dupPersonSeat && dupPersonSeat.user_id !== userId) {
+        return jsonError(
+          c,
+          409,
+          'conflict',
+          `Person '${personId}' already has another active or paused seat in this group`,
+        );
+      }
+    }
+
+    let displayName = body.display_name ?? existing.display_name;
+    if (body.display_name === undefined && isReactivatingFromRemoved) {
+      const pRow = await c.env.DB.prepare(SQL_PERSON_BY_ID)
+        .bind(personId)
+        .first<{ display_name: string }>();
+      if (pRow?.display_name) {
+        displayName = pRow.display_name;
+      }
+    }
 
     if (status === 'removed' && isSelfMemberSession(guard.auth, groupId, userId)) {
       return jsonError(c, 400, 'bad_request', 'Cannot remove your own active member account');
@@ -806,17 +1024,20 @@ export function createMemberRoutes(deps: RouteDeps) {
       }
     }
 
-    if (
-      googleEmail &&
-      status !== 'removed' &&
-      (await hasDuplicateGoogleEmail(c.env.DB, groupId, googleEmail, userId))
-    ) {
-      return jsonError(
-        c,
-        409,
-        'conflict',
-        `Google email '${googleEmail}' is already assigned to another member in this group`,
+    const shouldCheckEmail =
+      googleEmail !== null && (body.google_email !== undefined || isReactivatingFromRemoved);
+    if (shouldCheckEmail && googleEmail) {
+      const emailAvail = await checkEmailAvailability(
+        c.env.DB,
+        googleEmail,
+        personId,
+        groupId,
+        userId,
+        status !== 'removed',
       );
+      if (!emailAvail.ok) {
+        return jsonError(c, 409, 'conflict', emailAvail.message);
+      }
     }
 
     const modifiesAllocation = hasExplicitStatus || hasExplicitWeight;
@@ -841,6 +1062,16 @@ export function createMemberRoutes(deps: RouteDeps) {
         'bad_request',
         'Group must keep at least one active member with share_weight > 0',
       );
+    }
+
+    let otherActiveGroupIdsForRename: string[] = [];
+    if (body.display_name !== undefined) {
+      const grpRes = await c.env.DB.prepare(SQL_PERSON_ACTIVE_GROUP_IDS)
+        .bind(personId)
+        .all<{ group_id: string }>();
+      otherActiveGroupIdsForRename = (grpRes.results ?? [])
+        .map((r) => r.group_id)
+        .filter((gid) => gid !== groupId);
     }
 
     const activeGuard = needsActiveMemberGuard
@@ -871,20 +1102,31 @@ export function createMemberRoutes(deps: RouteDeps) {
             binds: [groupId, userId],
           }
         : { sql: '', binds: [] };
+    const emailOwnerGuard =
+      shouldCheckEmail && googleEmail
+        ? buildPersonEmailOwnershipGuard(googleEmail, personId)
+        : { sql: '', binds: [] };
+    const emailActiveGuard =
+      shouldCheckEmail && googleEmail && status !== 'removed'
+        ? buildActiveEmailExclusivityGuard(googleEmail, groupId, userId)
+        : { sql: '', binds: [] };
     const targetExistsSql = ` AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ?)`;
     const targetExistsBinds = [groupId, userId];
 
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
-    const combinedGuardSql = `${sessionGuard.sql}${activeGuard.sql}${adminRemovalGuard.sql}${seatLimitGuard.sql}${promoteNotRemovedGuard.sql}${targetExistsSql}`;
-    const combinedGuardBinds = [
+    const mutationGuardSql = `${sessionGuard.sql}${activeGuard.sql}${adminRemovalGuard.sql}${seatLimitGuard.sql}${promoteNotRemovedGuard.sql}${emailOwnerGuard.sql}${emailActiveGuard.sql}`;
+    const mutationGuardBinds = [
       ...sessionGuard.binds,
       ...activeGuard.binds,
       ...adminRemovalGuard.binds,
       ...seatLimitGuard.binds,
       ...promoteNotRemovedGuard.binds,
-      ...targetExistsBinds,
+      ...emailOwnerGuard.binds,
+      ...emailActiveGuard.binds,
     ];
+    const combinedGuardSql = `${mutationGuardSql}${targetExistsSql}`;
+    const combinedGuardBinds = [...mutationGuardBinds, ...targetExistsBinds];
 
     const stmts: D1PreparedStatement[] = [];
     if (sessionVerify) stmts.push(sessionVerify);
@@ -894,7 +1136,7 @@ export function createMemberRoutes(deps: RouteDeps) {
         c.env.DB,
         groupId,
         nowIso,
-        true,
+        body.display_name !== undefined ? 'all' : true,
         combinedGuardSql,
         combinedGuardBinds,
       ),
@@ -902,7 +1144,7 @@ export function createMemberRoutes(deps: RouteDeps) {
 
     const setClauses: string[] = [];
     const setBinds: unknown[] = [];
-    if (body.display_name !== undefined) {
+    if (body.display_name !== undefined || isReactivatingFromRemoved) {
       setClauses.push('display_name = ?');
       setBinds.push(displayName);
     }
@@ -932,9 +1174,6 @@ export function createMemberRoutes(deps: RouteDeps) {
         setBinds.push(shareWeight);
       }
     }
-    if ((hasExplicitStatus && status === 'removed') || (hasExplicitRole && role === 'admin')) {
-      setClauses.push('web_token_hash = NULL');
-    }
     if (setClauses.length === 0) {
       setClauses.push('display_name = display_name');
     }
@@ -944,28 +1183,67 @@ export function createMemberRoutes(deps: RouteDeps) {
       c.env.DB.prepare(
         `UPDATE members
          SET ${setClauses.join(', ')}
-         WHERE group_id = ? AND user_id = ?${sessionGuard.sql}${activeGuard.sql}${adminRemovalGuard.sql}${seatLimitGuard.sql}${promoteNotRemovedGuard.sql}`,
-      ).bind(
-        ...setBinds,
-        groupId,
-        userId,
-        ...sessionGuard.binds,
-        ...activeGuard.binds,
-        ...adminRemovalGuard.binds,
-        ...seatLimitGuard.binds,
-        ...promoteNotRemovedGuard.binds,
-      ),
+         WHERE group_id = ? AND user_id = ?${mutationGuardSql}`,
+      ).bind(...setBinds, groupId, userId, ...mutationGuardBinds),
     );
+
+    if (body.display_name !== undefined) {
+      stmts.push(
+        c.env.DB.prepare(
+          `UPDATE persons
+           SET display_name = ?, name_customized = 1, updated_at = ?
+           WHERE person_id = ?${combinedGuardSql}`,
+        ).bind(displayName, nowIso, personId, ...combinedGuardBinds),
+        c.env.DB.prepare(`${SQL_MEMBERS_MIRROR_DISPLAY_NAME_BY_PERSON}${combinedGuardSql}`).bind(
+          displayName,
+          personId,
+          ...combinedGuardBinds,
+        ),
+      );
+      for (const otherGid of otherActiveGroupIdsForRename) {
+        stmts.push(
+          ...buildBumpStateVersionStatements(
+            c.env.DB,
+            otherGid,
+            nowIso,
+            'all',
+            combinedGuardSql,
+            combinedGuardBinds,
+          ),
+        );
+      }
+    }
+
+    if (body.google_email !== undefined && googleEmail !== null) {
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT OR IGNORE INTO person_emails (email, person_id, created_at)
+           SELECT ?, ?, ?
+           FROM (SELECT 1)
+           WHERE EXISTS (
+             SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND google_email = ?
+           )${sessionGuard.sql}`,
+        ).bind(googleEmail, personId, nowIso, groupId, userId, googleEmail, ...sessionGuard.binds),
+      );
+    }
 
     if (hasExplicitRole && role === 'admin') {
       stmts.push(
-        ...buildSingleAdminCleanupStatements(c.env.DB, groupId, userId, status, sessionGuard),
+        ...buildSingleAdminCleanupStatements(
+          c.env.DB,
+          groupId,
+          userId,
+          personId,
+          status,
+          nowIso,
+          sessionGuard,
+        ),
       );
     }
 
     if (hasExplicitStatus && status === 'removed') {
       stmts.push(
-        ...buildRemovedMemberCleanupStatements(c.env.DB, groupId, userId, {
+        ...buildRemovedMemberCleanupStatements(c.env.DB, groupId, userId, personId, {
           sql: `${sessionGuard.sql}${adminRemovalGuard.sql}`,
           binds: [...sessionGuard.binds, ...adminRemovalGuard.binds],
         }),
@@ -984,7 +1262,7 @@ export function createMemberRoutes(deps: RouteDeps) {
           c,
           409,
           'conflict',
-          `Google email '${googleEmail ?? ''}' is already assigned to another member in this group`,
+          `Person or Google email '${googleEmail ?? ''}' is already assigned in this group`,
         );
       }
       throw err;
@@ -1001,6 +1279,8 @@ export function createMemberRoutes(deps: RouteDeps) {
         hasAdminGuard: Boolean(adminRemovalGuard.sql),
         hasSeatGuard: Boolean(seatLimitGuard.sql),
         hasPromoteNotRemovedGuard: Boolean(promoteNotRemovedGuard.sql),
+        hasEmailGuard: Boolean(emailOwnerGuard.sql || emailActiveGuard.sql),
+        email: googleEmail,
         diagRow,
       });
     }
@@ -1029,10 +1309,10 @@ export function createMemberRoutes(deps: RouteDeps) {
     }
 
     const existing = await c.env.DB.prepare(
-      `SELECT user_id, role FROM members WHERE group_id = ? AND user_id = ?`,
+      `SELECT user_id, person_id, role FROM members WHERE group_id = ? AND user_id = ?`,
     )
       .bind(groupId, userId)
-      .first<{ user_id: string; role: MemberRole }>();
+      .first<{ user_id: string; person_id: string; role: MemberRole }>();
     if (!existing) {
       return jsonError(c, 404, 'not_found', `Member '${userId}' not found`);
     }
@@ -1056,17 +1336,18 @@ export function createMemberRoutes(deps: RouteDeps) {
       sql: `${sessionGuard.sql}${adminRemovalGuard.sql}`,
       binds: [...sessionGuard.binds, ...adminRemovalGuard.binds],
     };
+
     const buildDeleteBatch = (softRemove: boolean) => {
       const s: D1PreparedStatement[] = [];
       if (sessionVerify) s.push(sessionVerify);
-      const memberIdx = s.length + 1;
       if (softRemove) {
+        const memberIdx = s.length + 1;
         s.push(
           c.env.DB.prepare(
             `UPDATE devices SET status = 'revoked' WHERE group_id = ? AND user_id = ?${deleteGuard.sql}`,
           ).bind(groupId, userId, ...deleteGuard.binds),
           c.env.DB.prepare(
-            `UPDATE members SET status = 'removed', share_weight = 0, web_token_hash = NULL
+            `UPDATE members SET status = 'removed', share_weight = 0
              WHERE group_id = ? AND user_id = ?${deleteGuard.sql}`,
           ).bind(groupId, userId, ...deleteGuard.binds),
           ...buildBumpStateVersionStatements(
@@ -1077,36 +1358,26 @@ export function createMemberRoutes(deps: RouteDeps) {
             deleteGuard.sql,
             deleteGuard.binds,
           ),
+          c.env.DB.prepare(`${SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP_USER}${deleteGuard.sql}`).bind(
+            groupId,
+            userId,
+            ...deleteGuard.binds,
+          ),
           c.env.DB.prepare(
-            `UPDATE web_sessions SET group_id = NULL, user_id = NULL
-             WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'${deleteGuard.sql}`,
-          ).bind(groupId, userId, ...deleteGuard.binds),
-          c.env.DB.prepare(
-            `DELETE FROM web_sessions
-             WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
-               AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status = 'removed')${deleteGuard.sql}`,
-          ).bind(groupId, userId, groupId, userId, ...deleteGuard.binds),
+            `${SQL_WEB_SESSIONS_DELETE_PERSON_IF_NO_ACTIVE_LINKS}${deleteGuard.sql}`,
+          ).bind(existing.person_id, existing.person_id, ...deleteGuard.binds),
         );
         const diagIdx = s.length;
         s.push(buildMemberBatchDiagnosticStmt(c.env.DB, groupId, userId));
         return { stmts: s, memberIdx, diagIdx };
       }
 
-      // Hard-delete path: remove sessions, devices, orphaned alert:<uid>:*, then member
+      // Hard-delete path: unbind operator sessions, remove devices, orphaned alert:<uid>:*, member seat,
+      // and clean up person's member_link sessions if no active memberships remain.
       s.push(
-        c.env.DB.prepare(
-          `UPDATE web_sessions SET group_id = NULL, user_id = NULL
-           WHERE group_id = ? AND user_id = ? AND auth_method = 'admin_token'${deleteGuard.sql}`,
-        ).bind(groupId, userId, ...deleteGuard.binds),
-        c.env.DB.prepare(
-          `DELETE FROM web_sessions
-           WHERE group_id = ? AND user_id = ? AND auth_method = 'member_link'
-             AND (? = '' OR session_hash != ?)${deleteGuard.sql}`,
-        ).bind(
+        c.env.DB.prepare(`${SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP_USER}${deleteGuard.sql}`).bind(
           groupId,
           userId,
-          guard.auth.sessionHash ?? '',
-          guard.auth.sessionHash ?? '',
           ...deleteGuard.binds,
         ),
         c.env.DB.prepare(
@@ -1121,6 +1392,9 @@ export function createMemberRoutes(deps: RouteDeps) {
         c.env.DB.prepare(
           `DELETE FROM members WHERE group_id = ? AND user_id = ?${deleteGuard.sql}`,
         ).bind(groupId, userId, ...deleteGuard.binds),
+        c.env.DB.prepare(
+          `${SQL_WEB_SESSIONS_DELETE_PERSON_IF_NO_ACTIVE_LINKS}${deleteGuard.sql}`,
+        ).bind(existing.person_id, existing.person_id, ...deleteGuard.binds),
         ...buildBumpStateVersionStatements(
           c.env.DB,
           groupId,
@@ -1163,7 +1437,7 @@ export function createMemberRoutes(deps: RouteDeps) {
     return c.json({ deleted: !usedSoftRemove, status: usedSoftRemove ? 'removed' : 'deleted' });
   });
 
-  // POST /v1/admin/members/:user_id/web-link
+  // POST /v1/admin/members/:user_id/web-link (rotates the member's person-level permanent web login link)
   router.post('/v1/admin/members/:user_id/web-link', async (c) => {
     const nowIso = toUtcIso(deps.getNow());
     const guard = await requireAdmin(c, nowIso, true);
@@ -1177,17 +1451,26 @@ export function createMemberRoutes(deps: RouteDeps) {
     const groupId = groupRes.groupId;
 
     const member = await c.env.DB.prepare(
-      `SELECT user_id, role, status FROM members WHERE group_id = ? AND user_id = ?`,
+      `SELECT m.user_id, m.person_id, m.role, m.status, p.is_operator
+       FROM members m
+       JOIN persons p ON p.person_id = m.person_id
+       WHERE m.group_id = ? AND m.user_id = ?`,
     )
       .bind(groupId, userId)
-      .first<{ user_id: string; role: MemberRole; status: MemberStatus }>();
+      .first<{
+        user_id: string;
+        person_id: string;
+        role: MemberRole;
+        status: MemberStatus;
+        is_operator: number;
+      }>();
     if (!member) {
       return jsonError(c, 404, 'not_found', `Member '${userId}' not found`);
     }
     if (member.status === 'removed') {
       return jsonError(c, 400, 'bad_request', 'Cannot generate web link for a removed member');
     }
-    if (member.role === 'admin') {
+    if (member.role === 'admin' || member.is_operator === 1) {
       return jsonError(
         c,
         400,
@@ -1208,13 +1491,17 @@ export function createMemberRoutes(deps: RouteDeps) {
     const updateIdx = stmts.length;
     stmts.push(
       c.env.DB.prepare(
-        `UPDATE members SET web_token_hash = ?
-         WHERE group_id = ? AND user_id = ? AND status != 'removed' AND role != 'admin'${sessionGuard.sql}`,
-      ).bind(webTokenHash, groupId, userId, ...sessionGuard.binds),
+        `UPDATE persons
+         SET web_token_hash = ?, updated_at = ?
+         WHERE person_id = ? AND is_operator = 0
+           AND EXISTS (
+             SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND status != 'removed' AND role != 'admin'
+           )${sessionGuard.sql}`,
+      ).bind(webTokenHash, nowIso, member.person_id, groupId, userId, ...sessionGuard.binds),
       c.env.DB.prepare(
-        `${SQL_WEB_SESSIONS_DELETE_USER} AND auth_method = 'member_link'
-           AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND web_token_hash = ?)`,
-      ).bind(groupId, userId, groupId, userId, webTokenHash),
+        `${SQL_WEB_SESSIONS_DELETE_PERSON_MEMBER_LINKS}
+           AND EXISTS (SELECT 1 FROM persons WHERE person_id = ? AND web_token_hash = ?)${sessionGuard.sql}`,
+      ).bind(member.person_id, member.person_id, webTokenHash, ...sessionGuard.binds),
     );
 
     const batchRes = await c.env.DB.batch(stmts);
@@ -1230,10 +1517,10 @@ export function createMemberRoutes(deps: RouteDeps) {
       );
     }
 
-    return c.json({ user_id: userId, web_login_url: webLoginUrl });
+    return c.json({ user_id: userId, person_id: member.person_id, web_login_url: webLoginUrl });
   });
 
-  // DELETE /v1/admin/members/:user_id/web-link
+  // DELETE /v1/admin/members/:user_id/web-link (revokes the member's person-level permanent web login link)
   router.delete('/v1/admin/members/:user_id/web-link', async (c) => {
     const nowIso = toUtcIso(deps.getNow());
     const guard = await requireAdmin(c, nowIso, true);
@@ -1246,23 +1533,34 @@ export function createMemberRoutes(deps: RouteDeps) {
     }
     const groupId = groupRes.groupId;
 
+    const member = await c.env.DB.prepare(
+      `SELECT person_id FROM members WHERE group_id = ? AND user_id = ?`,
+    )
+      .bind(groupId, userId)
+      .first<{ person_id: string }>();
+
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
     const stmts: D1PreparedStatement[] = [];
     if (sessionVerify) stmts.push(sessionVerify);
-    stmts.push(
-      c.env.DB.prepare(
-        `UPDATE members SET web_token_hash = NULL WHERE group_id = ? AND user_id = ?${sessionGuard.sql}`,
-      ).bind(groupId, userId, ...sessionGuard.binds),
-      c.env.DB.prepare(
-        `${SQL_WEB_SESSIONS_DELETE_USER} AND auth_method = 'member_link'
-           AND EXISTS (SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND web_token_hash IS NULL)`,
-      ).bind(groupId, userId, groupId, userId),
-    );
+    if (member) {
+      stmts.push(
+        c.env.DB.prepare(
+          `UPDATE persons SET web_token_hash = NULL, updated_at = ?
+           WHERE person_id = ? AND is_operator = 0${sessionGuard.sql}`,
+        ).bind(nowIso, member.person_id, ...sessionGuard.binds),
+        c.env.DB.prepare(
+          `${SQL_WEB_SESSIONS_DELETE_PERSON_MEMBER_LINKS}
+             AND EXISTS (SELECT 1 FROM persons WHERE person_id = ? AND web_token_hash IS NULL)${sessionGuard.sql}`,
+        ).bind(member.person_id, member.person_id, ...sessionGuard.binds),
+      );
+    }
 
-    const batchRes = await c.env.DB.batch(stmts);
-    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
-      return rejectRevokedAdminSession(c, nowIso);
+    if (stmts.length > 0) {
+      const batchRes = await c.env.DB.batch(stmts);
+      if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+        return rejectRevokedAdminSession(c, nowIso);
+      }
     }
 
     return c.body(null, 204);

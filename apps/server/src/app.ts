@@ -9,6 +9,8 @@ import { createDeviceRoutes } from './routes/devices.js';
 import { createGroupRoutes } from './routes/groups.js';
 import { createIngestRoutes } from './routes/ingest.js';
 import { createMemberRoutes } from './routes/members.js';
+import { createPersonRoutes } from './routes/persons.js';
+import { createProfileRoutes } from './routes/profile.js';
 import { createWindowRoutes } from './routes/windows.js';
 import type { Env } from './types.js';
 
@@ -47,8 +49,10 @@ export function createApp(options: AppOptions = {}) {
   app.route('/', createIngestRoutes(deps));
   app.route('/', createAnchorRoutes(deps));
   app.route('/', createGroupRoutes(deps));
+  app.route('/', createPersonRoutes(deps));
   app.route('/', createMemberRoutes(deps));
   app.route('/', createDeviceRoutes(deps));
+  app.route('/', createProfileRoutes(deps));
   app.route('/', createConfigRoutes(deps));
   app.route('/', createWindowRoutes(deps));
 

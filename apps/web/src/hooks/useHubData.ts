@@ -1,3 +1,4 @@
+import { MAX_BREAKDOWN_HISTORY_CYCLES } from '@agy-fairshare/shared';
 import {
   createElement,
   type ReactNode,
@@ -10,17 +11,19 @@ import {
 import useSWR, { SWRConfig, useSWRConfig, type SWRConfiguration } from 'swr';
 import { ApiError, hubApi } from '@/api';
 import { useI18n } from '@/i18n';
+import { clearRecentEventsCache } from '@/lib/recentEventsCache';
 import type {
   AdminOverview,
-  BreakdownRange,
   BreakdownResponse,
   DashboardResponse,
   DeviceRecord,
   GroupsListResponse,
+  MeProfile,
+  PersonsListResponse,
 } from '@/types';
 
 export type AuthState = 'booting' | 'authed' | 'guest';
-export type TopTab = 'overview' | 'breakdown' | 'my-devices' | 'settings';
+export type TopTab = 'overview' | 'breakdown' | 'my-devices' | 'profile' | 'people' | 'settings';
 export type SettingsSubTab = 'members' | 'devices' | 'rules' | 'general' | 'rates';
 export type BreakdownSubTab = 'usage' | 'events' | 'rates';
 
@@ -29,9 +32,17 @@ export interface NavState {
   tab: TopTab;
   settingsSub: SettingsSubTab;
   breakdownSub: BreakdownSubTab;
+  breakdownCycle: number;
 }
 
-const VALID_TOP_TABS = new Set<TopTab>(['overview', 'breakdown', 'my-devices', 'settings']);
+const VALID_TOP_TABS = new Set<TopTab>([
+  'overview',
+  'breakdown',
+  'my-devices',
+  'profile',
+  'people',
+  'settings',
+]);
 const VALID_SETTINGS_SUBS = new Set<SettingsSubTab>([
   'general',
   'members',
@@ -46,7 +57,20 @@ const DEFAULT_NAV: NavState = {
   tab: 'overview',
   settingsSub: 'general',
   breakdownSub: 'usage',
+  breakdownCycle: 0,
 };
+
+export function clampBreakdownCycle(raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  return Math.max(-MAX_BREAKDOWN_HISTORY_CYCLES, Math.min(0, Math.trunc(raw)));
+}
+
+function parseCycleQueryParam(raw: string | null): number {
+  if (!raw || !/^-\d+$/.test(raw.trim())) return 0;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(parsed) || parsed >= 0) return 0;
+  return clampBreakdownCycle(parsed);
+}
 
 export function parseNavSearch(search: string): NavState {
   const params = new URLSearchParams(search);
@@ -64,8 +88,9 @@ export function parseNavSearch(search: string): NavState {
     tab === 'breakdown' && rawSub && VALID_BREAKDOWN_SUBS.has(rawSub as BreakdownSubTab)
       ? (rawSub as BreakdownSubTab)
       : 'usage';
+  const breakdownCycle = tab === 'breakdown' ? parseCycleQueryParam(params.get('cycle')) : 0;
 
-  return { groupId: rawGroup, tab, settingsSub, breakdownSub };
+  return { groupId: rawGroup, tab, settingsSub, breakdownSub, breakdownCycle };
 }
 
 export function serializeNavUrl(nav: NavState, pathname = '/'): string {
@@ -74,8 +99,14 @@ export function serializeNavUrl(nav: NavState, pathname = '/'): string {
   if (nav.tab !== 'overview') params.set('tab', nav.tab);
   if (nav.tab === 'settings' && nav.settingsSub !== 'general') {
     params.set('sub', nav.settingsSub);
-  } else if (nav.tab === 'breakdown' && nav.breakdownSub !== 'usage') {
-    params.set('sub', nav.breakdownSub);
+  } else if (nav.tab === 'breakdown') {
+    if (nav.breakdownSub !== 'usage') {
+      params.set('sub', nav.breakdownSub);
+    }
+    const cleanCycle = clampBreakdownCycle(nav.breakdownCycle);
+    if (cleanCycle < 0) {
+      params.set('cycle', String(cleanCycle));
+    }
   }
   const qs = params.toString();
   return `${pathname}${qs ? `?${qs}` : ''}`;
@@ -117,9 +148,11 @@ export interface HubSWRProviderProps {
 export function HubSWRProvider({ children, onUnauthorized, onError }: HubSWRProviderProps) {
   const swrConfig = useMemo<SWRConfiguration>(
     () => ({
-      revalidateOnFocus: false,
+      revalidateOnFocus: true,
+      focusThrottleInterval: 30_000,
+      revalidateOnReconnect: true,
       shouldRetryOnError: false,
-      dedupingInterval: 2000,
+      dedupingInterval: 30_000,
       onError: (err: unknown) => {
         if (err instanceof ApiError && err.status === 401) {
           onUnauthorized?.();
@@ -158,32 +191,39 @@ export function useNowTick(intervalMs = 30_000): number {
 
 export function useClearHubCache() {
   const { mutate } = useSWRConfig();
-  return useCallback(() => mutate(() => true, undefined, { revalidate: false }), [mutate]);
+  return useCallback(() => {
+    clearRecentEventsCache();
+    return mutate(() => true, undefined, { revalidate: false });
+  }, [mutate]);
 }
 
-export function useGroups(enabled: boolean, config?: SWRConfiguration<GroupsListResponse>) {
+export function useGroups(
+  enabled: boolean,
+  groupId: string | null = null,
+  config?: SWRConfiguration<GroupsListResponse>,
+) {
   return useSWR<GroupsListResponse>(
-    enabled ? (['groups'] as const) : null,
-    () => hubApi.listGroups(true),
-    config,
+    enabled ? (['groups', groupId ?? ''] as const) : null,
+    ([, gid]: readonly ['groups', string]) => hubApi.listGroups(true, gid || null),
+    { keepPreviousData: groupId === null, ...config },
   );
 }
 
 export const DASHBOARD_POLL_MS = 120_000;
-export const BREAKDOWN_POLL_MS = 180_000;
+export const BREAKDOWN_POLL_MS = 120_000;
 
 export function resolveHubPollingIntervals(opts: {
   tab: TopTab;
   breakdownSub: BreakdownSubTab;
-  breakdownRange: BreakdownRange;
+  breakdownCycle: number;
 }): {
   pollMs: number;
   breakdownPollMs: number;
 } {
-  // Pause auto-polling on settings tab so unsaved form drafts are never wiped mid-edit
-  const pollMs = opts.tab === 'settings' ? 0 : DASHBOARD_POLL_MS;
+  // Keep polling active on all tabs (including settings) so device enrollment / status updates reflect automatically
+  const pollMs = DASHBOARD_POLL_MS;
   const breakdownPollMs =
-    opts.tab === 'breakdown' && opts.breakdownSub === 'usage' && opts.breakdownRange !== '30d'
+    opts.tab === 'breakdown' && opts.breakdownSub === 'usage' && opts.breakdownCycle === 0
       ? BREAKDOWN_POLL_MS
       : 0;
   return { pollMs, breakdownPollMs };
@@ -199,12 +239,12 @@ export function useDashboard(groupId: string | null, config?: SWRConfiguration<D
 
 export function useBreakdown(
   groupId: string | null,
-  range: BreakdownRange = '7d',
+  cycle = 0,
   config?: SWRConfiguration<BreakdownResponse>,
 ) {
   return useSWR<BreakdownResponse>(
-    groupId ? (['breakdown', groupId, range] as const) : null,
-    ([, gid, r]: readonly ['breakdown', string, BreakdownRange]) => hubApi.getBreakdown(gid, r),
+    groupId ? (['breakdown', groupId, cycle] as const) : null,
+    ([, gid, c]: readonly ['breakdown', string, number]) => hubApi.getBreakdown(gid, c),
     { ...config, refreshWhenHidden: false },
   );
 }
@@ -217,13 +257,34 @@ export function useAdminOverview(groupId: string | null, config?: SWRConfigurati
   );
 }
 
+export function usePersons(enabled: boolean, config?: SWRConfiguration<PersonsListResponse>) {
+  return useSWR<PersonsListResponse>(
+    enabled ? (['admin-persons'] as const) : null,
+    () => hubApi.listPersons(),
+    { keepPreviousData: true, refreshWhenHidden: false, ...config },
+  );
+}
+
 export function useMyDevices(
   enabled: boolean,
+  groupId: string | null = null,
   config?: SWRConfiguration<{ devices: DeviceRecord[]; google_email: string | null }>,
 ) {
   return useSWR<{ devices: DeviceRecord[]; google_email: string | null }>(
-    enabled ? (['my-devices'] as const) : null,
-    () => hubApi.getMyDevices(),
+    enabled ? (['my-devices', groupId] as const) : null,
+    ([, gid]: readonly ['my-devices', string | null]) => hubApi.getMyDevices(gid),
+    { ...config, refreshWhenHidden: false },
+  );
+}
+
+export function useMyProfile(
+  groupId: string | null,
+  enabled: boolean,
+  config?: SWRConfiguration<MeProfile>,
+) {
+  return useSWR<MeProfile>(
+    enabled ? (['my-profile', groupId ?? ''] as const) : null,
+    ([, gid]: readonly ['my-profile', string]) => hubApi.getMyProfile(gid || null),
     { ...config, refreshWhenHidden: false },
   );
 }
@@ -235,7 +296,11 @@ export function hasHashToken(): boolean {
   return Boolean(token?.trim());
 }
 
-export function consumeLoginTokenFromHash(): string | null {
+export type HashLoginResult = { ok: true; groupId: string | null } | { ok: false; error: string };
+
+export async function consumeLoginTokenFromHash(
+  fallbackError = 'Invalid or expired sign-in link',
+): Promise<HashLoginResult | null> {
   if (typeof window === 'undefined') return null;
   const hash = window.location.hash || '';
   const token = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash).get('token');
@@ -245,12 +310,22 @@ export function consumeLoginTokenFromHash(): string | null {
   } catch {
     // ignore
   }
-  return token.trim();
+  try {
+    const res = await hubApi.loginWithToken(token.trim());
+    return { ok: true, groupId: res.group_id ?? null };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof ApiError ? err.message : fallbackError,
+    };
+  }
 }
 
 export function useHubWorkspace({
   sessionReady,
   explicitGuest,
+  hashLoginTarget,
+  onConsumeHashLogin,
   onSetSessionReady,
   onSetExplicitGuest,
   onSetLoginErr,
@@ -258,6 +333,8 @@ export function useHubWorkspace({
 }: {
   sessionReady: boolean;
   explicitGuest: boolean;
+  hashLoginTarget?: { groupId: string | null; nonce: number } | null;
+  onConsumeHashLogin?: () => void;
   onSetSessionReady: (ready: boolean) => void;
   onSetExplicitGuest: (guest: boolean) => void;
   onSetLoginErr: (err: string | null) => void;
@@ -267,8 +344,9 @@ export function useHubWorkspace({
   const clearCache = useClearHubCache();
   const { t } = useI18n();
   const [nav, setNav] = useState<NavState>(() => readNavFromLocation());
-  const [breakdownRange, setBreakdownRange] = useState<BreakdownRange>('7d');
   const [prefetchedBreakdownGroupId, setPrefetchedBreakdownGroupId] = useState<string | null>(null);
+  const [visitedBreakdownGid, setVisitedBreakdownGid] = useState<string | null>(null);
+  const [visitedProfileScope, setVisitedProfileScope] = useState<string | null>(null);
   const navRef = useRef<NavState>(nav);
   navRef.current = nav;
 
@@ -290,10 +368,10 @@ export function useHubWorkspace({
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const { groupId: selectedGroupId, tab, settingsSub, breakdownSub } = nav;
+  const { groupId: selectedGroupId, tab, settingsSub, breakdownSub, breakdownCycle } = nav;
 
   const setSelectedGroupId = useCallback(
-    (groupId: string | null) => navigate({ groupId }),
+    (groupId: string | null) => navigate({ groupId, breakdownCycle: 0 }),
     [navigate],
   );
   const setTab = useCallback((nextTab: TopTab) => navigate({ tab: nextTab }), [navigate]);
@@ -305,8 +383,13 @@ export function useHubWorkspace({
     (nextSub: BreakdownSubTab) => navigate({ breakdownSub: nextSub }),
     [navigate],
   );
+  const setBreakdownCycle = useCallback(
+    (nextCycle: number, opts?: { replace?: boolean }) =>
+      navigate({ breakdownCycle: clampBreakdownCycle(nextCycle) }, opts),
+    [navigate],
+  );
 
-  const groupsQ = useGroups(sessionReady);
+  const groupsQ = useGroups(sessionReady, selectedGroupId);
   const groupsData = groupsQ.data;
   const authState: AuthState = explicitGuest
     ? 'guest'
@@ -321,7 +404,8 @@ export function useHubWorkspace({
     if (authState === 'guest') {
       void clearCache();
       setPrefetchedBreakdownGroupId(null);
-      setBreakdownRange('7d');
+      setVisitedBreakdownGid(null);
+      setVisitedProfileScope(null);
       setNav(DEFAULT_NAV);
       writeNavHistory(DEFAULT_NAV, true);
     }
@@ -344,13 +428,54 @@ export function useHubWorkspace({
     isOperator || currentGroup?.role === 'admin' || me?.role === 'admin',
   );
 
+  const onConsumeHashLoginRef = useRef(onConsumeHashLogin);
+  onConsumeHashLoginRef.current = onConsumeHashLogin;
+  const handledHashNonceRef = useRef(0);
+
+  useEffect(() => {
+    if (!authed || !hashLoginTarget) return;
+    if (handledHashNonceRef.current === hashLoginTarget.nonce) return;
+
+    let cancelled = false;
+    const targetNonce = hashLoginTarget.nonce;
+    const targetGroupId = hashLoginTarget.groupId;
+
+    (async () => {
+      clearRecentEventsCache();
+      await globalMutate((key) => Array.isArray(key) && key[0] === 'groups');
+      await globalMutate(
+        (key) =>
+          Array.isArray(key) &&
+          (key[0] === 'dashboard' ||
+            key[0] === 'breakdown' ||
+            key[0] === 'admin-overview' ||
+            key[0] === 'admin-persons' ||
+            key[0] === 'my-devices' ||
+            key[0] === 'my-profile'),
+      );
+      if (cancelled) return;
+      handledHashNonceRef.current = targetNonce;
+      navigate(
+        {
+          groupId: targetGroupId,
+          tab: 'overview',
+          breakdownCycle: 0,
+        },
+        { replace: true },
+      );
+      onConsumeHashLoginRef.current?.();
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authed, hashLoginTarget, globalMutate, navigate]);
+
   // Normalize forbidden/stale URL params once authenticated (replaceState, no extra history step)
   useEffect(() => {
-    if (!authed) return;
+    if (!authed || hashLoginTarget) return;
     const patch: Partial<NavState> = {};
-    if (!canManageGroup && nav.tab === 'settings') {
-      patch.tab = 'overview';
-    } else if (isOperator && nav.tab === 'my-devices') {
+    if ((!canManageGroup && nav.tab === 'settings') || (!isOperator && nav.tab === 'people')) {
       patch.tab = 'overview';
     }
     if (nav.groupId && !activeGroups.some((g) => g.group_id === nav.groupId)) {
@@ -359,33 +484,86 @@ export function useHubWorkspace({
     if (Object.keys(patch).length > 0) {
       navigate(patch, { replace: true });
     }
-  }, [authed, canManageGroup, isOperator, activeGroups, nav.tab, nav.groupId, navigate]);
+  }, [
+    authed,
+    hashLoginTarget,
+    canManageGroup,
+    isOperator,
+    activeGroups,
+    nav.tab,
+    nav.groupId,
+    navigate,
+  ]);
 
   const gid = authed ? activeGroupId : null;
-  const needDashboard = Boolean(gid);
-  const needBreakdown = Boolean(gid && (tab === 'breakdown' || prefetchedBreakdownGroupId === gid));
-  const needAdmin = Boolean(
-    gid && canManageGroup && (tab === 'overview' || tab === 'breakdown' || tab === 'settings'),
-  );
-  const needMyDevices = Boolean(gid && !isOperator && (tab === 'overview' || tab === 'my-devices'));
+  const profileScope = authed ? (gid ?? '') : null;
 
-  const activeBreakdownRange: BreakdownRange = tab === 'breakdown' ? breakdownRange : '7d';
+  useEffect(() => {
+    setPrefetchedBreakdownGroupId((prev) => (prev === gid ? prev : null));
+    setVisitedBreakdownGid((prev) => (prev === gid ? prev : null));
+    setVisitedProfileScope((prev) => (prev === profileScope ? prev : null));
+  }, [gid, profileScope]);
+
+  useEffect(() => {
+    if (!authed) return;
+    if (gid && (tab === 'breakdown' || prefetchedBreakdownGroupId === gid)) {
+      setVisitedBreakdownGid(gid);
+    }
+    if (profileScope !== null && tab === 'profile') {
+      setVisitedProfileScope(profileScope);
+    }
+  }, [authed, gid, profileScope, tab, prefetchedBreakdownGroupId]);
+
+  const needDashboard = Boolean(gid);
+  const needBreakdown = Boolean(
+    gid &&
+    (tab === 'breakdown' || prefetchedBreakdownGroupId === gid || visitedBreakdownGid === gid),
+  );
+  const needAdmin = Boolean(
+    gid &&
+    canManageGroup &&
+    (tab === 'overview' ||
+      tab === 'breakdown' ||
+      tab === 'my-devices' ||
+      tab === 'settings' ||
+      tab === 'profile'),
+  );
+  const needMyDevices = Boolean(
+    gid && !isOperator && (tab === 'overview' || tab === 'my-devices' || tab === 'profile'),
+  );
+  const needMyProfile = Boolean(
+    authed &&
+    (tab === 'profile' || (profileScope !== null && visitedProfileScope === profileScope)),
+  );
+  const needPersons = Boolean(authed && isOperator);
+
+  const activeBreakdownCycle = breakdownCycle;
+  const isHistoricalBreakdown = activeBreakdownCycle < 0;
   const { pollMs, breakdownPollMs } = resolveHubPollingIntervals({
     tab,
     breakdownSub,
-    breakdownRange: activeBreakdownRange,
+    breakdownCycle: activeBreakdownCycle,
   });
 
   const dashboardQ = useDashboard(needDashboard ? gid : null, { refreshInterval: pollMs });
-  const breakdownQ = useBreakdown(needBreakdown ? gid : null, activeBreakdownRange, {
+  const breakdownQ = useBreakdown(needBreakdown ? gid : null, activeBreakdownCycle, {
     refreshInterval: breakdownPollMs,
+    ...(isHistoricalBreakdown
+      ? {
+          dedupingInterval: 300_000,
+          revalidateOnFocus: false,
+          revalidateIfStale: false,
+        }
+      : {}),
     shouldRetryOnError: (err) =>
       tab === 'breakdown' && !(err instanceof ApiError && err.status === 401),
     errorRetryCount: 2,
     errorRetryInterval: 2000,
   });
   const adminQ = useAdminOverview(needAdmin ? gid : null, { refreshInterval: pollMs });
-  const myDevicesQ = useMyDevices(needMyDevices, { refreshInterval: pollMs });
+  const personsQ = usePersons(needPersons);
+  const myDevicesQ = useMyDevices(needMyDevices, gid, { refreshInterval: pollMs });
+  const myProfileQ = useMyProfile(gid, needMyProfile);
 
   const breakdownMutateRef = useRef(breakdownQ.mutate);
   breakdownMutateRef.current = breakdownQ.mutate;
@@ -421,7 +599,9 @@ export function useHubWorkspace({
     dashboardQ.isValidating ||
     breakdownQ.isValidating ||
     adminQ.isValidating ||
-    myDevicesQ.isValidating;
+    personsQ.isValidating ||
+    myDevicesQ.isValidating ||
+    myProfileQ.isValidating;
 
   const refreshActive = async () => {
     await Promise.all([
@@ -429,14 +609,19 @@ export function useHubWorkspace({
       needDashboard ? dashboardQ.mutate() : null,
       needBreakdown ? breakdownQ.mutate() : null,
       needAdmin ? adminQ.mutate() : null,
+      needPersons ? personsQ.mutate() : null,
       needMyDevices ? myDevicesQ.mutate() : null,
+      needMyProfile ? myProfileQ.mutate() : null,
     ]);
   };
 
   const refreshAdmin = async () => {
+    clearRecentEventsCache();
     await Promise.all([
-      adminQ.mutate(),
+      needAdmin ? adminQ.mutate() : null,
+      needPersons ? personsQ.mutate() : null,
       groupsQ.mutate(),
+      needMyProfile ? myProfileQ.mutate() : null,
       needDashboard ? dashboardQ.mutate() : null,
       needBreakdown
         ? Promise.all([
@@ -447,7 +632,7 @@ export function useHubWorkspace({
                     Array.isArray(key) &&
                     key[0] === 'breakdown' &&
                     key[1] === gid &&
-                    key[2] !== activeBreakdownRange,
+                    key[2] !== activeBreakdownCycle,
                   undefined,
                   { revalidate: false },
                 )
@@ -463,11 +648,29 @@ export function useHubWorkspace({
     ]);
   };
 
+  const refreshProfile = async () => {
+    clearRecentEventsCache();
+    await Promise.all([
+      groupsQ.mutate(),
+      myProfileQ.mutate(),
+      needAdmin ? adminQ.mutate() : null,
+      needPersons ? personsQ.mutate() : null,
+      needDashboard ? dashboardQ.mutate() : null,
+      gid
+        ? globalMutate(
+            (key) => Array.isArray(key) && key[0] === 'breakdown' && key[1] === gid,
+            undefined,
+            { revalidate: true },
+          )
+        : null,
+    ]);
+  };
+
   const handleLoginSuccess = async () => {
     onSetLoginErr(null);
     onSetExplicitGuest(false);
     if (sessionReady) {
-      await globalMutate(['groups']);
+      await globalMutate((key) => Array.isArray(key) && key[0] === 'groups');
     } else {
       onSetSessionReady(true);
     }
@@ -483,7 +686,9 @@ export function useHubWorkspace({
     onSetSessionReady(false);
     onSetExplicitGuest(true);
     setPrefetchedBreakdownGroupId(null);
-    setBreakdownRange('7d');
+    setVisitedBreakdownGid(null);
+    setVisitedProfileScope(null);
+    clearRecentEventsCache();
     void clearCache();
     navigate(DEFAULT_NAV, { replace: true });
     notify(t('header.account.signedOutToast'));
@@ -504,8 +709,8 @@ export function useHubWorkspace({
     setSettingsSub,
     breakdownSub,
     setBreakdownSub,
-    breakdownRange,
-    setBreakdownRange,
+    breakdownCycle,
+    setBreakdownCycle,
     selectedGroupId,
     setSelectedGroupId,
     navigate,
@@ -523,10 +728,13 @@ export function useHubWorkspace({
     breakdownQ,
     breakdownError: breakdownQ.error ?? null,
     adminQ,
+    personsQ,
     myDevicesQ,
+    myProfileQ,
     memberNameMap,
     refreshActive,
     refreshAdmin,
+    refreshProfile,
     prefetchBreakdown,
     retryBreakdown,
     handleLoginSuccess,

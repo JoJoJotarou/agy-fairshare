@@ -412,11 +412,21 @@ export function dualWindowAllocate(input: DualWindowInput): DualWindowResult {
     } else {
       const p7 = r7.progressPct ?? 0;
       const p5 = r5.progressPct ?? 0;
+      const fair7d = wHat7d[m] * cap7d;
+      const fair5h = wHat7d[m] * cap5h;
+      const nominal7dRem = Math.max(0.0, fair7d - s7);
+      const nominal5hRem = Math.max(0.0, fair5h - s5);
+      const is7dPartiallySqueezed =
+        nominal7dRem > 1e-9 && nominal7dRem - wRem[m] > Math.max(0.01, fair7d * 0.02);
+      const is5hPartiallySqueezed =
+        nominal5hRem > 1e-9 && nominal5hRem - aRem[m] > Math.max(0.01, fair5h * 0.02);
 
       if (tail7d) {
         reason7d[m] = 'tail_borrow';
       } else if (wRem[m] <= 1e-9) {
         reason7d[m] = p7 >= 100.0 ? 'personal_7d_exhausted' : 'pool_squeezed';
+      } else if (is7dPartiallySqueezed) {
+        reason7d[m] = 'pool_squeezed';
       } else {
         reason7d[m] = 'normal';
       }
@@ -427,6 +437,8 @@ export function dualWindowAllocate(input: DualWindowInput): DualWindowResult {
         reason5h[m] = p7 >= 100.0 ? 'personal_7d_exhausted' : 'pool_squeezed';
       } else if (aRem[m] <= 1e-9) {
         reason5h[m] = p5 < 100.0 ? 'pool_squeezed' : 'normal';
+      } else if (is5hPartiallySqueezed) {
+        reason5h[m] = 'pool_squeezed';
       } else {
         reason5h[m] = 'normal';
       }
@@ -600,7 +612,7 @@ export function formatAdvisoryMarkdown(
     top.win.user_share_progress_pct !== null
       ? `${top.win.user_share_progress_pct.toFixed(1)}%`
       : '0.0%';
-  const remStr = `$${top.win.user_remaining_quota_usd.toFixed(1)}`;
+  const remStr = `$${top.win.user_remaining_quota_usd.toFixed(2)}`;
   const resetStr = formatCountdown(top.win.reset_at, nowMs);
   const offStr =
     top.win.official_remaining_pct !== null

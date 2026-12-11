@@ -13,6 +13,7 @@ export function MultiSelectDropdown({
   selected,
   onChange,
   renderIcon,
+  surface = 'card',
 }: {
   label: string;
   allLabel?: string;
@@ -20,6 +21,7 @@ export function MultiSelectDropdown({
   selected: string[];
   onChange: (next: string[]) => void;
   renderIcon?: (value: string) => ReactNode;
+  surface?: 'card' | 'canvas';
 }) {
   const [open, setOpen] = useState(false);
   const { t } = useI18n();
@@ -43,10 +45,22 @@ export function MultiSelectDropdown({
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
-        render={<Button type="button" variant={hasFilter ? 'secondary' : 'outline'} size="sm" />}
+        render={
+          <Button
+            type="button"
+            variant={hasFilter ? 'default' : surface === 'canvas' ? 'pill-toggle' : 'surface-chip'}
+            size={surface === 'canvas' ? 'pill-sm' : 'sm'}
+          />
+        }
       >
         <span className="max-w-35 truncate">{summary}</span>
-        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <ChevronDown
+          className={cn(
+            'size-3.5 shrink-0',
+            hasFilter ? 'text-primary-foreground/80' : 'text-muted-foreground',
+          )}
+          aria-hidden="true"
+        />
       </PopoverTrigger>
       <PopoverContent align="end" className="w-57">
         <div className="flex items-center justify-between px-2 py-1">

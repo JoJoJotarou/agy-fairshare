@@ -70,9 +70,9 @@ When 2–6 people share a Google One (AI Pro / AI Ultra) Antigravity subscriptio
    - Outside active 7d tail surplus sharing, strict reminders fire at **80%**, **95%**, **100%**, and repeat every **+3% personal share** (or every **10 minutes**) if overspending continues.
 4. **Why It Stays Comfortably Within Cloudflare's Free Tier (`usage_segments` + `usage_rollups`)**:
    - Instead of writing 6+ index/table rows per event (`usage_events`), events are packed by UTC hour into `usage_segments` (~**8 total D1 writes** for a 30-event live batch — **>22× fewer writes**) alongside a zero-secondary-index hourly ledger (`usage_rollups`) in integer nano-USD.
-   - Time-range queries splice **exact-second edge hours (`usage_segments`) + whole interior hours (`usage_rollups`)** for **100% second-exact results**, while storing everything in UTC and grouping `daily[]` by `group_timezone` in Worker memory (zero DB rebuild on timezone change).
+   - Time-range queries splice **exact-second edge hours (`usage_segments`) + whole interior hours (`usage_rollups`)** for **100% second-exact results**, storing everything in UTC (zero `group_timezone` config) and bucketing `daily[]` into official 7D-cycle Day 1–Day 7 24h slots in Worker memory.
    - Verified on real Miniflare D1: a 6-member heavy Ultra 20x group (18,000–36,000 events/day) uses only **10.4%–17.6%** of D1's 100k `rows_written`/day limit and **5.8%–6.3%** of the 5M `rows_read`/day limit (full breakdown in [`docs/DESIGN.md`](./docs/DESIGN.md)).
-5. **Bilingual UI & Detailed Breakdown**: Web dashboard supports **EN / 中文** switching (CLI supports `--lang zh|en`), **Overview**, **Breakdown** (`5h` / `Today` / `7d` / `30d` Summary, cursor-paginated **Recent Calls**, and **Model Rates**), and **My Devices**, with hidden-tab poll suppression (`refreshWhenHidden: false`) and auto-poll disabled on `30d`.
+5. **Bilingual UI & Detailed Breakdown**: Web dashboard supports **EN / 中文** switching (CLI supports `--lang zh|en`), **Overview**, **Breakdown** (official 7D-cycle pagination with Day 1–Day 7 trends & period-over-period comparison, cursor-paginated **Recent Calls**, and **Model Rates**), and **My Devices**, with hidden-tab poll suppression (`refreshWhenHidden: false`) and auto-poll disabled on historical cycles (`cycle < 0`).
 
 ---
 

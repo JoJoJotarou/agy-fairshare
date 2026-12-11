@@ -7,6 +7,7 @@ import {
   toUtcIso,
 } from '../src/defaults.js';
 import { dispatchNotifications } from '../src/notify.js';
+import { runScheduledCleanup } from '../src/routes/cron.js';
 import type { Env } from '../src/types.js';
 import {
   ADMIN_TOKEN,
@@ -535,10 +536,14 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     expect(gDefault.status).toBe(201);
     const meRow = h.db.sqlite
       .prepare(
-        `SELECT role, web_token_hash FROM members WHERE group_id = 'group-default-admin' AND user_id = 'me'`,
+        `SELECT m.role, m.person_id, p.web_token_hash
+         FROM members m
+         JOIN persons p ON p.person_id = m.person_id
+         WHERE m.group_id = 'group-default-admin' AND m.user_id = 'me'`,
       )
-      .get() as { role: string; web_token_hash: string | null };
+      .get() as { role: string; person_id: string; web_token_hash: string | null };
     expect(meRow.role).toBe('admin');
+    expect(meRow.person_id).toBe('operator');
     expect(meRow.web_token_hash).toBeNull();
 
     // Creating a group with missing initial_member or initial_member.role = 'member' MUST return 400
@@ -596,13 +601,22 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
       }),
     });
     expect(aliceAdd.status).toBe(200);
+    const aliceAddJson = (await aliceAdd.json()) as {
+      member: { person_id: string; has_web_link: boolean };
+      web_login_url: string | null;
+    };
     const aliceRow = h.db.sqlite
       .prepare(
-        `SELECT role, web_token_hash FROM members WHERE group_id = 'group-a' AND user_id = 'alice'`,
+        `SELECT m.role, m.person_id, p.web_token_hash
+         FROM members m
+         JOIN persons p ON p.person_id = m.person_id
+         WHERE m.group_id = 'group-a' AND m.user_id = 'alice'`,
       )
-      .get() as { role: string; web_token_hash: string | null };
+      .get() as { role: string; person_id: string; web_token_hash: string | null };
     expect(aliceRow.role).toBe('member');
-    expect(aliceRow.web_token_hash).toBeNull();
+    expect(aliceRow.web_token_hash).toBeTruthy();
+    expect(aliceAddJson.member.has_web_link).toBe(true);
+    expect(aliceAddJson.web_login_url).toContain('/#token=');
 
     // Generate magic link for member Alice & log her in
     const aliceLinkRes = await h.req('/v1/admin/members/alice/web-link?group_id=group-a', {
@@ -703,9 +717,12 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
       .get() as { role: string };
     const aliceAfter = h.db.sqlite
       .prepare(
-        `SELECT role, web_token_hash FROM members WHERE group_id = 'group-a' AND user_id = 'alice'`,
+        `SELECT m.role, m.person_id, p.web_token_hash
+         FROM members m
+         JOIN persons p ON p.person_id = m.person_id
+         WHERE m.group_id = 'group-a' AND m.user_id = 'alice'`,
       )
-      .get() as { role: string; web_token_hash: string | null };
+      .get() as { role: string; person_id: string; web_token_hash: string | null };
     expect(jojoAfter.role).toBe('member');
     expect(aliceAfter.role).toBe('admin');
     expect(aliceAfter.web_token_hash).toBeNull();
@@ -715,10 +732,8 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     const seededToken = 'agy_web_seeded_legacy_admin_test_token_12345';
     const seededHash = await sha256Hex(seededToken);
     h.db.sqlite
-      .prepare(
-        `UPDATE members SET web_token_hash = ? WHERE group_id = 'group-a' AND user_id = 'alice'`,
-      )
-      .run(seededHash);
+      .prepare(`UPDATE persons SET web_token_hash = ? WHERE person_id = ?`)
+      .run(seededHash, aliceAfter.person_id);
     const legacyLogin = await h.req('/v1/auth/session', {
       method: 'POST',
       sameOrigin: true,
@@ -730,11 +745,12 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     const preExistingSessionTok = 'pre_existing_admin_member_link_sess_tok_12345';
     h.db.sqlite
       .prepare(
-        `INSERT INTO web_sessions (session_hash, group_id, user_id, auth_method, credential_hash, expires_at, created_at)
-         VALUES (?, 'group-a', 'alice', 'member_link', ?, ?, ?)`,
+        `INSERT INTO web_sessions (session_hash, person_id, group_id, user_id, auth_method, credential_hash, expires_at, created_at)
+         VALUES (?, ?, 'group-a', 'alice', 'member_link', ?, ?, ?)`,
       )
       .run(
         await sha256Hex(preExistingSessionTok),
+        aliceAfter.person_id,
         seededHash,
         toUtcIso(nowMs + 3600_000),
         toUtcIso(nowMs),
@@ -942,9 +958,12 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     expect(linkRes.status).toBe(200);
     const aliceRowBefore = h.db.sqlite
       .prepare(
-        `SELECT web_token_hash FROM members WHERE group_id = 'grp-upsert' AND user_id = 'alice'`,
+        `SELECT m.person_id, p.web_token_hash
+         FROM members m
+         JOIN persons p ON p.person_id = m.person_id
+         WHERE m.group_id = 'grp-upsert' AND m.user_id = 'alice'`,
       )
-      .get() as { web_token_hash: string | null };
+      .get() as { person_id: string; web_token_hash: string | null };
     expect(aliceRowBefore.web_token_hash).toBeTruthy();
 
     const keepRes = await h.req('/v1/admin/members?group_id=grp-upsert', {
@@ -960,10 +979,8 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     });
     expect(keepRes.status).toBe(200);
     const aliceAfterKeep = h.db.sqlite
-      .prepare(
-        `SELECT web_token_hash FROM members WHERE group_id = 'grp-upsert' AND user_id = 'alice'`,
-      )
-      .get() as { web_token_hash: string | null };
+      .prepare(`SELECT web_token_hash FROM persons WHERE person_id = ?`)
+      .get(aliceRowBefore.person_id) as { web_token_hash: string | null };
     expect(aliceAfterKeep.web_token_hash).toBe(aliceRowBefore.web_token_hash);
 
     const origBatch = h.db.batch.bind(h.db);
@@ -972,10 +989,8 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
       if (revokeOnNextBatch) {
         revokeOnNextBatch = false;
         h.db.sqlite
-          .prepare(
-            `UPDATE members SET web_token_hash = NULL WHERE group_id = 'grp-upsert' AND user_id = 'alice'`,
-          )
-          .run();
+          .prepare(`UPDATE persons SET web_token_hash = NULL WHERE person_id = ?`)
+          .run(aliceRowBefore.person_id);
       }
       return origBatch<T>(stmts);
     }) as typeof h.db.batch;
@@ -994,10 +1009,8 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     h.db.batch = origBatch;
     expect(raceRes.status).toBe(200);
     const aliceAfterRace = h.db.sqlite
-      .prepare(
-        `SELECT web_token_hash FROM members WHERE group_id = 'grp-upsert' AND user_id = 'alice'`,
-      )
-      .get() as { web_token_hash: string | null };
+      .prepare(`SELECT web_token_hash FROM persons WHERE person_id = ?`)
+      .get(aliceRowBefore.person_id) as { web_token_hash: string | null };
     expect(aliceAfterRace.web_token_hash).toBeNull();
   });
 
@@ -1516,12 +1529,19 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
       if (injectOnPost) {
         injectOnPost = false;
+        const ts = toUtcIso(h.getNowMs());
         h.db.sqlite
           .prepare(
-            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
-             VALUES ('grp-seat-race', 'm5-race', 'Member 5 Race', 'member', 'active', 1.0, ?, ?)`,
+            `INSERT INTO persons (person_id, display_name, is_operator, name_customized, created_at, updated_at)
+             VALUES ('per_m5_race', 'Member 5 Race', 0, 1, ?, ?)`,
           )
-          .run(toUtcIso(h.getNowMs()), toUtcIso(h.getNowMs()));
+          .run(ts, ts);
+        h.db.sqlite
+          .prepare(
+            `INSERT INTO members (group_id, user_id, person_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('grp-seat-race', 'm5-race', 'per_m5_race', 'Member 5 Race', 'member', 'active', 1.0, ?, ?)`,
+          )
+          .run(ts, ts);
       }
       return origBatch<T>(stmts);
     }) as typeof h.db.batch;
@@ -1570,12 +1590,19 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
       if (injectOnPatch) {
         injectOnPatch = false;
+        const ts = toUtcIso(h.getNowMs());
         h.db.sqlite
           .prepare(
-            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
-             VALUES ('grp-seat-race', 'm5-patch-race', 'Member 5 Patch Race', 'member', 'active', 1.0, ?, ?)`,
+            `INSERT INTO persons (person_id, display_name, is_operator, name_customized, created_at, updated_at)
+             VALUES ('per_m5_patch', 'Member 5 Patch Race', 0, 1, ?, ?)`,
           )
-          .run(toUtcIso(h.getNowMs()), toUtcIso(h.getNowMs()));
+          .run(ts, ts);
+        h.db.sqlite
+          .prepare(
+            `INSERT INTO members (group_id, user_id, person_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('grp-seat-race', 'm5-patch-race', 'per_m5_patch', 'Member 5 Patch Race', 'member', 'active', 1.0, ?, ?)`,
+          )
+          .run(ts, ts);
       }
       return origBatch<T>(stmts);
     }) as typeof h.db.batch;
@@ -1802,12 +1829,19 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
       if (seatRaceOnce) {
         seatRaceOnce = false;
+        const ts = toUtcIso(h.getNowMs());
         h.db.sqlite
           .prepare(
-            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
-             VALUES ('grp-p21', 'm5-tx', 'M5 Tx', 'member', 'active', 1.0, ?, ?)`,
+            `INSERT INTO persons (person_id, display_name, is_operator, name_customized, created_at, updated_at)
+             VALUES ('per_m5_tx', 'M5 Tx', 0, 1, ?, ?)`,
           )
-          .run(toUtcIso(h.getNowMs()), toUtcIso(h.getNowMs()));
+          .run(ts, ts);
+        h.db.sqlite
+          .prepare(
+            `INSERT INTO members (group_id, user_id, person_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('grp-p21', 'm5-tx', 'per_m5_tx', 'M5 Tx', 'member', 'active', 1.0, ?, ?)`,
+          )
+          .run(ts, ts);
         const res = await origBatch<T>(stmts);
         // Simulate seat freed immediately after batch commits before any post-batch check could run
         h.db.sqlite
@@ -1868,7 +1902,7 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
           .run();
         h.db.sqlite
           .prepare(
-            `UPDATE members SET role = 'admin', web_token_hash = NULL WHERE group_id = 'grp-rr' AND user_id = 'bob'`,
+            `UPDATE members SET role = 'admin' WHERE group_id = 'grp-rr' AND user_id = 'bob'`,
           )
           .run();
       }
@@ -2057,10 +2091,16 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     for (let i = 1; i <= 6; i++) {
       h.db.sqlite
         .prepare(
-          `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
-           VALUES ('grp-leg6', ?, ?, 'member', 'paused', 0.0, ?, ?)`,
+          `INSERT INTO persons (person_id, display_name, is_operator, name_customized, created_at, updated_at)
+           VALUES (?, ?, 0, 1, ?, ?)`,
         )
-        .run(`u${i}`, `User ${i}`, nowIso, nowIso);
+        .run(`per_leg_${i}`, `User ${i}`, nowIso, nowIso);
+      h.db.sqlite
+        .prepare(
+          `INSERT INTO members (group_id, user_id, person_id, display_name, role, status, share_weight, joined_at, created_at)
+           VALUES ('grp-leg6', ?, ?, ?, 'member', 'paused', 0.0, ?, ?)`,
+        )
+        .run(`u${i}`, `per_leg_${i}`, `User ${i}`, nowIso, nowIso);
     }
     const legRename = await h.req('/v1/admin/members/u1?group_id=grp-leg6', {
       method: 'PATCH',
@@ -2103,7 +2143,7 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
         transferAndDeleteAlice = false;
         h.db.sqlite
           .prepare(
-            `UPDATE members SET role = 'admin', web_token_hash = NULL WHERE group_id = 'grp-rr2' AND user_id = 'bob'`,
+            `UPDATE members SET role = 'admin' WHERE group_id = 'grp-rr2' AND user_id = 'bob'`,
           )
           .run();
         h.db.sqlite
@@ -2135,7 +2175,7 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
         removeAliceBeforePromote = false;
         h.db.sqlite
           .prepare(
-            `UPDATE members SET status = 'removed', share_weight = 0, web_token_hash = NULL WHERE group_id = 'grp-rr2' AND user_id = 'alice'`,
+            `UPDATE members SET status = 'removed', share_weight = 0 WHERE group_id = 'grp-rr2' AND user_id = 'alice'`,
           )
           .run();
       }
@@ -2159,16 +2199,22 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
       { user_id: 'bob', role: 'admin', status: 'active' },
     ]);
 
-    // 8. Metadata-only PATCH prepared while alice is 'removed', racing with reactivation + new web_token_hash, must NOT clear her new web_token_hash
+    // 8. Metadata-only PATCH prepared while alice is 'removed', racing with reactivation + new person web_token_hash, must NOT clear her new web_token_hash
+    const alicePersonRow = h.db.sqlite
+      .prepare(`SELECT person_id FROM members WHERE group_id = 'grp-rr2' AND user_id = 'alice'`)
+      .get() as { person_id: string };
     let reactivateAndLinkAlice = true;
     h.db.batch = (async <T = unknown>(stmts: D1PreparedStatement[]) => {
       if (reactivateAndLinkAlice) {
         reactivateAndLinkAlice = false;
         h.db.sqlite
           .prepare(
-            `UPDATE members SET status = 'active', share_weight = 1.0, web_token_hash = 'fresh_hash_123' WHERE group_id = 'grp-rr2' AND user_id = 'alice'`,
+            `UPDATE members SET status = 'active', share_weight = 1.0 WHERE group_id = 'grp-rr2' AND user_id = 'alice'`,
           )
           .run();
+        h.db.sqlite
+          .prepare(`UPDATE persons SET web_token_hash = 'fresh_hash_123' WHERE person_id = ?`)
+          .run(alicePersonRow.person_id);
       }
       return origBatch<T>(stmts);
     }) as typeof h.db.batch;
@@ -2182,7 +2228,10 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     expect(renameRemovedRace.status).toBe(200);
     const aliceLinkRow = h.db.sqlite
       .prepare(
-        `SELECT display_name, status, web_token_hash FROM members WHERE group_id = 'grp-rr2' AND user_id = 'alice'`,
+        `SELECT m.display_name, m.status, p.web_token_hash
+         FROM members m
+         JOIN persons p ON p.person_id = m.person_id
+         WHERE m.group_id = 'grp-rr2' AND m.user_id = 'alice'`,
       )
       .get() as { display_name: string; status: string; web_token_hash: string | null };
     expect(aliceLinkRow).toEqual({
@@ -2190,5 +2239,546 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
       status: 'active',
       web_token_hash: 'fresh_hash_123',
     });
+  });
+
+  it('supports single-link multi-group person web sessions, switching across groups, global rename sync, and preference sync', async () => {
+    const createGroup = async (groupId: string, groupName: string) => {
+      const gRes = await h.req('/v1/admin/groups', {
+        method: 'POST',
+        bearer: ADMIN_TOKEN,
+        body: JSON.stringify({
+          group_id: groupId,
+          name: groupName,
+          plan_tier: 'ultra_5x',
+          initial_member: {
+            user_id: 'owner',
+            display_name: 'Owner',
+          },
+        }),
+      });
+      expect(gRes.status).toBe(201);
+    };
+
+    await createGroup('group-1', 'Family One');
+    await createGroup('group-2', 'Family Two');
+    await createGroup('group-null', 'Family Null');
+    await createGroup('group-3', 'Family Three');
+
+    // Create Alice inline in group-1 -> receives her ONE permanent personal login link
+    const m1Res = await h.req('/v1/admin/members?group_id=group-1', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        user_id: 'a-g1',
+        display_name: 'Alice',
+        google_email: 'a-work@gmail.com',
+        role: 'member',
+        status: 'active',
+        share_weight: 0.5,
+      }),
+    });
+    expect(m1Res.status).toBe(200);
+    const m1Json = (await m1Res.json()) as {
+      member: { person_id: string };
+      web_login_url: string;
+    };
+    const alicePersonId = m1Json.member.person_id;
+    const aliceToken = m1Json.web_login_url.split('#token=')[1]!;
+
+    // Link same person Alice into group-2 (distinct Google email) and group-null (null email) without rotating her link
+    const m2Res = await h.req('/v1/admin/members?group_id=group-2', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        user_id: 'a-g2',
+        person_id: alicePersonId,
+        google_email: 'a-personal@gmail.com',
+        role: 'member',
+        status: 'active',
+        share_weight: 0.5,
+      }),
+    });
+    expect(m2Res.status).toBe(200);
+    expect(((await m2Res.json()) as { web_login_url: string | null }).web_login_url).toBeNull();
+
+    const mNullRes = await h.req('/v1/admin/members?group_id=group-null', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        user_id: 'a-null',
+        person_id: alicePersonId,
+        role: 'member',
+        status: 'active',
+        share_weight: 0.5,
+      }),
+    });
+    expect(mNullRes.status).toBe(200);
+
+    // Different person in group-3 (unauthorized for Alice)
+    const m3Res = await h.req('/v1/admin/members?group_id=group-3', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        user_id: 'other',
+        display_name: 'Other User',
+        google_email: 'other@gmail.com',
+        role: 'member',
+        status: 'active',
+        share_weight: 0.5,
+      }),
+    });
+    expect(m3Res.status).toBe(200);
+
+    // 1. Single login with Alice's ONE personal token unlocks ALL 3 active groups immediately!
+    const loginRes = await h.req('/v1/auth/session', {
+      method: 'POST',
+      sameOrigin: true,
+      body: JSON.stringify({ token: aliceToken }),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginJson = (await loginRes.json()) as {
+      ok: boolean;
+      auth_method: string;
+      person_id: string;
+      user_id: string;
+      group_id: string;
+      role: string;
+    };
+    expect(loginJson).toMatchObject({
+      ok: true,
+      auth_method: 'member_link',
+      person_id: alicePersonId,
+      user_id: 'a-g1',
+      group_id: 'group-1',
+      role: 'member',
+    });
+    const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]!;
+
+    // GET /v1/groups returns all 3 authorized groups in deterministic created_at ASC, group_id ASC order
+    const groupsRes = await h.req('/v1/groups', { cookie });
+    expect(groupsRes.status).toBe(200);
+    const groupsBody = (await groupsRes.json()) as {
+      groups: Array<{ group_id: string; group_name: string }>;
+      is_operator: boolean;
+      me: { person_id: string; group_id: string; user_id: string; display_name: string };
+    };
+    expect(groupsBody.is_operator).toBe(false);
+    expect(groupsBody.groups.map((g) => g.group_id)).toEqual(['group-1', 'group-2', 'group-null']);
+    expect(groupsBody.me).toMatchObject({
+      person_id: alicePersonId,
+      group_id: 'group-1',
+      user_id: 'a-g1',
+      display_name: 'Alice',
+    });
+
+    // GET /v1/groups?group_id=... hydrates me (including each group's distinct google_email) for authorized groups,
+    // and falls back to primary for unauthorized group-3
+    const groupsG1 = (await (await h.req('/v1/groups?group_id=group-1', { cookie })).json()) as {
+      me: { group_id: string; user_id: string; display_name: string; google_email: string | null };
+    };
+    expect(groupsG1.me).toMatchObject({
+      group_id: 'group-1',
+      user_id: 'a-g1',
+      display_name: 'Alice',
+      google_email: 'a-work@gmail.com',
+    });
+    const groupsG2 = (await (await h.req('/v1/groups?group_id=group-2', { cookie })).json()) as {
+      me: { group_id: string; user_id: string; display_name: string; google_email: string | null };
+    };
+    expect(groupsG2.me).toMatchObject({
+      group_id: 'group-2',
+      user_id: 'a-g2',
+      display_name: 'Alice',
+      google_email: 'a-personal@gmail.com',
+    });
+    const groupsG3 = (await (await h.req('/v1/groups?group_id=group-3', { cookie })).json()) as {
+      me: { group_id: string; user_id: string };
+    };
+    expect(groupsG3.me).toMatchObject({ group_id: 'group-1', user_id: 'a-g1' });
+
+    // Access /v1/state, /v1/dashboard, /v1/breakdown, /v1/events/recent for both group-1 and group-2, 403 for group-3
+    for (const [gid, expectedUid] of [
+      ['group-1', 'a-g1'],
+      ['group-2', 'a-g2'],
+    ] as const) {
+      const stateRes = await h.req(`/v1/state?group_id=${gid}`, { cookie });
+      expect(stateRes.status).toBe(200);
+      expect(((await stateRes.json()) as { user_id: string }).user_id).toBe(expectedUid);
+
+      const dashRes = await h.req(`/v1/dashboard?group_id=${gid}`, { cookie });
+      expect(dashRes.status).toBe(200);
+      expect(((await dashRes.json()) as { state: { user_id: string } }).state.user_id).toBe(
+        expectedUid,
+      );
+
+      expect((await h.req(`/v1/breakdown?group_id=${gid}`, { cookie })).status).toBe(200);
+      expect((await h.req(`/v1/events/recent?group_id=${gid}`, { cookie })).status).toBe(200);
+    }
+
+    for (const path of [
+      '/v1/state?group_id=group-3',
+      '/v1/dashboard?group_id=group-3',
+      '/v1/breakdown?group_id=group-3',
+      '/v1/events/recent?group_id=group-3',
+      '/v1/me/devices?group_id=group-3',
+      '/v1/me/profile?group_id=group-3',
+    ]) {
+      expect((await h.req(path, { cookie })).status).toBe(403);
+    }
+    expect(
+      (
+        await h.req('/v1/me/enroll-code?group_id=group-3', {
+          method: 'POST',
+          cookie,
+          sameOrigin: true,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await h.req('/v1/me/profile', {
+          method: 'PATCH',
+          cookie,
+          sameOrigin: true,
+          body: JSON.stringify({ group_id: 'group-3', display_name: 'Nope' }),
+        })
+      ).status,
+    ).toBe(403);
+
+    // Self-service device flow (/v1/me/enroll-code, /v1/me/devices, PATCH/DELETE /v1/me/devices/:id) in BOTH group-1 and group-2
+    for (const [gid, expectedUid, devId] of [
+      ['group-1', 'a-g1', 'mac-g1'],
+      ['group-2', 'a-g2', 'mac-g2'],
+    ] as const) {
+      const codeRes = await h.req(`/v1/me/enroll-code?group_id=${gid}`, {
+        method: 'POST',
+        cookie,
+        sameOrigin: true,
+      });
+      expect(codeRes.status).toBe(200);
+      const codeBody = (await codeRes.json()) as {
+        group_id: string;
+        user_id: string;
+        enroll_code: string;
+      };
+      expect(codeBody.group_id).toBe(gid);
+      expect(codeBody.user_id).toBe(expectedUid);
+
+      const enrollRes = await h.req('/v1/enroll', {
+        method: 'POST',
+        body: JSON.stringify({
+          enroll_code: codeBody.enroll_code,
+          device_id: devId,
+          os: 'macos',
+          agent_version: '2.1.0',
+        }),
+      });
+      expect(enrollRes.status).toBe(200);
+
+      const listRes = await h.req(`/v1/me/devices?group_id=${gid}`, { cookie });
+      expect(listRes.status).toBe(200);
+      const listBody = (await listRes.json()) as { devices: Array<{ device_id: string }> };
+      expect(listBody.devices.map((d) => d.device_id)).toEqual([devId]);
+
+      const renameRes = await h.req(`/v1/me/devices/${devId}?group_id=${gid}`, {
+        method: 'PATCH',
+        cookie,
+        sameOrigin: true,
+        body: JSON.stringify({ device_name: `Renamed ${devId}` }),
+      });
+      expect(renameRes.status).toBe(200);
+
+      const revokeRes = await h.req(`/v1/me/devices/${devId}?group_id=${gid}`, {
+        method: 'DELETE',
+        cookie,
+        sameOrigin: true,
+      });
+      expect(revokeRes.status).toBe(200);
+    }
+
+    // /v1/me/profile PATCH updates global display_name AND preferences across ALL active groups for this person!
+    const profPatch = await h.req('/v1/me/profile', {
+      method: 'PATCH',
+      cookie,
+      sameOrigin: true,
+      body: JSON.stringify({
+        group_id: 'group-1',
+        display_name: 'Alice Global',
+        preferences: { theme: 'dark', locale: 'zh-CN' },
+      }),
+    });
+    expect(profPatch.status).toBe(200);
+    expect(await profPatch.json()).toMatchObject({
+      person_id: alicePersonId,
+      group_id: 'group-1',
+      user_id: 'a-g1',
+      display_name: 'Alice Global',
+      preferences: { theme: 'dark', locale: 'zh-CN' },
+    });
+
+    const profG2 = await h.req('/v1/me/profile?group_id=group-2', { cookie });
+    expect(profG2.status).toBe(200);
+    expect(await profG2.json()).toMatchObject({
+      person_id: alicePersonId,
+      group_id: 'group-2',
+      user_id: 'a-g2',
+      display_name: 'Alice Global',
+      preferences: { theme: 'dark', locale: 'zh-CN' },
+    });
+  });
+
+  it('dynamically adds/removes groups on active single-link session and invalidates all groups on person token rotation/revocation', async () => {
+    const createGroup = async (groupId: string) => {
+      expect(
+        (
+          await h.req('/v1/admin/groups', {
+            method: 'POST',
+            bearer: ADMIN_TOKEN,
+            body: JSON.stringify({
+              group_id: groupId,
+              name: `Group ${groupId}`,
+              plan_tier: 'pro_1x',
+              initial_member: { user_id: 'owner', display_name: 'Owner' },
+            }),
+          })
+        ).status,
+      ).toBe(201);
+    };
+
+    await createGroup('g-one');
+    await createGroup('g-two');
+    await createGroup('g-three');
+
+    const m1 = (await (
+      await h.req('/v1/admin/members?group_id=g-one', {
+        method: 'POST',
+        bearer: ADMIN_TOKEN,
+        body: JSON.stringify({
+          user_id: 'alice-1',
+          display_name: 'Alice',
+          google_email: 'alice-1@gmail.com',
+          role: 'member',
+          share_weight: 0.5,
+        }),
+      })
+    ).json()) as { member: { person_id: string }; web_login_url: string };
+    const alicePersonId = m1.member.person_id;
+    const aliceToken = m1.web_login_url.split('#token=')[1]!;
+
+    // Add Alice to g-two before login
+    expect(
+      (
+        await h.req('/v1/admin/members?group_id=g-two', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            user_id: 'alice-2',
+            person_id: alicePersonId,
+            google_email: 'alice-2@gmail.com',
+            role: 'member',
+            share_weight: 0.5,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Login ONCE with Alice's personal link -> sees g-one & g-two
+    const loginRes = await h.req('/v1/auth/session', {
+      method: 'POST',
+      sameOrigin: true,
+      body: JSON.stringify({ token: aliceToken }),
+    });
+    expect(loginRes.status).toBe(200);
+    const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]!;
+
+    // 1. Add Alice to g-three AFTER login -> g-three appears IMMEDIATELY without re-login!
+    expect(
+      (
+        await h.req('/v1/admin/members?group_id=g-three', {
+          method: 'POST',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({
+            user_id: 'alice-3',
+            person_id: alicePersonId,
+            google_email: 'alice-3@gmail.com',
+            role: 'member',
+            share_weight: 0.5,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    const afterAddGroups = (await (await h.req('/v1/groups', { cookie })).json()) as {
+      groups: Array<{ group_id: string }>;
+    };
+    expect(afterAddGroups.groups.map((g) => g.group_id)).toEqual(['g-one', 'g-three', 'g-two']);
+    expect((await h.req('/v1/dashboard?group_id=g-three', { cookie })).status).toBe(200);
+
+    // 2. Hard-delete alice-1 from g-one -> g-one immediately returns 403 while g-two & g-three keep working!
+    expect(
+      (
+        await h.req('/v1/admin/members/alice-1?group_id=g-one', {
+          method: 'DELETE',
+          bearer: ADMIN_TOKEN,
+        })
+      ).status,
+    ).toBe(200);
+    expect((await h.req('/v1/dashboard?group_id=g-one', { cookie })).status).toBe(403);
+    expect((await h.req('/v1/dashboard?group_id=g-two', { cookie })).status).toBe(200);
+    expect((await h.req('/v1/dashboard?group_id=g-three', { cookie })).status).toBe(200);
+
+    // 3. Soft-remove alice-3 from g-three -> g-three returns 403, g-two continues working!
+    expect(
+      (
+        await h.req('/v1/admin/members/alice-3?group_id=g-three', {
+          method: 'PATCH',
+          bearer: ADMIN_TOKEN,
+          body: JSON.stringify({ status: 'removed' }),
+        })
+      ).status,
+    ).toBe(200);
+    const afterRemoveGroups = (await (await h.req('/v1/groups', { cookie })).json()) as {
+      groups: Array<{ group_id: string }>;
+    };
+    expect(afterRemoveGroups.groups.map((g) => g.group_id)).toEqual(['g-two']);
+    expect((await h.req('/v1/dashboard?group_id=g-three', { cookie })).status).toBe(403);
+    expect((await h.req('/v1/dashboard?group_id=g-two', { cookie })).status).toBe(200);
+
+    // 4. Rotate person web token -> old session IMMEDIATELY returns 401 across all groups; new token works!
+    const rotRes = await h.req(`/v1/admin/persons/${alicePersonId}`, {
+      method: 'PATCH',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({ rotate_web_token: true }),
+    });
+    expect(rotRes.status).toBe(200);
+    const { web_login_url: newUrl } = (await rotRes.json()) as { web_login_url: string };
+    expect((await h.req('/v1/groups', { cookie })).status).toBe(401);
+
+    const reloginRes = await h.req('/v1/auth/session', {
+      method: 'POST',
+      sameOrigin: true,
+      body: JSON.stringify({ token: newUrl.split('#token=')[1]! }),
+    });
+    expect(reloginRes.status).toBe(200);
+    const newCookie = reloginRes.headers.get('set-cookie')!.split(';')[0]!;
+    expect((await h.req('/v1/dashboard?group_id=g-two', { cookie: newCookie })).status).toBe(200);
+
+    // 5. Revoke web-link in last remaining group -> entire session becomes 401!
+    expect(
+      (
+        await h.req('/v1/admin/members/alice-2/web-link?group_id=g-two', {
+          method: 'DELETE',
+          bearer: ADMIN_TOKEN,
+        })
+      ).status,
+    ).toBe(204);
+    expect((await h.req('/v1/groups', { cookie: newCookie })).status).toBe(401);
+  });
+
+  it('replaces session cleanly when switching users or to admin, and cleans up web_sessions on logout & cron', async () => {
+    const createGroup = async (groupId: string) => {
+      await h.req('/v1/admin/groups', {
+        method: 'POST',
+        bearer: ADMIN_TOKEN,
+        body: JSON.stringify({
+          group_id: groupId,
+          name: `Group ${groupId}`,
+          plan_tier: 'pro_1x',
+          initial_member: { user_id: 'owner', display_name: 'Owner' },
+        }),
+      });
+    };
+    await createGroup('guard-g1');
+    await createGroup('guard-g2');
+
+    const aliceRes = (await (
+      await h.req('/v1/admin/members?group_id=guard-g1', {
+        method: 'POST',
+        bearer: ADMIN_TOKEN,
+        body: JSON.stringify({
+          user_id: 'alice',
+          display_name: 'Alice',
+          google_email: 'alice-1@gmail.com',
+          role: 'member',
+          share_weight: 0.5,
+        }),
+      })
+    ).json()) as { member: { person_id: string }; web_login_url: string };
+    const tokAlice = aliceRes.web_login_url.split('#token=')[1]!;
+
+    const bobRes = (await (
+      await h.req('/v1/admin/members?group_id=guard-g2', {
+        method: 'POST',
+        bearer: ADMIN_TOKEN,
+        body: JSON.stringify({
+          user_id: 'bob',
+          display_name: 'Bob',
+          google_email: 'bob@gmail.com',
+          role: 'member',
+          share_weight: 0.5,
+        }),
+      })
+    ).json()) as { member: { person_id: string }; web_login_url: string };
+    const tokBob = bobRes.web_login_url.split('#token=')[1]!;
+
+    // 1. Alice logs in, then Bob logs in with Alice's cookie -> cleanly replaces session (no cross-person leakage!)
+    const aliceCookie = (
+      await h.req('/v1/auth/session', {
+        method: 'POST',
+        sameOrigin: true,
+        body: JSON.stringify({ token: tokAlice }),
+      })
+    ).headers
+      .get('set-cookie')!
+      .split(';')[0]!;
+    const aliceSessHash = await sha256Hex(decodeURIComponent(aliceCookie.split('=')[1]!));
+
+    const bobCookie = (
+      await h.req('/v1/auth/session', {
+        method: 'POST',
+        sameOrigin: true,
+        cookie: aliceCookie,
+        body: JSON.stringify({ token: tokBob }),
+      })
+    ).headers
+      .get('set-cookie')!
+      .split(';')[0]!;
+
+    expect(
+      h.db.sqlite
+        .prepare(`SELECT session_hash FROM web_sessions WHERE session_hash = ?`)
+        .get(aliceSessHash),
+    ).toBeUndefined();
+    const bobGroups = (await (await h.req('/v1/groups', { cookie: bobCookie })).json()) as {
+      groups: Array<{ group_id: string }>;
+    };
+    expect(bobGroups.groups.map((g) => g.group_id)).toEqual(['guard-g2']);
+    expect((await h.req('/v1/dashboard?group_id=guard-g1', { cookie: bobCookie })).status).toBe(
+      403,
+    );
+
+    // 2. Logout clears web_sessions row
+    const bobSessHash = await sha256Hex(decodeURIComponent(bobCookie.split('=')[1]!));
+    const logoutRes = await h.req('/v1/auth/session', {
+      method: 'DELETE',
+      cookie: bobCookie,
+      sameOrigin: true,
+    });
+    expect(logoutRes.status).toBe(204);
+    expect(
+      h.db.sqlite
+        .prepare(`SELECT session_hash FROM web_sessions WHERE session_hash = ?`)
+        .get(bobSessHash),
+    ).toBeUndefined();
+
+    // 3. Cron cleanup prunes expired web_sessions while preserving active ones
+    const nowMs = h.getNowMs();
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO web_sessions (session_hash, person_id, group_id, user_id, auth_method, credential_hash, expires_at, created_at)
+         VALUES ('expired_p_sess', ?, 'guard-g1', 'alice', 'member_link', 'h', ?, ?)`,
+      )
+      .run(aliceRes.member.person_id, toUtcIso(nowMs - 1000), toUtcIso(nowMs));
+    const stats = await runScheduledCleanup(h.db, nowMs);
+    expect(stats.pruned_sessions).toBe(1);
   });
 });

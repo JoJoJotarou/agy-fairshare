@@ -1,8 +1,4 @@
-import {
-  type BreakdownResponse,
-  createDefaultGroupConfig,
-  type RecentEventsResponse,
-} from '@agy-fairshare/shared';
+import { type BreakdownResponse, type RecentEventsResponse } from '@agy-fairshare/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runScheduledCleanup } from '../src/app.js';
 import { toUtcIso } from '../src/defaults.js';
@@ -177,30 +173,39 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
     expect(stateJson.pools.gemini.w7d.user_quota_usd).toBeCloseTo(25.0, 2);
   });
 
-  it('2. computes accurate daily[] for non-whole-hour timezones (Asia/Kolkata +05:30, Asia/Kathmandu +05:45) and DST transitions without double-counting items', async () => {
-    const { aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+  it('2. computes accurate Day 1..7 cycle daily[] for non-hour-aligned reset_at (14:23:10Z) without double-counting items[] and includes user_id', async () => {
+    const { aliceDeviceId, bobEnrollCode } = await h.seedGroupWithMembers('home-ultra');
+    const bobEnroll = await h.req('/v1/enroll', {
+      method: 'POST',
+      body: JSON.stringify({
+        enroll_code: bobEnrollCode,
+        device_id: 'home-ultra-bob-mac',
+        os: 'macos',
+        agent_version: '2.1.0',
+      }),
+    });
+    expect(bobEnroll.status).toBe(200);
 
-    const setTz = async (tz: string) => {
-      const cfg = createDefaultGroupConfig('Home', 'ultra_5x', 'home-ultra');
-      cfg.group_timezone = tz;
-      const r = await h.req('/v1/admin/config?group_id=home-ultra', {
-        method: 'PUT',
-        bearer: ADMIN_TOKEN,
-        body: JSON.stringify({ group_config: cfg }),
-      });
-      expect(r.status).toBe(200);
-    };
+    // Now = 2026-12-08T16:00:00Z
+    // Set gemini 7d reset_at = 2026-12-10T14:23:10Z -> cycle_start = 2026-12-03T14:23:10Z
+    // Day 5 = [2026-12-07T14:23:10Z, 2026-12-08T14:23:10Z)
+    // Day 6 = [2026-12-08T14:23:10Z, 2026-12-09T14:23:10Z)
+    await h.db
+      .prepare(
+        `UPDATE quota_windows
+         SET reset_at = '2026-12-10T14:23:10Z', observed_at = '2026-12-08T15:00:00Z'
+         WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND window_type = '7d'`,
+      )
+      .run();
 
-    // A) Asia/Kolkata (+05:30): 18:30Z is local midnight!
-    await setTz('Asia/Kolkata');
-    // Interior UTC hour 2026-12-07T18:00:00Z -> 18:20Z is 2026-12-07 23:50 IST; 18:40Z is 2026-12-08 00:10 IST
+    // Interior UTC hour 2026-12-08T14:00:00Z crosses Day 5 -> Day 6 boundary at 14:23:10Z!
     insertTestSegment(h.db, {
       userId: 'alice',
       deviceId: aliceDeviceId,
       events: [
         {
           eventId: makeEventId(11),
-          eventTs: '2026-12-07T18:20:00Z',
+          eventTs: '2026-12-08T14:23:09Z', // Day 5
           model: 'gemini-4-neon',
           poolId: 'gemini',
           apiUsd: 3.0,
@@ -208,7 +213,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
         },
         {
           eventId: makeEventId(12),
-          eventTs: '2026-12-07T18:40:00Z',
+          eventTs: '2026-12-08T14:23:10Z', // Day 6
           model: 'gemini-4-neon',
           poolId: 'gemini',
           apiUsd: 7.0,
@@ -216,85 +221,58 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
         },
       ],
     });
-
-    const kolkataRes = await h.req('/v1/breakdown?group_id=home-ultra&range=7d', {
-      bearer: ADMIN_TOKEN,
-    });
-    expect(kolkataRes.status).toBe(200);
-    const kolkata = (await kolkataRes.json()) as BreakdownResponse;
-    // items[] must NOT double count cross-day hour: step_count = 2, quota_usd = 10
-    expect(kolkata.items).toHaveLength(1);
-    expect(kolkata.items[0]!.step_count).toBe(2);
-    expect(kolkata.items[0]!.quota_usd).toBeCloseTo(10.0, 2);
-    expect(kolkata.daily).toEqual([
-      expect.objectContaining({ day: '2026-12-07', pool_id: 'gemini', quota_usd: 3.0 }),
-      expect.objectContaining({ day: '2026-12-08', pool_id: 'gemini', quota_usd: 7.0 }),
-    ]);
-
-    // B) Asia/Kathmandu (+05:45): 18:15Z is local midnight!
-    await setTz('Asia/Kathmandu');
+    // Bob in whole-cycle-day interior hour (15:00Z -> Day 6)
     insertTestSegment(h.db, {
-      userId: 'alice',
-      deviceId: aliceDeviceId,
+      userId: 'bob',
+      deviceId: 'home-ultra-bob-mac',
       events: [
         {
           eventId: makeEventId(13),
-          eventTs: '2026-12-06T18:10:00Z', // 2026-12-06 23:55 NPT
-          model: 'claude-sonnet-5-5',
-          poolId: '3p',
-          apiUsd: 2.0,
-          quotaUsd: 2.0,
-        },
-        {
-          eventId: makeEventId(14),
-          eventTs: '2026-12-06T18:20:00Z', // 2026-12-07 00:05 NPT
-          model: 'claude-sonnet-5-5',
-          poolId: '3p',
-          apiUsd: 5.0,
-          quotaUsd: 5.0,
-        },
-      ],
-    });
-
-    const ktmRes = await h.req('/v1/breakdown?group_id=home-ultra&range=7d', {
-      bearer: ADMIN_TOKEN,
-    });
-    expect(ktmRes.status).toBe(200);
-    const ktm = (await ktmRes.json()) as BreakdownResponse;
-    const claudeItem = ktm.items.find((i) => i.model === 'claude-sonnet-5-5')!;
-    expect(claudeItem.step_count).toBe(2);
-    expect(claudeItem.quota_usd).toBeCloseTo(7.0, 2);
-    expect(ktm.daily.filter((d) => d.pool_id === '3p')).toEqual([
-      expect.objectContaining({ day: '2026-12-06', pool_id: '3p', quota_usd: 2.0 }),
-      expect.objectContaining({ day: '2026-12-07', pool_id: '3p', quota_usd: 5.0 }),
-    ]);
-
-    // C) DST fallback mid-hour: Australia/Lord_Howe on 2026-04-05 (02:00 +11:00 -> 01:30 +10:30 at 15:00Z!)
-    h.setNowMs(Date.parse('2026-04-06T12:00:00Z'));
-    await setTz('Australia/Lord_Howe');
-    insertTestSegment(h.db, {
-      userId: 'alice',
-      deviceId: aliceDeviceId,
-      events: [
-        {
-          eventId: makeEventId(15),
-          eventTs: '2026-04-05T15:10:00Z',
+          eventTs: '2026-12-08T15:10:00Z', // Day 6
           model: 'gemini-4-hydrogen',
           poolId: 'gemini',
-          apiUsd: 4.0,
-          quotaUsd: 4.0,
+          apiUsd: 4.5,
+          quotaUsd: 4.5,
         },
       ],
     });
-    const dstRes = await h.req('/v1/breakdown?group_id=home-ultra&range=7d', {
+
+    const res = await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', {
       bearer: ADMIN_TOKEN,
     });
-    expect(dstRes.status).toBe(200);
-    const dst = (await dstRes.json()) as BreakdownResponse;
-    expect(dst.items.find((i) => i.model === 'gemini-4-hydrogen')?.quota_usd).toBeCloseTo(4.0, 2);
-    expect(
-      dst.daily.find((d) => d.day === '2026-04-06' && d.pool_id === 'gemini')?.quota_usd,
-    ).toBeCloseTo(4.0, 2);
+    expect(res.status).toBe(200);
+    const bd = (await res.json()) as BreakdownResponse;
+    // items[] must NOT double count cross-day boundary hour
+    const aliceNeon = bd.items.find((i) => i.user_id === 'alice' && i.model === 'gemini-4-neon')!;
+    expect(aliceNeon.step_count).toBe(2);
+    expect(aliceNeon.quota_usd).toBeCloseTo(10.0, 2);
+
+    expect(bd.daily).toEqual([
+      expect.objectContaining({
+        day_index: 5,
+        slot_start: '2026-12-07T14:23:10Z',
+        slot_end: '2026-12-08T14:23:10Z',
+        pool_id: 'gemini',
+        user_id: 'alice',
+        quota_usd: 3.0,
+      }),
+      expect.objectContaining({
+        day_index: 6,
+        slot_start: '2026-12-08T14:23:10Z',
+        slot_end: '2026-12-09T14:23:10Z',
+        pool_id: 'gemini',
+        user_id: 'alice',
+        quota_usd: 7.0,
+      }),
+      expect.objectContaining({
+        day_index: 6,
+        slot_start: '2026-12-08T14:23:10Z',
+        slot_end: '2026-12-09T14:23:10Z',
+        pool_id: 'gemini',
+        user_id: 'bob',
+        quota_usd: 4.5,
+      }),
+    ]);
   });
 
   it('3. handles concurrent same-hour overlapping multi-device dedupe, duplicate zero-write optimization, and 100-hour batch under D1 limits', async () => {
@@ -490,7 +468,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
         ],
       });
     }
-    // Add an event after nowMs (future) that should be excluded via seg.min_ts > effectiveEndIso
+    // Add an event far in the future (+180s > +120s clock-skew tolerance) that MUST be excluded via seg.min_ts > effectiveEndIso
     insertTestSegment(h.db, {
       userId: 'alice',
       deviceId: aliceDeviceId,
@@ -498,7 +476,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
       events: [
         {
           eventId: makeEventId(9999),
-          eventTs: toUtcIso(nowMs + 60_000),
+          eventTs: toUtcIso(nowMs + 180_000),
           model: 'gemini-4-neon',
           poolId: 'gemini',
           apiUsd: 0.1,
@@ -513,8 +491,8 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
     let cursor: string | null = null;
     for (let p = 0; p < 10; p++) {
       const url = cursor
-        ? `/v1/events/recent?group_id=home-ultra&range=5h&limit=15&cursor=${encodeURIComponent(cursor)}`
-        : '/v1/events/recent?group_id=home-ultra&range=5h&limit=15';
+        ? `/v1/events/recent?group_id=home-ultra&cycle=0&limit=15&cursor=${encodeURIComponent(cursor)}`
+        : '/v1/events/recent?group_id=home-ultra&cycle=0&limit=15';
       const res = await h.req(url, { bearer: ADMIN_TOKEN });
       expect(res.status).toBe(200);
       const body = (await res.json()) as RecentEventsResponse;
@@ -529,7 +507,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
         expect(
           (
             await h.req(
-              `/v1/events/recent?group_id=home-ultra&range=5h&user_id=bob&cursor=${encodeURIComponent(cursor!)}`,
+              `/v1/events/recent?group_id=home-ultra&cycle=0&user_id=bob&cursor=${encodeURIComponent(cursor!)}`,
               { bearer: ADMIN_TOKEN },
             )
           ).status,
@@ -537,7 +515,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
         expect(
           (
             await h.req(
-              `/v1/events/recent?group_id=home-ultra&range=5h&pool_id=3p&cursor=${encodeURIComponent(cursor!)}`,
+              `/v1/events/recent?group_id=home-ultra&cycle=0&pool_id=3p&cursor=${encodeURIComponent(cursor!)}`,
               { bearer: ADMIN_TOKEN },
             )
           ).status,
@@ -629,22 +607,38 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
     expect(nowMs).toBeGreaterThan(0);
   });
 
-  it('6. enforces 6-condition anchor no-op gate, state_and_7d invalidation, state_version fast cache, and differentiated breakdown TTLs', async () => {
+  it('6. enforces 6-condition anchor no-op gate, 7d anchor full-cache invalidation, state_version fast cache, and differentiated cycle breakdown TTLs', async () => {
     const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
 
-    // Warm all 4 breakdown caches + state_cache (set time forward away from local midnight so 30d TTL = 1800s unclamped)
+    // Warm cycle=0 (300s TTL + state_version check) and cycle=-1 (3600s TTL) + state_cache
     h.setNowMs(Date.parse('2026-12-09T10:00:00Z'));
-    for (const r of ['5h', 'today', '7d', '30d']) {
-      const wRes = await h.req(`/v1/breakdown?group_id=home-ultra&range=${r}`, {
+    // Seed historical cycle -1 event so cycle=-1 exists
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: toUtcIso(h.getNowMs()),
+      events: [
+        {
+          eventId: makeEventId(6990),
+          eventTs: '2026-11-30T10:00:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 1000,
+          outputTokens: 100,
+          apiUsd: 1.0,
+          quotaUsd: 1.0,
+        },
+      ],
+    });
+    for (const c of [0, -1]) {
+      const wRes = await h.req(`/v1/breakdown?group_id=home-ultra&cycle=${c}`, {
         bearer: ADMIN_TOKEN,
       });
       expect(wRes.status).toBe(200);
-      if (r === '30d') {
-        const w30 = (await wRes.json()) as BreakdownResponse;
-        expect(Math.round((Date.parse(w30.valid_until) - Date.parse(w30.computed_at)) / 1000)).toBe(
-          1800,
-        );
-      }
+      const wBody = (await wRes.json()) as BreakdownResponse;
+      expect(
+        Math.round((Date.parse(wBody.valid_until) - Date.parse(wBody.computed_at)) / 1000),
+      ).toBe(c === 0 ? 300 : 3600);
     }
     expect((await h.req('/v1/state?group_id=home-ultra', { bearer: ADMIN_TOKEN })).status).toBe(
       200,
@@ -654,7 +648,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
     const reset7d = toUtcIso(h.getNowMs() + 5 * 86400_000);
 
     // Initial anchor (condition 1: observed_at === null) -> mandatory write
-    // 7d rolled over/set accounting_started_at -> triggers 'state_and_7d' (deletes state_cache + breakdown_cache, preserves 5h/today/30d)
+    // 7d rolled over/set accounting_started_at -> triggers 'all' (deletes state_cache + breakdown_cache:c0 AND breakdown_cache:c-1)
     const a1 = await h.req('/v1/anchor', {
       method: 'POST',
       bearer: aliceDeviceToken,
@@ -685,17 +679,15 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
     });
     expect(((await a1.json()) as { updated_windows: number }).updated_windows).toBe(2);
     expect(h.hasKv('home-ultra', 'state_cache')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:5h')).toBe(true);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:today')).toBe(true);
-    expect(h.hasKv('home-ultra', 'breakdown_cache:30d')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(false);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c-1')).toBe(false);
 
-    // Re-warm state_cache + breakdown_cache (7d)
+    // Re-warm state_cache + breakdown_cache:c0
     expect((await h.req('/v1/state?group_id=home-ultra', { bearer: ADMIN_TOKEN })).status).toBe(
       200,
     );
     expect(
-      (await h.req('/v1/breakdown?group_id=home-ultra&range=7d', { bearer: ADMIN_TOKEN })).status,
+      (await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })).status,
     ).toBe(200);
 
     // No-op anchor within 180s (all 6 conditions hold): updated_windows=0, state_cache preserved, state_version unchanged, devices unchanged!
@@ -753,8 +745,8 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
       }),
     });
 
-    // Live ingest bumped state_version -> /v1/state & /v1/breakdown?range=5h recompute immediately (0s staleness!),
-    // while /v1/breakdown?range=7d & 30d have 900s / 1800s TTLs!
+    // Live ingest bumped state_version -> /v1/state & /v1/breakdown?cycle=0 recompute immediately (0s staleness!),
+    // while /v1/breakdown?cycle=-1 keeps 3600s TTL!
     const stateAfterIng = await h.req('/v1/state?group_id=home-ultra&user_id=alice', {
       bearer: ADMIN_TOKEN,
     });
@@ -763,13 +755,13 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
     };
     expect(stateBody.pools.gemini.w5h.user_quota_usd).toBeCloseTo(0.75, 2);
 
-    const bd5hAfterIng = (await (
-      await h.req('/v1/breakdown?group_id=home-ultra&range=5h', { bearer: ADMIN_TOKEN })
+    const bdC0AfterIng = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=0', { bearer: ADMIN_TOKEN })
     ).json()) as BreakdownResponse;
-    expect(bd5hAfterIng.items.length).toBe(1);
+    expect(bdC0AfterIng.items.length).toBe(1);
     expect(
       Math.round(
-        (Date.parse(bd5hAfterIng.valid_until) - Date.parse(bd5hAfterIng.computed_at)) / 1000,
+        (Date.parse(bdC0AfterIng.valid_until) - Date.parse(bdC0AfterIng.computed_at)) / 1000,
       ),
     ).toBe(300);
 
@@ -829,13 +821,13 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
     });
     expect(((await postResetAnchor.json()) as { updated_windows: number }).updated_windows).toBe(1);
 
-    // Verify 7d TTL = 900s and condition 5 (pending_end !== null forces write) + heartbeat exceptions on no-op
-    const bd7d = (await (
-      await h.req('/v1/breakdown?group_id=home-ultra&range=7d', { bearer: ADMIN_TOKEN })
+    // Verify historical cycle=-1 TTL = 3600s and condition 5 (pending_end !== null forces write) + heartbeat exceptions on no-op
+    const bdPrev = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&cycle=-1', { bearer: ADMIN_TOKEN })
     ).json()) as BreakdownResponse;
-    expect(Math.round((Date.parse(bd7d.valid_until) - Date.parse(bd7d.computed_at)) / 1000)).toBe(
-      900,
-    );
+    expect(
+      Math.round((Date.parse(bdPrev.valid_until) - Date.parse(bdPrev.computed_at)) / 1000),
+    ).toBe(3600);
 
     // Trigger pending_end on gemini:5h (drop 10% after > 240s)
     h.advanceNowMs(5 * 60_000);
@@ -1577,7 +1569,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
       });
     }
 
-    const page1Res = await h.req('/v1/events/recent?group_id=home-ultra&range=5h&limit=10', {
+    const page1Res = await h.req('/v1/events/recent?group_id=home-ultra&cycle=0&limit=10', {
       bearer: ADMIN_TOKEN,
     });
     expect(page1Res.status).toBe(200);
@@ -1588,7 +1580,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
     expect(page1.has_more).toBe(true);
   });
 
-  it('14b. P1-6b: Recent Calls with sparse pool_id=3p returns has_more=true continuation cursor across >240 gemini-only segments', async () => {
+  it('14b. P1-6b: Recent Calls with sparse pool_id=3p skips >240 gemini-only segments via usage_rollups and returns older 3p event on first page', async () => {
     const { aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
 
     // Seed >240 gemini-only segments in newer hours (15:00Z & 14:00Z) + a 3p event in older hour (11:30Z)
@@ -1640,31 +1632,22 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
       ],
     });
 
-    const sparse1Res = await h.req('/v1/events/recent?group_id=home-ultra&range=5h&pool_id=3p', {
+    const sparse1Res = await h.req('/v1/events/recent?group_id=home-ultra&cycle=0&pool_id=3p', {
       bearer: ADMIN_TOKEN,
     });
     expect(sparse1Res.status).toBe(200);
     const sparse1 = (await sparse1Res.json()) as RecentEventsResponse;
-    expect(sparse1.events).toEqual([]);
-    expect(sparse1.has_more).toBe(true);
-    expect(sparse1.next_cursor).not.toBeNull();
-
-    const sparse2Res = await h.req(
-      `/v1/events/recent?group_id=home-ultra&range=5h&pool_id=3p&cursor=${encodeURIComponent(sparse1.next_cursor!)}`,
-      { bearer: ADMIN_TOKEN },
-    );
-    expect(sparse2Res.status).toBe(200);
-    const sparse2 = (await sparse2Res.json()) as RecentEventsResponse;
-    expect(sparse2.events.map((e) => e.event_id)).toEqual([makeEventId(98001)]);
-    expect(sparse2.has_more).toBe(false);
-    expect(sparse2.next_cursor).toBeNull();
+    expect(sparse1.events.map((e) => e.event_id)).toEqual([makeEventId(98001)]);
+    expect(sparse1.has_more).toBe(false);
+    expect(sparse1.next_cursor).toBeNull();
   });
 
-  it('15. P2-1: queryBreakdownWindow executes rollups + cross-midnight Asia/Kolkata segments in ONE db.batch() with sum(items) === sum(daily[])', async () => {
+  it('15. P2-1: queryBreakdownWindow executes rollups + cross-cycle-day boundary segments in ONE db.batch() with sum(items) === sum(daily[])', async () => {
     const { aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
 
-    // Interior whole-day hour (2026-12-07T10:00Z -> 15:30..16:30 IST)
-    // + cross-midnight Asia/Kolkata UTC hour (2026-12-07T18:00Z -> 23:30..00:30 IST)
+    // Cycle anchor at 2026-12-06T18:30:00Z -> Day 1..2 boundary at 2026-12-07T18:30:00Z
+    // Interior whole-day hour (2026-12-07T10:00Z)
+    // + cross-day boundary UTC hour (2026-12-07T18:00Z -> 18:20Z Day 1, 18:40Z Day 2)
     // + edge start/end hours
     insertTestSegment(h.db, {
       userId: 'alice',
@@ -1688,7 +1671,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
         },
         {
           eventId: makeEventId(99003),
-          eventTs: '2026-12-07T18:20:00Z', // 2026-12-07 23:50 IST (cross-midnight segment)
+          eventTs: '2026-12-07T18:20:00Z', // Day 1 (cross-day segment)
           model: 'gemini-4-neon',
           poolId: 'gemini',
           apiUsd: 3.0,
@@ -1696,7 +1679,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
         },
         {
           eventId: makeEventId(99004),
-          eventTs: '2026-12-07T18:40:00Z', // 2026-12-08 00:10 IST (cross-midnight segment)
+          eventTs: '2026-12-07T18:40:00Z', // Day 2 (cross-day segment)
           model: 'claude-sonnet-5-5',
           poolId: '3p',
           apiUsd: 4.5,
@@ -1722,16 +1705,23 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
       return origBatch<T>(stmts);
     }) as typeof h.db.batch;
 
-    const res = await queryBreakdownWindow(
-      h.db,
-      'home-ultra',
-      [
-        { poolId: 'gemini', startIso: '2026-12-07T08:30:00Z' },
-        { poolId: '3p', startIso: '2026-12-07T08:30:00Z' },
-      ],
-      '2026-12-08T15:30:00Z',
-      'Asia/Kolkata',
-    );
+    const anchorMs = Date.parse('2026-12-06T18:30:00Z');
+    const res = await queryBreakdownWindow(h.db, 'home-ultra', [
+      {
+        poolId: 'gemini',
+        cycleAnchorStartMs: anchorMs,
+        startIso: '2026-12-07T08:30:00Z',
+        endIso: '2026-12-08T15:30:00Z',
+        endInclusive: true,
+      },
+      {
+        poolId: '3p',
+        cycleAnchorStartMs: anchorMs,
+        startIso: '2026-12-07T08:30:00Z',
+        endIso: '2026-12-08T15:30:00Z',
+        endInclusive: true,
+      },
+    ]);
     h.db.batch = origBatch;
 
     expect(batchCount).toBe(1);
@@ -1868,7 +1858,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
     h.db.sqlite.exec('COMMIT');
 
     // Unfiltered page 1 MUST return 12:59:59Z first (never dropped!)
-    const p1 = await h.req('/v1/events/recent?group_id=home-ultra&range=5h&limit=2', {
+    const p1 = await h.req('/v1/events/recent?group_id=home-ultra&cycle=0&limit=2', {
       bearer: ADMIN_TOKEN,
     });
     expect(p1.status).toBe(200);
@@ -1881,32 +1871,19 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
     expect(j1.events[0]?.event_id).toBe(makeEventId(99700));
     expect(j1.has_more).toBe(true);
 
-    // Sparse pool_id=3p page 1 scans 12:00:00Z (0 matches) and MUST return has_more=true + continuation cursor
-    const sp1 = await h.req('/v1/events/recent?group_id=home-ultra&range=5h&pool_id=3p&limit=10', {
+    // Sparse pool_id=3p page 1 skips 12:00:00Z Gemini-only hour via usage_rollups and returns the 11:30:00Z 3p event immediately!
+    const sp1 = await h.req('/v1/events/recent?group_id=home-ultra&cycle=0&pool_id=3p&limit=10', {
       bearer: ADMIN_TOKEN,
     });
     expect(sp1.status).toBe(200);
     const sj1 = (await sp1.json()) as {
-      events: Array<{ event_id: string }>;
+      events: Array<{ event_id: string; pool_id: string }>;
       has_more: boolean;
       next_cursor: string | null;
     };
-    expect(sj1.events.length).toBe(0);
-    expect(sj1.has_more).toBe(true);
-    expect(sj1.next_cursor).toBeTruthy();
-
-    // Following continuation cursor retrieves the 11:30:00Z 3p event!
-    const sp2 = await h.req(
-      `/v1/events/recent?group_id=home-ultra&range=5h&pool_id=3p&limit=10&cursor=${encodeURIComponent(sj1.next_cursor!)}`,
-      { bearer: ADMIN_TOKEN },
-    );
-    expect(sp2.status).toBe(200);
-    const sj2 = (await sp2.json()) as {
-      events: Array<{ event_id: string; pool_id: string }>;
-      has_more: boolean;
-    };
-    expect(sj2.events.map((e) => e.event_id)).toEqual([makeEventId(99600)]);
-    expect(sj2.has_more).toBe(false);
+    expect(sj1.events.map((e) => e.event_id)).toEqual([makeEventId(99600)]);
+    expect(sj1.has_more).toBe(false);
+    expect(sj1.next_cursor).toBeNull();
   });
 
   it('18. Re-review P1: duplicate event_id submitted by another member in the same group is deduplicated (no double billing or cursor collision)', async () => {

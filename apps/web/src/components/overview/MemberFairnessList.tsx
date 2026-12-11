@@ -1,6 +1,7 @@
 import { ChevronDown } from 'lucide-react';
 import { useState } from 'react';
 import {
+  formatSharePct,
   memberStatusLabel,
   rowStatusLabel,
   toneTextClass,
@@ -43,15 +44,13 @@ export function MemberFairnessList({
     <section className="mt-2">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
-          <h2 className="text-base font-semibold tracking-tight text-foreground">
-            {t('overview.fairness.title')}
-          </h2>
+          <h2 className="text-sm font-semibold text-foreground">{t('overview.fairness.title')}</h2>
           <InfoTip content={t('overview.fairness.tip')} label={t('overview.fairness.tipLabel')} />
         </div>
         <span className="text-xs text-muted-foreground">{t('overview.fairness.expandHint')}</span>
       </div>
 
-      <div className="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-background">
+      <div className="flex flex-col gap-1 rounded-2xl bg-card p-2">
         {rows.map((row) => {
           const snap = win === '5h' ? row.w5h : row.w7d;
           const isOpen = expandedUserId === row.user_id;
@@ -69,11 +68,15 @@ export function MemberFairnessList({
           const fillW = Math.min(100, (snap.user_pool_pct / scale) * 100);
           const fairX = Math.min(96, (snap.user_fair_share_pct / scale) * 100);
           const fillColor =
-            snap.status === 'OVER_100' || snap.status === 'OVER_REPEAT'
+            snap.status === 'OVER_100' ||
+            snap.status === 'OVER_REPEAT' ||
+            snap.remaining_reason === 'personal_7d_exhausted'
               ? 'var(--destructive)'
               : snap.remaining_reason === 'tail_borrow'
                 ? 'var(--tail)'
-                : snap.status === 'WARN_80' || snap.status === 'WARN_95'
+                : snap.status === 'WARN_80' ||
+                    snap.status === 'WARN_95' ||
+                    snap.remaining_reason === 'pool_squeezed'
                   ? 'var(--warning)'
                   : 'var(--foreground)';
 
@@ -87,7 +90,10 @@ export function MemberFairnessList({
           return (
             <div
               key={row.user_id}
-              className={cn('overflow-hidden transition-colors', isOpen && 'bg-card/55')}
+              className={cn(
+                'rounded-xl transition-colors',
+                isOpen && 'bg-background/85 dark:bg-background/45',
+              )}
             >
               <Button
                 type="button"
@@ -97,7 +103,7 @@ export function MemberFairnessList({
                 onClick={() =>
                   setExpandedUserId((cur) => (cur === row.user_id ? null : row.user_id))
                 }
-                className="grid grid-cols-1 items-center gap-3 md:grid-cols-[156px_minmax(180px,1fr)_136px_104px_16px] md:gap-5 lg:grid-cols-[168px_minmax(180px,1fr)_152px_124px_16px]"
+                className="grid grid-cols-1 items-center gap-3 md:grid-cols-[148px_minmax(140px,1fr)_176px_104px_16px] md:gap-4 lg:grid-cols-[168px_minmax(180px,1fr)_192px_120px_16px] lg:gap-5"
               >
                 {/* Person */}
                 <div className="flex min-w-0 items-center gap-3">
@@ -123,7 +129,7 @@ export function MemberFairnessList({
                 <div className="min-w-0">
                   <div className="relative h-2 w-full rounded-full bg-secondary">
                     <div
-                      className="h-full rounded-full transition-[width] duration-300"
+                      className="h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none"
                       style={{ width: `${fillW}%`, background: fillColor }}
                     />
                     {snap.user_fair_share_pct > 0 && (
@@ -131,7 +137,7 @@ export function MemberFairnessList({
                         className="absolute -inset-y-1 w-0.5 -translate-x-1/2 rounded-full bg-foreground/55"
                         style={{ left: `${fairX}%` }}
                         aria-label={t('overview.fairness.fairLineAria', {
-                          pct: snap.user_fair_share_pct.toFixed(1),
+                          pct: formatSharePct(snap.user_fair_share_pct),
                         })}
                       />
                     )}
@@ -144,7 +150,7 @@ export function MemberFairnessList({
                           })
                         : snap.user_share_progress_pct !== null
                           ? t('overview.hero.usedPoolPct', {
-                              used: Math.round(snap.user_share_progress_pct),
+                              used: snap.user_share_progress_pct.toFixed(1),
                               pool: snap.user_pool_pct.toFixed(1),
                             })
                           : t('overview.fairness.noDataPoolPct', {
@@ -155,7 +161,7 @@ export function MemberFairnessList({
                       {isRowPaused
                         ? t('overview.fairness.notParticipating')
                         : t('overview.fairness.sharePct', {
-                            pct: snap.user_fair_share_pct.toFixed(0),
+                            pct: formatSharePct(snap.user_fair_share_pct),
                           })}
                     </span>
                   </div>
@@ -163,16 +169,16 @@ export function MemberFairnessList({
 
                 {/* Spent & Remaining */}
                 <div className="tnum flex items-center justify-between gap-4 md:contents">
-                  <div className="flex flex-col md:items-end">
-                    <span className="text-sm font-medium text-foreground">
+                  <div className="flex flex-col md:items-end md:text-right">
+                    <span className="text-sm font-medium whitespace-nowrap text-foreground">
                       {t('overview.fairness.usedUsd', { usd: formatUsd(snap.user_quota_usd) })}
                     </span>
-                    <span className="text-xs text-muted-foreground">
+                    <span className="text-xs whitespace-nowrap text-muted-foreground">
                       {tokTotal > 0
                         ? hit !== null
                           ? t('overview.fairness.tokCache', {
                               tokens: formatTokens(tokTotal),
-                              hit: Math.round(hit),
+                              hit: hit.toFixed(1),
                             })
                           : t('overview.fairness.tokOnly', { tokens: formatTokens(tokTotal) })
                         : t('overview.fairness.noUsage')}
@@ -180,15 +186,15 @@ export function MemberFairnessList({
                   </div>
 
                   <div className="flex items-center gap-3 md:contents">
-                    <div className="flex flex-col items-end">
-                      <span className="text-sm font-semibold text-foreground">
+                    <div className="flex flex-col items-end text-right">
+                      <span className="text-sm font-semibold whitespace-nowrap text-foreground">
                         {t('overview.fairness.leftUsd', {
                           usd: formatUsd(snap.user_remaining_quota_usd),
                         })}
                       </span>
                       <span
                         className={cn(
-                          'text-xs font-medium',
+                          'text-xs font-medium whitespace-nowrap',
                           st.tone === 'muted' ? 'text-muted-foreground' : toneTextClass(st.tone),
                         )}
                       >
@@ -216,7 +222,7 @@ export function MemberFairnessList({
                 )}
               >
                 <div className="overflow-hidden">
-                  <div className="tnum flex flex-col gap-3 border-t border-border/60 bg-background/70 px-4 py-4 sm:px-5 dark:bg-background/40">
+                  <div className="tnum mx-2 mb-2 flex flex-col gap-3 rounded-xl bg-secondary/55 px-4 py-3.5 sm:px-5 dark:bg-secondary/75">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                       <span>
                         {t('overview.fairness.drawerTitle')}{' '}

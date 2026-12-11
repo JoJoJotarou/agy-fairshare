@@ -49,8 +49,8 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
 
     h.db.sqlite
       .prepare(
-        `INSERT INTO web_sessions (session_hash, group_id, user_id, auth_method, credential_hash, expires_at)
-         VALUES ('exp_sess', 'home-ultra', 'alice', 'member_link', 'h', '2026-12-01T00:00:00Z')`,
+        `INSERT INTO web_sessions (session_hash, person_id, group_id, user_id, auth_method, credential_hash, expires_at)
+         VALUES ('exp_sess', 'operator', 'home-ultra', 'alice', 'member_link', 'h', '2026-12-01T00:00:00Z')`,
       )
       .run();
     h.db.sqlite
@@ -225,7 +225,7 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
     ).toBeUndefined();
   });
 
-  it('5h anchor invalidates state_cache but preserves breakdown_cache; 7d anchor invalidates both', async () => {
+  it('5h anchor invalidates state_cache while 7d anchor deletes breakdown_cache:c0', async () => {
     const deviceToken = await h.createGroupAndDevice('home-ultra');
 
     expect((await h.req('/v1/state?group_id=home-ultra', { bearer: ADMIN_TOKEN })).status).toBe(
@@ -236,7 +236,7 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
     const bdWarmJson = (await bdWarm.json()) as { computed_at: string };
 
     expect(h.hasKv('home-ultra', 'state_cache')).toBe(true);
-    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(true);
 
     let nowMs = h.advanceNowMs(10_000);
     const a5h = await h.req('/v1/anchor', {
@@ -260,12 +260,13 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
     });
     expect(a5h.status).toBe(200);
     expect(h.hasKv('home-ultra', 'state_cache')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(true);
 
+    // 5h anchor bumped state_version, so cycle=0 breakdown recomputes on next read (checkVersionOnCache=true)
     const bdAfter5h = (await (
       await h.req('/v1/breakdown?group_id=home-ultra', { bearer: ADMIN_TOKEN })
     ).json()) as { computed_at: string };
-    expect(bdAfter5h.computed_at).toBe(bdWarmJson.computed_at);
+    expect(bdAfter5h.computed_at).not.toBe(bdWarmJson.computed_at);
 
     await h.req('/v1/state?group_id=home-ultra', { bearer: ADMIN_TOKEN });
     nowMs = h.advanceNowMs(10_000);
@@ -288,10 +289,10 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
         ],
       }),
     });
-    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(false);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(false);
 
     await h.req('/v1/breakdown?group_id=home-ultra', { bearer: ADMIN_TOKEN });
-    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(true);
     nowMs = h.advanceNowMs(10_000);
     const mixed = await h.req('/v1/anchor', {
       method: 'POST',
@@ -329,51 +330,67 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
     expect(mixedJson.updated_windows).toBe(1);
     expect(mixedJson.ignored_out_of_order).toBe(1);
     expect(h.hasKv('home-ultra', 'state_cache')).toBe(false);
-    expect(h.hasKv('home-ultra', 'breakdown_cache')).toBe(true);
+    expect(h.hasKv('home-ultra', 'breakdown_cache:c0')).toBe(true);
   });
 
-  it('validates IANA group_timezone and emits canonical notification-event.schema.json payload with local-formatted time & UTC created_at', async () => {
+  it('silently strips legacy group_timezone and emits canonical notification payload & human webhooks in UTC (zero-timezone model)', async () => {
     await h.seedGroupWithMembers('home-ultra');
 
-    expect(
-      (
-        await h.req('/v1/admin/groups', {
-          method: 'POST',
-          bearer: ADMIN_TOKEN,
-          body: JSON.stringify({
-            group_id: 'bad-tz',
-            name: 'Bad TZ',
-            group_timezone: 'Mars/Olympus_Mons',
-            initial_member: { user_id: 'owner', display_name: 'Owner', role: 'admin' },
-          }),
-        })
-      ).status,
-    ).toBe(400);
-
-    const badTzCfg = createDefaultGroupConfig('Home', 'ultra_5x', 'home-ultra');
-    badTzCfg.group_timezone = 'Not/A_Timezone';
-    expect(
-      (
-        await h.req('/v1/admin/config?group_id=home-ultra', {
-          method: 'PUT',
-          bearer: ADMIN_TOKEN,
-          body: JSON.stringify({ group_config: badTzCfg }),
-        })
-      ).status,
-    ).toBe(400);
-
-    const validCfg = createDefaultGroupConfig('Home', 'ultra_5x', 'home-ultra');
-    validCfg.group_timezone = 'Asia/Shanghai';
-    validCfg.notifiers.generic_webhook = {
-      enabled: true,
-      url_env: `${HOME_PREFIX}GENERIC_WEBHOOK_URL`,
+    // Legacy client sending group_timezone on create or config update is silently stripped (no 400!)
+    const legacyCreate = await h.req('/v1/admin/groups', {
+      method: 'POST',
+      bearer: ADMIN_TOKEN,
+      body: JSON.stringify({
+        group_id: 'legacy-tz',
+        name: 'Legacy TZ',
+        group_timezone: 'Asia/Shanghai',
+        initial_member: { user_id: 'owner', display_name: 'Owner', role: 'admin' },
+      }),
+    });
+    expect(legacyCreate.status).toBe(201);
+    const legacyCreatedBody = (await legacyCreate.json()) as {
+      group: { group_id: string; group_timezone?: string };
     };
+    expect(legacyCreatedBody.group.group_timezone).toBeUndefined();
+
+    // Seed legacy D1 config_kv row containing group_timezone and verify GET /v1/admin/overview strips it
+    const rawLegacyCfg = {
+      ...createDefaultGroupConfig('Home', 'ultra_5x', 'home-ultra'),
+      group_timezone: 'Asia/Shanghai',
+      notifiers: {
+        generic_webhook: {
+          enabled: true,
+          url_env: `${HOME_PREFIX}GENERIC_WEBHOOK_URL`,
+        },
+        wecom_webhook: {
+          enabled: true,
+          webhook_url_env: `${HOME_PREFIX}WECOM_WEBHOOK_URL`,
+        },
+      },
+    };
+    await h.db
+      .prepare(
+        `UPDATE config_kv SET value_json = ? WHERE group_id = 'home-ultra' AND key = 'group_config'`,
+      )
+      .bind(JSON.stringify(rawLegacyCfg))
+      .run();
+
+    const overviewRes = await h.req('/v1/admin/overview?group_id=home-ultra', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(overviewRes.status).toBe(200);
+    const overviewBody = (await overviewRes.json()) as {
+      group_config: Record<string, unknown>;
+    };
+    expect(overviewBody.group_config.group_timezone).toBeUndefined();
+
+    // PUT /v1/admin/config with legacy group_timezone also succeeds and strips it
     expect(
       (
         await h.req('/v1/admin/config?group_id=home-ultra', {
           method: 'PUT',
           bearer: ADMIN_TOKEN,
-          body: JSON.stringify({ group_config: validCfg }),
+          body: JSON.stringify({ group_config: rawLegacyCfg }),
         })
       ).status,
     ).toBe(200);
@@ -383,14 +400,22 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
       bearer: ADMIN_TOKEN,
     });
     expect(testRes.status).toBe(200);
-    expect(h.webhooks).toHaveLength(1);
+    expect(h.webhooks).toHaveLength(2);
 
-    const payload = h.webhooks[0].body as NotificationEvent;
+    const genericHook = h.webhooks.find((w) => w.url.includes('generic'))!;
+    const payload = genericHook.body as NotificationEvent;
     const parsed = NotificationEventSchema.safeParse(payload);
     expect(parsed.success).toBe(true);
     expect(Object.keys(payload).sort()).toEqual(Object.keys(NotificationEventSchema.shape).sort());
     expect(payload.created_at).toBe('2026-12-07T14:30:00Z');
-    expect(payload.summary_markdown).toContain('2026-12-07 22:30:00 (Asia/Shanghai)');
+    expect(payload.summary_markdown).toContain('- Time (UTC): 2026-12-07T14:30:00Z');
+    expect(payload.summary_markdown).not.toContain('Local Time');
+    expect(payload.summary_markdown).not.toContain('Asia/Shanghai');
+
+    const wecomHook = h.webhooks.find((w) => w.url.includes('wecom'))!;
+    const wecomContent = (wecomHook.body as { markdown: { content: string } }).markdown.content;
+    expect(wecomContent).toContain('时间（UTC）：2026-12-07 14:30 UTC');
+    expect(wecomContent).not.toContain('Asia/Shanghai');
   });
 
   it('stable anchorless cycle_id prevents duplicate WARN_80 spam; backfill sets last_notified_at; OVER_REPEAT requires new spend; CAS prevents double-send', async () => {

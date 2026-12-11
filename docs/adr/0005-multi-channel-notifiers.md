@@ -19,4 +19,4 @@
    - **每周汇总（`weekly_summary`）**：7 天窗口重置时发一份简明周报（每人估算金额 `$`、池占比 `%` 与主要模型分布）。
 2. **补报与重复事件基线更新**：手动 `agy-fairshare backfill` 携带 `is_backfill: true`（普通实时上报与休眠恢复上传为 `is_backfill: false`）。收到补报或重复事件时，Hub 按入库后的当前进度静默更新该成员的告警基线（不发历史告警轰炸），使下一次实时消费只在新跨越阈值或追告步长时才提醒。
 3. **去重状态放 `config_kv`**：删掉独立 `notification_log` 表，直接在 `config_kv` 保存去重和追告基线键，零额外建表。
-4. **4 个轻量适配器**：内置企业微信、飞书（支持可选签名）、Telegram 与通用 Webhook（其余平台如钉钉/PushPlus 可通过通用 Webhook 模板接入）；文案优先使用相对倒计时 + `group_timezone`（如 `Asia/Shanghai`）。
+4. **4 个轻量适配器**：内置企业微信、飞书（支持可选签名）、Telegram 与通用 Webhook（其余平台如钉钉/PushPlus 可通过通用 Webhook 模板接入）；全系统零 `group_timezone` 配置，群通知文案优先使用相对倒计时 + 无歧义 UTC（如 `2026-12-10 08:50 UTC`），网页看板则按访问者浏览器本地时区展示。

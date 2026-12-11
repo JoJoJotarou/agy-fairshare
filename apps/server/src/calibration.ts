@@ -1,4 +1,12 @@
 import {
+  CYCLE_HISTORY_7D_KEY,
+  parsePool7dCycleLedger,
+  reconcilePool7dCycleLedger,
+  type Pool7dCycleLedger,
+} from './cycleHistory.js';
+import {
+  buildCycleHistoryCasInsertSql,
+  buildCycleHistoryCasUpdateSql,
   DEVICE_ACTIVE_GUARD_SQL,
   DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL,
   SQL_Q7_ACTIVE_DEVICES_HEALTH,
@@ -260,6 +268,8 @@ export interface AnchorProcessResult {
   ignoredOutOfOrder: boolean;
   rolledOver: boolean;
   accountingStartedChanged: boolean;
+  resetAtChanged?: boolean;
+  cycleHistoryChanged?: boolean;
   sampleRecorded: boolean;
   capUpdated: boolean;
   authFailed?: boolean;
@@ -291,15 +301,25 @@ export async function processAnchorForWindow(
   );
 
   for (let attempt = 0; attempt < 3; attempt++) {
-    // Q8 + Q9 in one consistent read snapshot
-    const [winBatchRes, kvBatchRes] = await db.batch([
+    // Q8 + Q9 (+ 7d cycle_history_7d) in one consistent read snapshot
+    const readStmts: D1PreparedStatement[] = [
       db.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, item.pool_id, item.window_type),
       db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, kvKey),
-    ]);
+    ];
+    if (item.window_type === '7d') {
+      readStmts.push(db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, CYCLE_HISTORY_7D_KEY));
+    }
+    const readResults = await db.batch(readStmts);
+    const winBatchRes = readResults[0];
+    const kvBatchRes = readResults[1];
+    const ledgerKvBatchRes = item.window_type === '7d' ? readResults[2] : undefined;
 
     const winRow = (winBatchRes?.results?.[0] as QuotaWindowRecord | undefined) ?? null;
     const kvRow =
       (kvBatchRes?.results?.[0] as { value_json: string; updated_at: string } | undefined) ?? null;
+    const ledgerKvRow =
+      (ledgerKvBatchRes?.results?.[0] as { value_json: string; updated_at: string } | undefined) ??
+      null;
 
     if (!winRow) {
       return {
@@ -506,7 +526,36 @@ export async function processAnchorForWindow(
     calState.version = prevCalVersion + 1;
     const calJson = JSON.stringify(calState);
 
-    // Atomic CAS batch write: optional device auth check + quota_windows CAS + guarded cap update + calibration CAS
+    // Reconcile 7D cycle ledger in memory if this is a 7d anchor
+    let nextLedgerJson: string | null = null;
+    let hadLedgerRow = false;
+    let prevLedgerRev = 0;
+    if (item.window_type === '7d') {
+      hadLedgerRow = ledgerKvRow !== null;
+      const parsedLedger = parsePool7dCycleLedger(ledgerKvRow?.value_json);
+      prevLedgerRev = parsedLedger.rev ?? 0;
+      const reconciled = reconcilePool7dCycleLedger(parsedLedger.pools[item.pool_id], {
+        prevResetAt: winRow.reset_at,
+        prevRemainingPct: winRow.remaining_pct,
+        nextResetAt: item.reset_at,
+        nextRemainingPct: item.remaining_pct,
+        observedAtIso: obsIso,
+        nowMs,
+      });
+      if (reconciled.changed) {
+        const nextLedger: Pool7dCycleLedger = {
+          version: 1,
+          rev: prevLedgerRev + 1,
+          pools: {
+            ...parsedLedger.pools,
+            [item.pool_id]: reconciled.next,
+          },
+        };
+        nextLedgerJson = JSON.stringify(nextLedger);
+      }
+    }
+
+    // Atomic CAS batch write: optional device auth check + quota_windows CAS + guarded cap update + calibration CAS + optional 7d ledger CAS
     const statements: D1PreparedStatement[] = [];
     const deviceExistsSql = deviceAuth ? DEVICE_ACTIVE_GUARD_SQL : '';
     const deviceExistsBinds = deviceAuth
@@ -523,6 +572,21 @@ export async function processAnchorForWindow(
             WHERE group_id = ? AND key = ?
           )`;
     const calGuardBinds = hadKvRow ? [groupId, kvKey, prevCalVersion] : [groupId, kvKey];
+
+    const ledgerGuardSql =
+      nextLedgerJson !== null
+        ? hadLedgerRow
+          ? ` AND EXISTS (
+                SELECT 1 FROM config_kv
+                WHERE group_id = ? AND key = 'cycle_history_7d' AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
+              )`
+          : ` AND NOT EXISTS (
+                SELECT 1 FROM config_kv
+                WHERE group_id = ? AND key = 'cycle_history_7d'
+              )`
+        : '';
+    const ledgerGuardBinds =
+      nextLedgerJson !== null ? (hadLedgerRow ? [groupId, prevLedgerRev] : [groupId]) : [];
 
     if (deviceAuth) {
       if (deviceAuth.logsFlushedUntil) {
@@ -564,7 +628,7 @@ export async function processAnchorForWindow(
           `UPDATE quota_windows
            SET remaining_pct = ?, reset_at = ?, accounting_started_at = ?, source = ?, observed_at = ?, updated_at = ?
            WHERE group_id = ? AND pool_id = ? AND window_type = ?
-             AND (observed_at IS NULL OR observed_at < ?)${calGuardSql}${deviceExistsSql}`,
+             AND (observed_at IS NULL OR observed_at < ?)${calGuardSql}${ledgerGuardSql}${deviceExistsSql}`,
         )
         .bind(
           item.remaining_pct,
@@ -578,6 +642,7 @@ export async function processAnchorForWindow(
           item.window_type,
           obsIso,
           ...calGuardBinds,
+          ...ledgerGuardBinds,
           ...deviceExistsBinds,
         ),
     );
@@ -662,6 +727,31 @@ export async function processAnchorForWindow(
       );
     }
 
+    if (nextLedgerJson !== null) {
+      if (hadLedgerRow) {
+        statements.push(
+          db
+            .prepare(buildCycleHistoryCasUpdateSql(deviceExistsSql))
+            .bind(
+              nextLedgerJson,
+              nowIso,
+              groupId,
+              prevLedgerRev,
+              groupId,
+              item.pool_id,
+              obsIso,
+              ...deviceExistsBinds,
+            ),
+        );
+      } else {
+        statements.push(
+          db
+            .prepare(buildCycleHistoryCasInsertSql(deviceExistsSql))
+            .bind(nextLedgerJson, nowIso, groupId, item.pool_id, obsIso, ...deviceExistsBinds),
+        );
+      }
+    }
+
     const batchRes = await db.batch(statements);
 
     if (deviceAuth && (batchRes[0]?.meta?.changes ?? 0) === 0) {
@@ -703,6 +793,8 @@ export async function processAnchorForWindow(
       ignoredOutOfOrder: false,
       rolledOver,
       accountingStartedChanged: nextAccountingStartedAt !== winRow.accounting_started_at,
+      resetAtChanged: item.reset_at !== winRow.reset_at,
+      cycleHistoryChanged: nextLedgerJson !== null,
       sampleRecorded,
       capUpdated: capStmtIdx >= 0 && (batchRes[capStmtIdx]?.meta?.changes ?? 0) > 0,
     };

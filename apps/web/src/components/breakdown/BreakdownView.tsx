@@ -1,70 +1,116 @@
-import { useEffect, useMemo, useState } from 'react';
+import { MAX_BREAKDOWN_HISTORY_CYCLES } from '@agy-fairshare/shared';
+import { AlertTriangle, ChevronLeft, ChevronRight, Layers } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BreakdownErrorState,
   BreakdownSkeleton,
   BreakdownSummaryTab,
 } from '@/components/breakdown/BreakdownSummaryTab';
-import { BREAKDOWN_RANGE_OPTIONS, formatWindowSpan } from '@/components/breakdown/rangeUtils';
+import {
+  formatCycleDateRange,
+  formatCycleDurationCompact,
+  formatCycleLabel,
+  getDualPoolCycleDivergence,
+  resolveActivePoolCycleMeta,
+  resolveEffectiveMinCycle,
+} from '@/components/breakdown/rangeUtils';
 import { RecentEventsTab } from '@/components/breakdown/RecentEventsTab';
+import { InsetHeaderActions, InsetHeaderLeading } from '@/components/InsetHeader';
 import { ModelRatesView } from '@/components/ModelRatesView';
+import { PoolBrandIcon } from '@/components/shared/BrandIcons';
+import { Button } from '@/components/ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import type { BreakdownSubTab } from '@/hooks/useHubData';
+import { useOptionalUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n } from '@/i18n';
-import type { BreakdownRange, BreakdownResponse } from '@/types';
+import type { BreakdownResponse, ModelRates, PoolId, PoolSnapshot } from '@/types';
 
 export interface BreakdownViewProps {
   groupId: string;
-  groupTimezone?: string | null;
   breakdown: BreakdownResponse | null;
-  breakdownRange: BreakdownRange;
-  onRangeChange: (range: BreakdownRange) => void;
+  breakdownCycle: number;
+  onCycleChange: (cycle: number, opts?: { replace?: boolean }) => void;
   breakdownError?: unknown;
   breakdownLoading?: boolean;
   onRetryBreakdown?: () => void | Promise<void>;
   memberNames: Record<string, string>;
   members?: Array<{ user_id: string; display_name: string }>;
+  currentUserId?: string | null;
+  dashboardPools?: Record<PoolId, PoolSnapshot> | null;
   canManageGroup?: boolean;
   activeSubTab?: BreakdownSubTab;
   onSubTabChange?: (sub: BreakdownSubTab) => void;
   onNavigateEditRates?: () => void;
+  adminRates?: ModelRates | null;
+  onSaveRates?: (next: ModelRates) => Promise<void>;
+  onRefreshAdmin?: () => Promise<void>;
+  notify?: (msg: string) => void;
 }
 
 export function BreakdownView({
   groupId,
-  groupTimezone,
   breakdown,
-  breakdownRange,
-  onRangeChange,
+  breakdownCycle,
+  onCycleChange,
   breakdownError,
   breakdownLoading = false,
   onRetryBreakdown,
   memberNames,
   members,
+  currentUserId,
+  dashboardPools = null,
   canManageGroup = false,
   activeSubTab,
-  onSubTabChange,
   onNavigateEditRates,
+  adminRates,
+  onSaveRates,
+  onRefreshAdmin,
+  notify,
 }: BreakdownViewProps) {
-  const [localSubTab, setLocalSubTab] = useState<BreakdownSubTab>('usage');
+  const [poolFilter, setPoolFilter] = useState<'all' | PoolId>('all');
+  const userTouchedMembersRef = useRef(false);
+  const prevGroupIdRef = useRef(groupId);
+  const [selectedMembers, setSelectedMembers] = useState<string[]>(() =>
+    currentUserId ? [currentUserId] : [],
+  );
   const [eventsWindowSpan, setEventsWindowSpan] = useState<{
     windowStart: string;
     windowEnd: string;
   } | null>(null);
 
-  const { locale, t } = useI18n();
-  const currentSubTab = activeSubTab ?? localSubTab;
-  const handleSubTabChange = onSubTabChange ?? setLocalSubTab;
+  const { t } = useI18n();
+  const effectiveTimezone = useOptionalUserPreferences()?.effectiveTimezone;
+  const currentSubTab = activeSubTab ?? 'usage';
 
-  // Clear stale events span when switching group, range, or leaving events tab
+  // Clear stale events span and reset member selection when switching groups
   useEffect(() => {
     setEventsWindowSpan(null);
-  }, [groupId, breakdownRange]);
+    if (prevGroupIdRef.current !== groupId) {
+      prevGroupIdRef.current = groupId;
+      userTouchedMembersRef.current = false;
+      setSelectedMembers(currentUserId ? [currentUserId] : []);
+    }
+  }, [groupId, breakdownCycle, currentUserId]);
 
   useEffect(() => {
     if (currentSubTab !== 'events') {
       setEventsWindowSpan(null);
     }
   }, [currentSubTab]);
+
+  // Apply async currentUserId default without overriding an explicit user choice
+  useEffect(() => {
+    if (!userTouchedMembersRef.current) {
+      setSelectedMembers(currentUserId ? [currentUserId] : []);
+    }
+  }, [currentUserId]);
+
+  const handleSelectedMembersChange = useCallback((next: string[]) => {
+    userTouchedMembersRef.current = true;
+    setSelectedMembers(next);
+  }, []);
 
   const resolvedMembers = useMemo(() => {
     if (members && members.length > 0) return members;
@@ -74,103 +120,331 @@ export function BreakdownView({
     }));
   }, [members, memberNames]);
 
-  const activeWindowSpan = useMemo(() => {
-    if (currentSubTab === 'events') {
-      if (!eventsWindowSpan) return '';
-      return formatWindowSpan(
-        eventsWindowSpan.windowStart,
-        eventsWindowSpan.windowEnd,
-        breakdownRange,
-        groupTimezone,
-        locale,
+  const memberFilterOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of resolvedMembers) {
+      map.set(m.user_id, m.display_name);
+    }
+    if (breakdown) {
+      for (const item of breakdown.items) {
+        if (!map.has(item.user_id)) {
+          map.set(item.user_id, memberNames[item.user_id] || item.user_id);
+        }
+      }
+      if (breakdown.comparison) {
+        for (const item of breakdown.comparison.items) {
+          if (!map.has(item.user_id)) {
+            map.set(item.user_id, memberNames[item.user_id] || item.user_id);
+          }
+        }
+      }
+    }
+    for (const uid of selectedMembers) {
+      if (!map.has(uid)) {
+        map.set(uid, memberNames[uid] || uid);
+      }
+    }
+    return Array.from(map.entries()).map(([value, label]) => ({ value, label }));
+  }, [resolvedMembers, breakdown, memberNames, selectedMembers]);
+
+  const minCycle = useMemo(() => {
+    if (!breakdown) return -MAX_BREAKDOWN_HISTORY_CYCLES;
+    return resolveEffectiveMinCycle(breakdown, poolFilter);
+  }, [breakdown, poolFilter]);
+
+  const effectiveCycle = Math.max(breakdownCycle, minCycle);
+
+  // Clamp breakdownCycle safely when switching to a pool with fewer historical cycles
+  useEffect(() => {
+    if (!breakdown) return;
+    if (breakdownCycle < minCycle) {
+      onCycleChange(minCycle, { replace: true });
+    }
+  }, [breakdown, breakdownCycle, minCycle, onCycleChange]);
+
+  const activePoolMeta = useMemo(
+    () =>
+      breakdown && breakdown.cycle === effectiveCycle
+        ? resolveActivePoolCycleMeta(breakdown, poolFilter)
+        : null,
+    [breakdown, effectiveCycle, poolFilter],
+  );
+
+  const dualPoolDivergence = useMemo(
+    () =>
+      breakdown && breakdown.cycle === effectiveCycle
+        ? getDualPoolCycleDivergence(breakdown, poolFilter, effectiveTimezone)
+        : null,
+    [breakdown, effectiveCycle, poolFilter, effectiveTimezone],
+  );
+
+  const isTruncatedCycle = Boolean(
+    activePoolMeta?.is_truncated &&
+    (activePoolMeta.end_reason === 'early_reset' || activePoolMeta.end_reason === 'manual_reset'),
+  );
+
+  const canGoPrev = effectiveCycle > minCycle;
+  const canGoNext = effectiveCycle < 0;
+
+  const activeCycleSpan = useMemo(() => {
+    if (activePoolMeta && activePoolMeta.duration_seconds > 0) {
+      return formatCycleDateRange(
+        activePoolMeta.cycle_start,
+        activePoolMeta.cycle_end,
+        effectiveTimezone,
       );
     }
-    if (breakdown && breakdown.range === breakdownRange) {
-      return formatWindowSpan(
+    if (currentSubTab === 'events' && eventsWindowSpan) {
+      return formatCycleDateRange(
+        eventsWindowSpan.windowStart,
+        eventsWindowSpan.windowEnd,
+        effectiveTimezone,
+      );
+    }
+    if (breakdown && breakdown.cycle === effectiveCycle) {
+      return formatCycleDateRange(
         breakdown.window_start,
-        breakdown.window_end,
-        breakdownRange,
-        groupTimezone,
-        locale,
+        breakdown.cycle_end || breakdown.window_end,
+        effectiveTimezone,
       );
     }
     return '';
-  }, [currentSubTab, eventsWindowSpan, breakdown, breakdownRange, groupTimezone, locale]);
+  }, [
+    activePoolMeta,
+    currentSubTab,
+    eventsWindowSpan,
+    breakdown,
+    effectiveCycle,
+    effectiveTimezone,
+  ]);
+
+  const renderCycleControls = () => (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {minCycle === 0 ? (
+        <div className="tnum inline-flex h-7 items-center gap-1.5 rounded-full bg-secondary px-3 text-xs">
+          <span className="font-medium whitespace-nowrap text-foreground">
+            {formatCycleLabel(t, 0)}
+          </span>
+          {activeCycleSpan && (
+            <span className="whitespace-nowrap text-muted-foreground">{activeCycleSpan}</span>
+          )}
+        </div>
+      ) : (
+        <nav
+          aria-label={t('breakdown.cycle.navAria')}
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          <div className="inline-flex h-7 items-center gap-0.5 rounded-full bg-secondary p-0.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              className="size-6"
+              disabled={!canGoPrev}
+              aria-label={t('breakdown.cycle.prevAria')}
+              onClick={() => onCycleChange(Math.max(minCycle, effectiveCycle - 1))}
+            >
+              <ChevronLeft className="size-3.5" aria-hidden="true" />
+            </Button>
+            <div className="tnum flex items-center gap-1.5 px-1.5 text-xs">
+              <span className="font-medium whitespace-nowrap text-foreground">
+                {formatCycleLabel(t, effectiveCycle)}
+              </span>
+              {activeCycleSpan && (
+                <span className="whitespace-nowrap text-muted-foreground">{activeCycleSpan}</span>
+              )}
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              className="size-6"
+              disabled={!canGoNext}
+              aria-label={t('breakdown.cycle.nextAria')}
+              onClick={() => onCycleChange(Math.min(0, effectiveCycle + 1))}
+            >
+              <ChevronRight className="size-3.5" aria-hidden="true" />
+            </Button>
+          </div>
+
+          {effectiveCycle < 0 && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="pill-sm"
+              onClick={() => onCycleChange(0)}
+            >
+              {t('breakdown.cycle.backToCurrent')}
+            </Button>
+          )}
+        </nav>
+      )}
+
+      {dualPoolDivergence && (
+        <Popover>
+          <PopoverTrigger
+            render={
+              <Button
+                type="button"
+                variant="secondary"
+                size="pill-sm"
+                aria-label={t('breakdown.cycle.dualPoolAria')}
+              />
+            }
+          >
+            <Layers className="size-3" aria-hidden="true" />
+            <span>{t('breakdown.cycle.dualPoolChip')}</span>
+          </PopoverTrigger>
+          <PopoverContent align="start" className="w-auto min-w-58">
+            <div className="p-1.5">
+              <div className="mb-2 text-xs font-medium text-muted-foreground">
+                {t('breakdown.cycle.dualPoolTitle')}
+              </div>
+              <div className="tnum flex flex-col gap-1.5 text-xs">
+                <div className="flex items-center justify-between gap-4">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                    <span className="size-2 rounded-full bg-pool-gemini" aria-hidden="true" />
+                    <span>Gemini</span>
+                  </span>
+                  <span className="text-muted-foreground">{dualPoolDivergence.geminiSpan}</span>
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                    <span className="size-2 rounded-full bg-pool-3p" aria-hidden="true" />
+                    <span>3P</span>
+                  </span>
+                  <span className="text-muted-foreground">{dualPoolDivergence.threePSpan}</span>
+                </div>
+              </div>
+            </div>
+          </PopoverContent>
+        </Popover>
+      )}
+
+      {isTruncatedCycle && activePoolMeta && (
+        <Tooltip>
+          <TooltipTrigger render={<Button type="button" variant="warning-pill" size="pill-sm" />}>
+            <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+            <span>{t('breakdown.cycle.earlyReset')}</span>
+          </TooltipTrigger>
+          <TooltipContent>
+            {t('breakdown.cycle.earlyResetTip', {
+              duration: formatCycleDurationCompact(t, activePoolMeta.duration_seconds),
+            })}
+          </TooltipContent>
+        </Tooltip>
+      )}
+    </div>
+  );
+
+  const renderPoolControls = () => (
+    <Tabs value={poolFilter} onValueChange={(v) => setPoolFilter(v as 'all' | PoolId)}>
+      <TabsList
+        size="sm"
+        tone={poolFilter === 'all' ? 'default' : poolFilter}
+        aria-label={t('breakdown.filter.poolAria')}
+      >
+        <TabsTrigger value="all" size="sm">
+          {t('breakdown.filter.allPools')}
+        </TabsTrigger>
+        <TabsTrigger value="gemini" size="sm" tone="gemini">
+          <PoolBrandIcon poolId="gemini" className="size-3.5" />
+          <span>Gemini</span>
+        </TabsTrigger>
+        <TabsTrigger value="3p" size="sm" tone="3p">
+          <PoolBrandIcon poolId="3p" className="size-3.5" />
+          <span>3P</span>
+        </TabsTrigger>
+      </TabsList>
+    </Tabs>
+  );
 
   return (
     <div className="flex flex-col gap-5">
       <h1 className="sr-only">{t('breakdown.title')}</h1>
 
-      {/* Sub-tabs + Time-Range Selector */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Tabs value={currentSubTab} onValueChange={(v) => handleSubTabChange(v as BreakdownSubTab)}>
-          <TabsList aria-label={t('breakdown.subtabsAria')}>
-            <TabsTrigger value="usage">{t('breakdown.tab.usage')}</TabsTrigger>
-            <TabsTrigger value="events">{t('breakdown.tab.events')}</TabsTrigger>
-            <TabsTrigger value="rates">{t('breakdown.tab.rates')}</TabsTrigger>
-          </TabsList>
-        </Tabs>
+      {currentSubTab !== 'rates' && (
+        <>
+          <InsetHeaderLeading>
+            <div className="hidden items-center sm:flex">{renderCycleControls()}</div>
+          </InsetHeaderLeading>
+          <InsetHeaderActions>
+            <div className="hidden items-center sm:flex">{renderPoolControls()}</div>
+          </InsetHeaderActions>
 
-        {currentSubTab !== 'rates' && (
-          <div className="flex flex-wrap items-center gap-2.5">
-            <Tabs value={breakdownRange} onValueChange={(v) => onRangeChange(v as BreakdownRange)}>
-              <TabsList size="sm" aria-label={t('breakdown.rangeAria')}>
-                {BREAKDOWN_RANGE_OPTIONS.map((opt) => (
-                  <TabsTrigger key={opt.value} value={opt.value} size="sm">
-                    {t(opt.labelKey)}
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-            </Tabs>
-            {activeWindowSpan && (
-              <span className="tnum text-xs text-muted-foreground">{activeWindowSpan}</span>
-            )}
+          {/* Compact Mobile Control Strip (< sm) */}
+          <div className="flex flex-col gap-2.5 sm:hidden">
+            {renderCycleControls()}
+            {renderPoolControls()}
           </div>
-        )}
-      </div>
+        </>
+      )}
 
       <div
-        className={currentSubTab === 'usage' ? 'flex flex-col gap-5' : 'hidden'}
+        className={currentSubTab === 'usage' ? 'animate-tab-in flex flex-col gap-5' : 'hidden'}
         hidden={currentSubTab !== 'usage'}
       >
         <BreakdownSummaryTab
           breakdown={breakdown}
-          range={breakdownRange}
+          cycle={effectiveCycle}
           breakdownError={breakdownError}
           breakdownLoading={breakdownLoading}
           onRetryBreakdown={onRetryBreakdown}
           memberNames={memberNames}
+          memberOptions={memberFilterOptions}
+          currentUserId={currentUserId}
+          dashboardPools={dashboardPools}
+          poolFilter={poolFilter}
+          onPoolFilterChange={setPoolFilter}
+          selectedMembers={selectedMembers}
+          onSelectedMembersChange={handleSelectedMembersChange}
         />
       </div>
 
-      {currentSubTab === 'rates' &&
-        (breakdown ? (
-          <ModelRatesView
-            rates={breakdown.model_rates}
-            readOnly
-            onEditClick={canManageGroup ? onNavigateEditRates : undefined}
-            onRefresh={async () => {}}
-            notify={() => {}}
-          />
-        ) : breakdownError ? (
-          <BreakdownErrorState
-            error={breakdownError}
-            loading={breakdownLoading}
-            range={breakdownRange}
-            onRetry={onRetryBreakdown}
-          />
-        ) : (
-          <BreakdownSkeleton />
-        ))}
+      {currentSubTab === 'rates' && (
+        <div className="animate-tab-in">
+          {canManageGroup && onSaveRates && onRefreshAdmin ? (
+            <ModelRatesView
+              groupId={groupId}
+              rates={adminRates ?? breakdown?.model_rates ?? null}
+              onSave={onSaveRates}
+              onRefresh={onRefreshAdmin}
+              notify={notify ?? (() => {})}
+            />
+          ) : breakdown ? (
+            <ModelRatesView
+              rates={breakdown.model_rates}
+              readOnly
+              onEditClick={canManageGroup ? onNavigateEditRates : undefined}
+              onRefresh={async () => {}}
+              notify={() => {}}
+            />
+          ) : breakdownError ? (
+            <BreakdownErrorState
+              error={breakdownError}
+              loading={breakdownLoading}
+              cycle={effectiveCycle}
+              onRetry={onRetryBreakdown}
+            />
+          ) : (
+            <BreakdownSkeleton />
+          )}
+        </div>
+      )}
 
       {currentSubTab === 'events' && (
-        <RecentEventsTab
-          groupId={groupId}
-          range={breakdownRange}
-          groupTimezone={groupTimezone}
-          members={resolvedMembers}
-          onWindowSpanResolved={setEventsWindowSpan}
-        />
+        <div className="animate-tab-in">
+          <RecentEventsTab
+            groupId={groupId}
+            cycle={effectiveCycle}
+            poolFilter={poolFilter}
+            onPoolFilterChange={setPoolFilter}
+            memberOptions={memberFilterOptions}
+            selectedMembers={selectedMembers}
+            onSelectedMembersChange={handleSelectedMembersChange}
+            onWindowSpanResolved={setEventsWindowSpan}
+          />
+        </div>
       )}
     </div>
   );

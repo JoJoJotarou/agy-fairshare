@@ -3,7 +3,7 @@ import { detectWindowRollover } from './calibration.js';
 import { SQL_ALERT_KV_USER_RANGE, SQL_Q9_CONFIG_KV_GET } from './db/queries.js';
 import { queryPoolDualWindowSum, queryUserDualWindowSum } from './storage/usageStore.js';
 import {
-  formatUtcInTimezone,
+  formatUtcCompact,
   groupNotifierEnvPrefix,
   parseUtcMs,
   resolvePoolLowThresholds,
@@ -1100,18 +1100,14 @@ function alertLevelToCategoryAndSeverity(level: AlertStatus): {
 /**
  * P2-6: Build canonical NotificationEvent conforming strictly to NotificationEventSchema.
  */
-export function buildCanonicalNotificationEvent(
-  message: NotificationMessage,
-  groupConfig: GroupConfig,
-): NotificationEvent {
-  const localTs = formatUtcInTimezone(message.timestamp, groupConfig.group_timezone);
+export function buildCanonicalNotificationEvent(message: NotificationMessage): NotificationEvent {
   const notifId = (message.notif_id ?? `ntf_${randomTokenHex(12)}`).slice(0, 64);
   const dedupeKey = (
     message.dedupe_key ?? `${message.group_id}:${message.event}:${message.timestamp}`
   ).slice(0, 128);
   const title = message.title.slice(0, 120);
   const summary =
-    `${message.text}\n- Group: ${message.group_name} (${message.group_id})\n- Local Time: ${localTs}`.slice(
+    `${message.text}\n- Group: ${message.group_name} (${message.group_id})\n- Time (UTC): ${message.timestamp}`.slice(
       0,
       2000,
     );
@@ -1214,8 +1210,7 @@ export async function dispatchNotifications(
   const notifiers = groupConfig.notifiers ?? {};
   const groupId = message.group_id;
   const binding = parseGroupNotifierBinding(env, groupId);
-  const localTs = formatUtcInTimezone(message.timestamp, groupConfig.group_timezone);
-  const humanBody = `${message.text}\n时间：${localTs}`;
+  const humanBody = `${message.text}\n时间（UTC）：${formatUtcCompact(message.timestamp)}`;
   const tasks: Array<Promise<NotifyResult>> = [];
 
   // 1. WeCom Webhook
@@ -1416,7 +1411,7 @@ export async function dispatchNotifications(
         if (!resolvedUrl.value)
           return { channel: 'generic_webhook', ok: false, error: 'Missing Generic webhook URL' };
         try {
-          const canonicalPayload = buildCanonicalNotificationEvent(message, groupConfig);
+          const canonicalPayload = buildCanonicalNotificationEvent(message);
           const res = await fetchImpl(resolvedUrl.value, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -2306,7 +2301,7 @@ export async function runPoolLowAlerts(
         const winLabel = windowType === '5h' ? '5h' : '7d';
         const basisLabel = basis === 'official' ? '官方快照' : '估算消耗';
         const resetText = t.resetAtIso
-          ? `${formatCountdown(t.resetAtIso, nowMs)}（${formatUtcInTimezone(t.resetAtIso, groupConfig.group_timezone)}）`
+          ? `${formatCountdown(t.resetAtIso, nowMs)}（${formatUtcCompact(t.resetAtIso)}）`
           : '暂无官方重置时间';
         const severity: NotificationSeverity =
           triggeredThresholdPct <= 10 || remainingPct <= 10 ? 'urgent' : 'warning';

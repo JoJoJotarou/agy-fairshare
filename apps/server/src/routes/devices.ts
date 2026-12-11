@@ -1,4 +1,5 @@
-import { Hono } from 'hono';
+import { GROUP_OR_DEVICE_ID_RE } from '@agy-fairshare/shared';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { authenticateAny, randomTokenHex, sha256Hex, verifyCsrf } from '../auth.js';
 import { toUtcIso } from '../defaults.js';
@@ -9,15 +10,58 @@ import {
   parseJsonBody,
   rejectRevokedAdminSession,
   requireAdmin,
+  resolveMemberBinding,
   resolveTargetGroupId,
   type RouteDeps,
 } from '../middleware.js';
 import { buildBumpStateVersionStatements } from '../state.js';
-import type { DeviceRecord, Env, GroupStatus, MemberStatus } from '../types.js';
+import type { AuthContext, DeviceRecord, Env, GroupStatus, MemberStatus } from '../types.js';
 
 const RenameDeviceSchema = z.object({
   device_name: z.string().trim().min(1).max(64, 'device_name must be 1..64 chars'),
 });
+
+async function resolveMeDeviceScope(
+  c: Context<{ Bindings: Env }>,
+  auth: AuthContext,
+  missingBindingStatus: 400 | 403,
+): Promise<{ ok: true; groupId: string; userId: string } | { ok: false; response: Response }> {
+  const requestedGroupId = c.req.query('group_id')?.trim() || null;
+  if (requestedGroupId && !GROUP_OR_DEVICE_ID_RE.test(requestedGroupId)) {
+    return { ok: false, response: jsonError(c, 400, 'bad_request', 'Invalid group_id format') };
+  }
+  if (!auth.groupId && !requestedGroupId) {
+    return {
+      ok: false,
+      response: jsonError(
+        c,
+        missingBindingStatus,
+        missingBindingStatus === 400 ? 'bad_request' : 'forbidden',
+        'No member profile bound to current session',
+      ),
+    };
+  }
+  const groupRes = await resolveTargetGroupId(c.env.DB, auth, requestedGroupId);
+  if (!groupRes.ok) {
+    return {
+      ok: false,
+      response: jsonError(c, groupRes.status, groupRes.error, groupRes.message),
+    };
+  }
+  const binding = resolveMemberBinding(auth, groupRes.groupId);
+  if (!binding) {
+    return {
+      ok: false,
+      response: jsonError(
+        c,
+        missingBindingStatus,
+        missingBindingStatus === 400 ? 'bad_request' : 'forbidden',
+        'No member profile bound to current session',
+      ),
+    };
+  }
+  return { ok: true, groupId: binding.groupId, userId: binding.userId };
+}
 
 export function createDeviceRoutes(deps: RouteDeps) {
   const router = new Hono<{ Bindings: Env }>();
@@ -29,7 +73,19 @@ export function createDeviceRoutes(deps: RouteDeps) {
     if (!auth) {
       return jsonError(c, 401, 'unauthorized', 'Authentication required');
     }
-    if (!auth.groupId || !auth.userId) {
+    const requestedGroupId = c.req.query('group_id')?.trim() || null;
+    if (requestedGroupId && !GROUP_OR_DEVICE_ID_RE.test(requestedGroupId)) {
+      return jsonError(c, 400, 'bad_request', 'Invalid group_id format');
+    }
+    if (!auth.groupId && !requestedGroupId) {
+      return c.json({ devices: [], google_email: null });
+    }
+    const groupRes = await resolveTargetGroupId(c.env.DB, auth, requestedGroupId);
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+    const binding = resolveMemberBinding(auth, groupRes.groupId);
+    if (!binding) {
       return c.json({ devices: [], google_email: null });
     }
 
@@ -40,10 +96,10 @@ export function createDeviceRoutes(deps: RouteDeps) {
          WHERE group_id = ? AND user_id = ?
          ORDER BY last_seen_at DESC`,
       )
-        .bind(auth.groupId, auth.userId)
+        .bind(binding.groupId, binding.userId)
         .all<DeviceRecord>(),
       c.env.DB.prepare(`SELECT google_email FROM members WHERE group_id = ? AND user_id = ?`)
-        .bind(auth.groupId, auth.userId)
+        .bind(binding.groupId, binding.userId)
         .first<{ google_email: string | null }>(),
     ]);
 
@@ -72,9 +128,8 @@ export function createDeviceRoutes(deps: RouteDeps) {
     if (!verifyCsrf(c.req.raw)) {
       return jsonError(c, 403, 'csrf_rejected', 'Same-origin CSRF check failed');
     }
-    if (!auth.groupId || !auth.userId) {
-      return jsonError(c, 400, 'bad_request', 'No member profile bound to current session');
-    }
+    const scope = await resolveMeDeviceScope(c, auth, 400);
+    if (!scope.ok) return scope.response;
 
     const member = await c.env.DB.prepare(
       `SELECT m.user_id, m.google_email, m.status, g.status AS group_status
@@ -82,7 +137,7 @@ export function createDeviceRoutes(deps: RouteDeps) {
        JOIN groups g ON g.group_id = m.group_id
        WHERE m.group_id = ? AND m.user_id = ?`,
     )
-      .bind(auth.groupId, auth.userId)
+      .bind(scope.groupId, scope.userId)
       .first<{
         user_id: string;
         google_email: string | null;
@@ -103,10 +158,10 @@ export function createDeviceRoutes(deps: RouteDeps) {
        VALUES (?, ?, ?, ?)`,
     )
       .bind(
-        auth.groupId,
+        scope.groupId,
         `enroll:${enrollHash}`,
         JSON.stringify({
-          user_id: auth.userId,
+          user_id: scope.userId,
           expires_at: enrollCodeExpiresAt,
           created_at: nowIso,
         }),
@@ -115,8 +170,8 @@ export function createDeviceRoutes(deps: RouteDeps) {
       .run();
 
     return c.json({
-      group_id: auth.groupId,
-      user_id: auth.userId,
+      group_id: scope.groupId,
+      user_id: scope.userId,
       google_email: member.google_email ?? null,
       enroll_code: enrollCode,
       enroll_code_expires_at: enrollCodeExpiresAt,
@@ -136,9 +191,8 @@ export function createDeviceRoutes(deps: RouteDeps) {
     if (!verifyCsrf(c.req.raw)) {
       return jsonError(c, 403, 'csrf_rejected', 'Same-origin CSRF check failed');
     }
-    if (!auth.groupId || !auth.userId) {
-      return jsonError(c, 403, 'forbidden', 'No member profile bound to current session');
-    }
+    const scope = await resolveMeDeviceScope(c, auth, 403);
+    if (!scope.ok) return scope.response;
 
     const parsed = await parseJsonBody(c, RenameDeviceSchema);
     if (!parsed.ok) return parsed.response;
@@ -148,7 +202,7 @@ export function createDeviceRoutes(deps: RouteDeps) {
     const res = await c.env.DB.prepare(
       `UPDATE devices SET device_name = ? WHERE group_id = ? AND user_id = ? AND device_id = ?`,
     )
-      .bind(deviceName, auth.groupId, auth.userId, deviceId)
+      .bind(deviceName, scope.groupId, scope.userId, deviceId)
       .run();
 
     if ((res.meta?.changes ?? 0) === 0) {
@@ -171,20 +225,19 @@ export function createDeviceRoutes(deps: RouteDeps) {
     if (!verifyCsrf(c.req.raw)) {
       return jsonError(c, 403, 'csrf_rejected', 'Same-origin CSRF check failed');
     }
-    if (!auth.groupId || !auth.userId) {
-      return jsonError(c, 403, 'forbidden', 'No member profile bound to current session');
-    }
+    const scope = await resolveMeDeviceScope(c, auth, 403);
+    if (!scope.ok) return scope.response;
 
     const deviceId = c.req.param('device_id');
     const devExistsSql = ` AND EXISTS (SELECT 1 FROM devices WHERE group_id = ? AND user_id = ? AND device_id = ?)`;
-    const devExistsBinds = [auth.groupId, auth.userId, deviceId];
+    const devExistsBinds = [scope.groupId, scope.userId, deviceId];
     const batchRes = await c.env.DB.batch([
       c.env.DB.prepare(
         `UPDATE devices SET status = 'revoked' WHERE group_id = ? AND user_id = ? AND device_id = ?`,
-      ).bind(auth.groupId, auth.userId, deviceId),
+      ).bind(scope.groupId, scope.userId, deviceId),
       ...buildBumpStateVersionStatements(
         c.env.DB,
-        auth.groupId,
+        scope.groupId,
         nowIso,
         true,
         devExistsSql,

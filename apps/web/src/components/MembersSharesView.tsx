@@ -27,14 +27,17 @@ import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { type MessageKey, useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
-import type { GroupConfig, MemberRecord, MemberStatus, ShareMode } from '@/types';
+import type { GroupConfig, MemberRecord, MemberStatus, PersonRecord, ShareMode } from '@/types';
 import { buildEqualMemberShares, EMAIL_RE, normalizeMemberSharesTo100 } from '@/utils';
 
 interface MembersSharesViewProps {
   groupId: string;
   members: MemberRecord[];
+  persons?: PersonRecord[];
   groupConfig: GroupConfig;
   currentUserId?: string | null;
+  autoOpenAddNonce?: number;
+  onAutoOpenAddConsumed?: () => void;
   onRefresh: () => Promise<void>;
   notify: (msg: string) => void;
 }
@@ -61,8 +64,11 @@ function formatMemberMutationError(
 export function MembersSharesView({
   groupId,
   members,
+  persons = [],
   groupConfig,
   currentUserId,
+  autoOpenAddNonce = 0,
+  onAutoOpenAddConsumed,
   onRefresh,
   notify,
 }: MembersSharesViewProps) {
@@ -75,6 +81,8 @@ export function MembersSharesView({
 
   // Add member modal
   const [showAdd, setShowAdd] = useState(false);
+  const [addMode, setAddMode] = useState<'new' | 'existing'>('new');
+  const [addPersonId, setAddPersonId] = useState('');
   const [addName, setAddName] = useState('');
   const [addEmail, setAddEmail] = useState('');
   const [addIsAdmin, setAddIsAdmin] = useState(false);
@@ -96,13 +104,15 @@ export function MembersSharesView({
     null,
   );
   const [linkBusy, setLinkBusy] = useState(false);
+  const [revokingLinkMember, setRevokingLinkMember] = useState<MemberRecord | null>(null);
 
+  const addPersonLabelId = useId();
   const addNameId = useId();
   const addEmailId = useId();
   const addIsAdminId = useId();
   const editNameId = useId();
   const editEmailId = useId();
-  const editStatusId = useId();
+  const editStatusLabelId = useId();
   const editIsAdminId = useId();
 
   const visibleMembers = useMemo(() => {
@@ -126,21 +136,70 @@ export function MembersSharesView({
     : visibleMembers.length < MAX_FAMILY_MEMBERS;
   const mustAddAsAdmin = !hasAdmin && invitedCount >= MAX_INVITED_MEMBERS;
 
-  // Sync draft percentages whenever members or server share mode changes
-  useEffect(() => {
-    setShareMode(serverShareMode);
-    const next: Record<string, string> = {};
+  const availablePersons = useMemo(() => {
+    const activePersonIds = new Set<string>();
     for (const m of visibleMembers) {
-      if (m.status !== 'active') {
-        next[m.user_id] = '0';
-      } else {
-        const eff = m.effective_share_pct ?? 0;
-        next[m.user_id] = eff.toFixed(1);
-      }
+      if (m.person_id) activePersonIds.add(m.person_id);
+    }
+    return persons.filter((p) => !p.is_operator && !activePersonIds.has(p.person_id));
+  }, [persons, visibleMembers]);
+
+  const canLinkExisting = availablePersons.length > 0 && !mustAddAsAdmin;
+  const effectiveAddMode: 'new' | 'existing' = canLinkExisting ? addMode : 'new';
+  const selectedExistingPerson = useMemo(
+    () => availablePersons.find((p) => p.person_id === addPersonId) ?? availablePersons[0] ?? null,
+    [availablePersons, addPersonId],
+  );
+  const selectedExistingFreeEmails = useMemo(
+    () => (selectedExistingPerson?.emails ?? []).filter((e) => !e.active_group_id),
+    [selectedExistingPerson],
+  );
+  const existingPersonOptions = useMemo(
+    () =>
+      availablePersons.map((p) => {
+        const activeGroupCount = p.memberships.filter(
+          (m) => m.group_status === 'active' && m.status !== 'removed',
+        ).length;
+        const freeEmailCount = p.emails.filter((e) => !e.active_group_id).length;
+        return {
+          value: p.person_id,
+          label: p.display_name,
+          hint: t('members.personOptionHint', {
+            groups: activeGroupCount,
+            freeEmails: freeEmailCount,
+          }),
+        };
+      }),
+    [availablePersons, t],
+  );
+
+  const shareSyncKey = useMemo(
+    () =>
+      JSON.stringify({
+        mode: serverShareMode,
+        members: visibleMembers.map((m) => [
+          m.user_id,
+          m.status,
+          m.status !== 'active' ? '0' : (m.effective_share_pct ?? 0).toFixed(1),
+        ]),
+      }),
+    [serverShareMode, visibleMembers],
+  );
+
+  // Sync draft percentages only when server share mode or member share values change
+  useEffect(() => {
+    const parsed = JSON.parse(shareSyncKey) as {
+      mode: ShareMode;
+      members: Array<[string, MemberStatus, string]>;
+    };
+    setShareMode(parsed.mode);
+    const next: Record<string, string> = {};
+    for (const [userId, , pct] of parsed.members) {
+      next[userId] = pct;
     }
     setDraftPcts(next);
     setShareErr(null);
-  }, [members, serverShareMode]);
+  }, [shareSyncKey]);
 
   const draftSum = useMemo(() => {
     let sum = 0;
@@ -251,18 +310,54 @@ export function MembersSharesView({
     }
   }
 
+  function handleSelectExistingPerson(nextPersonId: string) {
+    setAddPersonId(nextPersonId);
+    const target = availablePersons.find((p) => p.person_id === nextPersonId) ?? null;
+    const firstFree = target?.emails.find((e) => !e.active_group_id)?.email ?? '';
+    setAddEmail(firstFree);
+    setAddErr(null);
+  }
+
+  function handleAddModeChange(nextMode: 'new' | 'existing') {
+    setAddMode(nextMode);
+    setAddErr(null);
+    if (nextMode === 'existing') {
+      const target =
+        availablePersons.find((p) => p.person_id === addPersonId) ?? availablePersons[0] ?? null;
+      setAddPersonId(target?.person_id ?? '');
+      const firstFree = target?.emails.find((e) => !e.active_group_id)?.email ?? '';
+      setAddEmail(firstFree);
+      setAddIsAdmin(false);
+    } else {
+      setAddEmail('');
+    }
+  }
+
   async function handleAddMember(e: FormEvent) {
     e.preventDefault();
-    const dn = addName.trim();
     const em = addEmail.trim().toLowerCase();
-    if (!dn) {
-      setAddErr(t('members.addErrName'));
-      return;
+
+    if (effectiveAddMode === 'existing') {
+      if (!selectedExistingPerson) {
+        setAddErr(t('members.addErrSelectPerson'));
+        return;
+      }
+      if (!em || !EMAIL_RE.test(em)) {
+        setAddErr(t('members.addErrEmail'));
+        return;
+      }
+    } else {
+      const dn = addName.trim();
+      if (!dn) {
+        setAddErr(t('members.addErrName'));
+        return;
+      }
+      if (!em || !EMAIL_RE.test(em)) {
+        setAddErr(t('members.addErrEmail'));
+        return;
+      }
     }
-    if (!em || !EMAIL_RE.test(em)) {
-      setAddErr(t('members.addErrEmail'));
-      return;
-    }
+
     setAddBusy(true);
     setAddErr(null);
     try {
@@ -279,32 +374,61 @@ export function MembersSharesView({
             )
           : 1.0;
 
-      const effectiveIsAdmin = !hasAdmin && (mustAddAsAdmin || addIsAdmin);
-      const res = await hubApi.createMember(groupId, {
-        display_name: dn,
-        google_email: em,
-        role: effectiveIsAdmin ? 'admin' : 'member',
-        status: 'active',
-        share_weight: initialWeight,
-        rotate_web_token: !effectiveIsAdmin,
-      });
-      // If group is in equal mode, automatically rebalance equal weights cleanly
-      if (serverShareMode === 'equal') {
-        await hubApi.saveGroupShares(groupId, { mode: 'equal' });
+      if (effectiveAddMode === 'existing' && selectedExistingPerson) {
+        await hubApi.createMember(groupId, {
+          person_id: selectedExistingPerson.person_id,
+          google_email: em,
+          role: 'member',
+          status: 'active',
+          share_weight: initialWeight,
+        });
+        if (serverShareMode === 'equal') {
+          await hubApi.saveGroupShares(groupId, { mode: 'equal' });
+        }
+        const linkedName = selectedExistingPerson.display_name;
+        setShowAdd(false);
+        setAddMode('new');
+        setAddPersonId('');
+        setAddName('');
+        setAddEmail('');
+        setAddIsAdmin(false);
+        await onRefresh();
+        notify(
+          serverShareMode === 'custom'
+            ? t('members.addedToastCustom', { name: linkedName })
+            : t('members.addedToast', { name: linkedName }),
+        );
+      } else {
+        const dn = addName.trim();
+        const effectiveIsAdmin = !hasAdmin && (mustAddAsAdmin || addIsAdmin);
+        const res = await hubApi.createMember(groupId, {
+          display_name: dn,
+          google_email: em,
+          role: effectiveIsAdmin ? 'admin' : 'member',
+          status: 'active',
+          share_weight: initialWeight,
+          rotate_web_token: !effectiveIsAdmin,
+        });
+        // If group is in equal mode, automatically rebalance equal weights cleanly
+        if (serverShareMode === 'equal') {
+          await hubApi.saveGroupShares(groupId, { mode: 'equal' });
+        }
+        setShowAdd(false);
+        setAddMode('new');
+        setAddPersonId('');
+        setAddName('');
+        setAddEmail('');
+        setAddIsAdmin(false);
+        await onRefresh();
+        if (!effectiveIsAdmin && res.web_login_url) {
+          setLinkModal({ member: res.member, url: res.web_login_url });
+        }
+        notify(
+          serverShareMode === 'custom'
+            ? t('members.addedToastCustom', { name: dn })
+            : t('members.addedToast', { name: dn }),
+        );
       }
-      setShowAdd(false);
-      setAddName('');
-      setAddEmail('');
-      setAddIsAdmin(false);
-      await onRefresh();
-      if (!effectiveIsAdmin && res.web_login_url) {
-        setLinkModal({ member: res.member, url: res.web_login_url });
-      }
-      notify(
-        serverShareMode === 'custom'
-          ? t('members.addedToastCustom', { name: dn })
-          : t('members.addedToast', { name: dn }),
-      );
     } catch (err) {
       setAddErr(formatMemberMutationError(err, t('members.addFailed'), t));
     } finally {
@@ -432,12 +556,28 @@ export function MembersSharesView({
   }
 
   function openAddModal() {
+    setAddMode('new');
+    setAddPersonId(availablePersons[0]?.person_id ?? '');
     setAddName('');
     setAddEmail('');
     setAddIsAdmin(!hasAdmin);
     setAddErr(null);
     setShowAdd(true);
   }
+
+  useEffect(() => {
+    if (autoOpenAddNonce <= 0) return;
+    if (canAddMember) {
+      setAddMode('new');
+      setAddPersonId(availablePersons[0]?.person_id ?? '');
+      setAddName('');
+      setAddEmail('');
+      setAddIsAdmin(!hasAdmin);
+      setAddErr(null);
+      setShowAdd(true);
+    }
+    onAutoOpenAddConsumed?.();
+  }, [autoOpenAddNonce, canAddMember, hasAdmin, availablePersons, onAutoOpenAddConsumed]);
 
   const seatSummaryText = hasAdmin
     ? canAddMember
@@ -523,16 +663,21 @@ export function MembersSharesView({
                 {addButtonLabel}
               </Button>
             }
-            className="rounded-xl border border-border bg-background"
+            className="rounded-xl bg-background/75 dark:bg-background/45"
           />
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-border bg-background">
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label={t('members.tableAria')}
+            className="overflow-x-auto rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
             <table className="w-full min-w-170 border-collapse text-left text-sm">
               <thead>
-                <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-                  <th className="px-4 py-2.5 font-medium">{t('members.colMember')}</th>
-                  <th className="px-4 py-2.5 font-medium">{t('members.colEmail')}</th>
-                  <th className="px-4 py-2.5 font-medium">
+                <tr className="text-xs font-medium text-muted-foreground">
+                  <th className="px-3 py-2 font-medium">{t('members.colMember')}</th>
+                  <th className="px-3 py-2 font-medium">{t('members.colEmail')}</th>
+                  <th className="px-3 py-2 font-medium">
                     <span className="inline-flex items-center gap-1">
                       <span>{t('members.colStatus')}</span>
                       <InfoTip
@@ -541,11 +686,11 @@ export function MembersSharesView({
                       />
                     </span>
                   </th>
-                  <th className="px-4 py-2.5 text-right font-medium">{t('members.colShare')}</th>
-                  <th className="px-4 py-2.5 text-right font-medium">{t('members.colActions')}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t('members.colShare')}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t('members.colActions')}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border">
+              <tbody>
                 {visibleMembers.map((m) => {
                   const isActive = m.status === 'active';
                   const isMe = Boolean(currentUserId && m.user_id === currentUserId);
@@ -555,8 +700,8 @@ export function MembersSharesView({
                       : (draftPcts[m.user_id] ?? '0.0');
 
                   return (
-                    <tr key={m.user_id} className="transition-colors hover:bg-muted/40">
-                      <td className="px-4 py-3 font-semibold text-foreground">
+                    <tr key={m.user_id} className="transition-colors hover:bg-secondary/65">
+                      <td className="px-3 py-2.5 font-semibold text-foreground first:rounded-l-xl">
                         <div className="flex items-center gap-2.5">
                           <UserAvatar name={m.display_name} size="sm" />
                           <div className="flex min-w-0 items-center gap-1.5">
@@ -574,7 +719,7 @@ export function MembersSharesView({
                           </div>
                         </div>
                       </td>
-                      <td className="px-4 py-3">
+                      <td className="px-3 py-2.5">
                         {m.google_email ? (
                           <span className="mono text-xs text-muted-foreground">
                             {m.google_email}
@@ -583,12 +728,12 @@ export function MembersSharesView({
                           <Badge variant="warning">{t('members.emailUnbound')}</Badge>
                         )}
                       </td>
-                      <td className="px-4 py-3">
+                      <td className="px-3 py-2.5">
                         <Badge variant={isActive ? 'success' : 'muted'}>
                           {memberStatusLabel(m)}
                         </Badge>
                       </td>
-                      <td className="px-4 py-3 text-right">
+                      <td className="px-3 py-2.5 text-right">
                         {shareMode === 'custom' && isActive ? (
                           <div className="inline-flex justify-end">
                             <NumberInput
@@ -604,7 +749,7 @@ export function MembersSharesView({
                               step={0.1}
                               suffix="%"
                               compact
-                              className="w-24"
+                              className="w-24 bg-background dark:bg-secondary/80"
                               ariaLabel={t('members.shareAria', { name: m.display_name })}
                             />
                           </div>
@@ -612,7 +757,7 @@ export function MembersSharesView({
                           <span className="tnum font-medium text-foreground">{displayPct}%</span>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-right">
+                      <td className="px-3 py-2.5 text-right last:rounded-r-xl">
                         <div className="inline-flex items-center justify-end gap-1">
                           {m.role !== 'admin' && (
                             <ActionIconButton
@@ -639,7 +784,7 @@ export function MembersSharesView({
         )}
 
         {shareMode === 'custom' && (activeMembers.length > 0 || hasShareChanges) && (
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-secondary/55 px-4 py-3">
             {activeMembers.length > 0 ? (
               <div
                 className={cn('text-sm', isCustomSumValid ? 'text-success' : 'text-destructive')}
@@ -697,64 +842,164 @@ export function MembersSharesView({
           <form onSubmit={handleAddMember} className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <DialogBody className="flex flex-col gap-4">
               {hasAdmin && (
-                <p className="rounded-xl border border-border bg-muted/40 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                <p className="rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
                   {t('members.inviteSeatsHint', { count: remainingInvites })}
                 </p>
               )}
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor={addNameId} className="text-xs font-medium text-muted-foreground">
-                  {t('members.nameLabel')}
-                </label>
-                <Input
-                  id={addNameId}
-                  type="text"
-                  value={addName}
-                  onChange={(e) => setAddName(e.target.value)}
-                  placeholder="Bob"
-                  maxLength={32}
-                  autoFocus
-                />
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor={addEmailId} className="text-xs font-medium text-muted-foreground">
-                  {t('members.emailLabel')}
-                </label>
-                <Input
-                  id={addEmailId}
-                  type="email"
-                  value={addEmail}
-                  onChange={(e) => setAddEmail(e.target.value)}
-                  placeholder="bob@gmail.com"
-                />
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  {t('members.emailHint')}
-                </p>
-              </div>
-              {!hasAdmin && (
-                <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
-                  <div className="min-w-0 flex-1">
-                    <label
-                      htmlFor={addIsAdminId}
-                      className="cursor-pointer text-sm font-medium text-foreground"
+
+              {canLinkExisting && (
+                <Tabs
+                  value={effectiveAddMode}
+                  onValueChange={(next) => {
+                    if (next === 'new' || next === 'existing') {
+                      handleAddModeChange(next);
+                    }
+                  }}
+                >
+                  <TabsList aria-label={t('members.addModeAria')} className="w-full">
+                    <TabsTrigger value="new" className="flex-1">
+                      {t('members.addModeNew')}
+                    </TabsTrigger>
+                    <TabsTrigger value="existing" className="flex-1">
+                      {t('members.addModeExisting')}
+                    </TabsTrigger>
+                  </TabsList>
+                </Tabs>
+              )}
+
+              {effectiveAddMode === 'existing' ? (
+                <>
+                  <div className="flex flex-col gap-1.5">
+                    <span
+                      id={addPersonLabelId}
+                      className="w-fit text-xs font-medium text-muted-foreground"
                     >
-                      {t('members.setAsManager')}
+                      {t('members.selectPersonLabel')}
+                    </span>
+                    <SimpleSelect
+                      value={selectedExistingPerson?.person_id ?? ''}
+                      options={existingPersonOptions}
+                      onValueChange={handleSelectExistingPerson}
+                      ariaLabel={t('members.selectPersonAria')}
+                      ariaLabelledBy={addPersonLabelId}
+                      placeholder={t('members.selectPersonPlaceholder')}
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor={addEmailId}
+                      className="w-fit text-xs font-medium text-muted-foreground"
+                    >
+                      {t('members.emailLabel')}
                     </label>
-                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                      {mustAddAsAdmin
-                        ? t('members.setAsManagerForcedHint')
-                        : t('members.setAsManagerHint')}
+                    <Input
+                      id={addEmailId}
+                      type="email"
+                      value={addEmail}
+                      onChange={(e) => setAddEmail(e.target.value)}
+                      placeholder="bob@gmail.com"
+                    />
+                    {selectedExistingFreeEmails.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <span className="text-xs text-muted-foreground">
+                          {t('members.availableEmailsLabel')}
+                        </span>
+                        {selectedExistingFreeEmails.map((item) => {
+                          const isSelected = addEmail.trim().toLowerCase() === item.email;
+                          return (
+                            <Button
+                              key={item.email}
+                              type="button"
+                              size="xs"
+                              variant={isSelected ? 'pill-toggle-active' : 'surface-chip'}
+                              onClick={() => {
+                                setAddEmail(item.email);
+                                if (addErr) setAddErr(null);
+                              }}
+                            >
+                              <span className="mono">{item.email}</span>
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t('members.existingEmailHint')}
                     </p>
                   </div>
-                  <Switch
-                    id={addIsAdminId}
-                    size="sm"
-                    checked={mustAddAsAdmin ? true : addIsAdmin}
-                    disabled={mustAddAsAdmin}
-                    onCheckedChange={(checked) => setAddIsAdmin(mustAddAsAdmin ? true : checked)}
-                    className="mt-0.5 shrink-0"
-                  />
-                </div>
+
+                  <p className="rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                    {t('members.existingLinkReuseNote')}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor={addNameId}
+                      className="w-fit text-xs font-medium text-muted-foreground"
+                    >
+                      {t('members.nameLabel')}
+                    </label>
+                    <Input
+                      id={addNameId}
+                      type="text"
+                      value={addName}
+                      onChange={(e) => setAddName(e.target.value)}
+                      placeholder="Bob"
+                      maxLength={32}
+                      autoFocus
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor={addEmailId}
+                      className="w-fit text-xs font-medium text-muted-foreground"
+                    >
+                      {t('members.emailLabel')}
+                    </label>
+                    <Input
+                      id={addEmailId}
+                      type="email"
+                      value={addEmail}
+                      onChange={(e) => setAddEmail(e.target.value)}
+                      placeholder="bob@gmail.com"
+                    />
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {t('members.emailHint')}
+                    </p>
+                  </div>
+                  {!hasAdmin && (
+                    <div className="flex items-start justify-between gap-3 rounded-xl bg-muted/60 px-3.5 py-3">
+                      <div className="min-w-0 flex-1">
+                        <label
+                          htmlFor={addIsAdminId}
+                          className="cursor-pointer text-sm font-medium text-foreground"
+                        >
+                          {t('members.setAsManager')}
+                        </label>
+                        <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                          {mustAddAsAdmin
+                            ? t('members.setAsManagerForcedHint')
+                            : t('members.setAsManagerHint')}
+                        </p>
+                      </div>
+                      <Switch
+                        id={addIsAdminId}
+                        size="sm"
+                        checked={mustAddAsAdmin ? true : addIsAdmin}
+                        disabled={mustAddAsAdmin}
+                        onCheckedChange={(checked) =>
+                          setAddIsAdmin(mustAddAsAdmin ? true : checked)
+                        }
+                        className="mt-0.5 shrink-0"
+                      />
+                    </div>
+                  )}
+                </>
               )}
+
               {addErr && (
                 <div
                   role="alert"
@@ -774,12 +1019,23 @@ export function MembersSharesView({
               >
                 {t('members.addCancel')}
               </Button>
-              <Button type="submit" size="sm" disabled={addBusy || addName.trim().length === 0}>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={
+                  addBusy ||
+                  (effectiveAddMode === 'existing'
+                    ? !selectedExistingPerson || addEmail.trim().length === 0
+                    : addName.trim().length === 0)
+                }
+              >
                 {addBusy
                   ? t('members.addBusy')
-                  : !hasAdmin && (mustAddAsAdmin || addIsAdmin)
-                    ? t('members.addManagerSubmit')
-                    : t('members.addAndLink')}
+                  : effectiveAddMode === 'existing'
+                    ? t('members.addExistingSubmit')
+                    : !hasAdmin && (mustAddAsAdmin || addIsAdmin)
+                      ? t('members.addManagerSubmit')
+                      : t('members.addAndLink')}
               </Button>
             </DialogFooter>
           </form>
@@ -803,12 +1059,15 @@ export function MembersSharesView({
           >
             <DialogBody className="flex flex-col gap-4">
               {editing?.role === 'admin' && (
-                <div className="rounded-xl border border-border bg-muted/40 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                <div className="rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
                   {t('members.editManagerBanner')}
                 </div>
               )}
               <div className="flex flex-col gap-1.5">
-                <label htmlFor={editNameId} className="text-xs font-medium text-muted-foreground">
+                <label
+                  htmlFor={editNameId}
+                  className="w-fit text-xs font-medium text-muted-foreground"
+                >
                   {t('members.nameLabel')}
                 </label>
                 <Input
@@ -821,7 +1080,10 @@ export function MembersSharesView({
                 />
               </div>
               <div className="flex flex-col gap-1.5">
-                <label htmlFor={editEmailId} className="text-xs font-medium text-muted-foreground">
+                <label
+                  htmlFor={editEmailId}
+                  className="w-fit text-xs font-medium text-muted-foreground"
+                >
                   {t('members.emailLabel')}
                 </label>
                 <Input
@@ -833,11 +1095,13 @@ export function MembersSharesView({
                 />
               </div>
               <div className="flex flex-col gap-1.5">
-                <label htmlFor={editStatusId} className="text-xs font-medium text-muted-foreground">
+                <span
+                  id={editStatusLabelId}
+                  className="w-fit text-xs font-medium text-muted-foreground"
+                >
                   {t('members.statusLabel')}
-                </label>
+                </span>
                 <SimpleSelect
-                  id={editStatusId}
                   value={editStatus}
                   options={
                     editing?.role === 'admin'
@@ -860,10 +1124,11 @@ export function MembersSharesView({
                   }
                   onValueChange={(val) => setEditStatus(val as MemberStatus)}
                   ariaLabel={t('members.statusAria')}
+                  ariaLabelledBy={editStatusLabelId}
                 />
               </div>
               {editing?.role === 'member' && !hasAdmin && (
-                <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
+                <div className="flex items-start justify-between gap-3 rounded-xl bg-muted/60 px-3.5 py-3">
                   <div className="min-w-0 flex-1">
                     <label
                       htmlFor={editIsAdminId}
@@ -945,9 +1210,12 @@ export function MembersSharesView({
               <strong className="text-foreground">{t('members.linkAmount')}</strong>
               {t('members.linkDescPost')}
             </p>
+            <p className="rounded-xl bg-muted/60 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
+              {t('members.linkGlobalScopeNote')}
+            </p>
 
             {linkModal?.url ? (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-muted py-2 pr-2 pl-3">
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-muted py-2 pr-2 pl-3">
                 <code className="mono min-w-0 flex-1 overflow-x-auto text-xs text-foreground">
                   {linkModal.url}
                 </code>
@@ -962,7 +1230,7 @@ export function MembersSharesView({
                 />
               </div>
             ) : (
-              <div className="rounded-xl border border-border bg-muted/70 px-3.5 py-3 text-xs leading-relaxed text-muted-foreground">
+              <div className="rounded-xl bg-muted/70 px-3.5 py-3 text-xs leading-relaxed text-muted-foreground">
                 {linkModal?.member.has_web_link
                   ? t('members.linkHidden')
                   : t('members.linkDisabled')}
@@ -975,7 +1243,9 @@ export function MembersSharesView({
                 type="button"
                 variant="destructive"
                 size="sm"
-                onClick={() => linkModal && handleRevokeLink(linkModal.member)}
+                onClick={() => {
+                  if (linkModal) setRevokingLinkMember(linkModal.member);
+                }}
                 disabled={linkBusy}
               >
                 {t('members.revokeLink')}
@@ -1014,6 +1284,24 @@ export function MembersSharesView({
         busy={editBusy}
         onConfirm={confirmDeleteMember}
         onCancel={() => setDeletingMember(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(revokingLinkMember)}
+        title={t('members.revokeLinkConfirmTitle', {
+          name: revokingLinkMember?.display_name ?? '',
+        })}
+        description={t('members.revokeLinkConfirmDesc')}
+        confirmLabel={t('members.revokeLinkConfirmBtn')}
+        danger
+        busy={linkBusy}
+        onConfirm={async () => {
+          if (!revokingLinkMember) return;
+          const target = revokingLinkMember;
+          await handleRevokeLink(target);
+          setRevokingLinkMember(null);
+        }}
+        onCancel={() => setRevokingLinkMember(null)}
       />
     </div>
   );

@@ -38,6 +38,91 @@ describe('i18n foundation', () => {
   it('translate resolves localized messages with interpolation', () => {
     expect(translate('zh-CN', 'nav.overview')).toBe('总览');
     expect(translate('en', 'nav.overview')).toBe('Overview');
+    expect(translate('zh-CN', 'nav.groupSettings')).toBe('常规');
+    expect(translate('en', 'nav.groupSettings')).toBe('General');
+    expect(translate('zh-CN', 'overview.fairness.title')).toBe('成员配额');
+    expect(translate('en', 'overview.fairness.title')).toBe('Member quotas');
     expect(translate('en', 'header.group.memberCount', { count: 4 })).toBe('4 members');
+    expect(translate('zh-CN', 'overview.hero.personalTitle', { win: '5H' })).toBe('个人可用 · 5H');
+    expect(translate('en', 'overview.hero.personalTitle', { win: '7D' })).toBe('Personal · 7D');
+    expect(translate('zh-CN', 'overview.hero.groupPoolTitle', { win: '5H' })).toBe('全池水位 · 5H');
+    expect(translate('en', 'overview.hero.groupPoolTitle', { win: '7D' })).toBe('Shared Pool · 7D');
+    expect(translate('zh-CN', 'overview.hero.poolShare')).toBe('占全池');
+    expect(translate('en', 'overview.hero.poolShare')).toBe('Of pool');
+    expect(translate('zh-CN', 'nav.sectionGroupAdmin')).toBe('家庭组管理');
+    expect(translate('en', 'nav.sectionGroupAdmin')).toBe('Family Group');
+    expect(translate('zh-CN', 'nav.sectionGlobal')).toBe('全局');
+    expect(translate('en', 'nav.sectionGlobal')).toBe('Global');
+    expect(translate('zh-CN', 'nav.people')).toBe('人员管理');
+    expect(translate('en', 'nav.people')).toBe('People');
+    expect(translate('zh-CN', 'nav.groupDevices')).toBe('成员设备');
+    expect(translate('en', 'nav.groupDevices')).toBe('Member Devices');
+    expect(translate('zh-CN', 'sidebar.shareBadgeFull', { pct: '16.7%' })).toBe('占比 16.7%');
+    expect(translate('en', 'sidebar.shareBadgeFull', { pct: '16.7%' })).toBe('Share 16.7%');
+    expect(translate('zh-CN', 'sidebar.shareBadgeTitle', { pct: '16.7%' })).toBe(
+      '当前家庭组配额占比 16.7%（5H 与 7D 共用）',
+    );
+    expect(translate('en', 'sidebar.shareBadgeTitle', { pct: '16.7%' })).toBe(
+      'Family quota share: 16.7% (applies to 5H & 7D)',
+    );
+    expect(translate('zh-CN', 'sidebar.shareBadgePaused')).toBe('已暂停');
+    expect(translate('en', 'sidebar.shareBadgePaused')).toBe('Paused');
+    expect(translate('zh-CN', 'events.table.tokens')).toBe('Token（输入 / 缓读 / 输出）');
+    expect(translate('en', 'events.table.tokens')).toBe('Tokens (Input / Cache / Output)');
+    expect(
+      translate('zh-CN', 'events.mobileTokens', { input: '1K', cache: '2K', output: '300' }),
+    ).toBe('输入 1K · 缓读 2K · 输出 300');
+    expect(
+      translate('zh-CN', 'events.mobileTokensWithWrite', {
+        input: '1K',
+        cache: '2K',
+        output: '300',
+        write: '50',
+      }),
+    ).toBe('输入 1K · 缓读 2K · 输出 300 · 缓写 50');
+    expect(translate('zh-CN', 'breakdown.kpi.share7dUsed', { pct: '42.3' })).toBe(
+      '7D 份额已用 42.3%',
+    );
+    expect(translate('en', 'breakdown.kpi.share7dUsed', { pct: '42.3' })).toBe(
+      '7D share used 42.3%',
+    );
+    expect(translate('zh-CN', 'breakdown.kpi.share7dAgreedTip', { pct: '16.7%' })).toBe(
+      '约定份额 16.7%',
+    );
+    expect(translate('en', 'breakdown.kpi.share7dAgreedTip', { pct: '16.7%' })).toBe(
+      'Agreed share 16.7%',
+    );
+    expect(translate('zh-CN', 'header.group.emptyLabel')).toBe('暂无家庭组');
+    expect(translate('en', 'header.group.emptyLabel')).toBe('No groups');
+    expect(translate('zh-CN', 'header.group.emptyListHint')).toBe('暂无活跃家庭组，点击下方新建');
+    expect(translate('en', 'header.group.emptyListHint')).toBe('No active groups yet');
+    expect(translate('zh-CN', 'header.group.switchEmptyAria')).toBe('管理家庭组（当前暂无家庭组）');
+    expect(translate('en', 'header.group.switchEmptyAria')).toBe('Manage family groups (none yet)');
+    expect(translate('zh-CN', 'overview.hero.windowQuota')).toBe('本窗计额');
+    expect(translate('en', 'overview.hero.windowQuota')).toBe('Window quota');
+    expect(translate('zh-CN', 'overview.hero.notePoolSqueezed')).toBe(
+      '全组共享池剩余偏紧，当前可用额度受全池余量限制。',
+    );
+    expect(translate('en', 'overview.hero.notePoolSqueezed')).toBe(
+      'Shared pool remaining is tight; available quota is pool-constrained.',
+    );
+    expect(translate('zh-CN', 'overview.hero.notePoolSqueezedUncertain')).toBe(
+      '受全池余量限制（含未同步差额或预设估算），可用额已收紧。',
+    );
+    expect(translate('en', 'overview.hero.notePoolSqueezedUncertain')).toBe(
+      'Constrained by shared pool remaining (unsynced gap or preset estimate).',
+    );
+    expect(translate('zh-CN', 'overview.hero.notePoolSqueezed5h')).toBe(
+      '受 7D 可用余量限制，当前 5H 额度同步收紧。',
+    );
+    expect(translate('en', 'overview.hero.notePoolSqueezed5h')).toBe(
+      'Capped by 7D remaining; 5H headroom narrowed accordingly.',
+    );
+    expect(translate('zh-CN', 'overview.hero.notePoolSqueezed5hUncertain')).toBe(
+      '受 7D 余量限制（含未同步差额或预设估算），5H 同步收紧。',
+    );
+    expect(translate('en', 'overview.hero.notePoolSqueezed5hUncertain')).toBe(
+      'Capped by 7D remaining (unsynced gap or preset estimate).',
+    );
   });
 });

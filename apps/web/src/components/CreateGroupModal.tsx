@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useId, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
-import { DialogBody, InfoTip, SimpleSelect } from '@/components/shared/AppPrimitives';
+import { DialogBody, InfoTip, SimpleSelect, UserAvatar } from '@/components/shared/AppPrimitives';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -17,23 +17,19 @@ import { EMAIL_RE, PLAN_TIER_OPTIONS } from '@/utils';
 
 export interface CreateGroupModalProps {
   open?: boolean;
+  operatorDisplayName?: string | null;
+  operatorNamed?: boolean;
+  operatorFreeEmails?: string[];
   onClose: () => void;
   onCreated: (group: GroupSummary) => void;
   notify: (msg: string) => void;
 }
 
-function detectDefaultTimezone(): string {
-  try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (tz && tz.trim().length > 0) return tz.trim();
-  } catch {
-    // ignore Intl errors in restricted environments
-  }
-  return 'Asia/Shanghai';
-}
-
 export function CreateGroupModal({
   open = true,
+  operatorDisplayName = null,
+  operatorNamed = false,
+  operatorFreeEmails = [],
   onClose,
   onCreated,
   notify,
@@ -48,6 +44,7 @@ export function CreateGroupModal({
   const [err, setErr] = useState<string | null>(null);
 
   const nameId = useId();
+  const planLabelId = useId();
   const selfNameId = useId();
   const selfEmailId = useId();
   const managerUsesQuotaId = useId();
@@ -57,12 +54,16 @@ export function CreateGroupModal({
     if (open) {
       setName('');
       setPlanTier('ultra_20x');
-      setSelfName(t('modals.create.selfNameDefault'));
+      setSelfName(
+        operatorNamed && operatorDisplayName?.trim()
+          ? operatorDisplayName.trim()
+          : t('modals.create.selfNameDefault'),
+      );
       setSelfEmail('');
       setManagerUsesQuota(true);
       setErr(null);
     }
-  }, [open]);
+  }, [open, operatorNamed, operatorDisplayName, t]);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -72,7 +73,7 @@ export function CreateGroupModal({
       return;
     }
     const cleanSelfName = selfName.trim();
-    if (!cleanSelfName) {
+    if (!operatorNamed && !cleanSelfName) {
       setErr(t('modals.create.errSelfName'));
       return;
     }
@@ -88,9 +89,8 @@ export function CreateGroupModal({
       const res = await hubApi.createGroup({
         name: cleanName,
         plan_tier: planTier,
-        group_timezone: detectDefaultTimezone(),
         initial_member: {
-          display_name: cleanSelfName,
+          ...(!operatorNamed ? { display_name: cleanSelfName } : {}),
           google_email: cleanSelfEmail,
           role: 'admin',
           status: managerUsesQuota ? 'active' : 'paused',
@@ -119,7 +119,7 @@ export function CreateGroupModal({
         <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <DialogBody className="flex flex-col gap-4">
             <div className="flex flex-col gap-1.5">
-              <label htmlFor={nameId} className="text-xs font-medium text-muted-foreground">
+              <label htmlFor={nameId} className="w-fit text-xs font-medium text-muted-foreground">
                 {t('modals.create.nameLabel')}
               </label>
               <Input
@@ -136,7 +136,7 @@ export function CreateGroupModal({
 
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center gap-1.5">
-                <span className="text-xs font-medium text-muted-foreground">
+                <span id={planLabelId} className="w-fit text-xs font-medium text-muted-foreground">
                   {t('modals.create.planLabel')}
                 </span>
                 <InfoTip
@@ -149,6 +149,7 @@ export function CreateGroupModal({
                 options={PLAN_TIER_OPTIONS}
                 onValueChange={(val) => setPlanTier(val as PlanTier)}
                 ariaLabel={t('modals.create.planAria')}
+                ariaLabelledBy={planLabelId}
               />
             </div>
 
@@ -161,38 +162,99 @@ export function CreateGroupModal({
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="flex flex-col gap-1.5">
-                  <label htmlFor={selfNameId} className="text-xs font-medium text-muted-foreground">
-                    {t('modals.create.selfNameLabel')}
-                  </label>
-                  <Input
-                    id={selfNameId}
-                    type="text"
-                    value={selfName}
-                    onChange={(e) => setSelfName(e.target.value)}
-                    placeholder={t('modals.create.selfNamePlaceholder')}
-                    maxLength={32}
-                    required
-                  />
+              {operatorNamed ? (
+                <div className="flex flex-col gap-3">
+                  <div className="flex items-center justify-between gap-3 rounded-xl bg-muted/50 px-3.5 py-2.5">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <UserAvatar size="xs" name={operatorDisplayName} isAdmin showAdminBadge />
+                      <span className="truncate text-sm font-medium text-foreground">
+                        {operatorDisplayName || t('header.account.admin')}
+                      </span>
+                    </div>
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {t('modals.create.reusingGlobalNameHint')}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor={selfEmailId}
+                      className="w-fit text-xs font-medium text-muted-foreground"
+                    >
+                      {t('modals.create.emailLabel')}
+                    </label>
+                    <Input
+                      id={selfEmailId}
+                      type="email"
+                      value={selfEmail}
+                      onChange={(e) => setSelfEmail(e.target.value)}
+                      placeholder="me@gmail.com"
+                      required
+                    />
+                  </div>
                 </div>
-                <div className="flex flex-col gap-1.5">
-                  <label
-                    htmlFor={selfEmailId}
-                    className="text-xs font-medium text-muted-foreground"
-                  >
-                    {t('modals.create.emailLabel')}
-                  </label>
-                  <Input
-                    id={selfEmailId}
-                    type="email"
-                    value={selfEmail}
-                    onChange={(e) => setSelfEmail(e.target.value)}
-                    placeholder="me@gmail.com"
-                    required
-                  />
+              ) : (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor={selfNameId}
+                      className="w-fit text-xs font-medium text-muted-foreground"
+                    >
+                      {t('modals.create.selfNameLabel')}
+                    </label>
+                    <Input
+                      id={selfNameId}
+                      type="text"
+                      value={selfName}
+                      onChange={(e) => setSelfName(e.target.value)}
+                      placeholder={t('modals.create.selfNamePlaceholder')}
+                      maxLength={32}
+                      required
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor={selfEmailId}
+                      className="w-fit text-xs font-medium text-muted-foreground"
+                    >
+                      {t('modals.create.emailLabel')}
+                    </label>
+                    <Input
+                      id={selfEmailId}
+                      type="email"
+                      value={selfEmail}
+                      onChange={(e) => setSelfEmail(e.target.value)}
+                      placeholder="me@gmail.com"
+                      required
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
+
+              {operatorFreeEmails.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs text-muted-foreground">
+                    {t('modals.create.freeEmailsLabel')}
+                  </span>
+                  {operatorFreeEmails.map((email) => {
+                    const isSelected = selfEmail.trim().toLowerCase() === email;
+                    return (
+                      <Button
+                        key={email}
+                        type="button"
+                        size="xs"
+                        variant={isSelected ? 'pill-toggle-active' : 'surface-chip'}
+                        onClick={() => {
+                          setSelfEmail(email);
+                          if (err) setErr(null);
+                        }}
+                      >
+                        <span className="mono">{email}</span>
+                      </Button>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-3">
                 <div className="min-w-0 flex-1">

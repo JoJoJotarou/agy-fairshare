@@ -11,6 +11,8 @@ import {
 export const UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 export const SCHEMA_VER_RE = /^2\.[0-9]+\.[0-9]+$/;
 export const USER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const PERSON_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+export const OPERATOR_PERSON_ID = 'operator';
 export const GROUP_OR_DEVICE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const EVENT_ID_RE = /^[0-9a-f]{64}$/;
 export const BATCH_ID_RE = /^[a-zA-Z0-9._:-]+$/;
@@ -21,15 +23,6 @@ export function isValidUtcIso(val: unknown): val is string {
   const ms = Date.parse(val);
   if (!Number.isFinite(ms)) return false;
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z') === val;
-}
-
-export function isValidIanaTimezone(tz: unknown): tz is string {
-  if (typeof tz !== 'string' || tz.length < 1 || tz.length > 64) return false;
-  try {
-    return Boolean(new Intl.DateTimeFormat('en-US', { timeZone: tz }));
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -150,15 +143,25 @@ export const UtcIsoSchema = z
 
 export const SchemaVersionSchema = z.string().regex(SCHEMA_VER_RE, 'Must match 2.x.y');
 
-export const IanaTimezoneSchema = z
-  .string()
-  .min(1)
-  .max(64)
-  .refine(isValidIanaTimezone, 'Must be a valid IANA timezone');
+export const MAX_BREAKDOWN_HISTORY_CYCLES = 12;
+export const BreakdownCycleSchema = z.number().int().min(-MAX_BREAKDOWN_HISTORY_CYCLES).max(0);
+
+export const ThemePreferenceSchema = z.enum(['system', 'light', 'dark']);
+export const LocalePreferenceSchema = z.enum(['zh-CN', 'en']);
+
+export const UserPreferencesPatchSchema = z.strictObject({
+  locale: LocalePreferenceSchema.nullable().optional(),
+  theme: ThemePreferenceSchema.nullable().optional(),
+});
+
+export const UpdateMeProfileInputSchema = z.strictObject({
+  display_name: z.string().trim().min(1).max(32).optional(),
+  group_id: z.string().regex(GROUP_OR_DEVICE_ID_RE).optional(),
+  preferences: UserPreferencesPatchSchema.optional(),
+});
 
 export const PoolIdSchema = z.enum(['gemini', '3p']);
 export const WindowTypeSchema = z.enum(['5h', '7d']);
-export const BreakdownRangeSchema = z.enum(['5h', 'today', '7d', '30d']);
 export const PlanTierSchema = z.enum(['pro_1x', 'ultra_5x', 'ultra_20x']);
 export const ShareModeSchema = z.enum(['equal', 'custom']);
 export const GroupStatusSchema = z.enum(['active', 'archived']);
@@ -221,7 +224,8 @@ export const ErrorCodeSchema = z.enum([
 ]);
 
 /**
- * Normalize legacy D1 plan_tier values (e.g. historical 'custom') to a supported tier.
+ * Trim and lowercase a raw Google email input, returning null for blank/empty values
+ * or an error when the value is not a valid email address.
  */
 export function normalizeGoogleEmail(
   raw: unknown,
@@ -388,7 +392,6 @@ export const GroupConfigSchema = z.object({
     .string()
     .max(64)
     .refine((s) => s.trim().length >= 1, 'group_name must be 1..64 non-blank characters'),
-  group_timezone: IanaTimezoneSchema,
   plan_tier: PlanTierSchema,
   share_mode: ShareModeSchema.optional(),
   fairness: FairnessConfigSchema,
@@ -492,9 +495,28 @@ const OptionalGoogleEmailSchema = z
 export const MAX_FAMILY_MEMBERS = 6;
 export const MAX_INVITED_MEMBERS = 5;
 
+const RequiredGoogleEmailSchema = z.string().refine((raw) => {
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.length > 0 && trimmed.length <= 254 && EMAIL_RE.test(trimmed);
+}, 'Invalid google_email format');
+
+export const CreatePersonInputSchema = z.strictObject({
+  display_name: z.string().trim().min(1).max(32),
+  emails: z.array(RequiredGoogleEmailSchema).max(20).optional(),
+  issue_web_link: z.boolean().optional(),
+});
+
+export const UpdatePersonInputSchema = z.strictObject({
+  display_name: z.string().trim().min(1).max(32).optional(),
+  add_emails: z.array(RequiredGoogleEmailSchema).max(20).optional(),
+  remove_emails: z.array(RequiredGoogleEmailSchema).max(20).optional(),
+  rotate_web_token: z.boolean().optional(),
+});
+
 export const InitialMemberInputSchema = z.object({
   user_id: z.union([z.literal(''), z.string().trim().regex(USER_ID_RE)]).nullish(),
-  display_name: z.string().trim().min(1).max(32),
+  person_id: z.union([z.literal(''), z.string().trim().regex(PERSON_ID_RE)]).nullish(),
+  display_name: z.string().trim().min(1).max(32).optional(),
   google_email: OptionalGoogleEmailSchema,
   role: z.literal('admin').optional(),
   status: z.enum(['active', 'paused']).optional(),
@@ -506,7 +528,6 @@ export const CreateGroupInputSchema = z
     name: z.string().trim().min(1).max(64).optional(),
     group_name: z.string().trim().min(1).max(64).optional(),
     plan_tier: PlanTierSchema.optional(),
-    group_timezone: IanaTimezoneSchema.optional(),
     initial_member: InitialMemberInputSchema,
   })
   .refine((d) => Boolean(d.name || d.group_name), {
@@ -519,24 +540,29 @@ export const UpdateGroupInputSchema = z.object({
   group_name: z.string().trim().min(1).max(64).optional(),
   plan_tier: PlanTierSchema.optional(),
   status: GroupStatusSchema.optional(),
-  group_timezone: IanaTimezoneSchema.optional(),
   share_mode: ShareModeSchema.optional(),
   retention_days: z.number().int().min(7).max(90).optional(),
   fairness: FairnessConfigBaseSchema.partial().optional(),
   notifiers: NotifiersConfigSchema.optional(),
 });
 
-export const CreateMemberInputSchema = z.object({
-  group_id: z.string().regex(GROUP_OR_DEVICE_ID_RE).optional(),
-  user_id: z.union([z.literal(''), z.string().trim().regex(USER_ID_RE)]).nullish(),
-  display_name: z.string().trim().min(1).max(32),
-  google_email: OptionalGoogleEmailSchema,
-  role: MemberRoleSchema.optional(),
-  status: MemberStatusSchema.optional(),
-  share_weight: z.number().min(0).max(1).optional(),
-  issue_enroll_code: z.boolean().optional(),
-  rotate_web_token: z.boolean().optional(),
-});
+export const CreateMemberInputSchema = z
+  .object({
+    group_id: z.string().regex(GROUP_OR_DEVICE_ID_RE).optional(),
+    user_id: z.union([z.literal(''), z.string().trim().regex(USER_ID_RE)]).nullish(),
+    person_id: z.union([z.literal(''), z.string().trim().regex(PERSON_ID_RE)]).nullish(),
+    display_name: z.string().trim().min(1).max(32).optional(),
+    google_email: OptionalGoogleEmailSchema,
+    role: MemberRoleSchema.optional(),
+    status: MemberStatusSchema.optional(),
+    share_weight: z.number().min(0).max(1).optional(),
+    issue_enroll_code: z.boolean().optional(),
+    rotate_web_token: z.boolean().optional(),
+  })
+  .refine((d) => Boolean(d.person_id?.trim() || d.display_name?.trim()), {
+    message: 'Either person_id or display_name must be provided',
+    path: ['display_name'],
+  });
 
 export const UpdateMemberInputSchema = z.object({
   group_id: z.string().regex(GROUP_OR_DEVICE_ID_RE).optional(),
@@ -595,7 +621,7 @@ export const RecentEventItemSchema = z.object({
 
 export const RecentEventsResponseSchema = z.object({
   group_id: z.string(),
-  range: BreakdownRangeSchema,
+  cycle: BreakdownCycleSchema,
   window_start: UtcIsoSchema,
   window_end: UtcIsoSchema,
   events: z.array(RecentEventItemSchema),

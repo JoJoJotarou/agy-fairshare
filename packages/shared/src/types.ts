@@ -1,12 +1,12 @@
 import type { z } from 'zod';
 import type {
   AlertStatusSchema,
-  BreakdownRangeSchema,
   CalibrationConfigSchema,
   CapSourceSchema,
   ClientAppSchema,
   CreateGroupInputSchema,
   CreateMemberInputSchema,
+  CreatePersonInputSchema,
   DeviceOSSchema,
   DeviceStatusSchema,
   ErrorCodeSchema,
@@ -19,6 +19,7 @@ import type {
   IngestRejectCodeSchema,
   InitialMemberInputSchema,
   IssueEnrollCodeInputSchema,
+  LocalePreferenceSchema,
   MemberRoleSchema,
   MemberStatusSchema,
   ModelRateEntrySchema,
@@ -38,10 +39,14 @@ import type {
   ShareEntryInputSchema,
   ShareModeSchema,
   TelegramNotifierConfigSchema,
+  ThemePreferenceSchema,
   UpdateGroupInputSchema,
   UpdateMemberInputSchema,
+  UpdateMeProfileInputSchema,
+  UpdatePersonInputSchema,
   UpdateSharesInputSchema,
   UsageEventInputSchema,
+  UserPreferencesPatchSchema,
   WecomNotifierConfigSchema,
   WindowSourceSchema,
   WindowTypeSchema,
@@ -53,7 +58,6 @@ import type {
 
 export type PoolId = z.infer<typeof PoolIdSchema>;
 export type WindowType = z.infer<typeof WindowTypeSchema>;
-export type BreakdownRange = z.infer<typeof BreakdownRangeSchema>;
 export type PlanTier = z.infer<typeof PlanTierSchema>;
 export type ShareMode = z.infer<typeof ShareModeSchema>;
 export type GroupStatus = z.infer<typeof GroupStatusSchema>;
@@ -93,12 +97,18 @@ export type CreateGroupInput = z.infer<typeof CreateGroupInputSchema>;
 export type UpdateGroupInput = z.infer<typeof UpdateGroupInputSchema>;
 export type CreateMemberInput = z.infer<typeof CreateMemberInputSchema>;
 export type UpdateMemberInput = z.infer<typeof UpdateMemberInputSchema>;
+export type CreatePersonInput = z.infer<typeof CreatePersonInputSchema>;
+export type UpdatePersonInput = z.infer<typeof UpdatePersonInputSchema>;
 export type ShareEntryInput = z.infer<typeof ShareEntryInputSchema>;
 export type UpdateSharesInput = z.infer<typeof UpdateSharesInputSchema>;
 export type OverrideWindowCapInput = z.infer<typeof OverrideWindowCapInputSchema>;
 export type IssueEnrollCodeInput = z.infer<typeof IssueEnrollCodeInputSchema>;
 export type RecentEventItem = z.infer<typeof RecentEventItemSchema>;
 export type RecentEventsResponse = z.infer<typeof RecentEventsResponseSchema>;
+export type ThemePreference = z.infer<typeof ThemePreferenceSchema>;
+export type LocalePreference = z.infer<typeof LocalePreferenceSchema>;
+export type UserPreferencesPatch = z.infer<typeof UserPreferencesPatchSchema>;
+export type UpdateMeProfileInput = z.infer<typeof UpdateMeProfileInputSchema>;
 
 // ---------------------------------------------------------------------------
 // Response & Domain DTO Interfaces
@@ -119,13 +129,58 @@ export interface GroupRow {
   created_at: string;
 }
 
+export interface UserPreferences {
+  locale: LocalePreference | null;
+  theme: ThemePreference | null;
+}
+
 export interface MeProfile {
+  person_id?: string | null;
   user_id: string | null;
   display_name: string | null;
   google_email: string | null;
   group_id: string | null;
   role: MemberRole;
   is_operator: boolean;
+  operator_named?: boolean;
+  status?: MemberStatus | null;
+  share_pct?: number | null;
+  joined_at?: string | null;
+  preferences?: UserPreferences;
+}
+
+export interface PersonEmailRecord {
+  email: string;
+  active_group_id: string | null;
+  active_group_name: string | null;
+  active_user_id: string | null;
+  active_member_status: MemberStatus | null;
+}
+
+export interface PersonMembershipSummary {
+  group_id: string;
+  group_name: string;
+  group_status: GroupStatus;
+  user_id: string;
+  google_email: string | null;
+  role: MemberRole;
+  status: MemberStatus;
+  share_pct: number;
+}
+
+export interface PersonRecord {
+  person_id: string;
+  display_name: string;
+  is_operator: boolean;
+  has_web_link: boolean;
+  emails: PersonEmailRecord[];
+  memberships: PersonMembershipSummary[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PersonsListResponse {
+  persons: PersonRecord[];
 }
 
 export interface GroupSummary {
@@ -133,7 +188,6 @@ export interface GroupSummary {
   group_name: string;
   plan_tier: PlanTier;
   status?: GroupStatus;
-  group_timezone?: string;
   share_mode?: ShareMode;
   member_count: number;
   device_count?: number;
@@ -148,6 +202,7 @@ export interface GroupsListResponse {
 
 export interface MemberRecord {
   user_id: string;
+  person_id?: string;
   display_name: string;
   google_email?: string | null;
   role: MemberRole;
@@ -160,7 +215,8 @@ export interface MemberRecord {
 
 export interface MemberDbRow extends MemberRecord {
   group_id: string;
-  web_token_hash: string | null;
+  person_id: string;
+  web_token_hash?: string | null;
   created_at: string;
 }
 
@@ -278,24 +334,62 @@ export interface BreakdownItem {
   unpriced_count: number;
 }
 
-export interface DailyTrendItem {
-  day: string;
+export interface CycleDayTrendItem {
+  day_index: number; // 1..7 (each slot = 24h from pool's 7D cycle anchor start)
+  slot_start: string; // UTC ISO
+  slot_end: string; // UTC ISO
   pool_id: PoolId;
+  user_id: string;
   api_usd: number;
   quota_usd: number;
   total_tokens: number;
 }
 
-export interface BreakdownResponse {
-  group_id: string;
-  range: BreakdownRange;
-  state_version?: number;
+export type CycleEndReason = 'active' | 'expired' | 'early_reset' | 'manual_reset' | 'synthetic';
+
+export interface BreakdownPoolCycleMeta {
+  cycle_start: string;
+  cycle_end: string;
+  scheduled_end: string;
+  effective_start: string;
+  elapsed_seconds: number;
+  duration_seconds: number;
+  end_reason: CycleEndReason;
+  is_truncated: boolean;
+  min_cycle: number;
+  has_anchor: boolean;
+}
+
+export interface BreakdownComparison {
+  cycle: number;
+  mode: 'same_pace' | 'truncated_overlap' | 'full_cycle';
   window_start: string;
   window_end: string;
+  compared_seconds: number;
+  prev_duration_seconds: number;
+  prev_truncated: boolean;
+  items: BreakdownItem[];
+  full_items?: BreakdownItem[];
+  daily: CycleDayTrendItem[];
+}
+
+export interface BreakdownResponse {
+  group_id: string;
+  cycle: number;
+  min_cycle: number;
+  retention_days: number;
+  state_version: number;
+  window_start: string;
+  window_end: string;
+  cycle_end: string;
+  elapsed_seconds: number;
+  duration_seconds: number;
+  pools: Record<PoolId, BreakdownPoolCycleMeta>;
   computed_at: string;
   valid_until: string;
   items: BreakdownItem[];
-  daily: DailyTrendItem[];
+  daily: CycleDayTrendItem[];
+  comparison: BreakdownComparison | null;
   model_rates: ModelRates;
 }
 
@@ -362,9 +456,17 @@ export interface NotifyResult {
 
 export type AuthKind = 'device' | 'web_session' | 'admin_bearer';
 
+export interface MemberSessionBinding {
+  groupId: string;
+  userId: string;
+  role: MemberRole;
+  memberStatus: MemberStatus;
+}
+
 export interface AuthContext {
   kind: AuthKind;
   role: MemberRole;
+  personId?: string | null;
   groupId: string | null;
   userId: string | null;
   deviceId?: string;
@@ -377,4 +479,5 @@ export interface AuthContext {
   credentialHash?: string;
   authMethod?: 'admin_token' | 'member_link';
   memberStatus?: MemberStatus;
+  memberships?: MemberSessionBinding[];
 }

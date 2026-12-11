@@ -128,7 +128,6 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
       body: {
         name: '我家的 Ultra',
         plan_tier: 'ultra_20x',
-        group_timezone: 'Asia/Shanghai',
         initial_member: {
           user_id: 'owner',
           display_name: 'Owner',
@@ -175,7 +174,7 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     });
     expect(badTierPatch.status).toBe(400);
 
-    // 5. Edit group name, plan_tier, timezone & archive
+    // 5. Edit group name, plan_tier & archive (legacy group_timezone field silently ignored)
     const patchRes = await req(`/v1/admin/groups/${group.group_id}`, {
       method: 'PATCH',
       cookie,
@@ -189,11 +188,12 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     });
     expect(patchRes.status).toBe(200);
     const patched = (await patchRes.json()) as {
-      group: { group_name: string; plan_tier: string; status: string };
+      group: { group_name: string; plan_tier: string; status: string; group_timezone?: string };
     };
     expect(patched.group.group_name).toBe('家庭组升级版');
     expect(patched.group.plan_tier).toBe('pro_1x');
     expect(patched.group.status).toBe('archived');
+    expect(patched.group.group_timezone).toBeUndefined();
 
     // Active list hides archived, include_archived=1 reveals it
     const activeList = (await (await req('/v1/groups', { cookie })).json()) as {
@@ -336,14 +336,14 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
     expect(bobLogin.status).toBe(200);
     const bobCookie = extractSessionCookie(bobLogin);
 
-    // Bob's /v1/groups includes his profile (display_name + google_email), group_timezone, and is_operator=false
+    // Bob's /v1/groups includes his profile (display_name + google_email), share_mode, and is_operator=false (no group_timezone)
     const bobGroups = (await (await req('/v1/groups', { cookie: bobCookie })).json()) as {
       is_operator: boolean;
       groups: Array<{ group_id: string; group_timezone?: string; share_mode?: string }>;
       me: { display_name: string; google_email: string };
     };
     expect(bobGroups.is_operator).toBe(false);
-    expect(bobGroups.groups[0]?.group_timezone).toBe('Asia/Shanghai');
+    expect(bobGroups.groups[0]?.group_timezone).toBeUndefined();
     expect(bobGroups.groups[0]?.share_mode).toBe('custom');
     expect(bobGroups.me.display_name).toBe('Bob');
     expect(bobGroups.me.google_email).toBe('bob@gmail.com');

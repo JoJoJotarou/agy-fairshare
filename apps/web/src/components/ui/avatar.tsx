@@ -7,14 +7,14 @@ function Avatar({
   size = 'default',
   ...props
 }: AvatarPrimitive.Root.Props & {
-  size?: 'default' | 'sm' | 'lg';
+  size?: 'default' | 'sm' | 'xs' | 'lg';
 }) {
   return (
     <AvatarPrimitive.Root
       data-slot="avatar"
       data-size={size}
       className={cn(
-        'group/avatar relative flex size-8 shrink-0 rounded-full select-none after:absolute after:inset-0 after:rounded-full after:border after:border-border after:mix-blend-darken data-[size=lg]:size-10 data-[size=sm]:size-6 dark:after:mix-blend-lighten',
+        'group/avatar relative flex size-8 shrink-0 rounded-full select-none after:absolute after:inset-0 after:rounded-full after:border after:border-border after:mix-blend-darken data-[size=lg]:size-10 data-[size=sm]:size-6 data-[size=xs]:size-5 dark:after:mix-blend-lighten',
         className,
       )}
       {...props}
@@ -37,7 +37,7 @@ function AvatarFallback({ className, ...props }: AvatarPrimitive.Fallback.Props)
     <AvatarPrimitive.Fallback
       data-slot="avatar-fallback"
       className={cn(
-        'flex size-full items-center justify-center rounded-full bg-muted text-sm text-muted-foreground group-data-[size=sm]/avatar:text-xs',
+        'flex size-full items-center justify-center rounded-full bg-muted text-sm text-muted-foreground group-data-[size=sm]/avatar:text-xs group-data-[size=xs]/avatar:text-xs',
         className,
       )}
       {...props}
@@ -82,7 +82,7 @@ function AvatarGroup({ className, ...props }: React.ComponentProps<'div'>) {
     <div
       data-slot="avatar-group"
       className={cn(
-        'group/avatar-group flex items-center -space-x-2 *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-background',
+        'group/avatar-group flex items-center gap-1.5 *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-background',
         className,
       )}
       {...props}
@@ -117,7 +117,7 @@ function AvatarGroupTrigger({
       data-slot="avatar-group-trigger"
       data-size={size}
       className={cn(
-        'relative flex cursor-pointer items-center -space-x-2 rounded-full transition-opacity outline-none *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-background hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring/40',
+        'relative flex cursor-pointer items-center -space-x-2 rounded-full transition-shadow outline-none *:data-[slot=avatar]:ring-2 *:data-[slot=avatar]:ring-background hover:ring-2 hover:ring-border/80 focus-visible:ring-2 focus-visible:ring-ring/40',
         className,
       )}
       {...props}

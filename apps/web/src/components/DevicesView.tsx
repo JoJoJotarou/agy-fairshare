@@ -22,7 +22,9 @@ import {
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { useNowTick } from '@/hooks/useHubData';
+import { useOptionalUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n } from '@/i18n';
+import { formatMonthDayTimeInTimeZone } from '@/lib/timezone';
 import type { DeviceRecord, MemberRecord } from '@/types';
 import { formatRelativeTime } from '@/utils';
 
@@ -32,6 +34,14 @@ interface DevicesViewProps {
   devices: DeviceRecord[];
   members?: MemberRecord[];
   myGoogleEmail?: string | null;
+  selfPaused?: boolean;
+  onIssueEnrollCode?: () => Promise<{
+    enroll_code: string;
+    google_email: string | null;
+    enroll_code_expires_at: string;
+  }>;
+  onRenameDevice?: (deviceId: string, deviceName: string) => Promise<unknown>;
+  onRevokeDevice?: (deviceId: string) => Promise<unknown>;
   onRefresh: () => Promise<void>;
   notify: (msg: string) => void;
 }
@@ -42,10 +52,15 @@ export function DevicesView({
   devices,
   members = [],
   myGoogleEmail,
+  selfPaused = false,
+  onIssueEnrollCode,
+  onRenameDevice,
+  onRevokeDevice,
   onRefresh,
   notify,
 }: DevicesViewProps) {
   const { locale, t } = useI18n();
+  const effectiveTimezone = useOptionalUserPreferences()?.effectiveTimezone;
   const [showRevoked, setShowRevoked] = useState(false);
   const [renaming, setRenaming] = useState<DeviceRecord | null>(null);
   const [renameVal, setRenameVal] = useState('');
@@ -67,41 +82,24 @@ export function DevicesView({
   const renameErrId = useId();
 
   const memberNameById = new Map(members.map((m) => [m.user_id, m.display_name]));
-  const adminMember =
-    mode === 'admin'
-      ? (members.find((m) => m.status !== 'removed' && m.role === 'admin') ?? null)
-      : null;
-  const canAdminConnect = Boolean(adminMember && adminMember.status === 'active');
-  const isAdminPaused = Boolean(adminMember && adminMember.status === 'paused');
   const visibleDevices = showRevoked ? devices : devices.filter((d) => d.status === 'active');
 
   async function handleConnectDevice() {
+    if (mode !== 'member') return;
+    if (selfPaused) {
+      notify(t('devices.adminPausedToast'));
+      return;
+    }
     setEnrollBusy(true);
     try {
-      if (mode === 'member') {
-        const res = await hubApi.issueMyEnrollCode();
-        setEnrollModal({
-          code: res.enroll_code,
-          email: res.google_email,
-          expiresAt: res.enroll_code_expires_at,
-        });
-      } else {
-        if (!adminMember) {
-          notify(t('devices.adminRequiredToast'));
-          return;
-        }
-        if (adminMember.status !== 'active') {
-          notify(t('devices.adminPausedToast'));
-          return;
-        }
-        const res = await hubApi.issueAdminEnrollCode(groupId, adminMember.user_id, 10);
-        setEnrollModal({
-          code: res.enroll_code,
-          email: res.google_email ?? adminMember.google_email ?? null,
-          memberName: adminMember.display_name,
-          expiresAt: res.enroll_code_expires_at,
-        });
-      }
+      const res = await (onIssueEnrollCode
+        ? onIssueEnrollCode()
+        : hubApi.issueMyEnrollCode(groupId));
+      setEnrollModal({
+        code: res.enroll_code,
+        email: res.google_email ?? myGoogleEmail ?? null,
+        expiresAt: res.enroll_code_expires_at,
+      });
     } catch (err) {
       notify(err instanceof ApiError ? err.message : t('devices.enrollFailed'));
     } finally {
@@ -121,7 +119,11 @@ export function DevicesView({
     setRenameErr(null);
     try {
       if (mode === 'member') {
-        await hubApi.renameMyDevice(renaming.device_id, trimmed);
+        if (onRenameDevice) {
+          await onRenameDevice(renaming.device_id, trimmed);
+        } else {
+          await hubApi.renameMyDevice(renaming.device_id, trimmed, groupId);
+        }
       } else {
         await hubApi.renameAdminDevice(groupId, renaming.device_id, trimmed);
       }
@@ -142,7 +144,11 @@ export function DevicesView({
     setRevokeBusy(true);
     try {
       if (mode === 'member') {
-        await hubApi.revokeMyDevice(d.device_id);
+        if (onRevokeDevice) {
+          await onRevokeDevice(d.device_id);
+        } else {
+          await hubApi.revokeMyDevice(d.device_id, groupId);
+        }
       } else {
         await hubApi.revokeAdminDevice(groupId, d.device_id);
       }
@@ -172,26 +178,21 @@ export function DevicesView({
           </p>
         </div>
 
-        <div className="flex flex-col items-start gap-1.5 sm:items-end">
-          <Button
-            type="button"
-            size="sm"
-            onClick={handleConnectDevice}
-            disabled={enrollBusy || (mode === 'admin' && !canAdminConnect)}
-          >
-            {enrollBusy
-              ? t('devices.connecting')
-              : mode === 'admin'
-                ? t('devices.connectMine')
-                : t('devices.connectNew')}
-          </Button>
-          {mode === 'admin' && isAdminPaused && (
-            <p className="text-xs text-muted-foreground">{t('devices.adminPausedHint')}</p>
-          )}
-          {mode === 'admin' && !adminMember && (
-            <p className="text-xs text-muted-foreground">{t('devices.adminHint')}</p>
-          )}
-        </div>
+        {mode === 'member' && (
+          <div className="flex flex-col items-start gap-1.5 sm:items-end">
+            <Button
+              type="button"
+              size="sm"
+              onClick={handleConnectDevice}
+              disabled={enrollBusy || selfPaused}
+            >
+              {enrollBusy ? t('devices.connecting') : t('devices.connectNew')}
+            </Button>
+            {selfPaused && (
+              <p className="text-xs text-muted-foreground">{t('devices.selfPausedHint')}</p>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="flex flex-col gap-4 rounded-2xl bg-card p-5">
@@ -213,49 +214,49 @@ export function DevicesView({
             title={mode === 'member' ? t('devices.emptyTitleMember') : t('devices.emptyTitleAdmin')}
             description={
               mode === 'member'
-                ? t('devices.emptyDescMember')
-                : canAdminConnect
-                  ? t('devices.emptyDescAdminHasAdmin')
-                  : isAdminPaused
-                    ? t('devices.emptyDescAdminPaused')
-                    : t('devices.emptyDescAdminNoAdmin')
+                ? selfPaused
+                  ? t('devices.emptyDescSelfPaused')
+                  : t('devices.emptyDescMember')
+                : t('devices.emptyDescAdmin')
             }
             action={
-              (mode === 'member' || canAdminConnect) && (
+              mode === 'member' &&
+              !selfPaused && (
                 <Button type="button" size="sm" onClick={handleConnectDevice} disabled={enrollBusy}>
-                  {enrollBusy
-                    ? t('devices.connecting')
-                    : mode === 'admin'
-                      ? t('devices.connectMine')
-                      : t('devices.connectNew')}
+                  {enrollBusy ? t('devices.connecting') : t('devices.connectNew')}
                 </Button>
               )
             }
-            className="rounded-xl border border-border bg-background"
+            className="rounded-xl bg-background/75 dark:bg-background/45"
           />
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-border bg-background">
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label={t('devices.tableAria')}
+            className="overflow-x-auto rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
             <table className="w-full min-w-160 border-collapse text-left text-sm">
               <thead>
-                <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-                  <th className="px-4 py-2.5 font-medium">{t('devices.colName')}</th>
+                <tr className="text-xs font-medium text-muted-foreground">
+                  <th className="px-3 py-2 font-medium">{t('devices.colName')}</th>
                   {mode === 'admin' && (
-                    <th className="px-4 py-2.5 font-medium">{t('devices.colOwner')}</th>
+                    <th className="px-3 py-2 font-medium">{t('devices.colOwner')}</th>
                   )}
-                  <th className="px-4 py-2.5 font-medium">{t('devices.colOs')}</th>
-                  <th className="px-4 py-2.5 font-medium">{t('devices.colLastSeen')}</th>
-                  <th className="px-4 py-2.5 font-medium">{t('devices.colStatus')}</th>
-                  <th className="px-4 py-2.5 text-right font-medium">{t('devices.colActions')}</th>
+                  <th className="px-3 py-2 font-medium">{t('devices.colOs')}</th>
+                  <th className="px-3 py-2 font-medium">{t('devices.colLastSeen')}</th>
+                  <th className="px-3 py-2 font-medium">{t('devices.colStatus')}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t('devices.colActions')}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border">
+              <tbody>
                 {visibleDevices.map((d) => {
                   const ownerName = memberNameById.get(d.user_id) || d.user_id;
                   return (
-                    <tr key={d.device_id} className="transition-colors hover:bg-muted/40">
-                      <td className="px-4 py-3">
+                    <tr key={d.device_id} className="transition-colors hover:bg-secondary/65">
+                      <td className="px-3 py-2.5 first:rounded-l-xl">
                         <div className="flex items-center gap-3">
-                          <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
+                          <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-background text-foreground dark:bg-secondary">
                             <OsPlatformIcon os={d.os} className="size-4" />
                           </span>
                           <div className="min-w-0">
@@ -271,7 +272,7 @@ export function DevicesView({
                         </div>
                       </td>
                       {mode === 'admin' && (
-                        <td className="px-4 py-3 text-muted-foreground">
+                        <td className="px-3 py-2.5 text-muted-foreground">
                           <div className="flex items-center gap-2">
                             <UserAvatar name={ownerName} size="sm" />
                             <span className="truncate font-medium text-foreground">
@@ -280,22 +281,29 @@ export function DevicesView({
                           </div>
                         </td>
                       )}
-                      <td className="px-4 py-3">
+                      <td className="px-3 py-2.5">
                         <span className="mono text-xs text-muted-foreground">
                           {d.os} · v{d.agent_version}
                         </span>
                       </td>
-                      <td className="tnum px-4 py-3 text-muted-foreground">
-                        {formatRelativeTime(d.last_seen_at, nowMs, locale)}
+                      <td className="tnum px-3 py-2.5 whitespace-nowrap">
+                        <div className="text-sm font-medium text-foreground">
+                          {formatRelativeTime(d.last_seen_at, nowMs, locale)}
+                        </div>
+                        {d.last_seen_at && (
+                          <div className="text-xs text-muted-foreground">
+                            {formatMonthDayTimeInTimeZone(d.last_seen_at, effectiveTimezone)}
+                          </div>
+                        )}
                       </td>
-                      <td className="px-4 py-3">
+                      <td className="px-3 py-2.5">
                         <Badge variant={d.status === 'active' ? 'success' : 'muted'}>
                           {d.status === 'active'
                             ? t('devices.statusActive')
                             : t('devices.statusRevoked')}
                         </Badge>
                       </td>
-                      <td className="px-4 py-3 text-right">
+                      <td className="px-3 py-2.5 text-right last:rounded-r-xl">
                         <div className="inline-flex items-center justify-end gap-1">
                           <ActionIconButton
                             label={t('devices.renameAria')}
@@ -343,7 +351,10 @@ export function DevicesView({
             className="flex min-h-0 flex-1 flex-col overflow-hidden"
           >
             <DialogBody className="flex flex-col gap-2">
-              <label htmlFor={renameInputId} className="text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor={renameInputId}
+                className="w-fit text-xs font-medium text-muted-foreground"
+              >
                 {t('devices.renameLabel')}
               </label>
               <Input

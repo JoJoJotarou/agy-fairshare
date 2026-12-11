@@ -52,19 +52,22 @@ function NotifierChannelCard({
   const { t } = useI18n();
   const baseId = useId();
   return (
-    <div className="rounded-xl border border-border bg-background p-3.5">
+    <div className="rounded-xl bg-background p-4 dark:bg-background/55">
       <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-foreground select-none">
         <Switch checked={enabled} onCheckedChange={onEnabledChange} />
         <ChannelBrandIcon channel={channel} className="size-4" />
         <span className="leading-snug font-medium">{title}</span>
       </label>
       {enabled && (
-        <div className="mt-3 flex flex-col gap-3 border-t border-border/70 pt-3">
+        <div className="mt-3 flex flex-col gap-3 pt-1">
           {fields.map((f) => {
             const inputId = `${baseId}-${f.key}`;
             return (
               <div key={f.key} className="flex flex-col gap-1.5">
-                <label htmlFor={inputId} className="text-xs font-medium text-muted-foreground">
+                <label
+                  htmlFor={inputId}
+                  className="w-fit text-xs font-medium text-muted-foreground"
+                >
                   {f.label}
                   {f.hasSaved && !f.clearChecked && (
                     <span className="ml-1 text-success">{t('settings.alerts.configured')}</span>
@@ -81,7 +84,7 @@ function NotifierChannelCard({
                   placeholder={f.placeholder}
                 />
                 {f.hasSaved && f.onClearChange && f.clearLabel && (
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-foreground select-none">
+                  <label className="inline-flex w-fit cursor-pointer items-center gap-2 text-xs text-foreground select-none">
                     <Checkbox
                       checked={Boolean(f.clearChecked)}
                       onCheckedChange={(checked) => f.onClearChange?.(Boolean(checked))}
@@ -400,7 +403,10 @@ export function AlertsNotifiersCard({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
             <div className="flex min-h-5 items-center">
-              <label htmlFor={warnPctId} className="text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor={warnPctId}
+                className="w-fit text-xs font-medium text-muted-foreground"
+              >
                 {t('settings.alerts.warnLabel')}
               </label>
             </div>
@@ -428,7 +434,10 @@ export function AlertsNotifiersCard({
 
           <div className="flex flex-col gap-1.5">
             <div className="flex min-h-5 items-center">
-              <label htmlFor={nearPctId} className="text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor={nearPctId}
+                className="w-fit text-xs font-medium text-muted-foreground"
+              >
                 {t('settings.alerts.nearLabel')}
               </label>
             </div>
@@ -455,10 +464,13 @@ export function AlertsNotifiersCard({
           </div>
         </div>
 
-        <div className="flex flex-col gap-3 border-t border-border/60 pt-3.5">
+        <div className="flex flex-col gap-3 rounded-xl bg-background/75 p-4 dark:bg-background/45">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
-              <label htmlFor={poolLowInputId} className="text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor={poolLowInputId}
+                className="w-fit text-xs font-medium text-muted-foreground"
+              >
                 {t('settings.alerts.poolLowLabel')}
               </label>
               <InfoTip
@@ -491,7 +503,7 @@ export function AlertsNotifiersCard({
                         'inline-flex items-center gap-1 rounded-full py-1 pr-1.5 pl-2.5 text-xs font-medium tabular-nums',
                         pct <= 10
                           ? 'bg-destructive/10 text-destructive dark:bg-destructive/20'
-                          : 'border border-border bg-background text-foreground shadow-xs',
+                          : 'bg-background text-foreground',
                       )}
                     >
                       <span>{pct}%</span>
@@ -588,7 +600,7 @@ export function AlertsNotifiersCard({
         </div>
       </div>
 
-      <div className="flex flex-col gap-2.5 border-t border-border pt-4">
+      <div className="flex flex-col gap-2.5 pt-2">
         <span className="text-xs font-medium text-foreground">{t('settings.alerts.channels')}</span>
         <NotifierChannelCard
           channel="wecom"
@@ -716,8 +728,8 @@ export function AlertsNotifiersCard({
         className={cn(
           'flex flex-wrap items-center gap-2 transition-all',
           hasUnsavedAlerts
-            ? 'sticky bottom-4 z-20 justify-between rounded-xl border border-border bg-card/95 px-4 py-3 shadow-md backdrop-blur'
-            : 'justify-end border-t border-border pt-3.5',
+            ? 'sticky bottom-4 z-20 justify-between rounded-xl bg-secondary/95 px-4 py-3 shadow-pop backdrop-blur'
+            : 'justify-end pt-2',
         )}
       >
         {hasUnsavedAlerts && (

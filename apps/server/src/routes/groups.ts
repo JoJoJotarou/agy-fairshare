@@ -1,13 +1,24 @@
 import {
   CreateGroupInputSchema,
+  OPERATOR_PERSON_ID,
   UpdateGroupInputSchema,
   UpdateSharesInputSchema,
 } from '@agy-fairshare/shared';
 import { Hono } from 'hono';
 import { authenticateAny } from '../auth.js';
 import {
+  buildActiveEmailExclusivityGuard,
+  buildGroupRestoreEmailGuard,
+  buildPersonEmailOwnershipGuard,
+  SQL_ACTIVE_EMAIL_CONFLICT,
+  SQL_GROUP_MEMBERS_WITH_PERSON,
+  SQL_GROUP_RESTORE_EMAIL_CONFLICT,
+  SQL_GROUP_SUMMARY_BY_ID,
   SQL_GROUPS_LIST_OPERATOR_ACTIVE,
   SQL_GROUPS_LIST_OPERATOR_ALL,
+  SQL_PERSON_BY_ID,
+  SQL_PERSON_EMAIL_OWNER,
+  SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP,
   sqlPlaceholders,
 } from '../db/queries.js';
 import {
@@ -31,6 +42,7 @@ import {
   parseJsonBody,
   rejectRevokedAdminSession,
   requireAdmin,
+  resolveMemberBinding,
   resolveTargetGroupId,
   toMemberRecordsWithNormalizedShares,
   type RouteDeps,
@@ -46,14 +58,14 @@ import {
   getGlobalModelRates,
   getGroupConfig,
 } from '../state.js';
+import { buildSingleAdminCleanupStatements } from './members.js';
+import { hydrateMeProfile } from './profile.js';
 import type {
   Env,
   GroupConfig,
   GroupStatus,
   GroupSummary,
   MemberDbRow,
-  MemberRole,
-  MeProfile,
   PlanTier,
   ShareMode,
 } from '../types.js';
@@ -85,6 +97,29 @@ export function buildSharesSnapshotGuard(
   };
 }
 
+function parseShareModeFromConfigJson(rawJson: string | null | undefined): ShareMode {
+  if (!rawJson) return 'equal';
+  try {
+    const parsedCfg = JSON.parse(rawJson) as Partial<GroupConfig>;
+    if (parsedCfg.share_mode === 'custom' || parsedCfg.share_mode === 'equal') {
+      return parsedCfg.share_mode;
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return 'equal';
+}
+
+interface GroupSummaryRow {
+  group_id: string;
+  group_name: string;
+  plan_tier: string;
+  status: GroupStatus;
+  member_count: number;
+  device_count: number;
+  group_config_json: string | null;
+}
+
 export function createGroupRoutes(deps: RouteDeps) {
   const router = new Hono<{ Bindings: Env }>();
 
@@ -98,113 +133,67 @@ export function createGroupRoutes(deps: RouteDeps) {
 
     const groups: GroupSummary[] = [];
     const includeArchived = c.req.query('include_archived') === '1';
+    const rawGroupId = c.req.query('group_id')?.trim() || null;
     const isOperator = isWorkerOperator(auth);
 
     if (isOperator) {
       const sql = includeArchived ? SQL_GROUPS_LIST_OPERATOR_ALL : SQL_GROUPS_LIST_OPERATOR_ACTIVE;
-      const res = await c.env.DB.prepare(sql).all<{
-        group_id: string;
-        group_name: string;
-        plan_tier: string;
-        status: GroupStatus;
-        member_count: number;
-        device_count: number;
-        group_config_json: string | null;
-      }>();
+      const res = await c.env.DB.prepare(sql).all<GroupSummaryRow>();
 
       for (const r of res.results ?? []) {
-        let groupTimezone = 'Asia/Shanghai';
-        let shareMode: ShareMode = 'equal';
-        if (r.group_config_json) {
-          try {
-            const parsedCfg = JSON.parse(r.group_config_json) as Partial<GroupConfig>;
-            if (parsedCfg.group_timezone) groupTimezone = parsedCfg.group_timezone;
-            if (parsedCfg.share_mode === 'custom' || parsedCfg.share_mode === 'equal') {
-              shareMode = parsedCfg.share_mode;
-            }
-          } catch {
-            // ignore malformed JSON
-          }
-        }
         groups.push({
           group_id: r.group_id,
           group_name: r.group_name,
           plan_tier: normalizePlanTier(r.plan_tier),
           status: r.status,
-          group_timezone: groupTimezone,
-          share_mode: shareMode,
+          share_mode: parseShareModeFromConfigJson(r.group_config_json),
           member_count: Number(r.member_count ?? 0),
           device_count: Number(r.device_count ?? 0),
           role: 'admin',
         });
       }
-    } else if (auth.groupId) {
-      const row = await c.env.DB.prepare(
-        `SELECT g.group_id, g.name AS group_name, g.plan_tier, g.status,
-                COUNT(DISTINCT CASE WHEN m.status != 'removed' THEN m.user_id END) AS member_count,
-                COUNT(DISTINCT CASE WHEN d.status = 'active' THEN d.device_id END) AS device_count
-         FROM groups g
-         LEFT JOIN members m ON m.group_id = g.group_id
-         LEFT JOIN devices d ON d.group_id = g.group_id
-         WHERE g.group_id = ? AND g.status = 'active'
-         GROUP BY g.group_id, g.name, g.plan_tier, g.status`,
-      )
-        .bind(auth.groupId)
-        .first<{
-          group_id: string;
-          group_name: string;
-          plan_tier: string;
-          status: GroupStatus;
-          member_count: number;
-          device_count: number;
-        }>();
-
-      if (row) {
-        const planTier = normalizePlanTier(row.plan_tier);
-        const cfg = await getGroupConfig(c.env.DB, row.group_id, {
-          name: row.group_name,
-          plan_tier: planTier,
-        });
-        groups.push({
-          group_id: row.group_id,
-          group_name: row.group_name,
-          plan_tier: planTier,
-          status: row.status,
-          group_timezone: cfg.group_timezone,
-          share_mode: cfg.share_mode,
-          member_count: Number(row.member_count ?? 0),
-          device_count: Number(row.device_count ?? 0),
-          role: auth.role,
-        });
+    } else {
+      const bindings =
+        auth.memberships && auth.memberships.length > 0
+          ? auth.memberships
+          : auth.groupId && auth.userId
+            ? [
+                {
+                  groupId: auth.groupId,
+                  userId: auth.userId,
+                  role: auth.role,
+                  memberStatus: auth.memberStatus ?? ('active' as const),
+                },
+              ]
+            : [];
+      if (bindings.length > 0) {
+        const batchRes = await c.env.DB.batch(
+          bindings.map((b) => c.env.DB.prepare(SQL_GROUP_SUMMARY_BY_ID).bind(b.groupId)),
+        );
+        for (let i = 0; i < bindings.length; i++) {
+          const binding = bindings[i]!;
+          const row = (batchRes[i]?.results?.[0] as GroupSummaryRow | undefined) ?? null;
+          if (!row) continue;
+          groups.push({
+            group_id: row.group_id,
+            group_name: row.group_name,
+            plan_tier: normalizePlanTier(row.plan_tier),
+            status: row.status,
+            share_mode: parseShareModeFromConfigJson(row.group_config_json),
+            member_count: Number(row.member_count ?? 0),
+            device_count: Number(row.device_count ?? 0),
+            role: binding.role,
+          });
+        }
       }
     }
 
-    let me: MeProfile = {
-      user_id: auth.userId,
-      display_name: isOperator ? '管理员' : null,
-      google_email: null,
-      group_id: auth.groupId,
-      role: isOperator ? 'admin' : auth.role,
-      is_operator: isOperator,
-    };
-
-    if (!isOperator && auth.groupId && auth.userId) {
-      const memberInfo = await c.env.DB.prepare(
-        `SELECT display_name, google_email, role FROM members WHERE group_id = ? AND user_id = ?`,
-      )
-        .bind(auth.groupId, auth.userId)
-        .first<{ display_name: string; google_email: string | null; role: MemberRole }>();
-      if (memberInfo) {
-        me = {
-          user_id: auth.userId,
-          display_name: memberInfo.display_name,
-          google_email: memberInfo.google_email ?? null,
-          group_id: auth.groupId,
-          role: memberInfo.role,
-          is_operator: false,
-        };
-      }
-    }
+    const profileGroupId = isOperator
+      ? rawGroupId
+      : rawGroupId && resolveMemberBinding(auth, rawGroupId)
+        ? rawGroupId
+        : null;
+    const { profile: me } = await hydrateMeProfile(c.env.DB, auth, profileGroupId);
 
     return c.json({ groups, is_operator: isOperator, me });
   });
@@ -232,7 +221,6 @@ export function createGroupRoutes(deps: RouteDeps) {
       body.group_id && body.group_id.trim() !== '' ? body.group_id.trim() : generateGroupId();
     const groupName = (body.name ?? body.group_name ?? '').trim();
     const planTier: PlanTier = body.plan_tier ?? 'ultra_20x';
-    const groupTimezone = body.group_timezone ?? 'Asia/Shanghai';
 
     const im = body.initial_member;
     const emailCheck = normalizeGoogleEmail(im.google_email);
@@ -241,9 +229,41 @@ export function createGroupRoutes(deps: RouteDeps) {
     }
     const uid = im.user_id && im.user_id.trim() !== '' ? im.user_id.trim() : generateUserId();
     const initStatus = im.status ?? 'active';
+    const targetPersonId =
+      im.person_id && im.person_id.trim() !== '' ? im.person_id.trim() : OPERATOR_PERSON_ID;
+
+    if (targetPersonId === OPERATOR_PERSON_ID) {
+      await c.env.DB.prepare(
+        `INSERT OR IGNORE INTO persons (person_id, display_name, is_operator, name_customized, web_token_hash, prefs_json, created_at, updated_at)
+         VALUES (?, '管理员', 1, 0, NULL, '{}', ?, ?)`,
+      )
+        .bind(OPERATOR_PERSON_ID, nowIso, nowIso)
+        .run();
+    }
+
+    const targetPerson = await c.env.DB.prepare(SQL_PERSON_BY_ID).bind(targetPersonId).first<{
+      person_id: string;
+      display_name: string;
+      is_operator: number;
+      name_customized: number;
+    }>();
+    if (!targetPerson) {
+      return jsonError(c, 404, 'not_found', `Person '${targetPersonId}' not found`);
+    }
+
+    const rawProvidedName = im.display_name?.trim() || null;
+    const shouldCustomizeOperatorName =
+      targetPersonId === OPERATOR_PERSON_ID &&
+      targetPerson.name_customized === 0 &&
+      rawProvidedName !== null;
+    const finalDisplayName = shouldCustomizeOperatorName
+      ? rawProvidedName!
+      : targetPerson.display_name;
+
     const initMember = {
       user_id: uid,
-      display_name: im.display_name,
+      person_id: targetPersonId,
+      display_name: finalDisplayName,
       google_email: emailCheck.value,
       role: 'admin' as const,
       status: initStatus,
@@ -257,9 +277,47 @@ export function createGroupRoutes(deps: RouteDeps) {
       return jsonError(c, 409, 'conflict', `Group '${groupId}' already exists`);
     }
 
+    if (initMember.google_email) {
+      const emailOwner = await c.env.DB.prepare(SQL_PERSON_EMAIL_OWNER)
+        .bind(initMember.google_email)
+        .first<{ email: string; person_id: string }>();
+      if (emailOwner && emailOwner.person_id !== targetPersonId) {
+        return jsonError(
+          c,
+          409,
+          'conflict',
+          `Google email '${initMember.google_email}' already belongs to another person`,
+        );
+      }
+      const activeConflict = await c.env.DB.prepare(SQL_ACTIVE_EMAIL_CONFLICT)
+        .bind(initMember.google_email, groupId, uid)
+        .first<{ group_id: string; user_id: string; group_name: string }>();
+      if (activeConflict) {
+        return jsonError(
+          c,
+          409,
+          'conflict',
+          `Google email '${initMember.google_email}' is already active in group '${activeConflict.group_name}'`,
+        );
+      }
+    }
+
     const globalRates = await getGlobalModelRates(c.env.DB);
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const emailOwnerGuard = buildPersonEmailOwnershipGuard(initMember.google_email, targetPersonId);
+    const emailActiveGuard = buildActiveEmailExclusivityGuard(
+      initMember.google_email,
+      groupId,
+      uid,
+    );
+    const combinedGuardSql = `${sessionGuard.sql}${emailOwnerGuard.sql}${emailActiveGuard.sql}`;
+    const combinedGuardBinds = [
+      ...sessionGuard.binds,
+      ...emailOwnerGuard.binds,
+      ...emailActiveGuard.binds,
+    ];
+
     const stmts: D1PreparedStatement[] = [];
     if (sessionVerify) stmts.push(sessionVerify);
     stmts.push(
@@ -269,24 +327,35 @@ export function createGroupRoutes(deps: RouteDeps) {
         groupName,
         planTier,
         nowIso,
-        groupTimezone,
-        sessionGuard.sql,
-        sessionGuard.binds,
+        combinedGuardSql,
+        combinedGuardBinds,
         globalRates,
       ),
     );
 
+    if (shouldCustomizeOperatorName) {
+      stmts.push(
+        c.env.DB.prepare(
+          `UPDATE persons
+           SET display_name = ?, name_customized = 1, updated_at = ?
+           WHERE person_id = ? AND name_customized = 0${combinedGuardSql}`,
+        ).bind(finalDisplayName, nowIso, OPERATOR_PERSON_ID, ...combinedGuardBinds),
+      );
+    }
+
+    const memberInsertIdx = stmts.length;
     stmts.push(
       c.env.DB.prepare(
         `INSERT INTO members (
-           group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
+           group_id, user_id, person_id, display_name, google_email, role, status, share_weight, joined_at, created_at
          )
-         SELECT ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
          FROM (SELECT 1)
-         WHERE 1 = 1${sessionGuard.sql}`,
+         WHERE 1 = 1${combinedGuardSql}`,
       ).bind(
         groupId,
         initMember.user_id,
+        initMember.person_id,
         initMember.display_name,
         initMember.google_email,
         initMember.role,
@@ -294,9 +363,44 @@ export function createGroupRoutes(deps: RouteDeps) {
         initMember.share_weight,
         nowIso,
         nowIso,
-        ...sessionGuard.binds,
+        ...combinedGuardBinds,
       ),
     );
+
+    if (initMember.google_email) {
+      stmts.push(
+        c.env.DB.prepare(
+          `INSERT OR IGNORE INTO person_emails (email, person_id, created_at)
+           SELECT ?, ?, ?
+           FROM (SELECT 1)
+           WHERE EXISTS (
+             SELECT 1 FROM members WHERE group_id = ? AND user_id = ? AND google_email = ?
+           )${sessionGuard.sql}`,
+        ).bind(
+          initMember.google_email,
+          targetPersonId,
+          nowIso,
+          groupId,
+          initMember.user_id,
+          initMember.google_email,
+          ...sessionGuard.binds,
+        ),
+      );
+    }
+
+    if (targetPersonId !== OPERATOR_PERSON_ID && initMember.role === 'admin') {
+      stmts.push(
+        ...buildSingleAdminCleanupStatements(
+          c.env.DB,
+          groupId,
+          initMember.user_id,
+          targetPersonId,
+          initMember.status,
+          nowIso,
+          sessionGuard,
+        ),
+      );
+    }
 
     let results: D1Result[];
     try {
@@ -310,6 +414,14 @@ export function createGroupRoutes(deps: RouteDeps) {
     if (sessionVerify && (results[0]?.meta?.changes ?? 0) === 0) {
       return rejectRevokedAdminSession(c, nowIso);
     }
+    if ((results[memberInsertIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(
+        c,
+        409,
+        'conflict',
+        `Google email '${initMember.google_email ?? ''}' is already owned by another person or active in another family group`,
+      );
+    }
 
     return c.json(
       {
@@ -318,7 +430,6 @@ export function createGroupRoutes(deps: RouteDeps) {
           group_name: groupName,
           plan_tier: planTier,
           status: 'active',
-          group_timezone: groupTimezone,
           share_mode: 'equal',
           member_count: 1,
           device_count: 0,
@@ -388,7 +499,6 @@ export function createGroupRoutes(deps: RouteDeps) {
       ...currentCfg,
       group_name: nextName,
       plan_tier: nextTier,
-      group_timezone: body.group_timezone ?? currentCfg.group_timezone,
       share_mode: body.share_mode ?? currentCfg.share_mode ?? 'equal',
       retention_days: body.retention_days ?? currentCfg.retention_days,
       fairness: incomingFairness
@@ -419,22 +529,48 @@ export function createGroupRoutes(deps: RouteDeps) {
       return jsonError(c, notifierCheck.status, notifierCheck.error, notifierCheck.message);
     }
 
+    const isRestoringArchivedGroup = existingGroup.status === 'archived' && nextStatus === 'active';
+    if (isRestoringArchivedGroup) {
+      const conflict = await c.env.DB.prepare(SQL_GROUP_RESTORE_EMAIL_CONFLICT)
+        .bind(groupId, groupId)
+        .first<{
+          google_email: string;
+          conflict_group_id: string;
+          conflict_group_name: string;
+        }>();
+      if (conflict) {
+        return jsonError(
+          c,
+          409,
+          'conflict',
+          `Google email '${conflict.google_email}' is already active in group '${conflict.conflict_group_name}' (${conflict.conflict_group_id}); unbind or reassign it before restoring this group`,
+        );
+      }
+    }
+
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const restoreGuard = isRestoringArchivedGroup
+      ? buildGroupRestoreEmailGuard(groupId)
+      : { sql: '', binds: [] };
+    const mutationGuardSql = `${sessionGuard.sql}${restoreGuard.sql}`;
+    const mutationGuardBinds = [...sessionGuard.binds, ...restoreGuard.binds];
+
     const stmts: D1PreparedStatement[] = [];
     if (sessionVerify) stmts.push(sessionVerify);
 
+    const updateGroupIdx = stmts.length;
     stmts.push(
       c.env.DB.prepare(
-        `UPDATE groups SET name = ?, plan_tier = ?, status = ? WHERE group_id = ?${sessionGuard.sql}`,
-      ).bind(nextName, nextTier, nextStatus, groupId, ...sessionGuard.binds),
+        `UPDATE groups SET name = ?, plan_tier = ?, status = ? WHERE group_id = ?${mutationGuardSql}`,
+      ).bind(nextName, nextTier, nextStatus, groupId, ...mutationGuardBinds),
       c.env.DB.prepare(
         `INSERT INTO config_kv (group_id, key, value_json, updated_at)
          SELECT ?, 'group_config', ?, ?
          FROM (SELECT 1)
-         WHERE 1 = 1${sessionGuard.sql}
+         WHERE 1 = 1${mutationGuardSql}
          ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      ).bind(groupId, JSON.stringify(cfgCheck.value), nowIso, ...sessionGuard.binds),
+      ).bind(groupId, JSON.stringify(cfgCheck.value), nowIso, ...mutationGuardBinds),
     );
 
     if (nextTier !== existingNormalizedTier) {
@@ -444,8 +580,8 @@ export function createGroupRoutes(deps: RouteDeps) {
           groupId,
           nextTier,
           nowIso,
-          sessionGuard.sql,
-          sessionGuard.binds,
+          mutationGuardSql,
+          mutationGuardBinds,
         ),
       );
     }
@@ -456,27 +592,31 @@ export function createGroupRoutes(deps: RouteDeps) {
         groupId,
         nowIso,
         true,
-        sessionGuard.sql,
-        sessionGuard.binds,
+        mutationGuardSql,
+        mutationGuardBinds,
       ),
     );
 
     if (nextStatus === 'archived') {
       stmts.push(
-        c.env.DB.prepare(
-          `UPDATE web_sessions SET group_id = NULL, user_id = NULL
-           WHERE group_id = ? AND auth_method = 'admin_token'${sessionGuard.sql}`,
-        ).bind(groupId, ...sessionGuard.binds),
-        c.env.DB.prepare(
-          `DELETE FROM web_sessions
-           WHERE group_id = ? AND auth_method = 'member_link'${sessionGuard.sql}`,
-        ).bind(groupId, ...sessionGuard.binds),
+        c.env.DB.prepare(`${SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP}${sessionGuard.sql}`).bind(
+          groupId,
+          ...sessionGuard.binds,
+        ),
       );
     }
 
     const batchRes = await c.env.DB.batch(stmts);
     if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
       return rejectRevokedAdminSession(c, nowIso);
+    }
+    if (isRestoringArchivedGroup && (batchRes[updateGroupIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(
+        c,
+        409,
+        'conflict',
+        'One or more member Google emails in this archived group are currently active in another group',
+      );
     }
 
     return c.json({
@@ -485,7 +625,6 @@ export function createGroupRoutes(deps: RouteDeps) {
         group_name: nextName,
         plan_tier: nextTier,
         status: nextStatus,
-        group_timezone: cfgCheck.value.group_timezone,
         share_mode: cfgCheck.value.share_mode ?? 'equal',
       },
       group_config: redactGroupConfigForClient(cfgCheck.value),
@@ -521,11 +660,7 @@ export function createGroupRoutes(deps: RouteDeps) {
     if (sessionVerify) stmts.push(sessionVerify);
 
     stmts.push(
-      c.env.DB.prepare(
-        `UPDATE web_sessions SET group_id = NULL, user_id = NULL
-         WHERE group_id = ? AND auth_method = 'admin_token'${sessionGuard.sql}`,
-      ).bind(groupId, ...sessionGuard.binds),
-      c.env.DB.prepare(`DELETE FROM web_sessions WHERE group_id = ?${sessionGuard.sql}`).bind(
+      c.env.DB.prepare(`${SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP}${sessionGuard.sql}`).bind(
         groupId,
         ...sessionGuard.binds,
       ),
@@ -619,12 +754,7 @@ export function createGroupRoutes(deps: RouteDeps) {
         return rejectRevokedAdminSession(c, nowIso);
       }
     } else {
-      const membersRes = await c.env.DB.prepare(
-        `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
-         FROM members
-         WHERE group_id = ?
-         ORDER BY joined_at ASC, user_id ASC`,
-      )
+      const membersRes = await c.env.DB.prepare(SQL_GROUP_MEMBERS_WITH_PERSON)
         .bind(groupId)
         .all<MemberDbRow>();
       const allMembers = membersRes.results ?? [];
@@ -731,12 +861,7 @@ export function createGroupRoutes(deps: RouteDeps) {
       }
     }
 
-    const updatedRes = await c.env.DB.prepare(
-      `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
-       FROM members
-       WHERE group_id = ?
-       ORDER BY joined_at ASC, user_id ASC`,
-    )
+    const updatedRes = await c.env.DB.prepare(SQL_GROUP_MEMBERS_WITH_PERSON)
       .bind(groupId)
       .all<MemberDbRow>();
 

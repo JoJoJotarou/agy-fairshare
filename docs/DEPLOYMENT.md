@@ -56,7 +56,7 @@ cp apps/server/wrangler.toml.example apps/server/wrangler.toml
 
 3. 打开 `apps/server/wrangler.toml`，将 `REPLACE_WITH_YOUR_D1_DATABASE_ID` 替换成上一步生成的真实 `database_id`（保留 `migrations_dir = "migrations"`）。
 
-4. 对远程 D1 执行表结构迁移（共创建 **9 张表、0 个触发器、10 个二级索引**：`groups`、`members`、`devices`、`web_sessions`、`usage_segments`、`usage_rollups`、`quota_windows`、`config_kv`、`global_kv`）：
+4. 对远程 D1 执行表结构迁移（共创建 **11 张表、0 个触发器、15 个二级索引**：`groups`、`persons`、`person_emails`、`members`、`devices`、`web_sessions`、`usage_segments`、`usage_rollups`、`quota_windows`、`config_kv`、`global_kv`）：
    ```sh
    npx wrangler d1 migrations apply agy-fairshare --remote
    ```
@@ -112,6 +112,14 @@ pnpm run deploy
    ```
 
 2. 重新运行 `pnpm run deploy`，Cloudflare 会自动配置 DNS 记录与 TLS 证书；之后分发成员链接与 `agy-fairshare enroll --hub "https://fairshare.example.com"` 直接使用该域名即可（如果之前已在旧域名注册过设备，只需用新域名重新 `enroll` 一次）。
+
+> [!TIP]
+> **中国大陆免 VPN 直连排查（遇到 TLS 握手 `Connection reset by peer` 时）**：
+> 如果绑定自定义域名后，不走代理执行 `curl -v --noproxy '*' https://你的域名/v1/health` 卡在 `Server hello (2)` 后报 `Connection reset by peer`，而加上 `--tls-max 1.2` 可以直接返回 `200`，通常是链路对 Cloudflare 免费边缘节点的 TLS 1.3 握手存在干扰。可在 Cloudflare Dashboard 选中该域名完成以下设置（约 30 秒生效）：
+> 1. **SSL/TLS → 边缘证书（Edge Certificates）**：关闭 **TLS 1.3**、关闭 **Encrypted Client Hello (ECH)**，并将 **最低 TLS 版本（Minimum TLS Version）** 设为 **TLS 1.2**（CF 免费区默认可能为 `1.0`，请务必升至 `1.2` 以匹配采集器 `MinVersion: TLS 1.2` 安全要求）；
+> 2. **网络（Network）**（或 **Speed → Optimization**）：关闭 **HTTP/3（使用 QUIC）**，避免浏览器通过 `alt-svc: h3` 自动升级回基于 TLS 1.3 的 QUIC；
+> 3. 再次运行 `curl -v --noproxy '*' https://你的域名/v1/health` 确认无额外参数直接返回 `HTTP/2 200`；若浏览器仍无法直连，请检查浏览器是否开启了不经代理的加密 DNS / DoH（如 `1.1.1.1`）。
+> 4. 若所在网络对 Cloudflare 免费 Anycast 节点直连丢包严重，或仅本地代理端口可用（尤其适用于 `launchd` / `systemd` 后台采集服务），可在注册或后续直接为采集器显式配置本地代理：`agy-fairshare enroll --proxy <url>` 或 `agy-fairshare proxy set <url|direct>`（执行 `agy-fairshare proxy clear` 可恢复自动探测）。
 
 ---
 

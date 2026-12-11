@@ -233,8 +233,8 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
         ...buildInitGroupStatements(db, 'g1', 'Test Group', 'ultra_5x', toUtcIso(t0)),
         db
           .prepare(
-            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
-             VALUES ('g1', 'alice', 'Alice', 'admin', 'active', 1.0, ?, ?)`,
+            `INSERT INTO members (group_id, user_id, person_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('g1', 'alice', 'operator', 'Alice', 'admin', 'active', 1.0, ?, ?)`,
           )
           .bind(toUtcIso(t0), toUtcIso(t0)),
         db
@@ -401,9 +401,15 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
         ...buildInitGroupStatements(db, 'g1', 'Test Group', 'ultra_5x', toUtcIso(t0)),
         db
           .prepare(
-            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
-             VALUES ('g1', 'alice', 'Alice', 'admin', 'active', 1.0, ?, ?),
-                    ('g1', 'bob', 'Bob', 'member', 'paused', 0.0, ?, ?)`,
+            `INSERT INTO persons (person_id, display_name, is_operator, name_customized, created_at, updated_at)
+             VALUES ('per_bob', 'Bob', 0, 1, ?, ?)`,
+          )
+          .bind(toUtcIso(t0), toUtcIso(t0)),
+        db
+          .prepare(
+            `INSERT INTO members (group_id, user_id, person_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('g1', 'alice', 'operator', 'Alice', 'admin', 'active', 1.0, ?, ?),
+                    ('g1', 'bob', 'per_bob', 'Bob', 'member', 'paused', 0.0, ?, ?)`,
           )
           .bind(toUtcIso(t0), toUtcIso(t0), toUtcIso(t0), toUtcIso(t0)),
         db
@@ -519,10 +525,17 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
         // Alice (1 recent device), Bob (active member with 0 devices!), Carol (active member with device offline >24h!)
         db
           .prepare(
-            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, joined_at, created_at)
-             VALUES ('g1', 'alice', 'Alice', 'admin', 'active', 0.4, ?, ?),
-                    ('g1', 'bob', 'Bob', 'member', 'active', 0.3, ?, ?),
-                    ('g1', 'carol', 'Carol', 'member', 'active', 0.3, ?, ?)`,
+            `INSERT INTO persons (person_id, display_name, is_operator, name_customized, created_at, updated_at)
+             VALUES ('per_bob', 'Bob', 0, 1, ?, ?),
+                    ('per_carol', 'Carol', 0, 1, ?, ?)`,
+          )
+          .bind(toUtcIso(t0), toUtcIso(t0), toUtcIso(t0), toUtcIso(t0)),
+        db
+          .prepare(
+            `INSERT INTO members (group_id, user_id, person_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('g1', 'alice', 'operator', 'Alice', 'admin', 'active', 0.4, ?, ?),
+                    ('g1', 'bob', 'per_bob', 'Bob', 'member', 'active', 0.3, ?, ?),
+                    ('g1', 'carol', 'per_carol', 'Carol', 'member', 'active', 0.3, ?, ?)`,
           )
           .bind(toUtcIso(t0), toUtcIso(t0), toUtcIso(t0), toUtcIso(t0), toUtcIso(t0), toUtcIso(t0)),
         db

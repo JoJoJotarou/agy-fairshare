@@ -335,7 +335,7 @@ export function HelpGuideModal({ open, onClose, notify }: HelpGuideModalProps) {
 
         <DialogBody ref={bodyRef} className="overscroll-contain">
           {tab === 'clients' && (
-            <div className="flex flex-col gap-4">
+            <div key="clients" className="animate-tab-in flex flex-col gap-4">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="rounded-xl border border-border bg-card p-3.5">
                   <div className="text-sm font-semibold text-foreground">
@@ -380,7 +380,7 @@ export function HelpGuideModal({ open, onClose, notify }: HelpGuideModalProps) {
           )}
 
           {tab === 'commands' && (
-            <div className="flex flex-col gap-3">
+            <div key="commands" className="animate-tab-in flex flex-col gap-3">
               {QUICK_COMMANDS.map((item) => (
                 <div key={item.cmd} className="flex flex-col gap-1.5">
                   <div className="text-xs text-muted-foreground">{t(item.descKey)}</div>
@@ -404,7 +404,7 @@ export function HelpGuideModal({ open, onClose, notify }: HelpGuideModalProps) {
           )}
 
           {tab === 'privacy' && (
-            <div className="flex flex-col gap-4">
+            <div key="privacy" className="animate-tab-in flex flex-col gap-4">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="rounded-xl border border-border bg-card p-3.5">
                   <div className="flex items-center gap-2 text-sm font-semibold text-foreground">

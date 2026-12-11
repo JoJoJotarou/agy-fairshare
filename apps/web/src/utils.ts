@@ -3,7 +3,6 @@ import { type Locale, translate } from '@/i18n';
 
 export {
   CLIENT_APP_LABELS,
-  COMMON_TIMEZONES,
   DEFAULT_POOL_LOW_THRESHOLDS,
   EMAIL_RE,
   MEMBER_STATUS_LABELS,

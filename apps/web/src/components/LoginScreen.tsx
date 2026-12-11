@@ -1,6 +1,6 @@
 import { type FormEvent, useId, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
-import { BrandMark } from '@/components/Header';
+import { BrandMark } from '@/components/InsetHeader';
 import { ThemeSwitcher } from '@/components/shared/AppPrimitives';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -72,7 +72,7 @@ export function LoginScreen({ initialError, onLoginSuccess, onOpenHelp }: LoginS
       >
         <form
           onSubmit={handleSubmit}
-          className="flex flex-col gap-4 rounded-4xl bg-card p-6 sm:p-7"
+          className="flex flex-col gap-4 rounded-4xl bg-background p-6 shadow-sm sm:p-7"
         >
           <BrandMark />
           <h1 className="text-lg font-semibold tracking-tight text-foreground">

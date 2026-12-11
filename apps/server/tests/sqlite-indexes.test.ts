@@ -1,17 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildActiveEmailExclusivityGuard,
+  buildConfigKvUpsertWithGuardSql,
+  buildCycleHistoryCasInsertSql,
+  buildCycleHistoryCasUpdateSql,
+  buildGroupActiveWeightsSumSql,
+  buildGroupRestoreEmailGuard,
+  buildPersonEmailOwnershipGuard,
+  buildPersonEmailsOwnerInSql,
+  buildPoolDualWindowRollupsSql,
   buildQ1RollupsSql,
   buildQ2RollupsDailySql,
   buildQ2RollupsItemsSql,
   buildQ3RollupsUserSumSql,
   buildQ4RollupsDeltaSql,
-  buildPoolDualWindowRollupsSql,
+  buildRecentSegmentsGroupByHoursSql,
+  buildRecentSegmentsUserByHoursSql,
   buildRollbackCleanupRollupsSql,
   buildRollbackDeleteSegmentsSql,
   buildSegmentsByHoursSql,
   buildUserSegmentsByHoursSql,
   DEVICE_ACTIVE_GUARD_SQL,
   GROUP_WRITE_TOKEN_GUARD_SQL,
+  SQL_ACTIVE_EMAIL_CONFLICT,
   SQL_ALERT_KV_USER_RANGE,
   SQL_BACKFILL_SELECT_ADMIN,
   SQL_BACKFILL_SELECT_DEVICE,
@@ -27,18 +38,46 @@ import {
   SQL_CRON_PRUNE_SEGMENTS,
   SQL_CRON_STALE_ALERTS,
   SQL_DEVICE_HAS_USAGE,
+  SQL_EARLIEST_POOL_USAGE_HOUR,
   SQL_ENROLL_LOOKUP_BY_KEY,
+  SQL_GLOBAL_KV_DELETE,
   SQL_GLOBAL_KV_GET,
   SQL_GLOBAL_KV_UPSERT,
   SQL_GROUP_FIRST_ACTIVE,
   SQL_GROUP_MEMBER_DISPLAY_NAMES,
+  SQL_GROUP_MEMBERS_FOR_PROFILE,
+  SQL_GROUP_MEMBERS_WITH_PERSON,
+  SQL_GROUP_RESTORE_EMAIL_CONFLICT,
+  SQL_GROUP_SUMMARY_BY_ID,
   SQL_GROUP_USAGE_VERSION,
   SQL_GROUPS_LIST_OPERATOR_ACTIVE,
   SQL_GROUPS_LIST_OPERATOR_ALL,
   SQL_HAS_USAGE_AFTER_ROLLUPS,
   SQL_HAS_USAGE_AFTER_SEGMENTS,
+  SQL_MEMBER_BY_GROUP_PERSON_ACTIVE,
+  SQL_MEMBER_HAS_DEVICE,
+  SQL_MEMBER_HAS_ROLLUP_USAGE,
   SQL_MEMBER_HAS_USAGE,
-  SQL_MEMBER_WEB_TOKEN_LOOKUP,
+  SQL_MEMBER_PROFILE_STATUS,
+  SQL_MEMBER_WITH_PERSON_SINGLE,
+  SQL_MEMBERS_MIRROR_DISPLAY_NAME_BY_PERSON,
+  SQL_PERSON_ACTIVE_GROUP_IDS,
+  SQL_PERSON_ACTIVE_MEMBER_SESSIONS,
+  SQL_PERSON_ALL_SEATS,
+  SQL_PERSON_BY_ID,
+  SQL_PERSON_DELETE_REMOVED_SEATS,
+  SQL_PERSON_EMAIL_OWNER,
+  SQL_PERSON_EMAILS_BY_PERSON,
+  SQL_PERSON_NON_REMOVED_MEMBERSHIPS,
+  SQL_PERSON_REMOVED_SEAT_HAS_DEVICE,
+  SQL_PERSON_REMOVED_SEAT_HAS_ROLLUP_USAGE,
+  SQL_PERSON_REMOVED_SEAT_HAS_USAGE,
+  SQL_PERSON_SELF_PREFS,
+  SQL_PERSON_SELF_RENAME,
+  SQL_PERSON_WEB_TOKEN_LOOKUP,
+  SQL_PERSONS_ALL_EMAILS,
+  SQL_PERSONS_ALL_NON_REMOVED_MEMBERSHIPS,
+  SQL_PERSONS_LIST,
   SQL_Q2_ROLLUPS_DAILY,
   SQL_Q2_ROLLUPS_ITEMS,
   SQL_Q5_AUTH_DEVICE,
@@ -47,13 +86,19 @@ import {
   SQL_Q8_QUOTA_WINDOW_SINGLE,
   SQL_Q9_CONFIG_KV_GET,
   SQL_Q11_CRON_EXPIRED_SESSIONS,
+  SQL_RECENT_POOL_HOURS,
+  SQL_RECENT_POOL_USER_HOURS,
   SQL_RECENT_SEGMENTS_GROUP_FIRST,
   SQL_RECENT_SEGMENTS_GROUP_HOUR_NEXT,
   SQL_RECENT_SEGMENTS_GROUP_NEXT,
   SQL_RECENT_SEGMENTS_USER_FIRST,
   SQL_RECENT_SEGMENTS_USER_HOUR_NEXT,
   SQL_RECENT_SEGMENTS_USER_NEXT,
-  SQL_WEB_SESSIONS_DELETE_USER,
+  SQL_RESOLVE_GROUP_ADMIN_PROFILE,
+  SQL_WEB_SESSIONS_DELETE_PERSON_IF_NO_ACTIVE_LINKS,
+  SQL_WEB_SESSIONS_DELETE_PERSON_MEMBER_LINKS,
+  SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP,
+  SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP_USER,
 } from '../src/db/queries.js';
 import {
   buildSharesSnapshotGuard,
@@ -75,7 +120,7 @@ import { createTestD1 } from './d1Mock.js';
 import { insertTestSegment, makeEventId } from './test-helpers.js';
 
 describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime SQL', () => {
-  it('enforces exactly 9 tables (WITHOUT ROWID usage_segments + usage_rollups), 0 triggers, and all required secondary indexes from 0001_initial.sql', () => {
+  it('enforces exactly 11 tables (WITHOUT ROWID usage_segments + usage_rollups), 0 triggers, and all required secondary indexes from 0001_initial.sql', () => {
     const db = createTestD1();
     try {
       const tables = (
@@ -92,6 +137,8 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
         'global_kv',
         'groups',
         'members',
+        'person_emails',
+        'persons',
         'quota_windows',
         'usage_rollups',
         'usage_segments',
@@ -116,12 +163,17 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
         'idx_devices_group_status_seen',
         'idx_devices_group_user_seen',
         'idx_groups_status_created',
+        'idx_members_email',
         'idx_members_group_email',
+        'idx_members_group_person',
+        'idx_members_person_status',
+        'idx_person_emails_person',
+        'idx_persons_list',
         'idx_segments_group_backfill',
         'idx_segments_group_device_hour',
         'idx_segments_group_user_hour',
         'idx_web_sessions_expires',
-        'idx_web_sessions_group_user',
+        'idx_web_sessions_person',
       ]);
     } finally {
       db.close();
@@ -137,9 +189,22 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
         ...buildInitGroupStatements(db, 'grp-beta', 'Beta Group', 'pro_1x', nowIso),
         db
           .prepare(
-            `INSERT INTO members (group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at)
-             VALUES ('grp-alpha', 'alice', 'Alice', 'alice@example.com', 'admin', 'active', 0.5, 'web_tok_hash_a', ?, ?),
-                    ('grp-beta', 'alice', 'Alice Beta', 'alice@example.com', 'member', 'active', 1.0, 'web_tok_hash_b', ?, ?)`,
+            `INSERT INTO persons (person_id, display_name, is_operator, name_customized, web_token_hash, prefs_json, created_at, updated_at)
+             VALUES ('per_alice', 'Alice', 0, 1, 'web_tok_hash_a', '{}', ?, ?)`,
+          )
+          .bind(nowIso, nowIso),
+        db
+          .prepare(
+            `INSERT INTO person_emails (email, person_id, created_at)
+             VALUES ('alice-a@example.com', 'per_alice', ?),
+                    ('alice-b@example.com', 'per_alice', ?)`,
+          )
+          .bind(nowIso, nowIso),
+        db
+          .prepare(
+            `INSERT INTO members (group_id, user_id, person_id, display_name, google_email, role, status, share_weight, joined_at, created_at)
+             VALUES ('grp-alpha', 'alice', 'per_alice', 'Alice', 'alice-a@example.com', 'admin', 'active', 0.5, ?, ?),
+                    ('grp-beta', 'alice', 'per_alice', 'Alice', 'alice-b@example.com', 'member', 'active', 1.0, ?, ?)`,
           )
           .bind(nowIso, nowIso, nowIso, nowIso),
         db
@@ -151,8 +216,8 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           .bind(nowIso, nowIso, nowIso, nowIso, nowIso, nowIso),
         db
           .prepare(
-            `INSERT INTO web_sessions (session_hash, group_id, user_id, auth_method, credential_hash, expires_at, created_at)
-             VALUES ('sess_hash_a', 'grp-alpha', 'alice', 'member_link', 'web_tok_hash_a', '2026-12-15T12:00:00Z', ?)`,
+            `INSERT INTO web_sessions (session_hash, person_id, group_id, user_id, auth_method, credential_hash, expires_at, created_at)
+             VALUES ('sess_hash_a', 'per_alice', 'grp-beta', 'alice', 'member_link', 'web_tok_hash_a', '2026-12-15T12:00:00Z', ?)`,
           )
           .bind(nowIso),
       ]);
@@ -212,6 +277,13 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
       const adminSeatGuard = buildFamilySeatLimitGuard('grp-alpha', 'new-user', 'admin', 'active');
       const sharesGuardEmpty = buildSharesSnapshotGuard('grp-alpha', []);
       const sharesGuardSet = buildSharesSnapshotGuard('grp-alpha', ['alice', 'bob']);
+      const activeEmailGuard = buildActiveEmailExclusivityGuard(
+        'alice-a@example.com',
+        'grp-alpha',
+        'alice',
+      );
+      const emailOwnerGuard = buildPersonEmailOwnershipGuard('alice-a@example.com', 'per_alice');
+      const restoreEmailGuard = buildGroupRestoreEmailGuard('grp-alpha');
 
       const queryCases: Array<{
         name: string;
@@ -345,7 +417,7 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
         {
           name: 'CONFIG_KV_KEY_AND_STATE_VERSION',
           sql: SQL_CONFIG_KV_KEY_AND_STATE_VERSION,
-          binds: ['grp-alpha', 'breakdown_cache:5h'],
+          binds: ['grp-alpha', 'breakdown_cache:c0'],
         },
         {
           name: 'CONFIG_KV_CAL_RANGE',
@@ -380,13 +452,143 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
         { name: 'GROUP_FIRST_ACTIVE', sql: SQL_GROUP_FIRST_ACTIVE, binds: [] },
         { name: 'ENROLL_LOOKUP_BY_KEY', sql: SQL_ENROLL_LOOKUP_BY_KEY, binds: ['enroll:abc'] },
         {
-          name: 'MEMBER_WEB_TOKEN_LOOKUP',
-          sql: SQL_MEMBER_WEB_TOKEN_LOOKUP,
+          name: 'PERSON_BY_ID',
+          sql: SQL_PERSON_BY_ID,
+          binds: ['per_alice'],
+        },
+        {
+          name: 'PERSON_WEB_TOKEN_LOOKUP',
+          sql: SQL_PERSON_WEB_TOKEN_LOOKUP,
           binds: ['web_tok_hash_a'],
         },
         {
-          name: 'WEB_SESSIONS_DELETE_USER',
-          sql: SQL_WEB_SESSIONS_DELETE_USER,
+          name: 'PERSON_ACTIVE_MEMBER_SESSIONS',
+          sql: SQL_PERSON_ACTIVE_MEMBER_SESSIONS,
+          binds: ['per_alice'],
+        },
+        {
+          name: 'PERSON_ACTIVE_GROUP_IDS',
+          sql: SQL_PERSON_ACTIVE_GROUP_IDS,
+          binds: ['per_alice'],
+        },
+        {
+          name: 'PERSON_ALL_SEATS',
+          sql: SQL_PERSON_ALL_SEATS,
+          binds: ['per_alice'],
+        },
+        {
+          name: 'PERSONS_LIST',
+          sql: SQL_PERSONS_LIST,
+          binds: [],
+        },
+        {
+          name: 'PERSONS_ALL_EMAILS',
+          sql: SQL_PERSONS_ALL_EMAILS,
+          binds: [],
+        },
+        {
+          name: 'PERSONS_ALL_NON_REMOVED_MEMBERSHIPS',
+          sql: SQL_PERSONS_ALL_NON_REMOVED_MEMBERSHIPS,
+          binds: [],
+        },
+        {
+          name: 'PERSON_EMAILS_BY_PERSON',
+          sql: SQL_PERSON_EMAILS_BY_PERSON,
+          binds: ['per_alice'],
+        },
+        {
+          name: 'PERSON_NON_REMOVED_MEMBERSHIPS',
+          sql: SQL_PERSON_NON_REMOVED_MEMBERSHIPS,
+          binds: ['per_alice'],
+        },
+        {
+          name: 'GROUP_ACTIVE_WEIGHTS_SUM',
+          sql: buildGroupActiveWeightsSumSql(2),
+          binds: ['grp-alpha', 'grp-beta'],
+        },
+        {
+          name: 'PERSON_EMAIL_OWNER',
+          sql: SQL_PERSON_EMAIL_OWNER,
+          binds: ['alice-a@example.com'],
+        },
+        {
+          name: 'PERSON_EMAILS_OWNER_IN',
+          sql: buildPersonEmailsOwnerInSql(2),
+          binds: ['alice-a@example.com', 'alice-b@example.com'],
+        },
+        {
+          name: 'ACTIVE_EMAIL_CONFLICT',
+          sql: SQL_ACTIVE_EMAIL_CONFLICT,
+          binds: ['alice-a@example.com', 'grp-alpha', 'alice'],
+        },
+        {
+          name: 'GROUP_RESTORE_EMAIL_CONFLICT',
+          sql: SQL_GROUP_RESTORE_EMAIL_CONFLICT,
+          binds: ['grp-alpha', 'grp-alpha'],
+        },
+        {
+          name: 'ACTIVE_EMAIL_EXCLUSIVITY_GUARD',
+          sql: `SELECT 1 FROM groups WHERE group_id = ?${activeEmailGuard.sql}`,
+          binds: ['grp-alpha', ...(activeEmailGuard.binds as (string | number)[])],
+        },
+        {
+          name: 'PERSON_EMAIL_OWNERSHIP_GUARD',
+          sql: `SELECT 1 FROM persons WHERE person_id = ?${emailOwnerGuard.sql}`,
+          binds: ['per_alice', ...(emailOwnerGuard.binds as (string | number)[])],
+        },
+        {
+          name: 'GROUP_RESTORE_EMAIL_GUARD',
+          sql: `UPDATE groups SET status = 'active' WHERE group_id = ?${restoreEmailGuard.sql}`,
+          binds: ['grp-alpha', ...(restoreEmailGuard.binds as (string | number)[])],
+        },
+        {
+          name: 'GROUP_MEMBERS_WITH_PERSON',
+          sql: SQL_GROUP_MEMBERS_WITH_PERSON,
+          binds: ['grp-alpha'],
+        },
+        {
+          name: 'MEMBER_WITH_PERSON_SINGLE',
+          sql: SQL_MEMBER_WITH_PERSON_SINGLE,
+          binds: ['grp-alpha', 'alice'],
+        },
+        {
+          name: 'MEMBER_BY_GROUP_PERSON_ACTIVE',
+          sql: SQL_MEMBER_BY_GROUP_PERSON_ACTIVE,
+          binds: ['grp-alpha', 'per_alice'],
+        },
+        {
+          name: 'MEMBERS_MIRROR_DISPLAY_NAME_BY_PERSON',
+          sql: SQL_MEMBERS_MIRROR_DISPLAY_NAME_BY_PERSON,
+          binds: ['Alice Renamed', 'per_alice'],
+        },
+        {
+          name: 'WEB_SESSIONS_DELETE_PERSON_MEMBER_LINKS',
+          sql: SQL_WEB_SESSIONS_DELETE_PERSON_MEMBER_LINKS,
+          binds: ['per_alice'],
+        },
+        {
+          name: 'WEB_SESSIONS_DELETE_PERSON_IF_NO_ACTIVE_LINKS',
+          sql: SQL_WEB_SESSIONS_DELETE_PERSON_IF_NO_ACTIVE_LINKS,
+          binds: ['per_alice', 'per_alice'],
+        },
+        {
+          name: 'WEB_SESSIONS_UNBIND_OPERATOR_GROUP',
+          sql: SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP,
+          binds: ['grp-alpha'],
+        },
+        {
+          name: 'WEB_SESSIONS_UNBIND_OPERATOR_GROUP_USER',
+          sql: SQL_WEB_SESSIONS_UNBIND_OPERATOR_GROUP_USER,
+          binds: ['grp-alpha', 'alice'],
+        },
+        {
+          name: 'MEMBER_HAS_ROLLUP_USAGE',
+          sql: SQL_MEMBER_HAS_ROLLUP_USAGE,
+          binds: ['grp-alpha', 'alice'],
+        },
+        {
+          name: 'MEMBER_HAS_DEVICE',
+          sql: SQL_MEMBER_HAS_DEVICE,
           binds: ['grp-alpha', 'alice'],
         },
         {
@@ -416,6 +618,26 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           binds: ['grp-alpha', 'bf_12345678'],
         },
         { name: 'MEMBER_HAS_USAGE', sql: SQL_MEMBER_HAS_USAGE, binds: ['grp-alpha', 'alice'] },
+        {
+          name: 'PERSON_REMOVED_SEAT_HAS_USAGE',
+          sql: SQL_PERSON_REMOVED_SEAT_HAS_USAGE,
+          binds: ['per_alice'],
+        },
+        {
+          name: 'PERSON_REMOVED_SEAT_HAS_ROLLUP_USAGE',
+          sql: SQL_PERSON_REMOVED_SEAT_HAS_ROLLUP_USAGE,
+          binds: ['per_alice'],
+        },
+        {
+          name: 'PERSON_REMOVED_SEAT_HAS_DEVICE',
+          sql: SQL_PERSON_REMOVED_SEAT_HAS_DEVICE,
+          binds: ['per_alice'],
+        },
+        {
+          name: 'PERSON_DELETE_REMOVED_SEATS',
+          sql: SQL_PERSON_DELETE_REMOVED_SEATS,
+          binds: ['per_alice'],
+        },
         { name: 'DEVICE_HAS_USAGE', sql: SQL_DEVICE_HAS_USAGE, binds: ['grp-alpha', 'mac-1'] },
         {
           name: 'CONFIG_KV_INVALIDATE_ALL_CACHES',
@@ -468,6 +690,26 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           name: 'RECENT_SEGMENTS_USER_HOUR_NEXT',
           sql: SQL_RECENT_SEGMENTS_USER_HOUR_NEXT,
           binds: ['grp-alpha', 'alice', '2026-12-08T11:00:00Z', 'mac-1:b1', 60],
+        },
+        {
+          name: 'RECENT_POOL_HOURS',
+          sql: SQL_RECENT_POOL_HOURS,
+          binds: ['grp-alpha', '3p', '2026-12-01T12:00:00Z', '2026-12-08T12:00:00Z', 200],
+        },
+        {
+          name: 'RECENT_POOL_USER_HOURS',
+          sql: SQL_RECENT_POOL_USER_HOURS,
+          binds: ['grp-alpha', '3p', '2026-12-01T12:00:00Z', '2026-12-08T12:00:00Z', 'alice', 200],
+        },
+        {
+          name: 'RECENT_SEGMENTS_GROUP_BY_HOURS',
+          sql: buildRecentSegmentsGroupByHoursSql(2),
+          binds: ['grp-alpha', '2026-12-08T11:00:00Z', '2026-12-08T10:00:00Z', 32],
+        },
+        {
+          name: 'RECENT_SEGMENTS_USER_BY_HOURS',
+          sql: buildRecentSegmentsUserByHoursSql(2),
+          binds: ['grp-alpha', 'alice', '2026-12-08T11:00:00Z', '2026-12-08T10:00:00Z', 32],
         },
         {
           name: 'Q2_ROLLUPS_ITEMS_EXCLUDED',
@@ -607,6 +849,91 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           sql: `UPDATE members SET share_weight = CASE WHEN status = 'active' AND share_weight > 0 THEN share_weight ELSE ${SQL_SHARE_MODE_REACTIVATION_WEIGHT_EXPR} END WHERE group_id = ? AND user_id = ?`,
           binds: ['grp-alpha', 0.25, 'grp-alpha', 'alice'],
         },
+        {
+          name: 'EARLIEST_POOL_USAGE_HOUR',
+          sql: SQL_EARLIEST_POOL_USAGE_HOUR,
+          binds: ['grp-alpha', 'gemini'],
+        },
+        {
+          name: 'GROUP_MEMBERS_FOR_PROFILE',
+          sql: SQL_GROUP_MEMBERS_FOR_PROFILE,
+          binds: ['grp-alpha'],
+        },
+        {
+          name: 'MEMBER_PROFILE_STATUS',
+          sql: SQL_MEMBER_PROFILE_STATUS,
+          binds: ['grp-alpha', 'alice'],
+        },
+        {
+          name: 'RESOLVE_GROUP_ADMIN_PROFILE',
+          sql: SQL_RESOLVE_GROUP_ADMIN_PROFILE,
+          binds: ['grp-alpha'],
+        },
+        {
+          name: 'PERSON_SELF_RENAME',
+          sql: SQL_PERSON_SELF_RENAME,
+          binds: ['Alice Renamed', nowIso, 'per_alice', 'grp-alpha', 'alice'],
+        },
+        {
+          name: 'PERSON_SELF_PREFS',
+          sql: SQL_PERSON_SELF_PREFS,
+          binds: ['{"theme":"dark"}', nowIso, 'per_alice', 'grp-alpha', 'alice'],
+        },
+        {
+          name: 'CONFIG_KV_UPSERT_WITH_GUARD',
+          sql: buildConfigKvUpsertWithGuardSql(
+            ` AND EXISTS (SELECT 1 FROM quota_windows WHERE group_id = ? AND pool_id = ? AND window_type = ?)`,
+          ),
+          binds: [
+            'cycle_history_7d',
+            '{"version":1}',
+            nowIso,
+            'grp-alpha',
+            'grp-alpha',
+            'gemini',
+            '7d',
+          ],
+        },
+        {
+          name: 'CYCLE_HISTORY_CAS_UPDATE',
+          sql: buildCycleHistoryCasUpdateSql(DEVICE_ACTIVE_GUARD_SQL),
+          binds: [
+            '{"version":1}',
+            nowIso,
+            'grp-alpha',
+            0,
+            'grp-alpha',
+            'gemini',
+            nowIso,
+            'grp-alpha',
+            'mac-1',
+            'dev_tok_hash_a',
+          ],
+        },
+        {
+          name: 'CYCLE_HISTORY_CAS_INSERT',
+          sql: buildCycleHistoryCasInsertSql(DEVICE_ACTIVE_GUARD_SQL),
+          binds: [
+            '{"version":1}',
+            nowIso,
+            'grp-alpha',
+            'gemini',
+            nowIso,
+            'grp-alpha',
+            'mac-1',
+            'dev_tok_hash_a',
+          ],
+        },
+        {
+          name: 'GLOBAL_KV_DELETE',
+          sql: SQL_GLOBAL_KV_DELETE,
+          binds: ['cron_prune_cursor'],
+        },
+        {
+          name: 'GROUP_SUMMARY_BY_ID',
+          sql: SQL_GROUP_SUMMARY_BY_ID,
+          binds: ['grp-alpha'],
+        },
       ];
 
       for (const tc of queryCases) {
@@ -636,9 +963,15 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
         ...buildInitGroupStatements(db, 'grp-beta', 'Beta Group', 'pro_1x', nowIso),
         db
           .prepare(
-            `INSERT INTO members (group_id, user_id, display_name, role, status, share_weight, web_token_hash, joined_at, created_at)
-             VALUES ('grp-alpha', 'alice', 'Alice A', 'admin', 'active', 1.0, 'web_a', ?, ?),
-                    ('grp-beta', 'alice', 'Alice B', 'member', 'active', 1.0, 'web_b', ?, ?)`,
+            `INSERT INTO persons (person_id, display_name, is_operator, name_customized, web_token_hash, prefs_json, created_at, updated_at)
+             VALUES ('per_alice', 'Alice', 0, 1, 'web_a', '{}', ?, ?)`,
+          )
+          .bind(nowIso, nowIso),
+        db
+          .prepare(
+            `INSERT INTO members (group_id, user_id, person_id, display_name, role, status, share_weight, joined_at, created_at)
+             VALUES ('grp-alpha', 'alice', 'per_alice', 'Alice A', 'admin', 'active', 1.0, ?, ?),
+                    ('grp-beta', 'alice', 'per_alice', 'Alice B', 'member', 'active', 1.0, ?, ?)`,
           )
           .bind(nowIso, nowIso, nowIso, nowIso),
         db

@@ -5,10 +5,14 @@ import {
   buildQ3RollupsUserSumSql,
   buildQ4RollupsDeltaSql,
   buildPoolDualWindowRollupsSql,
+  buildRecentSegmentsGroupByHoursSql,
+  buildRecentSegmentsUserByHoursSql,
   buildSegmentsByHoursSql,
   buildUserSegmentsByHoursSql,
   SQL_HAS_USAGE_AFTER_ROLLUPS,
   SQL_HAS_USAGE_AFTER_SEGMENTS,
+  SQL_RECENT_POOL_HOURS,
+  SQL_RECENT_POOL_USER_HOURS,
   SQL_RECENT_SEGMENTS_GROUP_FIRST,
   SQL_RECENT_SEGMENTS_GROUP_HOUR_NEXT,
   SQL_RECENT_SEGMENTS_GROUP_NEXT,
@@ -20,7 +24,7 @@ import { round2, toUtcIso } from '../defaults.js';
 import type {
   BreakdownItem,
   ClientApp,
-  DailyTrendItem,
+  CycleDayTrendItem,
   DeviceOS,
   PoolId,
   TokenStats,
@@ -33,6 +37,8 @@ export const RECENT_EVENTS_SCAN_BUDGET = 240;
 // 8 initial queries (240 segments) + 27 drain queries * 500 - 1 = up to 13,739 segments in a single hour within 35 D1 queries
 const RECENT_EVENTS_HOUR_DRAIN_BATCH_SIZE = 500;
 const RECENT_EVENTS_MAX_QUERIES = 35;
+const RECENT_EVENTS_ACTIVE_HOURS_LIMIT = 200;
+const RECENT_EVENTS_POOL_HOUR_CHUNK = 24;
 
 export class RecentEventsBudgetError extends Error {
   constructor(message: string) {
@@ -612,111 +618,43 @@ export async function hasPoolUsageAfter(
   return false;
 }
 
-interface TimezoneHourInspector {
-  localDateAtMs: (ms: number) => string;
-  localDateAtIso: (iso: string) => string;
-  isWholeLocalDayHour: (hourIso: string) => boolean;
+const CYCLE_DAY_MS = 86_400_000;
+
+export interface BreakdownPoolQueryPlan {
+  poolId: PoolId;
+  cycleAnchorStartMs: number;
+  startIso: string;
+  endIso: string;
+  endInclusive: boolean;
 }
 
-function createTimezoneHourInspector(timeZone: string): TimezoneHourInspector {
-  let formatter: Intl.DateTimeFormat | null = null;
-  try {
-    formatter = new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23',
-    });
-  } catch {
-    formatter = null;
-  }
+function resolveCycleDayIndex(tsMs: number, cycleAnchorStartMs: number): number {
+  if (!Number.isFinite(tsMs) || !Number.isFinite(cycleAnchorStartMs)) return 1;
+  const raw = Math.floor((tsMs - cycleAnchorStartMs) / CYCLE_DAY_MS) + 1;
+  return Math.max(1, Math.min(7, raw));
+}
 
-  const inspectMs = (ms: number): { dateStr: string; offsetSec: number } | null => {
-    if (!formatter || !Number.isFinite(ms)) return null;
-    try {
-      const parts = formatter.formatToParts(new Date(ms));
-      let year = '0000';
-      let month = '00';
-      let day = '00';
-      let hour = 0;
-      let minute = 0;
-      let second = 0;
-      for (const p of parts) {
-        if (p.type === 'year') year = p.value;
-        else if (p.type === 'month') month = p.value;
-        else if (p.type === 'day') day = p.value;
-        else if (p.type === 'hour') {
-          const h = Number(p.value);
-          hour = h === 24 ? 0 : h;
-        } else if (p.type === 'minute') minute = Number(p.value);
-        else if (p.type === 'second') second = Number(p.value);
-      }
-      const localAsUtcMs = Date.UTC(
-        Number(year),
-        Number(month) - 1,
-        Number(day),
-        hour,
-        minute,
-        second,
-      );
-      const offsetSec = (localAsUtcMs - Math.floor(ms / 1000) * 1000) / 1000;
-      return { dateStr: `${year}-${month}-${day}`, offsetSec };
-    } catch {
-      return null;
-    }
-  };
-
-  const localDateAtMs = (ms: number): string => {
-    const info = inspectMs(ms);
-    if (info) return info.dateStr;
-    return Number.isFinite(ms) ? toUtcIso(ms).slice(0, 10) : '1970-01-01';
-  };
-
-  const localDateAtIso = (iso: string): string => {
-    const ms = Date.parse(iso);
-    if (!Number.isFinite(ms)) return iso.slice(0, 10);
-    return localDateAtMs(ms);
-  };
-
-  const hourPurityCache = new Map<string, boolean>();
-  const isWholeLocalDayHour = (hourIso: string): boolean => {
-    const cached = hourPurityCache.get(hourIso);
-    if (cached !== undefined) return cached;
-    const startMs = Date.parse(hourIso);
-    if (!Number.isFinite(startMs)) {
-      hourPurityCache.set(hourIso, false);
-      return false;
-    }
-    const endMs = startMs + 3599_000;
-    const p0 = inspectMs(startMs);
-    const p1 = inspectMs(endMs);
-    const whole =
-      p0 !== null && p1 !== null
-        ? p0.dateStr === p1.dateStr && p0.offsetSec === p1.offsetSec
-        : toUtcIso(startMs).slice(0, 10) === toUtcIso(endMs).slice(0, 10);
-    hourPurityCache.set(hourIso, whole);
-    return whole;
-  };
-
-  return { localDateAtMs, localDateAtIso, isWholeLocalDayHour };
+function isWholeCycleDayHour(hourMs: number, cycleAnchorStartMs: number): boolean {
+  if (!Number.isFinite(hourMs) || !Number.isFinite(cycleAnchorStartMs)) return false;
+  const d0 = Math.floor((hourMs - cycleAnchorStartMs) / CYCLE_DAY_MS);
+  const d1 = Math.floor((hourMs + 3_599_999 - cycleAnchorStartMs) / CYCLE_DAY_MS);
+  return d0 === d1;
 }
 
 export async function queryBreakdownWindow(
   db: D1Database,
   groupId: string,
-  poolPlans: Array<{ poolId: PoolId; startIso: string }>,
-  windowEndIso: string,
-  timeZone: string,
-): Promise<{ items: BreakdownItem[]; daily: DailyTrendItem[] }> {
-  const inspector = createTimezoneHourInspector(timeZone);
+  poolPlans: BreakdownPoolQueryPlan[],
+  opts?: { includeDaily?: boolean },
+): Promise<{ items: BreakdownItem[]; daily: CycleDayTrendItem[] }> {
+  const includeDaily = opts?.includeDaily !== false;
 
   interface PoolPlanComputed {
     poolId: PoolId;
+    cycleAnchorStartMs: number;
     startIso: string;
+    endIso: string;
+    endInclusive: boolean;
     split: HourRangeSplit;
     crossDayFullHours: string[];
     hasRemainingFullHours: boolean;
@@ -725,51 +663,56 @@ export async function queryBreakdownWindow(
 
   const allSegmentHoursNeeded = new Set<string>();
 
-  const plans: PoolPlanComputed[] = poolPlans.map(({ poolId, startIso }) => {
-    const split = splitTimeRangeByHour({
-      startIso,
-      startInclusive: true,
-      endIso: windowEndIso,
-      endInclusive: true,
-    });
-    const unpackHours = new Set<string>();
-    const crossDayFullHours: string[] = [];
-    let fullHourTotal = 0;
+  const plans: PoolPlanComputed[] = poolPlans.map(
+    ({ poolId, cycleAnchorStartMs, startIso, endIso, endInclusive }) => {
+      const split = splitTimeRangeByHour({
+        startIso,
+        startInclusive: true,
+        endIso,
+        endInclusive,
+      });
+      const unpackHours = new Set<string>();
+      const crossDayFullHours: string[] = [];
+      let fullHourTotal = 0;
 
-    if (!split.empty) {
-      for (const h of split.edgeHours) {
-        unpackHours.add(h);
-        allSegmentHoursNeeded.add(h);
-      }
-      if (split.hasFullHours && split.fullEndHourExclusive !== null) {
-        let curMs = Date.parse(split.fullStartHour);
-        const endMs = Date.parse(split.fullEndHourExclusive);
-        while (Number.isFinite(curMs) && curMs < endMs) {
-          fullHourTotal += 1;
-          const h = toUtcIso(curMs);
-          if (!inspector.isWholeLocalDayHour(h)) {
-            crossDayFullHours.push(h);
-            unpackHours.add(h);
-            allSegmentHoursNeeded.add(h);
+      if (!split.empty) {
+        for (const h of split.edgeHours) {
+          unpackHours.add(h);
+          allSegmentHoursNeeded.add(h);
+        }
+        if (split.hasFullHours && split.fullEndHourExclusive !== null) {
+          let curMs = Date.parse(split.fullStartHour);
+          const endMs = Date.parse(split.fullEndHourExclusive);
+          while (Number.isFinite(curMs) && curMs < endMs) {
+            fullHourTotal += 1;
+            if (includeDaily && !isWholeCycleDayHour(curMs, cycleAnchorStartMs)) {
+              const h = toUtcIso(curMs);
+              crossDayFullHours.push(h);
+              unpackHours.add(h);
+              allSegmentHoursNeeded.add(h);
+            }
+            curMs += 3600_000;
           }
-          curMs += 3600_000;
         }
       }
-    }
 
-    return {
-      poolId,
-      startIso,
-      split,
-      crossDayFullHours,
-      hasRemainingFullHours:
-        !split.empty &&
-        split.hasFullHours &&
-        split.fullEndHourExclusive !== null &&
-        crossDayFullHours.length < fullHourTotal,
-      unpackHours,
-    };
-  });
+      return {
+        poolId,
+        cycleAnchorStartMs,
+        startIso,
+        endIso,
+        endInclusive,
+        split,
+        crossDayFullHours,
+        hasRemainingFullHours:
+          !split.empty &&
+          split.hasFullHours &&
+          split.fullEndHourExclusive !== null &&
+          crossDayFullHours.length < fullHourTotal,
+        unpackHours,
+      };
+    },
+  );
 
   // Single-snapshot DB.batch() read covering BOTH interior rollups AND edge/cross-day segments
   const batchStmts: D1PreparedStatement[] = [];
@@ -796,18 +739,21 @@ export async function queryBreakdownWindow(
           ...p.crossDayFullHours,
         ),
     );
-    const dailyIdx = batchStmts.length;
-    batchStmts.push(
-      db
-        .prepare(buildQ2RollupsDailySql(p.crossDayFullHours.length))
-        .bind(
-          groupId,
-          p.poolId,
-          p.split.fullStartHour,
-          p.split.fullEndHourExclusive,
-          ...p.crossDayFullHours,
-        ),
-    );
+    let dailyIdx: number | null = null;
+    if (includeDaily) {
+      dailyIdx = batchStmts.length;
+      batchStmts.push(
+        db
+          .prepare(buildQ2RollupsDailySql(p.crossDayFullHours.length))
+          .bind(
+            groupId,
+            p.poolId,
+            p.split.fullStartHour,
+            p.split.fullEndHourExclusive,
+            ...p.crossDayFullHours,
+          ),
+      );
+    }
     planStmtMeta.push({ poolId: p.poolId, itemsIdx, dailyIdx });
   }
 
@@ -838,6 +784,8 @@ export async function queryBreakdownWindow(
   }
 
   interface DailyNanoAcc {
+    day_index: number;
+    user_id: string;
     api_nano_usd: number;
     quota_nano_usd: number;
     total_tokens: number;
@@ -887,16 +835,24 @@ export async function queryBreakdownWindow(
 
   const addDailyAcc = (
     poolId: PoolId,
-    localDay: string,
+    dayIndex: number,
+    userId: string,
     apiNano: number,
     quotaNano: number,
     totalTokens: number,
   ) => {
     const map = dailyMapByPool[poolId];
-    let cur = map.get(localDay);
+    const key = `${dayIndex}\0${userId}`;
+    let cur = map.get(key);
     if (!cur) {
-      cur = { api_nano_usd: 0, quota_nano_usd: 0, total_tokens: 0 };
-      map.set(localDay, cur);
+      cur = {
+        day_index: dayIndex,
+        user_id: userId,
+        api_nano_usd: 0,
+        quota_nano_usd: 0,
+        total_tokens: 0,
+      };
+      map.set(key, cur);
     }
     cur.api_nano_usd += apiNano;
     cur.quota_nano_usd += quotaNano;
@@ -938,15 +894,17 @@ export async function queryBreakdownWindow(
     if (meta.dailyIdx !== null) {
       const rows = (batchResults[meta.dailyIdx]?.results ?? []) as Array<{
         bucket_hour: string;
+        user_id: string;
         api_nano_usd: number;
         quota_nano_usd: number;
         total_tokens: number;
       }>;
       for (const r of rows) {
-        const localDay = inspector.localDateAtIso(r.bucket_hour);
+        const dayIndex = resolveCycleDayIndex(Date.parse(r.bucket_hour), plan.cycleAnchorStartMs);
         addDailyAcc(
           plan.poolId,
-          localDay,
+          dayIndex,
+          r.user_id,
           Number(r.api_nano_usd),
           Number(r.quota_nano_usd),
           Number(r.total_tokens),
@@ -955,9 +913,9 @@ export async function queryBreakdownWindow(
     }
   }
 
-  if (allSegmentHoursNeeded.size > 0) {
-    const planByPool = new Map<PoolId, PoolPlanComputed>(plans.map((p) => [p.poolId, p]));
+  const planByPool = new Map<PoolId, PoolPlanComputed>(plans.map((p) => [p.poolId, p]));
 
+  if (allSegmentHoursNeeded.size > 0) {
     for (let sIdx = segStmtStartIdx; sIdx < batchResults.length; sIdx++) {
       for (const seg of (batchResults[sIdx]?.results ?? []) as Array<{
         bucket_hour: string;
@@ -968,7 +926,8 @@ export async function queryBreakdownWindow(
           const poolPlan = planByPool.get(ev.p);
           if (!poolPlan || poolPlan.split.empty) continue;
           if (!poolPlan.unpackHours.has(seg.bucket_hour)) continue;
-          if (ev.ts < poolPlan.startIso || ev.ts > windowEndIso) continue;
+          if (ev.ts < poolPlan.startIso) continue;
+          if (poolPlan.endInclusive ? ev.ts > poolPlan.endIso : ev.ts >= poolPlan.endIso) continue;
 
           addItemAcc(ev.p, seg.user_id, ev.app, ev.m, {
             step_count: 1,
@@ -981,8 +940,10 @@ export async function queryBreakdownWindow(
             unpriced_count: ev.u === 1 ? 1 : 0,
           });
 
-          const localDay = inspector.localDateAtIso(ev.ts);
-          addDailyAcc(ev.p, localDay, ev.an, ev.qn, ev.in + ev.cr + ev.cc + ev.out);
+          if (includeDaily) {
+            const dayIndex = resolveCycleDayIndex(Date.parse(ev.ts), poolPlan.cycleAnchorStartMs);
+            addDailyAcc(ev.p, dayIndex, seg.user_id, ev.an, ev.qn, ev.in + ev.cr + ev.cc + ev.out);
+          }
         }
       }
     }
@@ -1006,22 +967,35 @@ export async function queryBreakdownWindow(
     });
   }
 
-  const daily: DailyTrendItem[] = [];
-  for (const poolId of ['gemini', '3p'] as const) {
-    for (const [day, agg] of dailyMapByPool[poolId].entries()) {
-      daily.push({
-        day,
-        pool_id: poolId,
-        api_usd: round2(agg.api_nano_usd / NANO_PER_USD),
-        quota_usd: round2(agg.quota_nano_usd / NANO_PER_USD),
-        total_tokens: agg.total_tokens,
-      });
+  const daily: CycleDayTrendItem[] = [];
+  if (includeDaily) {
+    for (const poolId of ['gemini', '3p'] as const) {
+      const poolPlan = planByPool.get(poolId);
+      if (!poolPlan) continue;
+      for (const agg of dailyMapByPool[poolId].values()) {
+        const slotStartMs = poolPlan.cycleAnchorStartMs + (agg.day_index - 1) * CYCLE_DAY_MS;
+        const slotEndMs = slotStartMs + CYCLE_DAY_MS;
+        daily.push({
+          day_index: agg.day_index,
+          slot_start: toUtcIso(slotStartMs),
+          slot_end: toUtcIso(slotEndMs),
+          pool_id: poolId,
+          user_id: agg.user_id,
+          api_usd: round2(agg.api_nano_usd / NANO_PER_USD),
+          quota_usd: round2(agg.quota_nano_usd / NANO_PER_USD),
+          total_tokens: agg.total_tokens,
+        });
+      }
     }
-  }
 
-  daily.sort((a, b) =>
-    a.day === b.day ? a.pool_id.localeCompare(b.pool_id) : a.day.localeCompare(b.day),
-  );
+    daily.sort((a, b) =>
+      a.day_index !== b.day_index
+        ? a.day_index - b.day_index
+        : a.pool_id !== b.pool_id
+          ? a.pool_id.localeCompare(b.pool_id)
+          : a.user_id.localeCompare(b.user_id),
+    );
+  }
 
   return { items, daily };
 }
@@ -1050,10 +1024,18 @@ export interface RecentEventsCursorPos {
   event_id: string;
 }
 
+export interface RecentEventPoolBound {
+  startIso: string;
+  endIso: string;
+  endInclusive: boolean;
+}
+
 export interface QueryRecentEventsParams {
   groupId: string;
   windowStartIso: string;
   effectiveEndIso: string;
+  endInclusive?: boolean;
+  poolBounds?: Record<PoolId, RecentEventPoolBound>;
   userId: string | null;
   poolId: PoolId | null;
   limit: number;
@@ -1071,6 +1053,47 @@ interface SegmentRecentRow {
   events_json: string;
 }
 
+async function drainPendingHourSegments(params: {
+  db: D1Database;
+  groupId: string;
+  userId: string | null;
+  pendingHour: string;
+  initialBatchCursor: string;
+  pendingSegments: SegmentRecentRow[];
+  queryCount: number;
+}): Promise<{ completed: boolean; queryCount: number; drainedCount: number }> {
+  const { db, groupId, userId, pendingHour, pendingSegments } = params;
+  let { queryCount } = params;
+  let hourBatchCursor = params.initialBatchCursor;
+  let drainedCount = 0;
+
+  while (queryCount < RECENT_EVENTS_MAX_QUERIES) {
+    const hourSql =
+      userId !== null ? SQL_RECENT_SEGMENTS_USER_HOUR_NEXT : SQL_RECENT_SEGMENTS_GROUP_HOUR_NEXT;
+    const hourBinds =
+      userId !== null
+        ? [groupId, userId, pendingHour, hourBatchCursor, RECENT_EVENTS_HOUR_DRAIN_BATCH_SIZE]
+        : [groupId, pendingHour, hourBatchCursor, RECENT_EVENTS_HOUR_DRAIN_BATCH_SIZE];
+
+    queryCount += 1;
+    const hourRes = await db
+      .prepare(hourSql)
+      .bind(...hourBinds)
+      .all<SegmentRecentRow>();
+    const hourRows = hourRes.results ?? [];
+    drainedCount += hourRows.length;
+    for (const seg of hourRows) {
+      pendingSegments.push(seg);
+    }
+    if (hourRows.length < RECENT_EVENTS_HOUR_DRAIN_BATCH_SIZE) {
+      return { completed: true, queryCount, drainedCount };
+    }
+    hourBatchCursor = hourRows[hourRows.length - 1]!.batch_id;
+  }
+
+  return { completed: false, queryCount, drainedCount };
+}
+
 export async function queryRecentEvents(
   db: D1Database,
   params: QueryRecentEventsParams,
@@ -1079,14 +1102,27 @@ export async function queryRecentEvents(
   hasMore: boolean;
   nextCursor: RecentEventsCursorPos | null;
 }> {
-  const { groupId, windowStartIso, effectiveEndIso, userId, poolId, limit, cursor } = params;
+  const {
+    groupId,
+    windowStartIso,
+    effectiveEndIso,
+    endInclusive = true,
+    poolBounds,
+    userId,
+    poolId,
+    limit,
+    cursor,
+  } = params;
+  const strictEnd = cursor === null && !endInclusive;
   const startHour = floorUtcHour(windowStartIso);
   const isContinuationCursor = cursor !== null && cursor.event_id === '';
   const endHour = cursor
     ? isContinuationCursor
       ? shiftUtcHour(cursor.bucket_hour, -1)
       : cursor.bucket_hour
-    : floorUtcHour(effectiveEndIso);
+    : strictEnd && isExactUtcHour(effectiveEndIso)
+      ? shiftUtcHour(floorUtcHour(effectiveEndIso), -1)
+      : floorUtcHour(effectiveEndIso);
 
   if (startHour > endHour) {
     return { events: [], hasMore: false, nextCursor: null };
@@ -1106,12 +1142,26 @@ export async function queryRecentEvents(
     const completedHour = pendingHour;
     const hourEvents: RecentEventRaw[] = [];
     for (const seg of pendingSegments) {
-      if (seg.min_ts > effectiveEndIso || seg.max_ts < windowStartIso) {
+      if (
+        (strictEnd ? seg.min_ts >= effectiveEndIso : seg.min_ts > effectiveEndIso) ||
+        seg.max_ts < windowStartIso
+      ) {
         continue;
       }
       for (const ev of parseSegmentEvents(seg.events_json)) {
-        if (ev.ts < windowStartIso || ev.ts > effectiveEndIso) continue;
+        if (
+          ev.ts < windowStartIso ||
+          (strictEnd ? ev.ts >= effectiveEndIso : ev.ts > effectiveEndIso)
+        ) {
+          continue;
+        }
         if (poolId !== null && ev.p !== poolId) continue;
+        if (poolBounds) {
+          const b = poolBounds[ev.p];
+          if (ev.ts < b.startIso || (b.endInclusive ? ev.ts > b.endIso : ev.ts >= b.endIso)) {
+            continue;
+          }
+        }
         if (
           cursor !== null &&
           cursor.event_id !== '' &&
@@ -1157,107 +1207,228 @@ export async function queryRecentEvents(
     pendingHour = null;
   };
 
-  while (
-    scanned < RECENT_EVENTS_SCAN_BUDGET &&
-    collected.length < limit + 1 &&
-    queryCount < RECENT_EVENTS_MAX_QUERIES
-  ) {
-    const fetchLimit = Math.min(RECENT_EVENTS_BATCH_SIZE, RECENT_EVENTS_SCAN_BUDGET - scanned);
+  if (poolId !== null) {
+    let hoursUpperBound = endHour;
+    let moreActiveHourPages = true;
+    let abortedMidHour = false;
 
-    let sql: string;
-    let binds: unknown[];
-    if (userId !== null) {
-      if (lastSeen === null) {
-        sql = SQL_RECENT_SEGMENTS_USER_FIRST;
-        binds = [groupId, userId, startHour, endHour, fetchLimit];
-      } else {
-        sql = SQL_RECENT_SEGMENTS_USER_NEXT;
-        binds = [groupId, userId, startHour, lastSeen.bucket_hour, lastSeen.batch_id, fetchLimit];
-      }
-    } else if (lastSeen === null) {
-      sql = SQL_RECENT_SEGMENTS_GROUP_FIRST;
-      binds = [groupId, startHour, endHour, fetchLimit];
-    } else {
-      sql = SQL_RECENT_SEGMENTS_GROUP_NEXT;
-      binds = [groupId, startHour, lastSeen.bucket_hour, lastSeen.batch_id, fetchLimit];
-    }
-
-    queryCount += 1;
-    const res = await db
-      .prepare(sql)
-      .bind(...binds)
-      .all<SegmentRecentRow>();
-    const rows = res.results ?? [];
-
-    if (rows.length === 0) {
-      flushPendingHour(true);
-      exhausted = true;
-      break;
-    }
-
-    scanned += rows.length;
-    const tail = rows[rows.length - 1]!;
-    lastSeen = { bucket_hour: tail.bucket_hour, batch_id: tail.batch_id };
-
-    for (const seg of rows) {
-      if (pendingHour === null) {
-        pendingHour = seg.bucket_hour;
-      } else if (seg.bucket_hour !== pendingHour) {
-        flushPendingHour(true);
-        pendingHour = seg.bucket_hour;
-      }
-      pendingSegments.push(seg);
-    }
-
-    if (rows.length < fetchLimit) {
-      flushPendingHour(true);
-      exhausted = true;
-      break;
-    }
-  }
-
-  // Never flush a partial bucket_hour to produce a cursor: finish draining pendingHour ONLY
-  if (!exhausted && collected.length < limit + 1 && pendingHour !== null && lastSeen !== null) {
-    let hourBatchCursor = lastSeen.batch_id;
-    let pendingHourCompleted = false;
-    while (queryCount < RECENT_EVENTS_MAX_QUERIES) {
-      const hourSql =
-        userId !== null ? SQL_RECENT_SEGMENTS_USER_HOUR_NEXT : SQL_RECENT_SEGMENTS_GROUP_HOUR_NEXT;
-      const hourBinds =
+    while (
+      moreActiveHourPages &&
+      !abortedMidHour &&
+      scanned < RECENT_EVENTS_SCAN_BUDGET &&
+      collected.length < limit + 1 &&
+      queryCount < RECENT_EVENTS_MAX_QUERIES &&
+      startHour <= hoursUpperBound
+    ) {
+      const hoursSql = userId !== null ? SQL_RECENT_POOL_USER_HOURS : SQL_RECENT_POOL_HOURS;
+      const hoursBinds =
         userId !== null
-          ? [groupId, userId, pendingHour, hourBatchCursor, RECENT_EVENTS_HOUR_DRAIN_BATCH_SIZE]
-          : [groupId, pendingHour, hourBatchCursor, RECENT_EVENTS_HOUR_DRAIN_BATCH_SIZE];
+          ? [groupId, poolId, startHour, hoursUpperBound, userId, RECENT_EVENTS_ACTIVE_HOURS_LIMIT]
+          : [groupId, poolId, startHour, hoursUpperBound, RECENT_EVENTS_ACTIVE_HOURS_LIMIT];
 
       queryCount += 1;
-      const hourRes = await db
-        .prepare(hourSql)
-        .bind(...hourBinds)
-        .all<SegmentRecentRow>();
-      const hourRows = hourRes.results ?? [];
-      for (const seg of hourRows) {
-        pendingSegments.push(seg);
-      }
-      if (hourRows.length < RECENT_EVENTS_HOUR_DRAIN_BATCH_SIZE) {
-        pendingHourCompleted = true;
+      const hoursRes = await db
+        .prepare(hoursSql)
+        .bind(...hoursBinds)
+        .all<{ bucket_hour: string }>();
+      const activeHours = (hoursRes.results ?? []).map((r) => r.bucket_hour);
+
+      if (activeHours.length === 0) {
+        exhausted = true;
         break;
       }
-      hourBatchCursor = hourRows[hourRows.length - 1]!.batch_id;
-    }
 
-    const drainingHour = pendingHour;
-    if (pendingHourCompleted) {
-      flushPendingHour(true);
-      if (drainingHour <= startHour) {
+      moreActiveHourPages = activeHours.length === RECENT_EVENTS_ACTIVE_HOURS_LIMIT;
+      hoursUpperBound = shiftUtcHour(activeHours[activeHours.length - 1]!, -1);
+
+      let hourIdx = 0;
+      while (
+        hourIdx < activeHours.length &&
+        scanned < RECENT_EVENTS_SCAN_BUDGET &&
+        collected.length < limit + 1 &&
+        queryCount < RECENT_EVENTS_MAX_QUERIES
+      ) {
+        const chunkHours = activeHours.slice(hourIdx, hourIdx + RECENT_EVENTS_POOL_HOUR_CHUNK);
+        const fetchLimit = Math.min(RECENT_EVENTS_BATCH_SIZE, RECENT_EVENTS_SCAN_BUDGET - scanned);
+
+        const segSql =
+          userId !== null
+            ? buildRecentSegmentsUserByHoursSql(chunkHours.length)
+            : buildRecentSegmentsGroupByHoursSql(chunkHours.length);
+        const segBinds =
+          userId !== null
+            ? [groupId, userId, ...chunkHours, fetchLimit]
+            : [groupId, ...chunkHours, fetchLimit];
+
+        queryCount += 1;
+        const segRes = await db
+          .prepare(segSql)
+          .bind(...segBinds)
+          .all<SegmentRecentRow>();
+        const rows = segRes.results ?? [];
+
+        if (rows.length === 0) {
+          hourIdx += chunkHours.length;
+          continue;
+        }
+
+        scanned += rows.length;
+        const tail = rows[rows.length - 1]!;
+        let reachedLimit = false;
+
+        for (const seg of rows) {
+          if (pendingHour === null) {
+            pendingHour = seg.bucket_hour;
+          } else if (seg.bucket_hour !== pendingHour) {
+            flushPendingHour(true);
+            if (collected.length >= limit + 1) {
+              reachedLimit = true;
+              break;
+            }
+            pendingHour = seg.bucket_hour;
+          }
+          pendingSegments.push(seg);
+        }
+
+        if (reachedLimit) {
+          pendingSegments = [];
+          pendingHour = null;
+          break;
+        }
+
+        if (rows.length < fetchLimit) {
+          flushPendingHour(true);
+          hourIdx += chunkHours.length;
+          continue;
+        }
+
+        // rows.length === fetchLimit: drain pendingHour (= tail.bucket_hour) completely so cursor semantics remain exact
+        const drain = await drainPendingHourSegments({
+          db,
+          groupId,
+          userId,
+          pendingHour: pendingHour!,
+          initialBatchCursor: tail.batch_id,
+          pendingSegments,
+          queryCount,
+        });
+        queryCount = drain.queryCount;
+        scanned += drain.drainedCount;
+
+        if (drain.completed) {
+          flushPendingHour(true);
+          const tailRelIdx = chunkHours.indexOf(tail.bucket_hour);
+          hourIdx += tailRelIdx >= 0 ? tailRelIdx + 1 : chunkHours.length;
+        } else {
+          pendingSegments = [];
+          pendingHour = null;
+          abortedMidHour = true;
+          if (collected.length === 0 && lastCompletedHour === null) {
+            throw new RecentEventsBudgetError(
+              'Recent events scan budget exhausted before completing the first hour',
+            );
+          }
+          break;
+        }
+      }
+
+      if (
+        !abortedMidHour &&
+        hourIdx >= activeHours.length &&
+        (!moreActiveHourPages || startHour > hoursUpperBound) &&
+        collected.length < limit + 1
+      ) {
         exhausted = true;
       }
-    } else {
-      // Never emit an event cursor or false exhaustion from a partially-scanned hour
-      pendingSegments = [];
-      pendingHour = null;
-      if (collected.length === 0 && lastCompletedHour === null) {
-        throw new RecentEventsBudgetError(
-          'Recent events scan budget exhausted before completing the first hour',
-        );
+    }
+  } else {
+    while (
+      scanned < RECENT_EVENTS_SCAN_BUDGET &&
+      collected.length < limit + 1 &&
+      queryCount < RECENT_EVENTS_MAX_QUERIES
+    ) {
+      const fetchLimit = Math.min(RECENT_EVENTS_BATCH_SIZE, RECENT_EVENTS_SCAN_BUDGET - scanned);
+
+      let sql: string;
+      let binds: unknown[];
+      if (userId !== null) {
+        if (lastSeen === null) {
+          sql = SQL_RECENT_SEGMENTS_USER_FIRST;
+          binds = [groupId, userId, startHour, endHour, fetchLimit];
+        } else {
+          sql = SQL_RECENT_SEGMENTS_USER_NEXT;
+          binds = [groupId, userId, startHour, lastSeen.bucket_hour, lastSeen.batch_id, fetchLimit];
+        }
+      } else if (lastSeen === null) {
+        sql = SQL_RECENT_SEGMENTS_GROUP_FIRST;
+        binds = [groupId, startHour, endHour, fetchLimit];
+      } else {
+        sql = SQL_RECENT_SEGMENTS_GROUP_NEXT;
+        binds = [groupId, startHour, lastSeen.bucket_hour, lastSeen.batch_id, fetchLimit];
+      }
+
+      queryCount += 1;
+      const res = await db
+        .prepare(sql)
+        .bind(...binds)
+        .all<SegmentRecentRow>();
+      const rows = res.results ?? [];
+
+      if (rows.length === 0) {
+        flushPendingHour(true);
+        exhausted = true;
+        break;
+      }
+
+      scanned += rows.length;
+      const tail = rows[rows.length - 1]!;
+      lastSeen = { bucket_hour: tail.bucket_hour, batch_id: tail.batch_id };
+
+      for (const seg of rows) {
+        if (pendingHour === null) {
+          pendingHour = seg.bucket_hour;
+        } else if (seg.bucket_hour !== pendingHour) {
+          flushPendingHour(true);
+          pendingHour = seg.bucket_hour;
+        }
+        pendingSegments.push(seg);
+      }
+
+      if (rows.length < fetchLimit) {
+        flushPendingHour(true);
+        exhausted = true;
+        break;
+      }
+    }
+
+    // Never flush a partial bucket_hour to produce a cursor: finish draining pendingHour ONLY
+    if (!exhausted && collected.length < limit + 1 && pendingHour !== null && lastSeen !== null) {
+      const drain = await drainPendingHourSegments({
+        db,
+        groupId,
+        userId,
+        pendingHour,
+        initialBatchCursor: lastSeen.batch_id,
+        pendingSegments,
+        queryCount,
+      });
+      queryCount = drain.queryCount;
+
+      const drainingHour = pendingHour;
+      if (drain.completed) {
+        flushPendingHour(true);
+        if (drainingHour <= startHour) {
+          exhausted = true;
+        }
+      } else {
+        // Never emit an event cursor or false exhaustion from a partially-scanned hour
+        pendingSegments = [];
+        pendingHour = null;
+        if (collected.length === 0 && lastCompletedHour === null) {
+          throw new RecentEventsBudgetError(
+            'Recent events scan budget exhausted before completing the first hour',
+          );
+        }
       }
     }
   }

@@ -33,6 +33,7 @@ const tabsListVariants = cva(
       size: {
         default: '',
         sm: 'p-0.5 group-data-horizontal/tabs:h-7',
+        xs: 'p-0.5 group-data-horizontal/tabs:h-7',
       },
     },
     compoundVariants: [
@@ -72,8 +73,9 @@ function TabsList({
     >
       {showIndicator && (
         <TabsPrimitive.Indicator
+          data-slot="tabs-indicator"
           className={cn(
-            'pointer-events-none absolute top-(--active-tab-top) left-(--active-tab-left) h-(--active-tab-height) w-(--active-tab-width) rounded-full transition-[left,top,width,height,background-color] duration-200 ease-out group-data-vertical/tabs:rounded-2xl motion-reduce:transition-none',
+            'pointer-events-none absolute top-(--active-tab-top) left-(--active-tab-left) h-(--active-tab-height) w-(--active-tab-width) rounded-full transition-[left,top,width,height] duration-200 ease-[cubic-bezier(0.2,0,0,1)] group-data-vertical/tabs:rounded-2xl motion-reduce:transition-none',
             variant === 'nav'
               ? 'bg-secondary'
               : tone === 'gemini'
@@ -106,6 +108,7 @@ const tabsTriggerVariants = cva(
       size: {
         default: '',
         sm: 'px-2.5 py-0.5 text-xs',
+        xs: 'gap-1 px-2 py-0.5 text-xs',
       },
     },
     compoundVariants: [
@@ -158,7 +161,7 @@ function TabsContent({ className, ...props }: TabsPrimitive.Panel.Props) {
   return (
     <TabsPrimitive.Panel
       data-slot="tabs-content"
-      className={cn('flex-1 text-sm outline-none', className)}
+      className={cn('animate-tab-in flex-1 text-sm outline-none', className)}
       {...props}
     />
   );

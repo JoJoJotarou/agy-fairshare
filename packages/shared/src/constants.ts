@@ -90,17 +90,6 @@ export const PLAN_TIER_LABELS: Record<PlanTier, string> = {
   pro_1x: 'Pro 1x',
 };
 
-export const COMMON_TIMEZONES = [
-  'Asia/Shanghai',
-  'Asia/Tokyo',
-  'Asia/Singapore',
-  'Asia/Hong_Kong',
-  'America/Los_Angeles',
-  'America/New_York',
-  'Europe/London',
-  'UTC',
-] as const;
-
 export const MEMBER_STATUS_LABELS: Record<MemberStatus, string> = {
   active: '正常',
   paused: '暂停份额',
@@ -127,12 +116,12 @@ export function formatCapSource(src: string): string {
 
 export function formatUsd(n: number | null | undefined): string {
   if (n === null || n === undefined || !Number.isFinite(n)) return '$0.00';
-  if (Math.abs(n) >= 100) return `$${n.toFixed(1)}`;
   return `$${n.toFixed(2)}`;
 }
 
 export function formatTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(Math.round(n));
@@ -303,7 +292,6 @@ export function createDefaultGroupConfig(
   return {
     schema_version: CONFIG_SCHEMA_VERSION,
     group_name: groupName,
-    group_timezone: 'Asia/Shanghai',
     plan_tier: planTier,
     share_mode: 'equal',
     fairness: {

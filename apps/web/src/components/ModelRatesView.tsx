@@ -73,7 +73,7 @@ export function ModelRatesView({
   const [deleteBusy, setDeleteBusy] = useState(false);
 
   const modelIdFieldId = useId();
-  const poolFieldId = useId();
+  const poolLabelId = useId();
   const inputPriceId = useId();
   const outputPriceId = useId();
   const cacheReadId = useId();
@@ -257,51 +257,62 @@ export function ModelRatesView({
         )}
       </div>
 
-      <div className="overflow-x-auto rounded-xl border border-border bg-background">
+      <div
+        tabIndex={0}
+        role="region"
+        aria-label={t('rates.tableAria')}
+        className="overflow-x-auto rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      >
         <table className="w-full min-w-185 border-collapse text-left text-sm">
           <thead>
-            <tr className="border-b border-border bg-muted/60 text-xs font-medium text-muted-foreground">
-              <th className="px-4 py-2.5 font-medium">{t('rates.colModel')}</th>
-              <th className="px-4 py-2.5 font-medium">{t('rates.colPool')}</th>
-              <th className="px-4 py-2.5 text-right font-medium">{t('rates.colInput')}</th>
-              <th className="px-4 py-2.5 text-right font-medium">{t('rates.colCacheRead')}</th>
-              <th className="px-4 py-2.5 text-right font-medium">{t('rates.colCacheWrite')}</th>
-              <th className="px-4 py-2.5 text-right font-medium">{t('rates.colOutput')}</th>
-              <th className="px-4 py-2.5 text-right font-medium">{t('rates.colMultiplier')}</th>
+            <tr className="text-xs font-medium text-muted-foreground">
+              <th className="px-3 py-2 font-medium">{t('rates.colModel')}</th>
+              <th className="px-3 py-2 font-medium">{t('rates.colPool')}</th>
+              <th className="px-3 py-2 text-right font-medium">{t('rates.colInput')}</th>
+              <th className="px-3 py-2 text-right font-medium">{t('rates.colCacheRead')}</th>
+              <th className="px-3 py-2 text-right font-medium">{t('rates.colCacheWrite')}</th>
+              <th className="px-3 py-2 text-right font-medium">{t('rates.colOutput')}</th>
+              <th className="px-3 py-2 text-right font-medium">{t('rates.colMultiplier')}</th>
               {!readOnly && (
-                <th className="px-4 py-2.5 text-right font-medium">{t('rates.colActions')}</th>
+                <th className="px-3 py-2 text-right font-medium">{t('rates.colActions')}</th>
               )}
             </tr>
           </thead>
-          <tbody className="divide-y divide-border">
+          <tbody>
             {entries.map(([id, entry]) => (
-              <tr key={id} className="transition-colors hover:bg-muted/40">
-                <td className="px-4 py-3 font-medium text-foreground">
+              <tr key={id} className="transition-colors hover:bg-secondary/65">
+                <td className="px-3 py-2.5 font-medium text-foreground first:rounded-l-xl">
                   <div className="flex items-center gap-2.5">
                     <ModelBrandIcon modelId={id} className="size-4" />
                     <span className="mono text-sm">{id}</span>
                   </div>
                 </td>
-                <td className="px-4 py-3">
+                <td className="px-3 py-2.5">
                   <Badge variant="muted">{entry.pool_id === 'gemini' ? 'Gemini' : '3P'}</Badge>
                 </td>
-                <td className="tnum px-4 py-3 text-right text-muted-foreground">
+                <td className="tnum px-3 py-2.5 text-right text-muted-foreground">
                   {formatRateUsd(entry.input_per_1m_usd)}
                 </td>
-                <td className="tnum px-4 py-3 text-right text-muted-foreground">
+                <td className="tnum px-3 py-2.5 text-right text-muted-foreground">
                   {formatRateUsd(entry.cache_read_per_1m_usd)}
                 </td>
-                <td className="tnum px-4 py-3 text-right text-muted-foreground">
+                <td className="tnum px-3 py-2.5 text-right text-muted-foreground">
                   {formatRateUsd(entry.cache_creation_per_1m_usd)}
                 </td>
-                <td className="tnum px-4 py-3 text-right text-muted-foreground">
+                <td className="tnum px-3 py-2.5 text-right text-muted-foreground">
                   {formatRateUsd(entry.output_per_1m_usd)}
                 </td>
-                <td className="tnum px-4 py-3 text-right">
+                <td
+                  className={
+                    readOnly
+                      ? 'tnum px-3 py-2.5 text-right last:rounded-r-xl'
+                      : 'tnum px-3 py-2.5 text-right'
+                  }
+                >
                   <MultiplierBadge multiplier={entry.quota_multiplier} />
                 </td>
                 {!readOnly && (
-                  <td className="px-4 py-3 text-right">
+                  <td className="px-3 py-2.5 text-right last:rounded-r-xl">
                     <div className="inline-flex items-center justify-end gap-1">
                       <ActionIconButton
                         label={t('rates.editAria')}
@@ -348,7 +359,7 @@ export function ModelRatesView({
                     <div className="flex flex-col gap-1.5">
                       <label
                         htmlFor={modelIdFieldId}
-                        className="text-xs font-medium text-muted-foreground"
+                        className="w-fit text-xs font-medium text-muted-foreground"
                       >
                         {t('rates.modelIdLabel')}
                       </label>
@@ -362,14 +373,13 @@ export function ModelRatesView({
                       />
                     </div>
                     <div className="flex flex-col gap-1.5">
-                      <label
-                        htmlFor={poolFieldId}
-                        className="text-xs font-medium text-muted-foreground"
+                      <span
+                        id={poolLabelId}
+                        className="w-fit text-xs font-medium text-muted-foreground"
                       >
                         {t('rates.poolLabel')}
-                      </label>
+                      </span>
                       <SimpleSelect
-                        id={poolFieldId}
                         value={editing.pool_id}
                         options={[
                           { value: 'gemini', label: 'Gemini' },
@@ -382,6 +392,7 @@ export function ModelRatesView({
                           })
                         }
                         ariaLabel={t('rates.poolAria')}
+                        ariaLabelledBy={poolLabelId}
                       />
                     </div>
                   </div>
@@ -390,7 +401,7 @@ export function ModelRatesView({
                     <div className="flex flex-col gap-1.5">
                       <label
                         htmlFor={inputPriceId}
-                        className="text-xs font-medium text-muted-foreground"
+                        className="w-fit text-xs font-medium text-muted-foreground"
                       >
                         {t('rates.inputLabel')}
                       </label>
@@ -412,7 +423,7 @@ export function ModelRatesView({
                     <div className="flex flex-col gap-1.5">
                       <label
                         htmlFor={outputPriceId}
-                        className="text-xs font-medium text-muted-foreground"
+                        className="w-fit text-xs font-medium text-muted-foreground"
                       >
                         {t('rates.outputLabel')}
                       </label>
@@ -437,7 +448,7 @@ export function ModelRatesView({
                     <div className="flex flex-col gap-1.5">
                       <label
                         htmlFor={cacheReadId}
-                        className="text-xs font-medium text-muted-foreground"
+                        className="w-fit text-xs font-medium text-muted-foreground"
                       >
                         {t('rates.cacheReadLabel')}
                       </label>
@@ -459,7 +470,7 @@ export function ModelRatesView({
                     <div className="flex flex-col gap-1.5">
                       <label
                         htmlFor={cacheWriteId}
-                        className="text-xs font-medium text-muted-foreground"
+                        className="w-fit text-xs font-medium text-muted-foreground"
                       >
                         {t('rates.cacheWriteLabel')}
                       </label>
@@ -483,7 +494,7 @@ export function ModelRatesView({
                   <div className="flex flex-col gap-1.5">
                     <label
                       htmlFor={multiplierId}
-                      className="text-xs font-medium text-muted-foreground"
+                      className="w-fit text-xs font-medium text-muted-foreground"
                     >
                       {t('rates.multiplierLabel')}
                     </label>

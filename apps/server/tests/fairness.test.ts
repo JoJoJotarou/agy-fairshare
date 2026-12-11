@@ -105,6 +105,41 @@ describe('fairness: ADR-0007 v2 dual-window math', () => {
     expect(res.reason5h.a).toBe('pool_squeezed');
   });
 
+  it('marks partially squeezed 7d & 5h (>2% cut by pool/water-fill) as pool_squeezed while keeping status orthogonal and ignoring tiny jitter', () => {
+    // Reproduces 3-member Ultra 20x group where 1 member logged $573.10 and official 7d is 47.8% ($1147.20):
+    // water-fill reserves $573.10 each for the other two members, leaving $0.33 each (< $226.90 nominal).
+    const res = dualWindowAllocate({
+      memberMeta: eq3,
+      spent7d: { alice: 573.1, bob: 0.0, carol: 0.0 },
+      spent5h: { alice: 2.24, bob: 0.0, carol: 0.0 },
+      cap7d: 2400.0,
+      cap5h: 600.0,
+      officialRem7dPct: 47.8,
+      officialRem5hPct: 92.7,
+    });
+
+    expect(res.wRem.alice).toBeGreaterThan(0);
+    expect(res.wRem.alice).toBeLessThan(1.0);
+    expect(res.aRem.alice).toBeCloseTo(res.wRem.alice, 6);
+    expect(res.status7d.alice).toBe('OK');
+    expect(res.status5h.alice).toBe('OK');
+    expect(res.reason7d.alice).toBe('pool_squeezed');
+    expect(res.reason5h.alice).toBe('pool_squeezed');
+
+    // Tiny 1% snapshot jitter ($88 vs $90 on $200 fair cap) stays 'normal'
+    const mild = dualWindowAllocate({
+      memberMeta: eq3,
+      spent7d: { alice: 110.0, bob: 70.0, carol: 42.0 },
+      spent5h: { alice: 42.0, bob: 12.0, carol: 0.0 },
+      cap7d: 600.0,
+      cap5h: 150.0,
+      officialRem7dPct: 62.0,
+      officialRem5hPct: 64.0,
+    });
+    expect(mild.reason7d.alice).toBe('normal');
+    expect(mild.reason5h.alice).toBe('normal');
+  });
+
   it('7d-exhausted Alice gets $0 in 5h, Bob & Carol renormalize 50/50 to $75 each', () => {
     const res = dualWindowAllocate({
       memberMeta: eq3,

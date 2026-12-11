@@ -1,15 +1,22 @@
-import { Archive, RotateCcw, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertCircle, Archive, Laptop, Loader2, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
+import {
+  Component,
+  type ComponentType,
+  lazy,
+  type ReactNode,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { ApiError, hubApi } from '@/api';
-import { BreakdownView } from '@/components/breakdown/BreakdownView';
-import { CreateGroupModal } from '@/components/CreateGroupModal';
-import { DevicesView } from '@/components/DevicesView';
-import { GroupSettingsView } from '@/components/GroupSettingsView';
-import { HelpGuideModal } from '@/components/GuideAndEnrollModals';
-import { BrandMark, Header } from '@/components/Header';
-import { LoginScreen } from '@/components/LoginScreen';
-import { MembersSharesView } from '@/components/MembersSharesView';
-import { ModelRatesView } from '@/components/ModelRatesView';
+import {
+  AppSidebar,
+  readStoredSidebarCollapsed,
+  writeStoredSidebarCollapsed,
+} from '@/components/AppSidebar';
+import { BrandMark, HeaderSlotsProvider, InsetHeader } from '@/components/InsetHeader';
 import { OverviewView } from '@/components/overview/OverviewView';
 import {
   ActionIconButton,
@@ -18,61 +25,242 @@ import {
   PlanTierBadge,
 } from '@/components/shared/AppPrimitives';
 import { Button } from '@/components/ui/button';
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Dialog, DialogContent } from '@/components/ui/dialog';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import {
   consumeLoginTokenFromHash,
   hasHashToken,
   HubSWRProvider,
-  type SettingsSubTab,
   useHubWorkspace,
 } from '@/hooks/useHubData';
+import { UserPreferencesProvider, useUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n } from '@/i18n';
 import type { GroupSummary } from '@/types';
+
+function lazyWithRetry<T extends ComponentType<any>>(factory: () => Promise<{ default: T }>) {
+  return lazy(async () => {
+    try {
+      return await factory();
+    } catch {
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+      return await factory();
+    }
+  });
+}
+
+interface RouteErrorBoundaryProps {
+  resetKey?: string;
+  title: string;
+  description: string;
+  reloadLabel: string;
+  overlay?: boolean;
+  onDismiss?: () => void;
+  dismissLabel?: string;
+  className?: string;
+  children: ReactNode;
+}
+
+interface RouteErrorBoundaryState {
+  hasError: boolean;
+  prevResetKey?: string;
+}
+
+class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBoundaryState> {
+  state: RouteErrorBoundaryState = {
+    hasError: false,
+    prevResetKey: this.props.resetKey,
+  };
+
+  static getDerivedStateFromError(): Partial<RouteErrorBoundaryState> {
+    return { hasError: true };
+  }
+
+  static getDerivedStateFromProps(
+    nextProps: RouteErrorBoundaryProps,
+    prevState: RouteErrorBoundaryState,
+  ): Partial<RouteErrorBoundaryState> | null {
+    if (nextProps.resetKey !== prevState.prevResetKey) {
+      return { hasError: false, prevResetKey: nextProps.resetKey };
+    }
+    return null;
+  }
+
+  override render() {
+    if (!this.state.hasError) {
+      return this.props.children;
+    }
+
+    const card = (
+      <EmptyStateCard
+        icon={<AlertCircle className="size-5 text-muted-foreground" aria-hidden="true" />}
+        title={this.props.title}
+        description={this.props.description}
+        action={
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {this.props.onDismiss && this.props.dismissLabel && (
+              <Button type="button" variant="ghost" size="sm" onClick={this.props.onDismiss}>
+                {this.props.dismissLabel}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => window.location.reload()}
+            >
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+              {this.props.reloadLabel}
+            </Button>
+          </div>
+        }
+      />
+    );
+
+    if (this.props.overlay) {
+      return (
+        <Dialog
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) this.props.onDismiss?.();
+          }}
+        >
+          <DialogContent
+            showCloseButton={Boolean(this.props.onDismiss)}
+            aria-label={this.props.title}
+            className="sm:max-w-md"
+          >
+            {card}
+          </DialogContent>
+        </Dialog>
+      );
+    }
+
+    if (this.props.className) {
+      return <div className={this.props.className}>{card}</div>;
+    }
+
+    return card;
+  }
+}
+
+function ModalLoadingOverlay({ label }: { label: string }) {
+  return (
+    <Dialog open>
+      <DialogContent showCloseButton={false} aria-label={label} className="w-auto max-w-xs">
+        <div
+          role="status"
+          aria-live="polite"
+          className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-foreground"
+        >
+          <Loader2 className="size-4 animate-spin text-muted-foreground" aria-hidden="true" />
+          <span>{label}</span>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+const BreakdownView = lazyWithRetry(() =>
+  import('@/components/breakdown/BreakdownView').then((m) => ({ default: m.BreakdownView })),
+);
+const DevicesView = lazyWithRetry(() =>
+  import('@/components/DevicesView').then((m) => ({ default: m.DevicesView })),
+);
+const MembersSharesView = lazyWithRetry(() =>
+  import('@/components/MembersSharesView').then((m) => ({ default: m.MembersSharesView })),
+);
+const GroupSettingsView = lazyWithRetry(() =>
+  import('@/components/GroupSettingsView').then((m) => ({ default: m.GroupSettingsView })),
+);
+const ModelRatesView = lazyWithRetry(() =>
+  import('@/components/ModelRatesView').then((m) => ({ default: m.ModelRatesView })),
+);
+const PeopleView = lazyWithRetry(() =>
+  import('@/components/PeopleView').then((m) => ({ default: m.PeopleView })),
+);
+const ProfileView = lazyWithRetry(() =>
+  import('@/components/ProfileView').then((m) => ({ default: m.ProfileView })),
+);
+const LoginScreen = lazyWithRetry(() =>
+  import('@/components/LoginScreen').then((m) => ({ default: m.LoginScreen })),
+);
+const HelpGuideModal = lazyWithRetry(() =>
+  import('@/components/GuideAndEnrollModals').then((m) => ({ default: m.HelpGuideModal })),
+);
+const CreateGroupModal = lazyWithRetry(() =>
+  import('@/components/CreateGroupModal').then((m) => ({ default: m.CreateGroupModal })),
+);
+
+function RouteViewSkeleton() {
+  return (
+    <div className="flex flex-col gap-5" aria-hidden="true">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <div className="h-44 rounded-2xl bg-card" />
+        <div className="h-44 rounded-2xl bg-card" />
+      </div>
+      <div className="h-56 rounded-2xl bg-card" />
+    </div>
+  );
+}
+
+function LoginScreenSkeleton() {
+  return (
+    <div
+      className="mx-auto flex min-h-dvh max-w-108 flex-col justify-center px-4 py-12 sm:px-6"
+      aria-hidden="true"
+    >
+      <div className="h-88 rounded-4xl bg-card" />
+    </div>
+  );
+}
 
 function BootingShell() {
   const { t } = useI18n();
   return (
-    <>
-      <div
-        className="sticky top-0 z-40 border-b border-border bg-background/85 backdrop-blur-md"
+    <div className="flex min-h-dvh bg-shell-bg">
+      <aside
+        className="hidden h-dvh w-56 shrink-0 flex-col justify-between bg-shell-bg px-2 pb-3 md:flex md:pt-2.5"
         aria-hidden="true"
       >
-        <div className="mx-auto flex h-14 max-w-260 items-center justify-between gap-3 px-4 sm:px-6">
-          <div className="flex items-center gap-2.5">
+        <div className="flex flex-col gap-2.5">
+          <div className="flex h-14 items-center px-2">
             <BrandMark />
-            <div className="hidden h-5 w-28 rounded-full bg-muted sm:block" />
-            <div className="hidden h-7 w-44 rounded-full bg-muted md:block" />
           </div>
-          <div className="flex items-center gap-1.5">
-            <div className="h-8 w-24 rounded-full bg-muted" />
-            <div className="size-8 rounded-full bg-muted" />
-            <div className="size-8 rounded-full bg-muted" />
-            <div className="size-8 rounded-full bg-muted" />
+          <div className="h-9 rounded-xl bg-black/5 dark:bg-white/6" />
+          <div className="flex flex-col gap-1.5">
+            <div className="h-9 rounded-xl bg-background/80 dark:bg-secondary/80" />
+            <div className="h-9 rounded-xl bg-black/4 dark:bg-white/4" />
+            <div className="h-9 rounded-xl bg-black/4 dark:bg-white/4" />
+            <div className="h-9 rounded-xl bg-black/4 dark:bg-white/4" />
           </div>
         </div>
-        <div className="flex h-10 items-center gap-2 border-t border-border/70 px-4 py-1.5 md:hidden">
-          <div className="h-6 w-14 rounded-full bg-muted" />
-          <div className="h-6 w-18 rounded-full bg-muted" />
-          <div className="h-6 w-14 rounded-full bg-muted" />
+        <div className="h-12 rounded-xl bg-black/4 dark:bg-white/5" />
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col p-0 md:p-2.5 md:pl-0">
+        <div className="flex min-w-0 flex-1 flex-col bg-background md:rounded-inset">
+          <div
+            className="flex min-h-14 items-center justify-between gap-3 px-5 py-3 sm:px-7"
+            aria-hidden="true"
+          >
+            <div className="h-5 w-28 rounded-full bg-muted" />
+            <div className="flex items-center gap-2">
+              <div className="h-7 w-20 rounded-full bg-muted" />
+              <div className="size-8 rounded-full bg-muted" />
+            </div>
+          </div>
+
+          <main
+            id="main-content"
+            aria-busy="true"
+            aria-label={t('app.loadingDashboardAria')}
+            className="flex-1 px-4 pt-2 pb-10 sm:px-7"
+          >
+            <RouteViewSkeleton />
+          </main>
         </div>
       </div>
-      <main
-        id="main-content"
-        aria-busy="true"
-        aria-label={t('app.loadingDashboardAria')}
-        className="mx-auto max-w-260 px-4 pt-5 pb-10 sm:px-6 sm:pt-7 sm:pb-12"
-      >
-        <div className="flex flex-col gap-5">
-          <div className="h-9 w-48 rounded-full bg-muted" />
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="h-40 rounded-2xl bg-card" />
-            <div className="h-40 rounded-2xl bg-card" />
-          </div>
-          <div className="h-52 rounded-2xl bg-card" />
-        </div>
-      </main>
-    </>
+    </div>
   );
 }
 
@@ -126,7 +314,7 @@ function EmptyOperatorGroupsState({
   return (
     <div className="mx-auto flex max-w-130 flex-col gap-5 py-6">
       <section className="rounded-2xl bg-card px-6 py-10 text-center">
-        <h1 className="text-base font-semibold text-foreground">{t('app.emptyGroups.title')}</h1>
+        <h2 className="text-base font-semibold text-foreground">{t('app.emptyGroups.title')}</h2>
         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
           {t('app.emptyGroups.description')}
         </p>
@@ -140,9 +328,12 @@ function EmptyOperatorGroupsState({
           <h2 className="text-xs font-medium text-muted-foreground">
             {t('header.group.archived', { count: archivedGroups.length })}
           </h2>
-          <div className="mt-2 flex flex-col divide-y divide-border">
+          <div className="mt-2 flex flex-col gap-1">
             {archivedGroups.map((g) => (
-              <div key={g.group_id} className="flex items-center justify-between gap-3 py-2.5">
+              <div
+                key={g.group_id}
+                className="flex items-center justify-between gap-3 rounded-xl px-2.5 py-2 transition-colors hover:bg-secondary/65"
+              >
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-sm font-medium text-foreground">{g.group_name}</div>
                   <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -194,35 +385,54 @@ function EmptyOperatorGroupsState({
   );
 }
 
-function AppShell({
-  sessionReady,
-  explicitGuest,
+function AppShellContent({
+  ws,
   loginErr,
-  onSetSessionReady,
-  onSetExplicitGuest,
-  onSetLoginErr,
   notify,
+  headerLeading,
+  headerActions,
 }: {
-  sessionReady: boolean;
-  explicitGuest: boolean;
+  ws: ReturnType<typeof useHubWorkspace>;
   loginErr: string | null;
-  onSetSessionReady: (ready: boolean) => void;
-  onSetExplicitGuest: (guest: boolean) => void;
-  onSetLoginErr: (err: string | null) => void;
   notify: (msg: string) => void;
+  headerLeading?: ReactNode;
+  headerActions?: ReactNode;
 }) {
   const [showCreateGroup, setShowCreateGroup] = useState(false);
+  const [createGroupEverOpened, setCreateGroupEverOpened] = useState(false);
   const [showHelpGuide, setShowHelpGuide] = useState(false);
+  const [helpEverOpened, setHelpEverOpened] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readStoredSidebarCollapsed);
+  const [addMemberRequestNonce, setAddMemberRequestNonce] = useState(0);
+  const handleAutoOpenAddConsumed = useCallback(() => setAddMemberRequestNonce(0), []);
   const { t } = useI18n();
+  const { hydrateFromServer } = useUserPreferences();
 
-  const ws = useHubWorkspace({
-    sessionReady,
-    explicitGuest,
-    onSetSessionReady,
-    onSetExplicitGuest,
-    onSetLoginErr,
-    notify,
-  });
+  const openCreateGroup = useCallback(() => {
+    setCreateGroupEverOpened(true);
+    setShowCreateGroup(true);
+  }, []);
+
+  const openHelpGuide = useCallback(() => {
+    setHelpEverOpened(true);
+    setShowHelpGuide(true);
+  }, []);
+
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      writeStoredSidebarCollapsed(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (ws.authState === 'authed' && ws.me) {
+      const sessionKey = ws.isOperator ? 'operator' : `member:${ws.me.user_id ?? ''}`;
+      hydrateFromServer(ws.me.preferences, sessionKey);
+    }
+  }, [ws.authState, ws.isOperator, ws.me, hydrateFromServer]);
 
   if (ws.authState === 'booting') {
     return <BootingShell />;
@@ -231,16 +441,45 @@ function AppShell({
   if (ws.authState !== 'authed') {
     return (
       <>
-        <LoginScreen
-          initialError={loginErr}
-          onLoginSuccess={ws.handleLoginSuccess}
-          onOpenHelp={() => setShowHelpGuide(true)}
-        />
-        <HelpGuideModal
-          open={showHelpGuide}
-          onClose={() => setShowHelpGuide(false)}
-          notify={notify}
-        />
+        <RouteErrorBoundary
+          resetKey="login"
+          title={t('app.chunkError.title')}
+          description={t('app.chunkError.description')}
+          reloadLabel={t('app.chunkError.reload')}
+          className="mx-auto flex min-h-dvh max-w-md items-center justify-center px-4"
+        >
+          <Suspense fallback={<LoginScreenSkeleton />}>
+            <LoginScreen
+              initialError={loginErr}
+              onLoginSuccess={ws.handleLoginSuccess}
+              onOpenHelp={openHelpGuide}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
+        {helpEverOpened && (
+          <RouteErrorBoundary
+            resetKey={showHelpGuide ? 'help-open' : 'help-closed'}
+            title={t('app.chunkError.title')}
+            description={t('app.chunkError.description')}
+            reloadLabel={t('app.chunkError.reload')}
+            overlay={showHelpGuide}
+            dismissLabel={t('action.close')}
+            onDismiss={() => {
+              setShowHelpGuide(false);
+              setHelpEverOpened(false);
+            }}
+          >
+            <Suspense
+              fallback={showHelpGuide ? <ModalLoadingOverlay label={t('ui.loading')} /> : null}
+            >
+              <HelpGuideModal
+                open={showHelpGuide}
+                onClose={() => setShowHelpGuide(false)}
+                notify={notify}
+              />
+            </Suspense>
+          </RouteErrorBoundary>
+        )}
       </>
     );
   }
@@ -248,6 +487,13 @@ function AppShell({
   const dashboard = ws.dashboardQ.data ?? null;
   const breakdown = ws.breakdownQ.data ?? null;
   const adminOverview = ws.adminQ.data ?? null;
+  const persons = ws.personsQ.data?.persons ?? [];
+  const operatorPerson = ws.isOperator ? (persons.find((p) => p.is_operator) ?? null) : null;
+  const operatorFreeEmails = (operatorPerson?.emails ?? [])
+    .filter((e) => !e.active_group_id)
+    .map((e) => e.email);
+  const operatorDisplayName = operatorPerson?.display_name ?? ws.me?.display_name ?? null;
+  const operatorNamed = Boolean(ws.me?.operator_named);
   const myDevices = ws.myDevicesQ.data?.devices ?? [];
   const myDevicesEmail = ws.myDevicesQ.data?.google_email ?? null;
   const activeMyDeviceCount = myDevices.filter((d) => d.status === 'active').length;
@@ -255,244 +501,487 @@ function AppShell({
   const adminMember = ws.isOperator
     ? (adminOverview?.members.find((m) => m.status !== 'removed' && m.role === 'admin') ?? null)
     : null;
-  const headerMe =
+  const sidebarMe =
     ws.isOperator && adminMember
       ? {
+          person_id: ws.me?.person_id ?? null,
           user_id: adminMember.user_id,
           display_name: adminMember.display_name,
           role: 'admin' as const,
           is_operator: true,
+          operator_named: ws.me?.operator_named,
           group_id: gid ?? '',
           google_email: adminMember.google_email ?? null,
+          status: adminMember.status,
+          share_pct: adminMember.effective_share_pct ?? ws.me?.share_pct ?? null,
+          joined_at: adminMember.joined_at,
+          preferences: ws.me?.preferences,
         }
       : ws.me?.is_operator && !ws.me.user_id
         ? {
             ...ws.me,
-            display_name: t('header.account.admin'),
+            display_name:
+              ws.me.operator_named && ws.me.display_name
+                ? ws.me.display_name
+                : t('header.account.admin'),
           }
         : ws.me;
   const currentUserId = adminMember?.user_id ?? (!ws.isOperator ? (ws.me?.user_id ?? null) : null);
+  const operatorMyActiveDeviceCount =
+    ws.isOperator && adminMember && adminOverview && adminMember.status === 'active'
+      ? adminOverview.devices.filter(
+          (d) => d.user_id === adminMember.user_id && d.status === 'active',
+        ).length
+      : null;
+
+  const routeViewKey =
+    ws.tab === 'settings'
+      ? `settings-${gid ?? 'none'}-${ws.settingsSub}`
+      : ws.tab === 'profile'
+        ? `profile-${gid ?? 'none'}`
+        : ws.tab === 'people'
+          ? 'people'
+          : `${ws.tab}-${gid ?? 'none'}`;
+
+  function resolvePageTitle(): string {
+    if (ws.tab === 'profile') return t('nav.profile');
+    if (ws.tab === 'people' && ws.isOperator) return t('nav.people');
+    if (ws.isOperator && ws.activeGroups.length === 0) return t('app.emptyGroups.title');
+    if (!ws.isOperator && !gid) return t('app.groupArchived.title');
+
+    switch (ws.tab) {
+      case 'overview':
+        return t('overview.title');
+      case 'breakdown':
+        if (ws.breakdownSub === 'events') return t('nav.breakdownEvents');
+        if (ws.breakdownSub === 'rates') return t('nav.modelRates');
+        return t('nav.breakdownUsage');
+      case 'my-devices':
+        return t('nav.myDevices');
+      case 'settings':
+        if (ws.settingsSub === 'members') return t('app.settings.members');
+        if (ws.settingsSub === 'devices') return t('nav.groupDevices');
+        if (ws.settingsSub === 'rules') return t('app.settings.rules');
+        if (ws.settingsSub === 'rates') return t('nav.modelRates');
+        return t('nav.groupSettings');
+      default:
+        return t('overview.title');
+    }
+  }
 
   return (
-    <>
-      <Header
+    <div className="flex min-h-dvh bg-shell-bg">
+      <AppSidebar
+        collapsed={sidebarCollapsed}
         tab={ws.tab}
-        onTabChange={(next) => {
-          ws.navigate({
-            tab: next,
-            ...(next === 'settings' && ws.tab !== 'settings' ? { settingsSub: 'general' } : {}),
-          });
-        }}
+        settingsSub={ws.settingsSub}
+        breakdownSub={ws.breakdownSub}
+        onNavigate={(patch) => ws.navigate(patch)}
         isOperator={ws.isOperator}
         canManageGroup={ws.canManageGroup}
-        me={headerMe}
+        hasAdminMember={Boolean(adminMember)}
+        me={sidebarMe}
         myDevicesEmail={myDevicesEmail}
         activeGroups={ws.activeGroups}
         archivedGroups={ws.archivedGroups}
         currentGroup={ws.currentGroup}
         onSelectGroup={ws.setSelectedGroupId}
-        onOpenCreateGroup={() => setShowCreateGroup(true)}
-        onNavigateManageMembers={() => {
-          ws.navigate({ tab: 'settings', settingsSub: 'members' });
-        }}
+        onOpenCreateGroup={openCreateGroup}
         onGroupsChanged={async () => {
-          await ws.groupsQ.mutate();
+          await Promise.all([ws.groupsQ.mutate(), ws.isOperator ? ws.personsQ.mutate() : null]);
         }}
-        onOpenHelpGuide={() => setShowHelpGuide(true)}
-        onRefresh={ws.refreshActive}
         onPrefetchBreakdown={ws.prefetchBreakdown}
         onLogout={async () => {
           setShowHelpGuide(false);
+          setMobileMenuOpen(false);
           await ws.handleLogout();
         }}
         notify={notify}
-        syncing={ws.syncing}
-        onlineList={dashboard?.state?.members_online ?? []}
+        mobileOpen={mobileMenuOpen}
+        onMobileOpenChange={setMobileMenuOpen}
       />
 
-      <main
-        id="main-content"
-        className="mx-auto max-w-260 px-4 pt-5 pb-10 sm:px-6 sm:pt-7 sm:pb-12"
-      >
-        {ws.isOperator && ws.activeGroups.length === 0 ? (
-          <EmptyOperatorGroupsState
-            archivedGroups={ws.archivedGroups}
-            onOpenCreate={() => setShowCreateGroup(true)}
-            onGroupsChanged={async () => {
-              await ws.groupsQ.mutate();
+      <div className="flex min-w-0 flex-1 flex-col p-0 md:p-2.5 md:pl-0">
+        <div className="flex min-w-0 flex-1 flex-col bg-background md:rounded-inset">
+          <InsetHeader
+            title={resolvePageTitle()}
+            headerLeading={headerLeading}
+            headerActions={headerActions}
+            hasActiveGroup={Boolean(gid)}
+            canManageGroup={ws.canManageGroup}
+            sidebarCollapsed={sidebarCollapsed}
+            onToggleSidebarCollapse={toggleSidebarCollapsed}
+            onOpenMobileMenu={() => setMobileMenuOpen(true)}
+            onNavigateManageMembers={() => {
+              ws.navigate({ tab: 'settings', settingsSub: 'members' });
             }}
-            onSelectGroup={ws.setSelectedGroupId}
-            notify={notify}
+            onOpenAddMember={() => {
+              ws.navigate({ tab: 'settings', settingsSub: 'members' });
+              setAddMemberRequestNonce((n) => n + 1);
+            }}
+            onOpenHelpGuide={openHelpGuide}
+            onRefresh={ws.refreshActive}
+            syncing={ws.syncing}
+            onlineList={dashboard?.state?.members_online ?? []}
           />
-        ) : !ws.isOperator && !gid ? (
-          <EmptyStateCard
-            icon={<Archive className="size-5 text-muted-foreground" />}
-            title={t('app.groupArchived.title')}
-            description={t('app.groupArchived.description')}
-          />
-        ) : (
-          <>
-            {ws.tab === 'overview' && gid && (
-              <OverviewView
-                key={gid}
-                dashboard={dashboard}
-                isOperator={ws.isOperator}
-                canManageGroup={ws.canManageGroup}
-                currentUserId={currentUserId}
-                activeDeviceCount={
-                  adminOverview
-                    ? adminOverview.devices.filter((d) => d.status === 'active').length
-                    : ws.currentGroup?.device_count
-                }
-                myActiveDeviceCount={
-                  !ws.isOperator && ws.myDevicesQ.data !== undefined ? activeMyDeviceCount : null
-                }
-                myGoogleEmail={ws.me?.google_email || myDevicesEmail}
-                onNavigateManageMembers={() => {
-                  ws.navigate({ tab: 'settings', settingsSub: 'members' });
-                }}
-                onNavigateManageDevices={() => {
-                  ws.navigate({ tab: 'settings', settingsSub: 'devices' });
-                }}
-                onNavigateMyDevices={() => ws.navigate({ tab: 'my-devices' })}
-                onOpenHelp={() => setShowHelpGuide(true)}
-              />
-            )}
 
-            {ws.tab === 'breakdown' && gid && (
-              <BreakdownView
-                key={gid}
-                groupId={gid}
-                groupTimezone={
-                  ws.currentGroup?.group_timezone ?? adminOverview?.group_config?.group_timezone
-                }
-                breakdown={breakdown}
-                breakdownRange={ws.breakdownRange}
-                onRangeChange={ws.setBreakdownRange}
-                breakdownError={ws.breakdownError}
-                breakdownLoading={ws.breakdownQ.isValidating}
-                onRetryBreakdown={ws.retryBreakdown}
-                memberNames={ws.memberNameMap}
-                members={(adminOverview?.members ?? dashboard?.state?.members_online ?? [])
-                  .filter((m) => m.status === 'active')
-                  .map((m) => ({ user_id: m.user_id, display_name: m.display_name }))}
-                canManageGroup={ws.canManageGroup}
-                activeSubTab={ws.breakdownSub}
-                onSubTabChange={ws.setBreakdownSub}
-                onNavigateEditRates={() => {
-                  ws.navigate({ tab: 'settings', settingsSub: 'rates' });
+          <main id="main-content" className="flex-1 px-4 pt-2 pb-10 sm:px-7">
+            {ws.isOperator &&
+            ws.activeGroups.length === 0 &&
+            ws.tab !== 'profile' &&
+            ws.tab !== 'people' ? (
+              <EmptyOperatorGroupsState
+                archivedGroups={ws.archivedGroups}
+                onOpenCreate={openCreateGroup}
+                onGroupsChanged={async () => {
+                  await Promise.all([ws.groupsQ.mutate(), ws.personsQ.mutate()]);
                 }}
-              />
-            )}
-
-            {ws.tab === 'my-devices' && !ws.isOperator && gid && (
-              <DevicesView
-                key={`me-${gid}`}
-                mode="member"
-                groupId={gid}
-                devices={myDevices}
-                myGoogleEmail={ws.me?.google_email || myDevicesEmail}
-                onRefresh={async () => {
-                  await ws.myDevicesQ.mutate();
-                }}
+                onSelectGroup={ws.setSelectedGroupId}
                 notify={notify}
               />
-            )}
+            ) : !ws.isOperator && !gid ? (
+              <EmptyStateCard
+                icon={<Archive className="size-5 text-muted-foreground" />}
+                title={t('app.groupArchived.title')}
+                description={t('app.groupArchived.description')}
+              />
+            ) : (
+              <div key={routeViewKey} className="animate-tab-in">
+                <RouteErrorBoundary
+                  resetKey={routeViewKey}
+                  title={t('app.chunkError.title')}
+                  description={t('app.chunkError.description')}
+                  reloadLabel={t('app.chunkError.reload')}
+                >
+                  <Suspense fallback={<RouteViewSkeleton />}>
+                    {ws.tab === 'overview' && gid && (
+                      <OverviewView
+                        key={gid}
+                        dashboard={dashboard}
+                        isOperator={ws.isOperator}
+                        canManageGroup={ws.canManageGroup}
+                        currentUserId={currentUserId}
+                        activeDeviceCount={
+                          adminOverview
+                            ? adminOverview.devices.filter((d) => d.status === 'active').length
+                            : ws.currentGroup?.device_count
+                        }
+                        myActiveDeviceCount={
+                          ws.isOperator
+                            ? operatorMyActiveDeviceCount
+                            : ws.myDevicesQ.data !== undefined
+                              ? activeMyDeviceCount
+                              : null
+                        }
+                        myGoogleEmail={
+                          ws.isOperator
+                            ? (adminMember?.google_email ?? null)
+                            : ws.me?.google_email || myDevicesEmail
+                        }
+                        onNavigateManageMembers={() => {
+                          ws.navigate({ tab: 'settings', settingsSub: 'members' });
+                        }}
+                        onNavigateManageDevices={() => {
+                          ws.navigate({ tab: 'settings', settingsSub: 'devices' });
+                        }}
+                        onNavigateMyDevices={() => ws.navigate({ tab: 'my-devices' })}
+                        onOpenHelp={openHelpGuide}
+                      />
+                    )}
 
-            {ws.tab === 'settings' && ws.canManageGroup && gid && (
-              <div>
-                <div className="mb-5">
-                  <Tabs
-                    value={ws.settingsSub}
-                    onValueChange={(v) => ws.setSettingsSub(v as SettingsSubTab)}
-                  >
-                    <TabsList aria-label={t('app.settings.tabAria')}>
-                      <TabsTrigger value="general">{t('app.settings.general')}</TabsTrigger>
-                      <TabsTrigger value="members">{t('app.settings.members')}</TabsTrigger>
-                      <TabsTrigger value="devices">{t('app.settings.devices')}</TabsTrigger>
-                      <TabsTrigger value="rules">{t('app.settings.rules')}</TabsTrigger>
-                      <TabsTrigger value="rates">{t('app.settings.rates')}</TabsTrigger>
-                    </TabsList>
-                  </Tabs>
-                </div>
-                {!adminOverview && (
-                  <div className="flex flex-col gap-4" aria-hidden="true">
-                    <div className="h-14 rounded-2xl bg-card" />
-                    <div className="h-56 rounded-2xl bg-card" />
-                  </div>
-                )}
-                {ws.settingsSub === 'members' && adminOverview && (
-                  <MembersSharesView
-                    key={`members-${gid}`}
-                    groupId={gid}
-                    members={adminOverview.members}
-                    groupConfig={adminOverview.group_config}
-                    currentUserId={currentUserId}
-                    onRefresh={ws.refreshAdmin}
-                    notify={notify}
-                  />
-                )}
-                {ws.settingsSub === 'devices' && adminOverview && (
-                  <DevicesView
-                    key={`devices-${gid}`}
-                    mode="admin"
-                    groupId={gid}
-                    devices={adminOverview.devices}
-                    members={adminOverview.members}
-                    onRefresh={ws.refreshAdmin}
-                    notify={notify}
-                  />
-                )}
-                {(ws.settingsSub === 'rules' || ws.settingsSub === 'general') && adminOverview && (
-                  <GroupSettingsView
-                    key={`settings-${gid}`}
-                    section={ws.settingsSub}
-                    groupId={gid}
-                    groupConfig={adminOverview.group_config}
-                    windows={adminOverview.windows}
-                    isOperator={ws.isOperator}
-                    onRefresh={ws.refreshAdmin}
-                    onGroupDeleted={async () => {
-                      ws.navigate({ groupId: null, tab: 'overview' }, { replace: true });
-                      await ws.groupsQ.mutate();
-                    }}
-                    notify={notify}
-                  />
-                )}
-                {ws.settingsSub === 'rates' && adminOverview && (
-                  <ModelRatesView
-                    key={`rates-${gid}`}
-                    groupId={gid}
-                    rates={adminOverview.model_rates}
-                    onSave={async (next) => {
-                      await hubApi.updateGroupRates(gid, next);
-                    }}
-                    onRefresh={ws.refreshAdmin}
-                    notify={notify}
-                  />
-                )}
+                    {ws.tab === 'breakdown' && gid && (
+                      <BreakdownView
+                        key={gid}
+                        groupId={gid}
+                        breakdown={breakdown}
+                        breakdownCycle={ws.breakdownCycle}
+                        onCycleChange={ws.setBreakdownCycle}
+                        breakdownError={ws.breakdownError}
+                        breakdownLoading={ws.breakdownQ.isValidating}
+                        onRetryBreakdown={ws.retryBreakdown}
+                        memberNames={ws.memberNameMap}
+                        members={(adminOverview?.members ?? dashboard?.state?.members_online ?? [])
+                          .filter((m) => m.status === 'active')
+                          .map((m) => ({ user_id: m.user_id, display_name: m.display_name }))}
+                        currentUserId={currentUserId}
+                        dashboardPools={dashboard?.state?.pools ?? null}
+                        canManageGroup={ws.canManageGroup}
+                        activeSubTab={ws.breakdownSub}
+                        onSubTabChange={ws.setBreakdownSub}
+                        onNavigateEditRates={() => {
+                          ws.navigate({ tab: 'breakdown', breakdownSub: 'rates' });
+                        }}
+                        adminRates={adminOverview?.model_rates ?? null}
+                        onSaveRates={
+                          ws.canManageGroup
+                            ? async (next) => {
+                                await hubApi.updateGroupRates(gid, next);
+                              }
+                            : undefined
+                        }
+                        onRefreshAdmin={ws.canManageGroup ? ws.refreshAdmin : undefined}
+                        notify={notify}
+                      />
+                    )}
+
+                    {ws.tab === 'my-devices' &&
+                      gid &&
+                      (!ws.isOperator ? (
+                        <DevicesView
+                          key={`me-${gid}`}
+                          mode="member"
+                          groupId={gid}
+                          devices={myDevices}
+                          myGoogleEmail={ws.me?.google_email || myDevicesEmail}
+                          selfPaused={(ws.me?.status ?? 'active') === 'paused'}
+                          onIssueEnrollCode={() => hubApi.issueMyEnrollCode(gid)}
+                          onRenameDevice={(id, name) => hubApi.renameMyDevice(id, name, gid)}
+                          onRevokeDevice={(id) => hubApi.revokeMyDevice(id, gid)}
+                          onRefresh={async () => {
+                            await ws.myDevicesQ.mutate();
+                          }}
+                          notify={notify}
+                        />
+                      ) : !adminOverview ? (
+                        <div className="flex flex-col gap-4" aria-hidden="true">
+                          <div className="h-14 rounded-2xl bg-card" />
+                          <div className="h-56 rounded-2xl bg-card" />
+                        </div>
+                      ) : adminMember ? (
+                        <DevicesView
+                          key={`admin-me-${gid}-${adminMember.user_id}`}
+                          mode="member"
+                          groupId={gid}
+                          devices={adminOverview.devices.filter(
+                            (d) => d.user_id === adminMember.user_id,
+                          )}
+                          myGoogleEmail={adminMember.google_email}
+                          selfPaused={adminMember.status === 'paused'}
+                          onIssueEnrollCode={() =>
+                            hubApi.issueAdminEnrollCode(gid, adminMember.user_id, 10)
+                          }
+                          onRenameDevice={(id, name) => hubApi.renameAdminDevice(gid, id, name)}
+                          onRevokeDevice={(id) => hubApi.revokeAdminDevice(gid, id)}
+                          onRefresh={ws.refreshAdmin}
+                          notify={notify}
+                        />
+                      ) : (
+                        <EmptyStateCard
+                          icon={<Laptop className="size-5 text-muted-foreground" />}
+                          title={t('devices.noAdminMemberTitle')}
+                          description={t('devices.noAdminMemberDesc')}
+                          action={
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() =>
+                                ws.navigate({ tab: 'settings', settingsSub: 'members' })
+                              }
+                            >
+                              {t('app.settings.members')}
+                            </Button>
+                          }
+                        />
+                      ))}
+
+                    {ws.tab === 'profile' && (
+                      <ProfileView
+                        key={`profile-${gid ?? 'none'}`}
+                        me={ws.me}
+                        profile={ws.myProfileQ.data ?? null}
+                        profileLoading={ws.myProfileQ.isLoading}
+                        isOperator={ws.isOperator}
+                        canManageGroup={ws.canManageGroup}
+                        currentGroup={ws.currentGroup}
+                        adminMember={adminMember}
+                        myDevicesEmail={myDevicesEmail}
+                        onProfileUpdated={ws.refreshProfile}
+                        notify={notify}
+                      />
+                    )}
+
+                    {ws.tab === 'people' && ws.isOperator && (
+                      <PeopleView
+                        persons={persons}
+                        loading={ws.personsQ.isLoading}
+                        onRefresh={ws.refreshAdmin}
+                        notify={notify}
+                      />
+                    )}
+
+                    {ws.tab === 'settings' && ws.canManageGroup && gid && (
+                      <div>
+                        {!adminOverview && (
+                          <div className="flex flex-col gap-4" aria-hidden="true">
+                            <div className="h-14 rounded-2xl bg-card" />
+                            <div className="h-56 rounded-2xl bg-card" />
+                          </div>
+                        )}
+                        {ws.settingsSub === 'members' && adminOverview && (
+                          <MembersSharesView
+                            key={`members-${gid}`}
+                            groupId={gid}
+                            members={adminOverview.members}
+                            persons={persons}
+                            groupConfig={adminOverview.group_config}
+                            currentUserId={currentUserId}
+                            autoOpenAddNonce={addMemberRequestNonce}
+                            onAutoOpenAddConsumed={handleAutoOpenAddConsumed}
+                            onRefresh={ws.refreshAdmin}
+                            notify={notify}
+                          />
+                        )}
+                        {ws.settingsSub === 'devices' && adminOverview && (
+                          <DevicesView
+                            key={`devices-${gid}`}
+                            mode="admin"
+                            groupId={gid}
+                            devices={adminOverview.devices}
+                            members={adminOverview.members}
+                            onRefresh={ws.refreshAdmin}
+                            notify={notify}
+                          />
+                        )}
+                        {(ws.settingsSub === 'rules' || ws.settingsSub === 'general') &&
+                          adminOverview && (
+                            <GroupSettingsView
+                              key={`settings-${gid}`}
+                              section={ws.settingsSub}
+                              groupId={gid}
+                              groupConfig={adminOverview.group_config}
+                              windows={adminOverview.windows}
+                              isOperator={ws.isOperator}
+                              onRefresh={ws.refreshAdmin}
+                              onGroupDeleted={async () => {
+                                ws.navigate({ groupId: null, tab: 'overview' }, { replace: true });
+                                await Promise.all([
+                                  ws.groupsQ.mutate(),
+                                  ws.isOperator ? ws.personsQ.mutate() : null,
+                                ]);
+                              }}
+                              notify={notify}
+                            />
+                          )}
+                        {ws.settingsSub === 'rates' && adminOverview && (
+                          <ModelRatesView
+                            key={`rates-${gid}`}
+                            groupId={gid}
+                            rates={adminOverview.model_rates}
+                            onSave={async (next) => {
+                              await hubApi.updateGroupRates(gid, next);
+                            }}
+                            onRefresh={ws.refreshAdmin}
+                            notify={notify}
+                          />
+                        )}
+                      </div>
+                    )}
+                  </Suspense>
+                </RouteErrorBoundary>
               </div>
             )}
-          </>
-        )}
-      </main>
+          </main>
+        </div>
+      </div>
 
-      <CreateGroupModal
-        open={showCreateGroup}
-        onClose={() => setShowCreateGroup(false)}
-        onCreated={async (created) => {
-          setShowCreateGroup(false);
-          await ws.groupsQ.mutate();
-          ws.navigate({ groupId: created.group_id, tab: 'overview' });
-        }}
-        notify={notify}
-      />
-      <HelpGuideModal
-        open={showHelpGuide}
-        onClose={() => setShowHelpGuide(false)}
-        notify={notify}
-      />
-    </>
+      {createGroupEverOpened && (
+        <RouteErrorBoundary
+          resetKey={showCreateGroup ? 'create-group-open' : 'create-group-closed'}
+          title={t('app.chunkError.title')}
+          description={t('app.chunkError.description')}
+          reloadLabel={t('app.chunkError.reload')}
+          overlay={showCreateGroup}
+          dismissLabel={t('action.close')}
+          onDismiss={() => {
+            setShowCreateGroup(false);
+            setCreateGroupEverOpened(false);
+          }}
+        >
+          <Suspense
+            fallback={showCreateGroup ? <ModalLoadingOverlay label={t('ui.loading')} /> : null}
+          >
+            <CreateGroupModal
+              open={showCreateGroup}
+              operatorDisplayName={operatorDisplayName}
+              operatorNamed={operatorNamed}
+              operatorFreeEmails={operatorFreeEmails}
+              onClose={() => setShowCreateGroup(false)}
+              onCreated={async (created) => {
+                setShowCreateGroup(false);
+                await Promise.all([ws.groupsQ.mutate(), ws.personsQ.mutate()]);
+                ws.navigate({ groupId: created.group_id, tab: 'overview' });
+              }}
+              notify={notify}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
+      )}
+      {helpEverOpened && (
+        <RouteErrorBoundary
+          resetKey={showHelpGuide ? 'help-open' : 'help-closed'}
+          title={t('app.chunkError.title')}
+          description={t('app.chunkError.description')}
+          reloadLabel={t('app.chunkError.reload')}
+          overlay={showHelpGuide}
+          dismissLabel={t('action.close')}
+          onDismiss={() => {
+            setShowHelpGuide(false);
+            setHelpEverOpened(false);
+          }}
+        >
+          <Suspense
+            fallback={showHelpGuide ? <ModalLoadingOverlay label={t('ui.loading')} /> : null}
+          >
+            <HelpGuideModal
+              open={showHelpGuide}
+              onClose={() => setShowHelpGuide(false)}
+              notify={notify}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
+      )}
+    </div>
+  );
+}
+
+function AppShell({
+  sessionReady,
+  explicitGuest,
+  loginErr,
+  hashLoginTarget,
+  onConsumeHashLogin,
+  onSetSessionReady,
+  onSetExplicitGuest,
+  onSetLoginErr,
+  notify,
+}: {
+  sessionReady: boolean;
+  explicitGuest: boolean;
+  loginErr: string | null;
+  hashLoginTarget: { groupId: string | null; nonce: number } | null;
+  onConsumeHashLogin: () => void;
+  onSetSessionReady: (ready: boolean) => void;
+  onSetExplicitGuest: (guest: boolean) => void;
+  onSetLoginErr: (err: string | null) => void;
+  notify: (msg: string) => void;
+}) {
+  const ws = useHubWorkspace({
+    sessionReady,
+    explicitGuest,
+    hashLoginTarget,
+    onConsumeHashLogin,
+    onSetSessionReady,
+    onSetExplicitGuest,
+    onSetLoginErr,
+    notify,
+  });
+
+  return (
+    <UserPreferencesProvider authed={ws.authState === 'authed'} onError={notify}>
+      <HeaderSlotsProvider>
+        <AppShellContent ws={ws} loginErr={loginErr} notify={notify} />
+      </HeaderSlotsProvider>
+    </UserPreferencesProvider>
   );
 }
 
@@ -503,7 +992,12 @@ export function App() {
   const [sessionReady, setSessionReady] = useState<boolean>(() => !hasHashToken());
   const [explicitGuest, setExplicitGuest] = useState(false);
   const [loginErr, setLoginErr] = useState<string | null>(null);
+  const [hashLoginTarget, setHashLoginTarget] = useState<{
+    groupId: string | null;
+    nonce: number;
+  } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const handleConsumeHashLogin = useCallback(() => setHashLoginTarget(null), []);
 
   const toastTimerRef = useRef<number | null>(null);
   const toastStartedAtRef = useRef<number>(0);
@@ -560,26 +1054,43 @@ export function App() {
 
   useEffect(() => clearToastTimer, [clearToastTimer]);
 
+  const tRef = useRef(t);
+  tRef.current = t;
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
+  const sessionReadyRef = useRef(sessionReady);
+  sessionReadyRef.current = sessionReady;
+  const explicitGuestRef = useRef(explicitGuest);
+  explicitGuestRef.current = explicitGuest;
+
   useEffect(() => {
-    const urlToken = consumeLoginTokenFromHash();
-    if (!urlToken) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        await hubApi.loginWithToken(urlToken);
-        if (!cancelled) {
-          setExplicitGuest(false);
-          setSessionReady(true);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setExplicitGuest(true);
-          setLoginErr(err instanceof ApiError ? err.message : t('login.error.invalidLink'));
-        }
+    let disposed = false;
+
+    const processHashToken = async () => {
+      if (!hasHashToken()) return;
+      const result = await consumeLoginTokenFromHash(tRef.current('login.error.invalidLink'));
+      if (!result || disposed) return;
+      if (result.ok) {
+        setLoginErr(null);
+        setExplicitGuest(false);
+        setHashLoginTarget((prev) => ({
+          groupId: result.groupId,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+        setSessionReady(true);
+      } else if (sessionReadyRef.current && !explicitGuestRef.current) {
+        notifyRef.current(result.error);
+      } else {
+        setExplicitGuest(true);
+        setLoginErr(result.error);
       }
-    })();
+    };
+
+    void processHashToken();
+    window.addEventListener('hashchange', processHashToken);
     return () => {
-      cancelled = true;
+      disposed = true;
+      window.removeEventListener('hashchange', processHashToken);
     };
   }, []);
 
@@ -615,6 +1126,8 @@ export function App() {
           sessionReady={sessionReady}
           explicitGuest={explicitGuest}
           loginErr={loginErr}
+          hashLoginTarget={hashLoginTarget}
+          onConsumeHashLogin={handleConsumeHashLogin}
           onSetSessionReady={setSessionReady}
           onSetExplicitGuest={setExplicitGuest}
           onSetLoginErr={setLoginErr}

@@ -164,7 +164,13 @@ export function createAnchorRoutes(deps: RouteDeps) {
       }
       if (res.updated) {
         updatedWindows += 1;
-        if (anchor.window_type === '7d' && (res.rolledOver || res.accountingStartedChanged)) {
+        if (
+          anchor.window_type === '7d' &&
+          (res.rolledOver ||
+            res.accountingStartedChanged ||
+            res.resetAtChanged ||
+            res.cycleHistoryChanged)
+        ) {
           invalidate7d = true;
         }
         updatedPools.add(anchor.pool_id);
@@ -214,7 +220,7 @@ export function createAnchorRoutes(deps: RouteDeps) {
           c.env.DB,
           auth.groupId,
           nowIso,
-          invalidate7d ? 'state_and_7d' : 'state_only',
+          invalidate7d ? 'all' : 'state_only',
         ),
       );
       const poolList = Array.from(updatedPools);

@@ -1,18 +1,30 @@
 import {
+  buildPool7dCycleTimeline,
+  CYCLE_DURATION_MS,
+  CYCLE_DURATION_SECONDS,
+  CYCLE_HISTORY_7D_KEY,
+  parsePool7dCycleLedger,
+  pickPrimaryPoolTimeline,
+  type Pool7dCycleTimeline,
+  type ResolvedPoolCycleSlot,
+} from './cycleHistory.js';
+import {
   SQL_CONFIG_KV_INVALIDATE_ALL_CACHES,
   SQL_CONFIG_KV_INVALIDATE_STATE_AND_7D,
   SQL_CONFIG_KV_KEY_AND_STATE_VERSION,
   SQL_CONFIG_KV_STATE_AND_VERSION,
+  SQL_EARLIEST_POOL_USAGE_HOUR,
+  SQL_HAS_USAGE_AFTER_SEGMENTS,
   SQL_Q7_ACTIVE_DEVICES_HEALTH,
   SQL_Q9_CONFIG_KV_GET,
 } from './db/queries.js';
 import {
   createDefaultGroupConfig,
   DEFAULT_MODEL_RATES,
-  getNextLocalMidnightMs,
+  MAX_BREAKDOWN_HISTORY_CYCLES,
   normalizePlanTier,
+  parseUtcMs,
   POOLS,
-  resolveBreakdownWindow,
   round2,
   roundPositiveCapUsd,
   SCHEMA_VERSION,
@@ -27,9 +39,15 @@ import {
   formatAdvisoryMarkdown,
   mostSevereStatus,
 } from './fairness.js';
-import { queryBreakdownWindow, queryDualWindowPoolTotals } from './storage/usageStore.js';
+import {
+  type BreakdownPoolQueryPlan,
+  parseSegmentEvents,
+  queryBreakdownWindow,
+  queryDualWindowPoolTotals,
+} from './storage/usageStore.js';
 import type {
-  BreakdownRange,
+  BreakdownComparison,
+  BreakdownPoolCycleMeta,
   BreakdownResponse,
   GroupConfig,
   GroupRow,
@@ -102,9 +120,14 @@ export async function getGroupConfig(
   const raw = kv.value as Partial<GroupConfig> & { plan_tier?: unknown };
   const rawFairness = raw.fairness as Partial<GroupConfig['fairness']> | undefined;
   return {
-    ...defaults,
-    ...raw,
+    schema_version:
+      typeof raw.schema_version === 'string' ? raw.schema_version : defaults.schema_version,
+    group_name: typeof raw.group_name === 'string' ? raw.group_name : defaults.group_name,
     plan_tier: normalizePlanTier(raw.plan_tier ?? normalizedGroupTier),
+    share_mode:
+      raw.share_mode === 'custom' || raw.share_mode === 'equal'
+        ? raw.share_mode
+        : defaults.share_mode,
     fairness: {
       tail_7d_enabled: Boolean(rawFairness?.tail_7d_enabled),
       tail_7d_hours:
@@ -142,6 +165,8 @@ export async function getGroupConfig(
       ...defaults.calibration,
       ...raw.calibration,
     },
+    retention_days:
+      typeof raw.retention_days === 'number' ? raw.retention_days : defaults.retention_days,
     notifiers: {
       ...defaults.notifiers,
       ...raw.notifiers,
@@ -244,14 +269,12 @@ export function buildInitGroupStatements(
   groupName: string,
   planTier: PlanTier,
   nowIso: string,
-  groupTimezone = 'Asia/Shanghai',
   guardSql = '',
   guardBinds: unknown[] = [],
   initialRates?: ModelRates,
 ): D1PreparedStatement[] {
   const preset = TIER_PRESETS[planTier] ?? TIER_PRESETS.ultra_5x;
   const groupConfig = createDefaultGroupConfig(groupName, planTier, groupId);
-  groupConfig.group_timezone = groupTimezone;
 
   const stmts: D1PreparedStatement[] = [
     db
@@ -376,7 +399,7 @@ export async function getOrComputeGroupState(
     const [membersRes, devicesRes, windowsRes, groupConfig] = await Promise.all([
       db
         .prepare(
-          `SELECT group_id, user_id, display_name, google_email, role, status, share_weight, web_token_hash, joined_at, created_at
+          `SELECT group_id, user_id, person_id, display_name, google_email, role, status, share_weight, joined_at, created_at
            FROM members
            WHERE group_id = ?
            ORDER BY joined_at ASC, user_id ASC`,
@@ -732,23 +755,166 @@ export function projectUserState(
   };
 }
 
-const BREAKDOWN_CACHE_KEYS: Record<BreakdownRange, string> = {
-  '7d': 'breakdown_cache',
-  '5h': 'breakdown_cache:5h',
-  today: 'breakdown_cache:today',
-  '30d': 'breakdown_cache:30d',
-};
+export { CYCLE_DURATION_MS, CYCLE_DURATION_SECONDS };
 
-const BREAKDOWN_CACHE_TTL_SECONDS: Record<BreakdownRange, number> = {
-  '5h': 300,
-  today: 300,
-  '7d': 900,
-  '30d': 1800,
-};
+const BREAKDOWN_CURRENT_CYCLE_TTL_SECONDS = 300;
+const BREAKDOWN_HISTORICAL_CYCLE_TTL_SECONDS = 3600;
+
+export function resolveBreakdownMinCycle(retentionDays: number): number {
+  const safeRetention = Number.isFinite(retentionDays)
+    ? Math.max(7, Math.floor(retentionDays))
+    : 30;
+  return -Math.min(MAX_BREAKDOWN_HISTORY_CYCLES, Math.max(1, Math.floor(safeRetention / 7)));
+}
+
+export async function loadPool7dTimelines(
+  db: D1Database,
+  groupId: string,
+  win7dMap: Map<PoolId, QuotaWindowRecord>,
+  retentionDays: number,
+  nowMs: number,
+  prefetchedLedgerJson?: string | null,
+): Promise<Record<PoolId, Pool7dCycleTimeline>> {
+  const batchStmts: D1PreparedStatement[] = [
+    db.prepare(SQL_EARLIEST_POOL_USAGE_HOUR).bind(groupId, 'gemini'),
+    db.prepare(SQL_EARLIEST_POOL_USAGE_HOUR).bind(groupId, '3p'),
+  ];
+  if (prefetchedLedgerJson === undefined) {
+    batchStmts.push(db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, CYCLE_HISTORY_7D_KEY));
+  }
+  const batchRes = await db.batch(batchStmts);
+  const minHourByPool: Record<PoolId, string | null> = {
+    gemini:
+      ((batchRes[0]?.results?.[0] as { min_hour?: string | null } | undefined)?.min_hour as
+        | string
+        | null) ?? null,
+    '3p':
+      ((batchRes[1]?.results?.[0] as { min_hour?: string | null } | undefined)?.min_hour as
+        | string
+        | null) ?? null,
+  };
+  const ledgerJson =
+    prefetchedLedgerJson !== undefined
+      ? prefetchedLedgerJson
+      : ((batchRes[2]?.results?.[0] as { value_json?: string } | undefined)?.value_json ?? null);
+  const ledger = parsePool7dCycleLedger(ledgerJson);
+
+  // Compute each pool's earliest cycle start and the group-wide earliest anchor start across all anchored pools
+  const earliestStartByPool = {} as Record<PoolId, number>;
+  let groupEarliestAnchorStartMs: number | null = null;
+  for (const poolId of POOLS) {
+    const entries = ledger.pools[poolId];
+    const w7 = win7dMap.get(poolId);
+    let earliestStartMs = nowMs - CYCLE_DURATION_MS;
+    let hasAnchor = false;
+    if (entries.length > 0) {
+      const parsedStart = parseUtcMs(entries[0]!.start_at);
+      if (Number.isFinite(parsedStart)) {
+        earliestStartMs = parsedStart;
+        hasAnchor = true;
+      }
+    } else if (w7?.reset_at) {
+      const resetMs = parseUtcMs(w7.reset_at);
+      if (Number.isFinite(resetMs)) {
+        earliestStartMs = resetMs - CYCLE_DURATION_MS;
+        hasAnchor = true;
+      }
+    }
+    earliestStartByPool[poolId] = earliestStartMs;
+    if (hasAnchor) {
+      groupEarliestAnchorStartMs =
+        groupEarliestAnchorStartMs === null
+          ? earliestStartMs
+          : Math.min(groupEarliestAnchorStartMs, earliestStartMs);
+    }
+  }
+
+  // Determine synthesis threshold per pool to avoid false-positive boundary-hour synthetic cycles
+  const boundaryHoursToInspect = new Map<string, Set<PoolId>>();
+  for (const poolId of POOLS) {
+    const entries = ledger.pools[poolId];
+    const earliestStartMs = earliestStartByPool[poolId];
+    const hasClosedLedger =
+      entries.some((e) => e.ended_at !== null) ||
+      (entries.length > 0 && parseUtcMs(entries[entries.length - 1]!.scheduled_end_at) <= nowMs);
+    const thresholdMs = hasClosedLedger
+      ? earliestStartMs
+      : Math.min(earliestStartMs, groupEarliestAnchorStartMs ?? earliestStartMs);
+
+    const minHour = minHourByPool[poolId];
+    if (minHour !== null) {
+      const minHourMs = parseUtcMs(minHour);
+      if (
+        Number.isFinite(minHourMs) &&
+        minHourMs < thresholdMs &&
+        thresholdMs < minHourMs + 3600_000
+      ) {
+        const set = boundaryHoursToInspect.get(minHour) ?? new Set<PoolId>();
+        set.add(poolId);
+        boundaryHoursToInspect.set(minHour, set);
+      }
+    }
+  }
+
+  const exactEarliestInBoundaryHour = new Map<PoolId, number | null>();
+  if (boundaryHoursToInspect.size > 0) {
+    const hours = Array.from(boundaryHoursToInspect.keys());
+    const segResults = await db.batch(
+      hours.map((h) => db.prepare(SQL_HAS_USAGE_AFTER_SEGMENTS).bind(groupId, h)),
+    );
+    for (let i = 0; i < hours.length; i++) {
+      const h = hours[i]!;
+      const poolsInHour = boundaryHoursToInspect.get(h)!;
+      const rows = (segResults[i]?.results ?? []) as Array<{ events_json: string }>;
+      for (const p of poolsInHour) {
+        let minTsMs: number | null = null;
+        for (const row of rows) {
+          for (const ev of parseSegmentEvents(row.events_json)) {
+            if (ev.p !== p) continue;
+            const tsMs = parseUtcMs(ev.ts);
+            if (Number.isFinite(tsMs) && (minTsMs === null || tsMs < minTsMs)) {
+              minTsMs = tsMs;
+            }
+          }
+        }
+        exactEarliestInBoundaryHour.set(p, minTsMs);
+      }
+    }
+  }
+
+  const timelines = {} as Record<PoolId, Pool7dCycleTimeline>;
+  for (const poolId of POOLS) {
+    const minHour = minHourByPool[poolId];
+    let confirmedEarliestUsageMs: number | null = null;
+    if (exactEarliestInBoundaryHour.has(poolId)) {
+      confirmedEarliestUsageMs = exactEarliestInBoundaryHour.get(poolId) ?? null;
+    } else if (minHour !== null) {
+      const parsed = parseUtcMs(minHour);
+      confirmedEarliestUsageMs = Number.isFinite(parsed) ? parsed : null;
+    }
+
+    timelines[poolId] = buildPool7dCycleTimeline({
+      poolId,
+      ledgerEntries: ledger.pools[poolId],
+      w7: win7dMap.get(poolId),
+      confirmedEarliestUsageMs,
+      syntheticFloorMs: groupEarliestAnchorStartMs,
+      retentionDays,
+      nowMs,
+    });
+  }
+
+  return timelines;
+}
+
+function breakdownCacheKey(cycle: number): string {
+  return `breakdown_cache:c${cycle}`;
+}
 
 /**
- * Cached breakdown + daily trend + public read-only model_rates for GET /v1/breakdown.
- * Uses differentiated TTLs (5h/today: 300s + state_version check, 7d: 900s, 30d: 1800s).
+ * Cached 7D-cycle breakdown + Day 1..7 trend + period-over-period comparison + public model_rates.
+ * cycle === 0: 300s TTL (clamped to soonest 7D rollover boundary) + state_version check (live mutations immediately invalidate).
+ * cycle < 0: 3600s TTL (clamped to soonest 7D rollover boundary), invalidated on full-cache invalidations (backfill/rollback/7D anchor rollover/config/rates).
  * If CAS publish loses twice under heavy contention, returns the freshly computed response directly
  * without caching so /v1/breakdown NEVER falsely reports 404.
  */
@@ -757,36 +923,31 @@ export async function getOrComputeBreakdown(
   groupId: string,
   nowMs: number,
   forceRecompute = false,
-  range: BreakdownRange = '7d',
+  cycle = 0,
 ): Promise<BreakdownResponse | null> {
   const nowIso = toUtcIso(nowMs);
-  const cacheKey = BREAKDOWN_CACHE_KEYS[range];
-  const checkVersionOnCache = range === '5h' || range === 'today';
+  const requestedCycle = Math.max(-MAX_BREAKDOWN_HISTORY_CYCLES, Math.min(0, Math.trunc(cycle)));
+  const requestedCacheKey = breakdownCacheKey(requestedCycle);
 
   if (!forceRecompute) {
     let val: BreakdownResponse | null = null;
     let currentStateVersion = 0;
 
-    if (checkVersionOnCache) {
-      const kvRows = await db
-        .prepare(SQL_CONFIG_KV_KEY_AND_STATE_VERSION)
-        .bind(groupId, cacheKey)
-        .all<{ key: string; value_json: string }>();
-      for (const row of kvRows.results ?? []) {
-        if (row.key === 'state_version') {
-          const parsedVer = Number(row.value_json);
-          if (Number.isFinite(parsedVer)) currentStateVersion = Math.trunc(parsedVer);
-        } else if (row.key === cacheKey) {
-          try {
-            val = JSON.parse(row.value_json) as BreakdownResponse;
-          } catch {
-            val = null;
-          }
+    const kvRows = await db
+      .prepare(SQL_CONFIG_KV_KEY_AND_STATE_VERSION)
+      .bind(groupId, requestedCacheKey)
+      .all<{ key: string; value_json: string }>();
+    for (const row of kvRows.results ?? []) {
+      if (row.key === 'state_version') {
+        const parsedVer = Number(row.value_json);
+        if (Number.isFinite(parsedVer)) currentStateVersion = Math.trunc(parsedVer);
+      } else if (row.key === requestedCacheKey) {
+        try {
+          val = JSON.parse(row.value_json) as BreakdownResponse;
+        } catch {
+          val = null;
         }
       }
-    } else {
-      const cached = await getConfigKv<BreakdownResponse>(db, groupId, cacheKey);
-      val = cached?.value ?? null;
     }
 
     if (
@@ -794,12 +955,19 @@ export async function getOrComputeBreakdown(
       typeof val === 'object' &&
       typeof val.valid_until === 'string' &&
       nowIso < val.valid_until &&
-      val.range === range &&
+      typeof val.cycle === 'number' &&
+      typeof val.min_cycle === 'number' &&
+      val.cycle === Math.max(requestedCycle, val.min_cycle) &&
       typeof val.window_start === 'string' &&
       val.window_start.length > 0 &&
       typeof val.window_end === 'string' &&
       val.window_end.length > 0 &&
-      (!checkVersionOnCache || val.state_version === currentStateVersion)
+      val.pools &&
+      typeof val.pools === 'object' &&
+      typeof val.pools.gemini?.end_reason === 'string' &&
+      typeof val.pools['3p']?.end_reason === 'string' &&
+      (val.comparison === null || typeof val.comparison?.compared_seconds === 'number') &&
+      (val.cycle !== 0 || val.state_version === currentStateVersion)
     ) {
       return val;
     }
@@ -822,108 +990,283 @@ export async function getOrComputeBreakdown(
 
     const normalizedTier = normalizePlanTier(groupRow.plan_tier);
 
-    const [groupConfig, modelRates, windowsRes] = await Promise.all([
+    const [groupConfig, modelRates, windowsRes, ledgerKv] = await Promise.all([
       getGroupConfig(db, groupId, { name: groupRow.name, plan_tier: normalizedTier }),
       getModelRates(db, groupId),
-      range === '7d'
-        ? db
-            .prepare(
-              `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
-               FROM quota_windows
-               WHERE group_id = ? AND window_type = '7d'`,
-            )
-            .bind(groupId)
-            .all<QuotaWindowRecord>()
-        : Promise.resolve(null),
+      db
+        .prepare(
+          `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+           FROM quota_windows
+           WHERE group_id = ? AND window_type = '7d'`,
+        )
+        .bind(groupId)
+        .all<QuotaWindowRecord>(),
+      getConfigKv<unknown>(db, groupId, CYCLE_HISTORY_7D_KEY),
     ]);
 
-    const ttlMs = BREAKDOWN_CACHE_TTL_SECONDS[range] * 1000;
-    let validUntilMs = nowMs + ttlMs;
+    const win7dMap = new Map<PoolId, QuotaWindowRecord>();
+    for (const w of windowsRes.results ?? []) {
+      win7dMap.set(w.pool_id, w);
+    }
 
-    let windowStartIso: string;
-    const windowEndIso = nowIso;
-    let poolQueryPlans: Array<{ poolId: PoolId; startIso: string }>;
+    const timelines = await loadPool7dTimelines(
+      db,
+      groupId,
+      win7dMap,
+      groupConfig.retention_days,
+      nowMs,
+      ledgerKv ? JSON.stringify(ledgerKv.value) : null,
+    );
 
-    if (range === '7d') {
-      const win7dMap = new Map<PoolId, QuotaWindowRecord>();
-      for (const w of windowsRes?.results ?? []) {
-        win7dMap.set(w.pool_id, w);
+    const minCycle = Math.min(timelines.gemini.minCycle, timelines['3p'].minCycle);
+    const effectiveCycle = Math.max(requestedCycle, minCycle);
+    const effectiveIdx = Math.abs(effectiveCycle);
+    const effectiveCacheKey = breakdownCacheKey(effectiveCycle);
+
+    const timelineList = [timelines.gemini, timelines['3p']];
+    const primaryTimeline = pickPrimaryPoolTimeline(timelineList, effectiveCycle);
+    const primarySlot =
+      primaryTimeline.cyclesNewestFirst[effectiveIdx] ?? primaryTimeline.cyclesNewestFirst[0]!;
+
+    const ttlSeconds =
+      effectiveCycle === 0
+        ? BREAKDOWN_CURRENT_CYCLE_TTL_SECONDS
+        : BREAKDOWN_HISTORICAL_CYCLE_TTL_SECONDS;
+    let validUntilMs = nowMs + ttlSeconds * 1000;
+    for (const t of timelineList) {
+      if (
+        t.nextBoundaryMs !== null &&
+        t.nextBoundaryMs > nowMs &&
+        t.nextBoundaryMs < validUntilMs
+      ) {
+        validUntilMs = t.nextBoundaryMs;
       }
-      poolQueryPlans = POOLS.map((poolId) => {
-        const w7 = win7dMap.get(poolId);
-        const t7 = w7
-          ? computeWindowEffectiveTiming(
-              w7,
-              '7d',
-              nowMs,
-              groupConfig.fairness.tail_7d_enabled ? groupConfig.fairness.tail_7d_hours * 3600 : 0,
-            )
-          : null;
-        const startIso = t7 ? t7.effectiveStartIso : toUtcIso(nowMs - 7 * 86400 * 1000);
-        if (t7?.nextBoundaryMs && t7.nextBoundaryMs > nowMs && t7.nextBoundaryMs < validUntilMs) {
-          validUntilMs = t7.nextBoundaryMs;
-        }
-        return { poolId, startIso };
-      });
-      windowStartIso = poolQueryPlans.reduce(
-        (min, cur) => (cur.startIso < min ? cur.startIso : min),
-        poolQueryPlans[0].startIso,
-      );
-    } else {
-      const win = resolveBreakdownWindow(range, nowMs, groupConfig.group_timezone);
-      windowStartIso = win.windowStartIso;
-      poolQueryPlans = POOLS.map((poolId) => ({ poolId, startIso: windowStartIso }));
-      if (range === 'today' || range === '30d') {
-        const nextMidnightMs = getNextLocalMidnightMs(nowMs, groupConfig.group_timezone);
-        if (nextMidnightMs > nowMs && nextMidnightMs < validUntilMs) {
-          validUntilMs = nextMidnightMs;
+    }
+
+    const poolsMeta = {} as Record<PoolId, BreakdownPoolCycleMeta>;
+    const currentPlans: BreakdownPoolQueryPlan[] = [];
+    const currentSlotsByPool = new Map<PoolId, ResolvedPoolCycleSlot>();
+
+    for (const poolId of POOLS) {
+      const t = timelines[poolId];
+      const slot = t.cyclesNewestFirst[effectiveIdx] ?? null;
+      if (slot) {
+        currentSlotsByPool.set(poolId, slot);
+        poolsMeta[poolId] = {
+          ...slot.meta,
+          min_cycle: t.minCycle,
+        };
+        currentPlans.push({
+          poolId,
+          cycleAnchorStartMs: slot.cycleStartMs,
+          startIso: slot.queryStartIso,
+          endIso: slot.queryEndIso,
+          endInclusive: slot.endInclusive,
+        });
+      } else {
+        const earliest = t.cyclesNewestFirst[t.cyclesNewestFirst.length - 1]!;
+        poolsMeta[poolId] = {
+          cycle_start: earliest.meta.cycle_start,
+          cycle_end: earliest.meta.cycle_start,
+          scheduled_end: earliest.meta.cycle_start,
+          effective_start: earliest.meta.cycle_start,
+          elapsed_seconds: 0,
+          duration_seconds: 0,
+          end_reason: 'synthetic',
+          is_truncated: false,
+          min_cycle: t.minCycle,
+          has_anchor: t.hasAnchor,
+        };
+      }
+    }
+
+    const windowStartIso = primarySlot.meta.effective_start;
+    const cycleEndIso = primarySlot.meta.cycle_end;
+    const windowEndIso = effectiveCycle === 0 ? nowIso : primarySlot.meta.cycle_end;
+    const elapsedSeconds = primarySlot.meta.elapsed_seconds;
+    const durationSeconds = primarySlot.meta.duration_seconds;
+
+    const retentionCutoffMs = nowMs - groupConfig.retention_days * 86_400_000;
+    const prevCycle = effectiveCycle - 1;
+    const prevIdx = Math.abs(prevCycle);
+
+    const eligiblePrevPools: PoolId[] = [];
+    const prevSlotsByPool = new Map<PoolId, ResolvedPoolCycleSlot>();
+    if (effectiveCycle > minCycle) {
+      for (const poolId of POOLS) {
+        const t = timelines[poolId];
+        const prevSlot = t.cyclesNewestFirst[prevIdx];
+        if (prevSlot && prevSlot.cycleStartMs >= retentionCutoffMs) {
+          eligiblePrevPools.push(poolId);
+          prevSlotsByPool.set(poolId, prevSlot);
         }
       }
     }
 
-    const { items, daily } = await queryBreakdownWindow(
-      db,
-      groupId,
-      poolQueryPlans,
-      windowEndIso,
-      groupConfig.group_timezone,
-    );
+    const hasComparison = eligiblePrevPools.length > 0;
+    if (hasComparison) {
+      const minPrevStartMs = Math.min(
+        ...eligiblePrevPools.map((p) => prevSlotsByPool.get(p)!.cycleStartMs),
+      );
+      const retentionExpiryMs = minPrevStartMs + groupConfig.retention_days * 86_400_000;
+      if (retentionExpiryMs < validUntilMs) {
+        validUntilMs = retentionExpiryMs;
+      }
+    }
+
+    const prevFullPlans: BreakdownPoolQueryPlan[] = eligiblePrevPools.map((poolId) => {
+      const prevSlot = prevSlotsByPool.get(poolId)!;
+      return {
+        poolId,
+        cycleAnchorStartMs: prevSlot.cycleStartMs,
+        startIso: prevSlot.queryStartIso,
+        endIso: prevSlot.queryEndIso,
+        endInclusive: false,
+      };
+    });
+
+    const prevPaceMap = new Map<PoolId, BreakdownPoolQueryPlan>();
+    if (hasComparison && effectiveCycle === 0) {
+      for (const poolId of eligiblePrevPools) {
+        const curSlot = currentSlotsByPool.get(poolId)!;
+        const prevSlot = prevSlotsByPool.get(poolId)!;
+        const offsetMs = curSlot.effectiveStartMs - curSlot.cycleStartMs;
+        const useOffset = offsetMs > 0 && offsetMs < prevSlot.durationMs;
+        const paceStartMs = useOffset ? prevSlot.cycleStartMs + offsetMs : prevSlot.cycleStartMs;
+        const paceEndMs = Math.min(prevSlot.cycleEndMs, paceStartMs + curSlot.elapsedMs);
+        prevPaceMap.set(poolId, {
+          poolId,
+          cycleAnchorStartMs: prevSlot.cycleStartMs,
+          startIso: toUtcIso(paceStartMs),
+          endIso: toUtcIso(paceEndMs),
+          endInclusive: false,
+        });
+      }
+    }
+
+    const needsSeparatePaceQuery =
+      hasComparison &&
+      effectiveCycle === 0 &&
+      prevFullPlans.some((fullPlan) => {
+        const pacePlan = prevPaceMap.get(fullPlan.poolId)!;
+        return pacePlan.startIso !== fullPlan.startIso || pacePlan.endIso !== fullPlan.endIso;
+      });
+
+    const prevPacePlans = needsSeparatePaceQuery
+      ? eligiblePrevPools.map((p) => prevPaceMap.get(p)!)
+      : [];
+
+    const [currentRes, prevFullRes, prevPaceRes] = await Promise.all([
+      queryBreakdownWindow(db, groupId, currentPlans),
+      hasComparison ? queryBreakdownWindow(db, groupId, prevFullPlans) : Promise.resolve(null),
+      needsSeparatePaceQuery
+        ? queryBreakdownWindow(db, groupId, prevPacePlans, { includeDaily: false })
+        : Promise.resolve(null),
+    ]);
+
+    let comparison: BreakdownComparison | null = null;
+    if (hasComparison && prevFullRes) {
+      const prevPrimaryPool = eligiblePrevPools.includes(primaryTimeline.poolId)
+        ? primaryTimeline.poolId
+        : eligiblePrevPools[0]!;
+      const prevPrimarySlot = prevSlotsByPool.get(prevPrimaryPool)!;
+      const curPrimaryForComp = currentSlotsByPool.get(prevPrimaryPool) ?? primarySlot;
+
+      if (effectiveCycle === 0) {
+        const primaryPacePlan = prevPaceMap.get(prevPrimaryPool)!;
+        const primaryPaceMs = Math.max(
+          0,
+          parseUtcMs(primaryPacePlan.endIso) - parseUtcMs(primaryPacePlan.startIso),
+        );
+        const isTruncatedOverlap = curPrimaryForComp.elapsedMs > prevPrimarySlot.durationMs;
+
+        comparison = {
+          cycle: prevCycle,
+          mode: isTruncatedOverlap ? 'truncated_overlap' : 'same_pace',
+          window_start: primaryPacePlan.startIso,
+          window_end: primaryPacePlan.endIso,
+          compared_seconds: Math.floor(primaryPaceMs / 1000),
+          prev_duration_seconds: prevPrimarySlot.meta.duration_seconds,
+          prev_truncated: prevPrimarySlot.meta.is_truncated,
+          items: prevPaceRes ? prevPaceRes.items : prevFullRes.items,
+          full_items: prevFullRes.items,
+          daily: prevFullRes.daily,
+        };
+      } else {
+        const mode =
+          curPrimaryForComp.meta.is_truncated || prevPrimarySlot.meta.is_truncated
+            ? 'truncated_overlap'
+            : 'full_cycle';
+        comparison = {
+          cycle: prevCycle,
+          mode,
+          window_start: prevPrimarySlot.meta.cycle_start,
+          window_end: prevPrimarySlot.meta.cycle_end,
+          compared_seconds: prevPrimarySlot.meta.duration_seconds,
+          prev_duration_seconds: prevPrimarySlot.meta.duration_seconds,
+          prev_truncated: prevPrimarySlot.meta.is_truncated,
+          items: prevFullRes.items,
+          daily: prevFullRes.daily,
+        };
+      }
+    }
 
     if (validUntilMs <= nowMs) {
       validUntilMs = nowMs + 1000;
     }
     const response: BreakdownResponse = {
       group_id: groupId,
-      range,
+      cycle: effectiveCycle,
+      min_cycle: minCycle,
+      retention_days: groupConfig.retention_days,
       state_version: stateVersion,
       window_start: windowStartIso,
       window_end: windowEndIso,
+      cycle_end: cycleEndIso,
+      elapsed_seconds: elapsedSeconds,
+      duration_seconds: durationSeconds,
+      pools: poolsMeta,
       computed_at: nowIso,
       valid_until: toUtcIso(validUntilMs),
-      items,
-      daily,
+      items: currentRes.items,
+      daily: currentRes.daily,
+      comparison,
       model_rates: modelRates,
     };
     latestResponse = response;
 
-    // P1-4: Conditional CAS publish for per-range breakdown_cache
-    const casRes = await db
-      .prepare(
-        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-         SELECT ?, '${cacheKey}', ?, ?
-         FROM (SELECT 1)
-         WHERE EXISTS (
-           SELECT 1 FROM config_kv v
-           WHERE v.group_id = ? AND v.key = 'state_version' AND CAST(v.value_json AS INTEGER) = ?
-         )
-         ON CONFLICT(group_id, key) DO UPDATE
-         SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      )
-      .bind(groupId, JSON.stringify(response), nowIso, groupId, stateVersion)
-      .run();
+    // P1-4: Conditional CAS publish for per-cycle breakdown_cache
+    // When requestedCycle is clamped to effectiveCycle, cache under both keys so repeated
+    // out-of-range requests (e.g. ?cycle=-12) also hit the cache instead of recomputing.
+    const serializedResponse = JSON.stringify(response);
+    const buildCasStmt = (cacheKey: string) =>
+      db
+        .prepare(
+          `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+           SELECT ?, ?, ?, ?
+           FROM (SELECT 1)
+           WHERE EXISTS (
+             SELECT 1 FROM config_kv v
+             WHERE v.group_id = ? AND v.key = 'state_version' AND CAST(v.value_json AS INTEGER) = ?
+           )
+           ON CONFLICT(group_id, key) DO UPDATE
+           SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        )
+        .bind(groupId, cacheKey, serializedResponse, nowIso, groupId, stateVersion);
 
-    if ((casRes.meta?.changes ?? 0) > 0) {
-      return response;
+    if (effectiveCycle !== requestedCycle) {
+      const [casEffective] = await db.batch([
+        buildCasStmt(effectiveCacheKey),
+        buildCasStmt(requestedCacheKey),
+      ]);
+      if ((casEffective?.meta?.changes ?? 0) > 0) {
+        return response;
+      }
+    } else {
+      const casRes = await buildCasStmt(effectiveCacheKey).run();
+      if ((casRes.meta?.changes ?? 0) > 0) {
+        return response;
+      }
     }
   }
 

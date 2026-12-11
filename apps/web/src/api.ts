@@ -1,24 +1,43 @@
 import type {
   AdminOverview,
-  BreakdownRange,
   BreakdownResponse,
+  CreatePersonInput,
+  CycleEndReason,
   DashboardResponse,
   DeviceRecord,
   GroupConfig,
   GroupsListResponse,
   GroupStatus,
   GroupSummary,
+  LocalePreference,
   MemberRecord,
   MemberRole,
   MemberStatus,
+  MeProfile,
   ModelRates,
   NotifyResult,
+  PersonRecord,
+  PersonsListResponse,
   PlanTier,
   PoolId,
   RecentEventsResponse,
   ShareMode,
+  ThemePreference,
+  UpdateMeProfileInput,
+  UpdatePersonInput,
+  UserPreferences,
+  UserPreferencesPatch,
   WindowType,
-} from '@agy-fairshare/shared';
+} from '@agy-fairshare/shared/types';
+
+export type {
+  CycleEndReason,
+  LocalePreference,
+  ThemePreference,
+  UpdateMeProfileInput,
+  UserPreferences,
+  UserPreferencesPatch,
+};
 
 export class ApiError extends Error {
   status: number;
@@ -62,25 +81,29 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const hubApi = {
   // Auth
   loginWithToken: (token: string) =>
-    requestJson<{ user_id: string | null; role: MemberRole; expires_at: string }>(
-      '/v1/auth/session',
-      { method: 'POST', body: JSON.stringify({ token }) },
-    ),
+    requestJson<{
+      user_id: string | null;
+      group_id?: string | null;
+      role: MemberRole;
+      expires_at: string;
+    }>('/v1/auth/session', { method: 'POST', body: JSON.stringify({ token }) }),
 
   logout: () => requestJson<void>('/v1/auth/session', { method: 'DELETE' }),
 
   // Groups
-  listGroups: (includeArchived = false) =>
-    requestJson<GroupsListResponse>(
-      includeArchived ? '/v1/groups?include_archived=1' : '/v1/groups',
-    ),
+  listGroups: (includeArchived = false, groupId?: string | null) => {
+    const qs = new URLSearchParams();
+    if (includeArchived) qs.set('include_archived', '1');
+    if (groupId) qs.set('group_id', groupId);
+    const query = qs.toString();
+    return requestJson<GroupsListResponse>(`/v1/groups${query ? `?${query}` : ''}`);
+  },
 
   createGroup: (payload: {
     name: string;
     plan_tier: PlanTier;
-    group_timezone?: string;
     initial_member: {
-      display_name: string;
+      display_name?: string;
       google_email?: string | null;
       role?: 'admin';
       status?: 'active' | 'paused';
@@ -97,7 +120,6 @@ export const hubApi = {
       name?: string;
       plan_tier?: PlanTier;
       status?: GroupStatus;
-      group_timezone?: string;
       share_mode?: ShareMode;
       retention_days?: number;
       fairness?: Partial<GroupConfig['fairness']>;
@@ -116,14 +138,14 @@ export const hubApi = {
   getDashboard: (groupId: string) =>
     requestJson<DashboardResponse>(`/v1/dashboard?group_id=${encodeURIComponent(groupId)}`),
 
-  getBreakdown: (groupId: string, range: BreakdownRange = '7d') =>
+  getBreakdown: (groupId: string, cycle = 0) =>
     requestJson<BreakdownResponse>(
-      `/v1/breakdown?group_id=${encodeURIComponent(groupId)}&range=${encodeURIComponent(range)}`,
+      `/v1/breakdown?group_id=${encodeURIComponent(groupId)}&cycle=${encodeURIComponent(String(cycle))}`,
     ),
 
   getRecentEvents: (params: {
     groupId?: string;
-    range?: BreakdownRange;
+    cycle?: number;
     limit?: number;
     cursor?: string;
     userId?: string;
@@ -131,7 +153,7 @@ export const hubApi = {
   }) => {
     const qs = new URLSearchParams();
     if (params.groupId) qs.set('group_id', params.groupId);
-    if (params.range) qs.set('range', params.range);
+    if (params.cycle !== undefined) qs.set('cycle', String(params.cycle));
     if (params.limit !== undefined) qs.set('limit', String(params.limit));
     if (params.cursor) qs.set('cursor', params.cursor);
     if (params.userId) qs.set('user_id', params.userId);
@@ -143,11 +165,35 @@ export const hubApi = {
   getAdminOverview: (groupId: string) =>
     requestJson<AdminOverview>(`/v1/admin/overview?group_id=${encodeURIComponent(groupId)}`),
 
+  // Global People Directory (Operator)
+  listPersons: () => requestJson<PersonsListResponse>('/v1/admin/persons'),
+
+  createPerson: (payload: CreatePersonInput) =>
+    requestJson<{ person: PersonRecord; web_login_url?: string | null }>('/v1/admin/persons', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePerson: (personId: string, payload: UpdatePersonInput) =>
+    requestJson<{ person: PersonRecord; web_login_url?: string | null }>(
+      `/v1/admin/persons/${encodeURIComponent(personId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deletePerson: (personId: string) =>
+    requestJson<void>(`/v1/admin/persons/${encodeURIComponent(personId)}`, {
+      method: 'DELETE',
+    }),
+
   // Members & Shares
   createMember: (
     groupId: string,
     payload: {
-      display_name: string;
+      person_id?: string | null;
+      display_name?: string;
       google_email?: string | null;
       role?: MemberRole;
       status?: MemberStatus;
@@ -229,29 +275,51 @@ export const hubApi = {
     ),
 
   // Member Self-Service Device CRUD
-  getMyDevices: () =>
-    requestJson<{ devices: DeviceRecord[]; google_email: string | null }>('/v1/me/devices'),
+  getMyDevices: (groupId?: string | null) => {
+    const query = groupId ? `?group_id=${encodeURIComponent(groupId)}` : '';
+    return requestJson<{ devices: DeviceRecord[]; google_email: string | null }>(
+      `/v1/me/devices${query}`,
+    );
+  },
 
-  issueMyEnrollCode: () =>
-    requestJson<{
+  issueMyEnrollCode: (groupId?: string | null) => {
+    const query = groupId ? `?group_id=${encodeURIComponent(groupId)}` : '';
+    return requestJson<{
       group_id: string;
       user_id: string;
       google_email: string | null;
       enroll_code: string;
       enroll_code_expires_at: string;
-    }>('/v1/me/enroll-code', { method: 'POST' }),
+    }>(`/v1/me/enroll-code${query}`, { method: 'POST' });
+  },
 
-  renameMyDevice: (deviceId: string, deviceName: string) =>
-    requestJson<{ device_id: string; device_name: string }>(
-      `/v1/me/devices/${encodeURIComponent(deviceId)}`,
+  renameMyDevice: (deviceId: string, deviceName: string, groupId?: string | null) => {
+    const query = groupId ? `?group_id=${encodeURIComponent(groupId)}` : '';
+    return requestJson<{ device_id: string; device_name: string }>(
+      `/v1/me/devices/${encodeURIComponent(deviceId)}${query}`,
       { method: 'PATCH', body: JSON.stringify({ device_name: deviceName }) },
-    ),
+    );
+  },
 
-  revokeMyDevice: (deviceId: string) =>
-    requestJson<{ device_id: string; status: string }>(
-      `/v1/me/devices/${encodeURIComponent(deviceId)}`,
+  revokeMyDevice: (deviceId: string, groupId?: string | null) => {
+    const query = groupId ? `?group_id=${encodeURIComponent(groupId)}` : '';
+    return requestJson<{ device_id: string; status: string }>(
+      `/v1/me/devices/${encodeURIComponent(deviceId)}${query}`,
       { method: 'DELETE' },
-    ),
+    );
+  },
+
+  // Self-Profile & Cross-Device Preferences
+  getMyProfile: (groupId?: string | null) => {
+    const query = groupId ? `?group_id=${encodeURIComponent(groupId)}` : '';
+    return requestJson<MeProfile>(`/v1/me/profile${query}`);
+  },
+
+  updateMyProfile: (payload: UpdateMeProfileInput) =>
+    requestJson<MeProfile>('/v1/me/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
 
   // Windows & Notifications
   overrideWindowCap: (groupId: string, poolId: PoolId, windowType: WindowType, capUsd: number) =>

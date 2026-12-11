@@ -32,7 +32,8 @@ function applyThemeToDocument(isDark: boolean, suppressTransitions: boolean) {
   let styleEl: HTMLStyleElement | null = null;
   if (suppressTransitions) {
     styleEl = document.createElement('style');
-    styleEl.textContent = '*,*::before,*::after{transition:none!important}';
+    styleEl.textContent =
+      '*:not([data-slot="tabs-indicator"]),*:not([data-slot="tabs-indicator"])::before,*:not([data-slot="tabs-indicator"])::after{transition:none!important}';
     document.head.appendChild(styleEl);
   }
 

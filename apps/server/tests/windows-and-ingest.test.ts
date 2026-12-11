@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { processAnchorForWindow } from '../src/calibration.js';
 import {
   createDefaultGroupConfig,
-  createTimezoneDateFormatter,
   DEFAULT_MODEL_RATES,
+  formatUtcCompact,
   MAX_TOKENS_PER_EVENT,
   roundPositiveCapUsd,
   toUtcIso,
@@ -119,10 +119,14 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
     expect(freshState).not.toBeNull();
     expect(freshState?.group_id).toBe('home-ultra');
 
-    // Same CAS verification for breakdown_cache
+    // Same CAS verification for breakdown_cache:c0
     let bumpOnceBreakdown = true;
     h.db.prepare = ((sql: string) => {
-      if (bumpOnceBreakdown && sql.includes("'breakdown_cache'") && sql.includes('ON CONFLICT')) {
+      if (
+        bumpOnceBreakdown &&
+        sql.includes('INSERT INTO config_kv') &&
+        sql.includes('ON CONFLICT')
+      ) {
         bumpOnceBreakdown = false;
         h.db.sqlite
           .prepare(
@@ -134,6 +138,7 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
     }) as typeof h.db.prepare;
     const bd = await getOrComputeBreakdown(h.db, 'home-ultra', nowMs, true);
     h.db.prepare = origPrepare;
+    expect(bumpOnceBreakdown).toBe(false);
     expect(bd?.group_id).toBe('home-ultra');
   });
 
@@ -616,7 +621,7 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
       (await h.req('/v1/state?group_id=home-ultra&user_id=ghost', { bearer: ADMIN_TOKEN })).status,
     ).toBe(404);
 
-    // 3. Timezone-aware daily[] + Cache-Control: no-store
+    // 3. Cycle Day 1..7 daily[] + Cache-Control: no-store
     h.setNowMs(Date.parse('2026-12-07T18:05:00Z'));
     await postIngest(
       [makeTestUsageEvent(9901, 'gemini-4-neon', 10_000, '2026-12-07T18:00:00Z')],
@@ -625,9 +630,11 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
     const bdRes = await h.req('/v1/breakdown?group_id=home-ultra', { bearer: ADMIN_TOKEN });
     expect(bdRes.headers.get('cache-control')).toBe('no-store');
     const bd = (await bdRes.json()) as {
-      daily: Array<{ day: string; pool_id: string }>;
+      daily: Array<{ day_index: number; pool_id: string; user_id: string }>;
     };
-    expect(bd.daily.some((d) => d.day === '2026-12-08' && d.pool_id === 'gemini')).toBe(true);
+    expect(
+      bd.daily.some((d) => d.day_index === 7 && d.pool_id === 'gemini' && d.user_id === 'alice'),
+    ).toBe(true);
 
     // 4. Pause in equal mode (weight=0) then resume restores weight=1.0 (50% share)
     await h.req('/v1/admin/members/bob?group_id=home-ultra', {
@@ -755,10 +762,9 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
     ).toBeDefined();
   });
 
-  it('createTimezoneDateFormatter constructs ONE Intl.DateTimeFormat per getOrComputeBreakdown call', async () => {
-    const fmt = createTimezoneDateFormatter('Asia/Shanghai');
-    expect(fmt('2026-12-08T16:30:00Z')).toBe('2026-12-09');
-    expect(createTimezoneDateFormatter('Invalid/Zone')('2026-12-08T16:30:00Z')).toBe('2026-12-08');
+  it('formatUtcCompact formats compact UTC timestamps and getOrComputeBreakdown uses zero Intl.DateTimeFormat calls', async () => {
+    expect(formatUtcCompact('2026-12-10T08:50:12Z')).toBe('2026-12-10 08:50 UTC');
+    expect(formatUtcCompact('not-an-iso')).toBe('not-an-iso');
 
     const deviceToken = await h.createGroupAndDevice('home-ultra');
     const nowMs = h.getNowMs();
@@ -806,6 +812,6 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
     const bd = await getOrComputeBreakdown(h.db, 'home-ultra', nowMs, true);
     expect(bd).not.toBeNull();
     expect(bd!.daily.length).toBeGreaterThanOrEqual(1);
-    expect(dtfConstructCount).toBe(1);
+    expect(dtfConstructCount).toBe(0);
   });
 });

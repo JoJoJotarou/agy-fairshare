@@ -49,7 +49,7 @@ export function GroupBasicCard({
 
   const nameId = useId();
   const nameErrId = useId();
-  const planTierId = useId();
+  const planLabelId = useId();
   const retentionId = useId();
   const retentionErrId = useId();
   const deleteConfirmId = useId();
@@ -91,7 +91,6 @@ export function GroupBasicCard({
       await hubApi.updateGroup(groupId, {
         name: name.trim(),
         plan_tier: planTier,
-        group_timezone: groupConfig.group_timezone,
         retention_days: ret,
       });
       notify(t('settings.basic.savedToast'));
@@ -146,7 +145,7 @@ export function GroupBasicCard({
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div className="flex flex-col gap-1.5">
-            <label htmlFor={nameId} className="text-xs font-medium text-muted-foreground">
+            <label htmlFor={nameId} className="w-fit text-xs font-medium text-muted-foreground">
               {t('settings.basic.nameLabel')}
             </label>
             <Input
@@ -170,20 +169,20 @@ export function GroupBasicCard({
 
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center gap-1.5">
-              <label htmlFor={planTierId} className="text-xs font-medium text-muted-foreground">
+              <span id={planLabelId} className="w-fit text-xs font-medium text-muted-foreground">
                 {t('settings.basic.planLabel')}
-              </label>
+              </span>
               <InfoTip
                 content={t('settings.basic.planTip')}
                 label={t('settings.basic.planTipLabel')}
               />
             </div>
             <SimpleSelect
-              id={planTierId}
               value={planTier}
               options={[...PLAN_TIER_OPTIONS]}
               onValueChange={(val) => setPlanTier(val as PlanTier)}
               ariaLabel={t('settings.basic.planAria')}
+              ariaLabelledBy={planLabelId}
             />
             {isLegacyCustomTier && (
               <p className="text-xs text-warning">{t('settings.basic.planLegacy')}</p>
@@ -191,7 +190,10 @@ export function GroupBasicCard({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <label htmlFor={retentionId} className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor={retentionId}
+              className="w-fit text-xs font-medium text-muted-foreground"
+            >
               {t('settings.basic.retentionLabel')}
             </label>
             <NumberInput
@@ -217,7 +219,7 @@ export function GroupBasicCard({
           </div>
         </div>
 
-        <div className="flex justify-end border-t border-border pt-3.5">
+        <div className="flex justify-end pt-2">
           <Button type="submit" size="sm" disabled={basicBusy || !hasBasicChanges}>
             {basicBusy ? t('settings.basic.saving') : t('settings.basic.save')}
           </Button>
@@ -279,7 +281,7 @@ export function GroupBasicCard({
             <DialogBody className="flex flex-col gap-3">
               <label
                 htmlFor={deleteConfirmId}
-                className="text-sm leading-relaxed text-muted-foreground"
+                className="w-fit text-sm leading-relaxed text-muted-foreground"
               >
                 {t('settings.danger.deletePromptPre')}
                 <strong className="text-foreground">{groupConfig.group_name}</strong>

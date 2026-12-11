@@ -54,6 +54,7 @@ export const adminZh = {
   'settings.caps.colSource': '基准来源',
   'settings.caps.colCap': '估算基准 (USD)',
   'settings.caps.colActions': '操作',
+  'settings.caps.tableAria': '窗口估算基准表',
   'settings.caps.sourceTipLabel': '基准来源说明',
   'settings.caps.sourceTip':
     '预设估算、校准估算与手动基准均为分摊参考值，非 Google 官方公布的美元额度。',
@@ -205,6 +206,7 @@ export const adminZh = {
   'members.colStatus': '状态',
   'members.colShare': '份额占比',
   'members.colActions': '操作',
+  'members.tableAria': '成员与份额表',
   'members.statusTipLabel': '状态说明',
   'members.statusTip':
     '暂停份额：休假时临时暂停分配（份额置为 0%），不吊销权限；移出家庭组：立即吊销专属链接与设备，但本周期已用额度保留在物理总消耗中以防虚高。',
@@ -228,6 +230,19 @@ export const adminZh = {
   'members.addTitle': '添加家庭成员',
   'members.inviteTitle': '邀请家庭成员',
   'members.inviteSeatsHint': '还可邀请 {count} 位成员，Google 家庭组除组长外最多 5 人',
+  'members.addModeAria': '添加成员方式',
+  'members.addModeNew': '新建人员',
+  'members.addModeExisting': '关联已有人员',
+  'members.selectPersonLabel': '选择已有人员',
+  'members.selectPersonAria': '选择已有人员',
+  'members.selectPersonPlaceholder': '请选择人员',
+  'members.personOptionHint': '已加入 {groups} 个活跃组 · {freeEmails} 个空闲邮箱',
+  'members.availableEmailsLabel': '空闲邮箱（点击填入）',
+  'members.existingEmailHint': '可直接选用上方空闲邮箱，或输入新邮箱自动收入该人员名下。',
+  'members.existingLinkReuseNote':
+    '该人员将沿用其现有全局登录链接，添加后本家庭组会自动出现在其看板中。',
+  'members.addExistingSubmit': '添加到本家庭组',
+  'members.addErrSelectPerson': '请选择一位已有人员',
   'members.nameLabel': '成员昵称',
   'members.emailLabel': 'Google 邮箱',
   'members.emailHint':
@@ -276,6 +291,8 @@ export const adminZh = {
   'members.linkDescPre': '发给成员这 ',
   'members.linkAmount': '1 个链接',
   'members.linkDescPost': ' 即可。打开后自动免密进入看板，可在「我的设备」里自助绑定电脑设备。',
+  'members.linkGlobalScopeNote':
+    '此链接为该人员的全局永久登录链接，覆盖其加入的全部活跃家庭组；重新生成或作废将同步影响其所有家庭组会话。',
   'members.linkCopyAria': '复制专属链接',
   'members.linkCopiedToast': '已复制成员专属链接',
   'members.copyFailedToast': '复制失败，请手动选中复制',
@@ -291,6 +308,80 @@ export const adminZh = {
   'members.linkRotateFailed': '生成链接失败，请稍后重试',
   'members.linkRevokedToast': '已作废该成员的专属登录链接',
   'members.linkRevokeFailed': '作废链接失败，请稍后重试',
+  'members.revokeLinkConfirmTitle': '作废「{name}」的全局登录链接？',
+  'members.revokeLinkConfirmDesc':
+    '作废后该成员的全局登录链接将立即失效，其在所有已加入家庭组中的网页会话也会被同步退出；如需恢复需重新生成链接。',
+  'members.revokeLinkConfirmBtn': '作废链接',
+
+  // ── Global people directory ───────────────────────────────────────────
+  'people.title': '人员管理',
+  'people.desc':
+    '每位人员拥有 1 条全局永久登录链接，自动覆盖其加入的全部活跃家庭组；每个 Google 邮箱同一时刻最多绑定 1 个活跃家庭组。',
+  'people.loadingAria': '正在加载人员列表',
+  'people.add': '+ 新建人员',
+  'people.summaryPeople': '{count} 位人员',
+  'people.summaryEmails': '{total} 个邮箱（{free} 个空闲）',
+  'people.emptyTitle': '还没有人员档案',
+  'people.emptyDesc': '新建人员并登记其 Google 邮箱，随后可在任意家庭组中一键关联。',
+  'people.tableAria': '全局人员列表',
+  'people.colPerson': '人员',
+  'people.colEmails': 'Google 邮箱库',
+  'people.colGroups': '所属家庭组',
+  'people.colActions': '登录链接与操作',
+  'people.operatorBadge': '部署者',
+  'people.operatorAuthNote': '使用 ADMIN_TOKENS',
+  'people.noEmails': '暂无邮箱',
+  'people.emailFree': '空闲',
+  'people.noGroups': '尚未加入家庭组',
+  'people.groupArchived': '已归档',
+  'people.memberPaused': '已暂停',
+  'people.rotateLinkAria': '重置全局登录链接',
+  'people.issueLinkAria': '签发全局登录链接',
+  'people.editAria': '编辑人员',
+  'people.deleteAria': '删除人员',
+  'people.deleteDisabledHint': '请先将该人员从所有家庭组移出后再删除',
+  'people.createTitle': '新建人员',
+  'people.nameLabel': '全局昵称',
+  'people.namePlaceholder': '例如：Alice',
+  'people.nameSyncHint': '全局昵称将在该人员加入的所有家庭组中保持一致。',
+  'people.emailsLabel': 'Google 邮箱库（可选）',
+  'people.emailInputPlaceholder': '输入 Google 邮箱后按回车或点击添加',
+  'people.emailAddBtn': '添加',
+  'people.emailRemoveAria': '移除邮箱 {email}',
+  'people.emailBoundLockHint': '该邮箱正绑定在活跃家庭组「{group}」中，移出或解绑后方可删除。',
+  'people.createErrName': '请输入全局昵称',
+  'people.createErrEmail': 'Google 邮箱格式不正确：{email}',
+  'people.createErrDupEmail': '邮箱「{email}」已在列表中',
+  'people.createSubmit': '创建人员',
+  'people.createBusy': '创建中…',
+  'people.createFailed': '创建人员失败，请稍后重试',
+  'people.createdToast': '已创建人员「{name}」',
+  'people.editTitle': '编辑人员',
+  'people.editOperatorHint':
+    '部署者使用 ADMIN_TOKENS 登录，可在此维护全局昵称与个人 Google 邮箱库。',
+  'people.editSave': '保存修改',
+  'people.editSaving': '保存中…',
+  'people.editFailed': '保存人员信息失败，请稍后重试',
+  'people.updatedToast': '已更新「{name}」',
+  'people.linkTitle': '{name} 的全局登录链接',
+  'people.linkDesc':
+    '该链接为永久全局登录链接，在任意设备打开即可免密查看并切换其加入的全部活跃家庭组。',
+  'people.linkOneTimeNote':
+    '出于安全考虑，完整链接仅在本次生成时显示；旧链接及此前所有成员会话已自动失效。',
+  'people.linkResetPrompt':
+    '出于安全考虑，现有链接无法再次查看。点击下方「重置链接」将生成新链接，该人员在所有设备上的旧登录会话将立即失效。',
+  'people.linkResetBtn': '重置链接',
+  'people.linkIssueBtn': '签发链接',
+  'people.linkCopyAria': '复制全局登录链接',
+  'people.linkCopiedToast': '已复制全局登录链接',
+  'people.linkRotatedToast': '已重置全局登录链接，旧会话已自动失效',
+  'people.linkRotateFailed': '重置登录链接失败，请稍后重试',
+  'people.deleteConfirmTitle': '删除人员「{name}」？',
+  'people.deleteConfirmDesc':
+    '将永久删除该人员档案及其名下所有空闲邮箱记录。若该人员仍有历史用量记录，服务器会拒绝删除以保留账本完整性。',
+  'people.deleteConfirmBtn': '删除人员',
+  'people.deletedToast': '已删除人员「{name}」',
+  'people.deleteFailed': '删除人员失败，请稍后重试',
 
   // ── Devices ───────────────────────────────────────────────────────────
   'devices.titleAdmin': '设备管理',
@@ -298,14 +389,11 @@ export const adminZh = {
   'devices.descMemberEmail': '绑定 Google 账号：{email}。支持在多台电脑上同时安装并自动汇总用量。',
   'devices.descMemberNoEmail': '在这里自助生成绑定命令，管理已连接的电脑设备。',
   'devices.descAdmin':
-    '查看家庭组内所有已连接设备的心跳状态，支持重命名或解绑；可在此生成组长本机绑定命令（其他成员可通过各自专属链接自助绑定）。',
-  'devices.connectMine': '+ 连接我的设备',
+    '查看家庭组内所有已连接设备的心跳状态，支持重命名或解绑；成员可通过各自「我的设备」自助连接设备。',
   'devices.connectNew': '+ 连接新设备',
   'devices.connecting': '生成中…',
-  'devices.adminHint': '先在「成员与份额」设置家庭组组长后，即可绑定本机设备',
-  'devices.adminPausedHint':
-    '组长当前设为「仅作组长，不使用」，无需绑定本机；如需使用配额请先在「成员与份额」开启',
-  'devices.adminRequiredToast': '先在「成员与份额」设置家庭组组长后，即可绑定本机设备',
+  'devices.selfPausedHint':
+    '当前账号设为「仅作组长，不使用」，暂不可连接新设备；如需使用配额请先在「成员与份额」开启',
   'devices.adminPausedToast': '组长当前未开启配额使用，请在「成员与份额」开启后再绑定本机',
   'devices.enrollFailed': '生成绑定命令失败，请稍后重试',
   'devices.activeCount': '活跃设备 {count} 台',
@@ -314,18 +402,19 @@ export const adminZh = {
   'devices.emptyTitleAdmin': '当前家庭组尚无活跃设备',
   'devices.emptyDescMember':
     '获取 1 条终端命令并在电脑上执行，即可自动汇总 4 端用量与官方配额快照。',
-  'devices.emptyDescAdminHasAdmin':
-    '点击「+ 连接我的设备」即可为自己生成本机绑定命令；其他成员可通过各自专属链接自助绑定。',
-  'devices.emptyDescAdminPaused':
-    '组长当前设为「仅作组长，不使用」，无需绑定本机设备（如组长需参与使用，请在「成员与份额」开启）。其他家庭成员可通过各自专属链接自助绑定设备。',
-  'devices.emptyDescAdminNoAdmin':
-    '先在「成员与份额」设置家庭组组长后，即可绑定本机设备；家庭成员可通过各自专属链接自助绑定。',
+  'devices.emptyDescSelfPaused':
+    '当前账号设为「仅作组长，不使用」，无需连接设备；如需使用配额请先在「成员与份额」开启。',
+  'devices.emptyDescAdmin': '成员在「我的设备」中连接电脑后，全组设备会统一汇总显示在这里。',
+  'devices.noAdminMemberTitle': '尚未绑定组长成员',
+  'devices.noAdminMemberDesc':
+    '请先在「成员与份额」添加或指定一位家庭组组长，之后即可在「我的设备」中连接本机。',
   'devices.colName': '设备名称',
   'devices.colOwner': '所属成员',
   'devices.colOs': '系统 / 版本',
   'devices.colLastSeen': '最近同步',
   'devices.colStatus': '状态',
   'devices.colActions': '操作',
+  'devices.tableAria': '设备列表',
   'devices.statusActive': '在线',
   'devices.statusRevoked': '已解绑',
   'devices.renameAria': '重命名设备',
@@ -358,6 +447,7 @@ export const adminZh = {
   'rates.colOutput': '输出 $/1M',
   'rates.colMultiplier': '计额倍率',
   'rates.colActions': '操作',
+  'rates.tableAria': '模型费率表',
   'rates.editAria': '编辑模型',
   'rates.deleteAria': '删除模型',
   'rates.newTitle': '新增模型费率',
@@ -406,6 +496,8 @@ export const adminZh = {
   'modals.create.selfNameLabel': '组长昵称',
   'modals.create.selfNameDefault': '我',
   'modals.create.selfNamePlaceholder': '例如：组长 / Me',
+  'modals.create.reusingGlobalNameHint': '复用全局昵称，可在个人资料修改',
+  'modals.create.freeEmailsLabel': '空闲邮箱',
   'modals.create.emailLabel': '组长 Google 邮箱',
   'modals.create.managerUsesQuota': '组长本人也参与使用本组配额',
   'modals.create.managerUsesQuotaHint':
@@ -560,6 +652,7 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'settings.caps.colSource': 'Baseline Source',
   'settings.caps.colCap': 'Baseline (USD)',
   'settings.caps.colActions': 'Actions',
+  'settings.caps.tableAria': 'Window baselines table',
   'settings.caps.sourceTipLabel': 'Baseline source help',
   'settings.caps.sourceTip':
     'Preset, calibrated, and manual baselines are all sharing references, not official Google USD quota.',
@@ -718,6 +811,7 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'members.colStatus': 'Status',
   'members.colShare': 'Share',
   'members.colActions': 'Actions',
+  'members.tableAria': 'Members and shares table',
   'members.statusTipLabel': 'Status help',
   'members.statusTip':
     'Paused: share is set to 0% while on leave without revoking access. Removed: links and devices revoke immediately, but usage already spent this cycle stays in total consumption to avoid undercounting.',
@@ -742,6 +836,20 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'members.inviteTitle': 'Invite family member',
   'members.inviteSeatsHint':
     '{count} invite slot(s) remaining (Google Family Groups allow up to 5 invited members besides the manager).',
+  'members.addModeAria': 'Add member mode',
+  'members.addModeNew': 'New person',
+  'members.addModeExisting': 'Existing person',
+  'members.selectPersonLabel': 'Select person',
+  'members.selectPersonAria': 'Select existing person',
+  'members.selectPersonPlaceholder': 'Choose a person',
+  'members.personOptionHint': '{groups} active groups · {freeEmails} available emails',
+  'members.availableEmailsLabel': 'Available emails (click to fill)',
+  'members.existingEmailHint':
+    'Pick an available email above, or type a new Google email to save it under this person.',
+  'members.existingLinkReuseNote':
+    'This person will keep their existing global login link. This family group will appear in their dashboard automatically.',
+  'members.addExistingSubmit': 'Add to group',
+  'members.addErrSelectPerson': 'Select an existing person',
   'members.nameLabel': 'Member name',
   'members.emailLabel': 'Google email',
   'members.emailHint':
@@ -794,6 +902,8 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'members.linkAmount': '1 link',
   'members.linkDescPost':
     '. It opens the dashboard password-free, where they can connect their own computers under My Devices.',
+  'members.linkGlobalScopeNote':
+    'This is their single global login link across all active family groups they belong to. Regenerating or revoking it affects sessions in all joined groups.',
   'members.linkCopyAria': 'Copy magic link',
   'members.linkCopiedToast': 'Member magic link copied',
   'members.copyFailedToast': 'Copy failed. Select and copy manually.',
@@ -809,6 +919,82 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'members.linkRotateFailed': 'Failed to generate link. Try again later.',
   'members.linkRevokedToast': "Revoked this member's magic login link",
   'members.linkRevokeFailed': 'Failed to revoke link. Try again later.',
+  'members.revokeLinkConfirmTitle': "Revoke {name}'s global login link?",
+  'members.revokeLinkConfirmDesc':
+    'This immediately invalidates their global sign-in link and signs them out across all family groups they belong to. You can generate a new link later if needed.',
+  'members.revokeLinkConfirmBtn': 'Revoke link',
+
+  // ── Global people directory ───────────────────────────────────────────
+  'people.title': 'People',
+  'people.desc':
+    'Each person has 1 permanent global login link covering all active family groups they join, and each Google email can bind to at most 1 active family group.',
+  'people.loadingAria': 'Loading people directory',
+  'people.add': '+ Add person',
+  'people.summaryPeople': '{count} people',
+  'people.summaryEmails': '{total} emails ({free} available)',
+  'people.emptyTitle': 'No people yet',
+  'people.emptyDesc':
+    'Create a person profile and register their Google emails so you can link them to any family group in one step.',
+  'people.tableAria': 'Global people directory',
+  'people.colPerson': 'Person',
+  'people.colEmails': 'Google Emails',
+  'people.colGroups': 'Family Groups',
+  'people.colActions': 'Login Link & Actions',
+  'people.operatorBadge': 'Operator',
+  'people.operatorAuthNote': 'Uses ADMIN_TOKENS',
+  'people.noEmails': 'No emails',
+  'people.emailFree': 'Available',
+  'people.noGroups': 'No groups',
+  'people.groupArchived': 'Archived',
+  'people.memberPaused': 'Paused',
+  'people.rotateLinkAria': 'Reset global login link',
+  'people.issueLinkAria': 'Issue global login link',
+  'people.editAria': 'Edit person',
+  'people.deleteAria': 'Delete person',
+  'people.deleteDisabledHint': 'Remove this person from all family groups before deleting',
+  'people.createTitle': 'Add person',
+  'people.nameLabel': 'Display name',
+  'people.namePlaceholder': 'e.g. Alice',
+  'people.nameSyncHint': 'Display name stays in sync across all family groups this person joins.',
+  'people.emailsLabel': 'Google emails (optional)',
+  'people.emailInputPlaceholder': 'Enter a Google email and press Enter or Add',
+  'people.emailAddBtn': 'Add',
+  'people.emailRemoveAria': 'Remove email {email}',
+  'people.emailBoundLockHint':
+    'Bound to active group "{group}". Unbind or remove from that group before deleting.',
+  'people.createErrName': 'Enter a display name',
+  'people.createErrEmail': 'Invalid Google email format: {email}',
+  'people.createErrDupEmail': 'Email "{email}" is already in the list',
+  'people.createSubmit': 'Create person',
+  'people.createBusy': 'Creating…',
+  'people.createFailed': 'Failed to create person. Try again later.',
+  'people.createdToast': 'Created person "{name}"',
+  'people.editTitle': 'Edit person',
+  'people.editOperatorHint':
+    'The operator signs in with ADMIN_TOKENS. Manage your global display name and personal Google emails here.',
+  'people.editSave': 'Save changes',
+  'people.editSaving': 'Saving…',
+  'people.editFailed': 'Failed to update person. Try again later.',
+  'people.updatedToast': 'Updated "{name}"',
+  'people.linkTitle': "{name}'s global login link",
+  'people.linkDesc':
+    'This permanent global login link signs them in on any device with access to all active family groups they join.',
+  'people.linkOneTimeNote':
+    'For security, the full link is shown only once now. Previous links and active sessions for this person have been revoked.',
+  'people.linkResetPrompt':
+    'For security, existing links cannot be shown again. Resetting generates a new link and immediately revokes all existing sessions for this person.',
+  'people.linkResetBtn': 'Reset link',
+  'people.linkIssueBtn': 'Issue link',
+  'people.linkCopyAria': 'Copy global login link',
+  'people.linkCopiedToast': 'Global login link copied',
+  'people.linkRotatedToast': 'Reset global login link; previous sessions were revoked',
+  'people.linkRotateFailed': 'Failed to reset login link. Try again later.',
+  'people.deleteConfirmTitle': 'Delete "{name}"?',
+  'people.deleteConfirmDesc':
+    'This permanently removes this person profile and all their unused emails. If historical usage records exist, the server will prevent deletion to preserve ledger integrity.',
+  'people.deleteConfirmBtn': 'Delete person',
+  'people.deletedToast': 'Deleted "{name}"',
+  'people.deleteFailed': 'Failed to delete person. Try again later.',
 
   // ── Devices ───────────────────────────────────────────────────────────
   'devices.titleAdmin': 'Devices',
@@ -817,16 +1003,13 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
     'Bound Google account: {email}. Install on multiple computers and usage aggregates automatically.',
   'devices.descMemberNoEmail': 'Generate your binding command here and manage connected computers.',
   'devices.descAdmin':
-    "See heartbeat status for every connected device in the group, rename or unbind them, and generate the family manager's machine binding command (other members can self-bind via their own magic links).",
-  'devices.connectMine': '+ Connect my device',
+    'View heartbeat status for every connected device in the group, rename, or unlink them. Members can connect their own devices under My Devices.',
   'devices.connectNew': '+ Connect new device',
   'devices.connecting': 'Generating…',
-  'devices.adminHint': 'Set a family manager under Members & Shares to bind this machine',
-  'devices.adminPausedHint':
-    'Manager is set to "Manager only (not using)" — enable quota usage under Members & Shares to bind this machine',
-  'devices.adminRequiredToast': 'Set a family manager under Members & Shares to bind this machine',
+  'devices.selfPausedHint':
+    'Manager is set to "Manager only (not using)" — enable quota usage under Members to link a device',
   'devices.adminPausedToast':
-    'Enable quota usage for the family manager under Members & Shares before binding this machine',
+    'Enable quota usage for the family manager under Members before binding this machine',
   'devices.enrollFailed': 'Failed to generate binding command. Try again later.',
   'devices.activeCount': '{count} active devices',
   'devices.showRevoked': 'Show unbound devices',
@@ -834,18 +1017,20 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'devices.emptyTitleAdmin': 'No active devices in this group yet',
   'devices.emptyDescMember':
     'Get one terminal command and run it on your computer to aggregate usage across all 4 clients plus official quota snapshots.',
-  'devices.emptyDescAdminHasAdmin':
-    'Click "+ Connect my device" to generate your own binding command; other members can self-bind via their magic links.',
-  'devices.emptyDescAdminPaused':
-    'The family manager is currently set to not use quota, so no manager machine needs to be bound (enable usage under Members & Shares if needed). Invited members can self-bind via their magic links.',
-  'devices.emptyDescAdminNoAdmin':
-    'Set a family manager under Members & Shares to bind this machine; family members can self-bind via their own magic links.',
+  'devices.emptyDescSelfPaused':
+    'This account is set to "Manager only (not using)" and does not need a linked device. Enable quota usage under Members if needed.',
+  'devices.emptyDescAdmin':
+    'Once members connect computers under My Devices, all group devices will appear here.',
+  'devices.noAdminMemberTitle': 'No group manager bound yet',
+  'devices.noAdminMemberDesc':
+    'Add or assign a group manager under Members first, then connect your computer under My Devices.',
   'devices.colName': 'Device name',
   'devices.colOwner': 'Owner',
   'devices.colOs': 'OS / Version',
   'devices.colLastSeen': 'Last sync',
   'devices.colStatus': 'Status',
   'devices.colActions': 'Actions',
+  'devices.tableAria': 'Devices table',
   'devices.statusActive': 'Online',
   'devices.statusRevoked': 'Unbound',
   'devices.renameAria': 'Rename device',
@@ -879,6 +1064,7 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'rates.colOutput': 'Output $/1M',
   'rates.colMultiplier': 'Multiplier',
   'rates.colActions': 'Actions',
+  'rates.tableAria': 'Model rates table',
   'rates.editAria': 'Edit model',
   'rates.deleteAria': 'Delete model',
   'rates.newTitle': 'Add model rate',
@@ -928,6 +1114,8 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'modals.create.selfNameLabel': 'Manager name',
   'modals.create.selfNameDefault': 'Me',
   'modals.create.selfNamePlaceholder': 'e.g. Me',
+  'modals.create.reusingGlobalNameHint': 'Reusing global display name (editable in Profile)',
+  'modals.create.freeEmailsLabel': 'Available emails',
   'modals.create.emailLabel': 'Manager Google email',
   'modals.create.managerUsesQuota': 'Family manager also uses quota in this group',
   'modals.create.managerUsesQuotaHint':
