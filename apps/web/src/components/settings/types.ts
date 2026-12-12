@@ -1,4 +1,4 @@
-import type { GroupConfig, QuotaWindowRecord } from '@/types';
+import type { AdminCalibrationResponse, GroupConfig } from '@/types';
 
 export type GroupSettingsSection = 'rules' | 'general';
 
@@ -16,5 +16,8 @@ export interface GroupBasicCardProps extends GroupSettingsCardProps {
 }
 
 export interface WindowCapsCardProps extends GroupSettingsCardProps {
-  windows: QuotaWindowRecord[];
+  calibration: AdminCalibrationResponse | null;
+  calibrationLoading?: boolean;
+  calibrationError?: unknown;
+  onRetryCalibration?: () => Promise<void>;
 }

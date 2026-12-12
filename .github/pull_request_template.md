@@ -5,7 +5,7 @@
 ## 变更类型 / Type of Change
 
 - [ ] 文档（`docs/`、`README*.md`）
-- [ ] 共享契约 / 数据库 DDL（`packages/shared/src/schemas.ts`、`apps/server/migrations/0001_initial.sql`）
+- [ ] 共享契约 / 数据库 DDL（`packages/shared/src/schemas.ts`、`apps/server/migrations/`）
 - [ ] 新功能（`feat`）
 - [ ] 修复（`fix`）
 

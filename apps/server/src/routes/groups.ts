@@ -673,6 +673,14 @@ export function createGroupRoutes(deps: RouteDeps) {
         groupId,
         ...sessionGuard.binds,
       ),
+      c.env.DB.prepare(`DELETE FROM cap_points WHERE group_id = ?${sessionGuard.sql}`).bind(
+        groupId,
+        ...sessionGuard.binds,
+      ),
+      c.env.DB.prepare(`DELETE FROM cap_cycles WHERE group_id = ?${sessionGuard.sql}`).bind(
+        groupId,
+        ...sessionGuard.binds,
+      ),
       c.env.DB.prepare(`DELETE FROM quota_windows WHERE group_id = ?${sessionGuard.sql}`).bind(
         groupId,
         ...sessionGuard.binds,

@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 356" width="820" height="356" role="img" aria-label="三种差额与第 5.5 天账本示意：还有 N 人未接入、起点前缺口、同步中">
+  <defs>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --panel: #f4f4f5;
+        --track: #e4e4e7;
+        --border: #e4e4e7;
+        --fg: #18181b;
+        --muted: #52525b;
+        --subtle: #71717a;
+        --pre-fill: #c7cdd8;
+        --post-fill: #93c5fd;
+        --blue: #2563eb;
+        --blue-bg: #eff6ff;
+        --blue-border: #bfdbfe;
+        --warn: #b45309;
+        --warn-fill: #d97706;
+        --warn-bg: #fffbeb;
+        --warn-border: #f59e0b;
+        --sync: #0284c7;
+        --white: #ffffff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111113;
+          --panel: #18181b;
+          --track: #27272a;
+          --border: #27272a;
+          --fg: #fafafa;
+          --muted: #a1a1aa;
+          --subtle: #71717a;
+          --pre-fill: #3f3f46;
+          --post-fill: #2563eb;
+          --blue: #60a5fa;
+          --blue-bg: #172554;
+          --blue-border: #1e40af;
+          --warn: #fbbf24;
+          --warn-fill: #d97706;
+          --warn-bg: #291f0a;
+          --warn-border: #b45309;
+          --sync: #38bdf8;
+          --white: #ffffff;
+        }
+      }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif; }
+      .mono { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; }
+      .sync-bar {
+        animation: syncFade 2.6s ease-in-out infinite;
+      }
+      @keyframes syncFade {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.45; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .sync-bar { animation: none !important; }
+      }
+    </style>
+    <pattern id="syncStripe" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="var(--bg)" />
+      <line x1="0" y1="0" x2="0" y2="8" stroke="var(--sync)" stroke-width="4" />
+    </pattern>
+  </defs>
+
+  <!-- Card frame -->
+  <rect x="1" y="1" width="818" height="354" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1.2" />
+
+  <!-- Top block: Before Trust Start -->
+  <text x="24" y="31" class="sans" font-size="13.5" font-weight="700" fill="var(--fg)">情况 A · 信任起点前（有人还没绑设备）</text>
+  <rect x="24" y="42" width="772" height="52" rx="10" fill="var(--warn-bg)" stroke="var(--warn-border)" stroke-width="1" />
+  <text x="42" y="64" class="sans" font-size="12.5" font-weight="700" fill="var(--warn)">● 还有 2 人未接入</text>
+  <text x="42" y="82" class="sans" font-size="11.5" fill="var(--muted)">还有 2 位启用成员未绑定活跃设备。此时不拆差额、不学习周限，等全员到齐后再定信任起点。</text>
+  <rect x="652" y="54" width="128" height="28" rx="14" fill="var(--bg)" stroke="var(--border)" />
+  <text x="716" y="72" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="var(--muted)">当前官方已用 22%</text>
+
+  <!-- Divider -->
+  <line x1="24" y1="112" x2="796" y2="112" stroke="var(--border)" stroke-width="1" />
+
+  <!-- Bottom block: After Trust Start (Day 5.5 ledger, scale: 65% = 630px -> 1% = 9.692px) -->
+  <text x="24" y="138" class="sans" font-size="13.5" font-weight="700" fill="var(--fg)">情况 B · 信任起点后（例：第 5.5 天账本，真实周限 $2400）</text>
+
+  <!-- Row 1: Official Used 54% = 45% (436.2px) + 9% (87.2px) -->
+  <g transform="translate(24, 154)">
+    <text x="0" y="19" class="sans" font-size="12.5" font-weight="600" fill="var(--fg)">官方已用</text>
+    <text x="128" y="19" text-anchor="end" class="mono" font-size="12" fill="var(--muted)">54%</text>
+    <rect x="142" y="2" width="630" height="26" rx="6" fill="var(--track)" />
+    <rect x="142" y="2" width="436.2" height="26" rx="6" fill="var(--pre-fill)" />
+    <text x="360.1" y="19" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="var(--fg)">起点前 45%</text>
+    <rect x="578.2" y="2" width="87.2" height="26" rx="4" fill="var(--post-fill)" />
+    <text x="621.8" y="19" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="var(--fg)">起点后 9%</text>
+  </g>
+
+  <!-- Row 2: Reported 50.6% = 42% (407.1px) + 8.6% (83.4px) -->
+  <g transform="translate(24, 190)">
+    <text x="0" y="19" class="sans" font-size="12.5" font-weight="600" fill="var(--fg)">已上报</text>
+    <text x="128" y="19" text-anchor="end" class="mono" font-size="12" fill="var(--muted)">50.6%</text>
+    <rect x="142" y="2" width="630" height="26" rx="6" fill="var(--track)" />
+    <rect x="142" y="2" width="407.1" height="26" rx="6" fill="var(--pre-fill)" />
+    <text x="345.5" y="19" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="var(--fg)">补传 + 起点前实时 42%</text>
+    <rect x="549.1" y="2" width="83.4" height="26" rx="4" fill="var(--post-fill)" />
+    <text x="590.8" y="19" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="var(--fg)">起点后 8.6%</text>
+  </g>
+
+  <!-- Row 3: Gap 3.4% = pre_trust_gap 3% (x=549.1, w=29.1) + syncing 0.4% (x=659.4, w=6) -->
+  <g transform="translate(24, 226)">
+    <text x="0" y="19" class="sans" font-size="12.5" font-weight="600" fill="var(--fg)">差额</text>
+    <text x="128" y="19" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="var(--warn)">3.4%</text>
+    <rect x="142" y="2" width="630" height="26" rx="6" fill="var(--track)" />
+    <!-- Pre-trust gap: 3% -->
+    <rect x="549.1" y="2" width="29.1" height="26" rx="3" fill="var(--warn-fill)" />
+    <text x="563.6" y="19" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="var(--white)">3%</text>
+    <!-- Syncing lag: 0.4% -->
+    <rect x="659.4" y="2" width="6" height="26" rx="2" fill="url(#syncStripe)" stroke="var(--sync)" stroke-width="0.8" class="sync-bar" />
+    <text x="674" y="19" class="sans" font-size="11" font-weight="600" fill="var(--sync)">同步中 0.4%</text>
+  </g>
+
+  <!-- Legend for two post-trust gaps -->
+  <g transform="translate(24, 266)">
+    <rect x="0" y="2" width="14" height="10" rx="2.5" fill="var(--warn-fill)" />
+    <text x="20" y="11" class="sans" font-size="11.5" fill="var(--muted)"><tspan font-weight="600" fill="var(--fg)">起点前缺口 3%</tspan>：补传少了或没补，本周期内一直显示，下一完整周期归 0</text>
+
+    <rect x="0" y="22" width="14" height="10" rx="2.5" fill="url(#syncStripe)" stroke="var(--sync)" stroke-width="0.8" />
+    <text x="20" y="31" class="sans" font-size="11.5" fill="var(--muted)"><tspan font-weight="600" fill="var(--fg)">同步中 0.4%</tspan>：刚用完的日志还在上报路上，几分钟内自动消失</text>
+  </g>
+
+  <!-- Formula callout -->
+  <rect x="24" y="310" width="772" height="32" rx="8" fill="var(--blue-bg)" stroke="var(--blue-border)" stroke-width="1" />
+  <text x="410" y="330" text-anchor="middle" class="sans" font-size="12" fill="var(--fg)">
+    <tspan font-weight="700" fill="var(--blue)">关键点：</tspan>周限只用蓝段算（起点后已上报 <tspan class="mono" font-weight="700">$216</tspan> ÷ 起点后官方已用 <tspan class="mono" font-weight="700">9%</tspan> = <tspan class="mono" font-weight="700">$2400</tspan>），灰段补传多报/少报都不拉偏周限。
+  </text>
+</svg>

@@ -126,10 +126,19 @@ export function buildPoolDualWindowRollupsSql(edgeHourCount: number): string {
    AND bucket_hour NOT IN (${sqlPlaceholders(edgeHourCount)})`;
 }
 
-// Q4: Calibration interior rollups delta
-export function buildQ4RollupsDeltaSql(edgeHourCount: number): string {
-  return `SELECT COALESCE(SUM(quota_nano_usd), 0) AS delta_quota_nano,
-        COALESCE(SUM(unpriced_count), 0) AS unpriced_count
+// Q4: Calibration v3 cumulative interior rollups (PK prefix range on usage_rollups)
+export function buildCalibrationCumulativeRollupsSql(edgeHourCount: number): string {
+  return `SELECT COALESCE(SUM(quota_nano_usd), 0) AS total_quota_nano
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ? AND bucket_hour <= ?
+   AND bucket_hour NOT IN (${sqlPlaceholders(edgeHourCount)})`;
+}
+
+// Q4b: Single-pass Calibration v3 pre-trust + post-trust settled + post-trust received interior rollups
+export function buildCalibrationWindowRollupsSql(edgeHourCount: number): string {
+  return `SELECT COALESCE(SUM(CASE WHEN bucket_hour < ? THEN quota_nano_usd ELSE 0 END), 0) AS pre_nano,
+        COALESCE(SUM(CASE WHEN bucket_hour > ? AND bucket_hour < ? THEN quota_nano_usd ELSE 0 END), 0) AS post_settled_nano,
+        COALESCE(SUM(CASE WHEN bucket_hour > ? AND bucket_hour < ? THEN quota_nano_usd ELSE 0 END), 0) AS post_received_nano
  FROM usage_rollups
  WHERE group_id = ? AND pool_id = ? AND bucket_hour >= ? AND bucket_hour <= ?
    AND bucket_hour NOT IN (${sqlPlaceholders(edgeHourCount)})`;
@@ -159,14 +168,24 @@ export const SQL_Q6_AUTH_WEB_SESSION = `SELECT s.person_id, s.group_id, s.user_i
  WHERE s.session_hash = ?
    AND s.expires_at > ?`;
 
-// Q7: Active devices health & flush watermark (covering idx_devices_group_status_seen)
-export const SQL_Q7_ACTIVE_DEVICES_HEALTH = `SELECT user_id, last_seen_at, logs_flushed_until
+// Q7: Active devices health, enrollment time & flush watermark (idx_devices_group_status_seen)
+export const SQL_Q7_ACTIVE_DEVICES_HEALTH = `SELECT user_id, enrolled_at, last_seen_at, logs_flushed_until
  FROM devices
  WHERE group_id = ? AND status = 'active'
  ORDER BY last_seen_at DESC`;
 
+// Q7b: Group member roster for calibration readiness (PK lookup)
+export const SQL_GROUP_MEMBERS_COVERAGE = `SELECT user_id, status, joined_at
+ FROM members
+ WHERE group_id = ?`;
+
+// Q7c: All group devices for calibration readiness & settle horizon (PK prefix lookup on (group_id, device_id))
+export const SQL_GROUP_DEVICES_COVERAGE = `SELECT device_id, user_id, status, enrolled_at, last_seen_at, logs_flushed_until
+ FROM devices
+ WHERE group_id = ?`;
+
 // Q8: Single quota window lookup (PK)
-export const SQL_Q8_QUOTA_WINDOW_SINGLE = `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+export const SQL_Q8_QUOTA_WINDOW_SINGLE = `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
  FROM quota_windows
  WHERE group_id = ? AND pool_id = ? AND window_type = ?`;
 
@@ -181,9 +200,120 @@ export const SQL_CONFIG_KV_KEY_AND_STATE_VERSION = `SELECT key, value_json, upda
  FROM config_kv
  WHERE group_id = ? AND key IN (?, 'state_version')`;
 
-export const SQL_CONFIG_KV_CAL_RANGE = `SELECT key, value_json
+export const SQL_CONFIG_KV_CAL3_RANGE = `SELECT key, value_json
  FROM config_kv
- WHERE group_id = ? AND key >= 'cal:' AND key < 'cal;'`;
+ WHERE group_id = ? AND key >= 'cal3:' AND key < 'cal3;'`;
+
+export const SQL_CONFIG_KV_CYCLE_HISTORIES = `SELECT key, value_json
+ FROM config_kv
+ WHERE group_id = ? AND key IN ('cycle_history_7d', 'cycle_history_5h')`;
+
+// Calibration v3 formal tables (cap_cycles, cap_points) — all 0-SCAN WITHOUT ROWID PK lookups/ranges
+export const SQL_CAP_CYCLES_PREV_FINALIZED = `SELECT cap_usd, cycle_start_at
+ FROM cap_cycles
+ WHERE group_id = ? AND pool_id = ? AND window_type = ?
+   AND cycle_start_at < ? AND finalized_at IS NOT NULL
+ ORDER BY cycle_start_at DESC
+ LIMIT 1`;
+
+export const SQL_CAP_CYCLES_LATEST_BEFORE = `SELECT cap_usd, cycle_start_at, finalized_at
+ FROM cap_cycles
+ WHERE group_id = ? AND pool_id = ? AND window_type = ?
+   AND cycle_start_at < ?
+ ORDER BY cycle_start_at DESC
+ LIMIT 1`;
+
+export const SQL_CAP_CYCLES_SINGLE = `SELECT pool_id, window_type, cycle_start_at, cycle_end_at, trust_start_at, p_trust_pct,
+        prior_cap_usd, prior_rel_sd, prior_source, cap_usd, rel_sd,
+        u_post_usd, p_post_pct, pre_trust_gap_pct, deviation_pct, finalized_at, updated_at
+ FROM cap_cycles
+ WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cycle_start_at = ?`;
+
+export const SQL_CAP_CYCLES_LATEST_ONE = `SELECT pool_id, window_type, cycle_start_at, cycle_end_at, trust_start_at, p_trust_pct,
+        prior_cap_usd, prior_rel_sd, prior_source, cap_usd, rel_sd,
+        u_post_usd, p_post_pct, pre_trust_gap_pct, deviation_pct, finalized_at, updated_at
+ FROM cap_cycles
+ WHERE group_id = ? AND pool_id = ? AND window_type = ?
+ ORDER BY cycle_start_at DESC
+ LIMIT 1`;
+
+export const SQL_CAP_CYCLES_RECENT = `SELECT pool_id, window_type, cycle_start_at, cycle_end_at, trust_start_at, p_trust_pct,
+        prior_cap_usd, prior_rel_sd, prior_source, cap_usd, rel_sd,
+        u_post_usd, p_post_pct, pre_trust_gap_pct, deviation_pct, finalized_at, updated_at
+ FROM cap_cycles
+ WHERE group_id = ? AND pool_id = ? AND window_type = ?
+ ORDER BY cycle_start_at DESC
+ LIMIT 16`;
+
+export const SQL_CAP_POINTS_FOR_CYCLE = `SELECT point_at, cap_usd, rel_sd, p_used_pct, p_post_pct, u_post_usd,
+        syncing_pct, pre_trust_gap_pct, alert, not_joined_count
+ FROM cap_points
+ WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cycle_start_at = ?
+ ORDER BY point_at ASC`;
+
+export const SQL_CRON_PRUNE_CAP_POINTS = `DELETE FROM cap_points
+ WHERE group_id = ? AND pool_id IN ('gemini', '3p') AND window_type = ? AND cycle_start_at < ?`;
+
+export const SQL_CRON_PRUNE_CAP_CYCLES = `DELETE FROM cap_cycles
+ WHERE group_id = ? AND pool_id IN ('gemini', '3p') AND window_type = ? AND cycle_start_at < ?`;
+
+export function buildCapCycleUpsertWithGuardSql(guardSql = ''): string {
+  return `INSERT INTO cap_cycles (
+   group_id, pool_id, window_type, cycle_start_at, cycle_end_at,
+   trust_start_at, p_trust_pct, prior_cap_usd, prior_rel_sd, prior_source,
+   cap_usd, rel_sd, u_post_usd, p_post_pct, pre_trust_gap_pct,
+   deviation_pct, finalized_at, updated_at
+ )
+ SELECT g.group_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+ FROM groups g
+ WHERE g.group_id = ?${guardSql}
+ ON CONFLICT(group_id, pool_id, window_type, cycle_start_at) DO UPDATE SET
+   cycle_end_at = COALESCE(excluded.cycle_end_at, cap_cycles.cycle_end_at),
+   trust_start_at = excluded.trust_start_at,
+   p_trust_pct = excluded.p_trust_pct,
+   prior_cap_usd = excluded.prior_cap_usd,
+   prior_rel_sd = excluded.prior_rel_sd,
+   prior_source = excluded.prior_source,
+   cap_usd = excluded.cap_usd,
+   rel_sd = excluded.rel_sd,
+   u_post_usd = excluded.u_post_usd,
+   p_post_pct = excluded.p_post_pct,
+   pre_trust_gap_pct = excluded.pre_trust_gap_pct,
+   deviation_pct = excluded.deviation_pct,
+   finalized_at = COALESCE(cap_cycles.finalized_at, excluded.finalized_at),
+   updated_at = excluded.updated_at
+ WHERE cap_cycles.finalized_at IS NULL`;
+}
+
+export function buildCapCycleStampFinalizedWithGuardSql(guardSql = ''): string {
+  return `UPDATE cap_cycles
+ SET cycle_end_at = COALESCE(cycle_end_at, ?),
+     finalized_at = ?,
+     updated_at = ?
+ WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cycle_start_at = ?
+   AND finalized_at IS NULL${guardSql}`;
+}
+
+export function buildCapPointUpsertWithGuardSql(guardSql = ''): string {
+  return `INSERT INTO cap_points (
+   group_id, pool_id, window_type, cycle_start_at, point_at,
+   cap_usd, rel_sd, p_used_pct, p_post_pct, u_post_usd,
+   syncing_pct, pre_trust_gap_pct, alert, not_joined_count
+ )
+ SELECT g.group_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+ FROM groups g
+ WHERE g.group_id = ?${guardSql}
+ ON CONFLICT(group_id, pool_id, window_type, cycle_start_at, point_at) DO UPDATE SET
+   cap_usd = excluded.cap_usd,
+   rel_sd = excluded.rel_sd,
+   p_used_pct = excluded.p_used_pct,
+   p_post_pct = excluded.p_post_pct,
+   u_post_usd = excluded.u_post_usd,
+   syncing_pct = excluded.syncing_pct,
+   pre_trust_gap_pct = excluded.pre_trust_gap_pct,
+   alert = excluded.alert,
+   not_joined_count = excluded.not_joined_count`;
+}
 
 // Q10: Cron WITHOUT ROWID per-group retention cleanup
 export const SQL_CRON_BUMP_USAGE_VERSION_IF_EXPIRED = `UPDATE groups
@@ -455,7 +585,7 @@ export const SQL_MEMBER_HAS_DEVICE = `SELECT 1 AS ok
 
 export const SQL_ALERT_KV_USER_RANGE = `SELECT key, value_json FROM config_kv WHERE group_id = ? AND key >= ? AND key < ?`;
 
-export const SQL_CRON_GROUPS_RETENTION = `SELECT g.group_id, kv.value_json
+export const SQL_CRON_GROUPS_RETENTION = `SELECT g.group_id, g.plan_tier, g.status, kv.value_json
  FROM groups g
  LEFT JOIN config_kv kv ON kv.group_id = g.group_id AND kv.key = 'group_config'
  WHERE g.status IN ('active', 'archived')`;
@@ -467,6 +597,14 @@ export const SQL_CRON_EXPIRED_ENROLL_CODES = `DELETE FROM config_kv
 
 export const SQL_CRON_STALE_ALERTS = `DELETE FROM config_kv
  WHERE key >= 'alert:' AND key < 'alert;' AND updated_at <= ?`;
+
+export const SQL_CRON_LEGACY_CAL_KEYS = `DELETE FROM config_kv
+ WHERE (key >= 'cal:' AND key < 'cal;')
+    OR (key >= 'cal2:' AND key < 'cal2;')`;
+
+export const SQL_CRON_CYCLE_HISTORIES = `SELECT group_id, key, value_json
+ FROM config_kv
+ WHERE key IN ('cycle_history_7d', 'cycle_history_5h')`;
 
 export const SQL_BACKFILL_SELECT_DEVICE = `SELECT bucket_hour, batch_id, user_id, device_id, event_count, events_json
  FROM usage_segments
@@ -667,5 +805,24 @@ export function buildCycleHistoryCasInsertSql(deviceExistsSql = ''): string {
  SELECT qw.group_id, 'cycle_history_7d', ?, ?
  FROM quota_windows qw
  WHERE qw.group_id = ? AND qw.pool_id = ? AND qw.window_type = '7d' AND qw.observed_at = ?${deviceExistsSql}
+ ON CONFLICT(group_id, key) DO NOTHING`;
+}
+
+export function buildCycleHistory5hCasUpdateSql(deviceExistsSql = ''): string {
+  return `UPDATE config_kv
+ SET value_json = ?, updated_at = ?
+ WHERE group_id = ? AND key = 'cycle_history_5h'
+   AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
+   AND EXISTS (
+     SELECT 1 FROM quota_windows
+     WHERE group_id = ? AND pool_id = ? AND window_type = '5h' AND observed_at = ?
+   )${deviceExistsSql}`;
+}
+
+export function buildCycleHistory5hCasInsertSql(deviceExistsSql = ''): string {
+  return `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+ SELECT qw.group_id, 'cycle_history_5h', ?, ?
+ FROM quota_windows qw
+ WHERE qw.group_id = ? AND qw.pool_id = ? AND qw.window_type = '5h' AND qw.observed_at = ?${deviceExistsSql}
  ON CONFLICT(group_id, key) DO NOTHING`;
 }

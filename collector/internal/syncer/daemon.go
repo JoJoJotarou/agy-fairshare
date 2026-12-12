@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,13 +21,14 @@ import (
 )
 
 const (
-	defaultScanInterval         = 5 * time.Second
-	defaultMaintenanceInterval  = 5 * time.Minute
-	defaultFutureMaxRetries     = 5
-	defaultFutureMaxTTL         = 10 * time.Minute
-	defaultFutureRetryBackoff   = 15 * time.Second
-	defaultImmediateFlushEvents = 50
-	DefaultMaxLogBytes          = int64(5 << 20) // 5 MiB
+	defaultScanInterval            = 5 * time.Second
+	defaultMaintenanceInterval     = 5 * time.Minute
+	defaultFutureMaxRetries        = 5
+	defaultFutureMaxTTL            = 10 * time.Minute
+	defaultFutureRetryBackoff      = 15 * time.Second
+	defaultImmediateFlushEvents    = 50
+	idleWatermarkHeartbeatInterval = 15 * time.Minute
+	DefaultMaxLogBytes             = int64(5 << 20) // 5 MiB
 )
 
 // IdentityHint represents the strictly in-memory local account identity for a watch source.
@@ -76,6 +78,7 @@ type groupRuntime struct {
 	consecutiveFails          int
 	nextRetryAfter            time.Time
 	nextFlushRetryAfter       time.Time
+	nextIdleHeartbeatAfter    time.Time
 	futureRetries             map[string]futureRetryState
 }
 
@@ -631,6 +634,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Perform an immediate initial scan & state sync on startup.
 	d.ScanLogs()
 	_ = d.FlushDueGroups(ctx, true)
+	_ = d.SendIdleWatermarks(ctx)
 	_ = d.ScanAndSubmitT3Anchors(ctx, false)
 	d.PollStates(ctx, true)
 	_ = d.ProbeCLIQuotaAnchors(ctx, false)
@@ -652,6 +656,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 			d.ScanLogs()
 			_ = d.FlushDueGroups(ctx, false)
+			_ = d.SendIdleWatermarks(ctx)
 			_ = d.ScanAndSubmitT3Anchors(ctx, false)
 			d.PollStates(ctx, false)
 			_ = d.ProbeCLIQuotaAnchors(ctx, false)
@@ -703,6 +708,94 @@ func (d *Daemon) RunOnce(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// SendIdleWatermarks sends a lightweight empty-events POST /v1/ingest heartbeat
+// when a group's local spool is empty, unblocked, and at least idleWatermarkHeartbeatInterval (15m)
+// has elapsed since its last confirmed logs_flushed_until watermark (or confirmedWM is zero).
+// Preserves all P1-6 invariants and never blocks normal event uploads on failure.
+func (d *Daemon) SendIdleWatermarks(ctx context.Context) error {
+	if d == nil || d.client == nil {
+		return nil
+	}
+	d.syncClientProxy()
+	now := d.now()
+	var errs []error
+
+	for _, groupID := range d.groupOrder {
+		d.mu.Lock()
+		gr := d.groups[groupID]
+		if gr == nil || gr.revoked || gr.token == "" {
+			d.mu.Unlock()
+			continue
+		}
+		if now.Before(gr.nextRetryAfter) || now.Before(gr.nextIdleHeartbeatAfter) {
+			d.mu.Unlock()
+			continue
+		}
+		hubURL := gr.binding.HubURL
+		token := gr.token
+		confirmedWM := gr.lastConfirmedFlushedUntil
+		scannedAt := gr.pendingScannedAt
+		spoolBlocked := gr.spoolBlocked
+		d.mu.Unlock()
+
+		// Strict P1-6 gates: never advance watermark while spool is blocked, before a clean scan,
+		// or before idleWatermarkHeartbeatInterval has elapsed since confirmedWM.
+		if spoolBlocked || scannedAt.IsZero() || !scannedAt.After(confirmedWM) {
+			continue
+		}
+		if !confirmedWM.IsZero() && scannedAt.Sub(confirmedWM) < idleWatermarkHeartbeatInterval {
+			continue
+		}
+		pendingCount, err := d.spool.Len(groupID)
+		if err != nil || pendingCount > 0 {
+			continue
+		}
+
+		if _, err := d.client.SendWatermarkHeartbeat(ctx, hubURL, token, scannedAt); err != nil {
+			if errors.Is(err, ErrUnauthorized) {
+				d.markGroupRevoked(groupID)
+				continue
+			}
+			var httpErr *HTTPStatusError
+			if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusBadRequest {
+				d.logger.Printf("idle watermark heartbeat rejected (HTTP 400) for group %s; backing off for %v", groupID, idleWatermarkHeartbeatInterval)
+				d.setIdleHeartbeatBackoff(groupID, d.now().Add(idleWatermarkHeartbeatInterval))
+				continue
+			}
+			d.logger.Printf("idle watermark heartbeat error for group %s: %v", groupID, err)
+			d.setIdleHeartbeatBackoff(groupID, d.now().Add(1*time.Minute))
+			errs = append(errs, fmt.Errorf("idle watermark %s: %w", groupID, err))
+			continue
+		}
+
+		// Re-verify spool is still empty and group is unblocked/active before committing watermark.
+		rem, remErr := d.spool.Len(groupID)
+		if remErr != nil || rem > 0 {
+			continue
+		}
+		d.mu.Lock()
+		grAfter := d.groups[groupID]
+		stillSafe := grAfter != nil && !grAfter.revoked && !grAfter.spoolBlocked
+		if stillSafe {
+			grAfter.nextIdleHeartbeatAfter = time.Time{}
+		}
+		d.mu.Unlock()
+		if stillSafe {
+			d.commitConfirmedWatermark(groupID, scannedAt)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func (d *Daemon) setIdleHeartbeatBackoff(groupID string, until time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if gr := d.groups[groupID]; gr != nil {
+		gr.nextIdleHeartbeatAfter = until
+	}
 }
 
 // FlushDueGroups uploads spooled events for groups whose debounce/max-batch window has elapsed (or all if force=true).

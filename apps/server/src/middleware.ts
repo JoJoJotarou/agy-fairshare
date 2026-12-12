@@ -8,7 +8,7 @@ import {
   SESSION_COOKIE_NAME,
   verifyCsrf,
 } from './auth.js';
-import { calibrationKvKey } from './calibration.js';
+import { cal3KvKey, PRIOR_PRESET_REL_SD } from './calEstimator.js';
 import { SQL_GROUP_FIRST_ACTIVE } from './db/queries.js';
 import { POOLS, round2, TIER_PRESETS, WINDOWS } from './defaults.js';
 import type {
@@ -309,8 +309,8 @@ export function generatePersonId(): string {
 }
 
 /**
- * Sync preset window caps on plan_tier change AND clear any residual calibration samples
- * for preset windows so old-tier samples never pollute new-tier calibration.
+ * Sync preset window caps on plan_tier change AND reset preset calibration state
+ * so old-tier priors never pollute new-tier calibration.
  */
 export function buildPresetCapSyncStatements(
   db: D1Database,
@@ -324,24 +324,52 @@ export function buildPresetCapSyncStatements(
   const stmts: D1PreparedStatement[] = [];
   for (const pool of POOLS) {
     for (const win of WINDOWS) {
+      const capUsd = preset[pool][win];
       stmts.push(
         db
           .prepare(
             `UPDATE quota_windows
-             SET cap_usd = ?, updated_at = ?
+             SET cap_usd = ?, cap_rel_sd = ?, updated_at = ?
              WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cap_source = 'preset'${guardSql}`,
           )
-          .bind(preset[pool][win], nowIso, groupId, pool, win, ...guardBinds),
+          .bind(capUsd, PRIOR_PRESET_REL_SD, nowIso, groupId, pool, win, ...guardBinds),
+        db
+          .prepare(
+            `UPDATE cap_cycles
+             SET prior_cap_usd = ?, prior_rel_sd = ?, cap_usd = ?, rel_sd = ?, updated_at = ?
+             WHERE group_id = ? AND pool_id = ? AND window_type = ?
+               AND finalized_at IS NULL AND prior_source = 'preset'${guardSql}`,
+          )
+          .bind(
+            capUsd,
+            PRIOR_PRESET_REL_SD,
+            capUsd,
+            PRIOR_PRESET_REL_SD,
+            nowIso,
+            groupId,
+            pool,
+            win,
+            ...guardBinds,
+          ),
         db
           .prepare(
             `DELETE FROM config_kv
-             WHERE group_id = ? AND key = ?
+             WHERE group_id = ? AND key IN (?, ?, ?)
                AND EXISTS (
                  SELECT 1 FROM quota_windows
                  WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cap_source = 'preset'
                )${guardSql}`,
           )
-          .bind(groupId, calibrationKvKey(pool, win), groupId, pool, win, ...guardBinds),
+          .bind(
+            groupId,
+            cal3KvKey(pool, win),
+            `cal2:${pool}:${win}`,
+            `cal:${pool}:${win}`,
+            groupId,
+            pool,
+            win,
+            ...guardBinds,
+          ),
       );
     }
   }

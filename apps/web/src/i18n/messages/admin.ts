@@ -14,7 +14,7 @@ export const adminZh = {
   'settings.basic.planAria': '订阅套餐',
   'settings.basic.planTipLabel': '订阅套餐估算基准说明',
   'settings.basic.planTip':
-    '预设金额仅为初始估算基准（非 Google 官方额度），积累 3 段官方快照后将自动校准，也可随时在设置中手动调整。',
+    '套餐仅用于提供初始估算基准（非 Google 官方美元额度），系统会随全组实际使用自动学习并持续修正。',
   'settings.basic.planLegacy':
     '该组原为历史自定义档位，已自动映射为标准 Google 套餐，保存后即完成迁移。',
   'settings.basic.retentionLabel': '明细保留天数（7 - 90 天）',
@@ -43,43 +43,123 @@ export const adminZh = {
   'settings.danger.deleteToast': '已永久删除家庭组「{name}」',
   'settings.danger.deleteFailed': '删除失败，请稍后重试',
 
-  // ── Window caps card ──────────────────────────────────────────────────
-  'settings.caps.title': '窗口估算基准与起算点',
-  'settings.caps.tipLabel': '窗口估算基准与重置说明',
-  'settings.caps.tip':
-    '满池基准均为估算值：预设估算为项目经验初值；校准估算在采集 3 段干净官方快照后反推中位数并覆盖预设；手动保存后将锁定为手动基准，不再被自动校准改写。仅在官方异常提前清零时才需点击「重置窗口计数」。',
+  // ── Window caps / Calibration v3 view ─────────────────────────────────
+  'settings.caps.title': '窗口额度估算',
   'settings.caps.desc':
-    '调整各模型池的 5 小时 / 7 天估算满池基准（仅用于家庭分摊参考，非 Google 官方美元额度），或重置窗口计数与自动校准状态。',
-  'settings.caps.colPool': '模型池 / 周期',
-  'settings.caps.colSource': '基准来源',
-  'settings.caps.colCap': '估算基准 (USD)',
-  'settings.caps.colActions': '操作',
-  'settings.caps.tableAria': '窗口估算基准表',
-  'settings.caps.sourceTipLabel': '基准来源说明',
-  'settings.caps.sourceTip':
-    '预设估算、校准估算与手动基准均为分摊参考值，非 Google 官方公布的美元额度。',
-  'settings.caps.sourcePreset': '预设估算',
-  'settings.caps.sourceAutoMedian': '校准估算',
-  'settings.caps.sourceManual': '手动基准',
-  'settings.caps.capInvalid': '估算基准金额须大于 0',
-  'settings.caps.save': '保存',
-  'settings.caps.capAria': '{pool} {window} 估算基准',
-  'settings.caps.capUpdatedToast': '已更新 {pool} {window} 估算基准为 ${value}',
-  'settings.caps.capUpdateFailed': '更新估算基准失败，请稍后重试',
+    '查看各模型池如何根据全员接入后的真实消耗推算满池参考额度（仅用于家庭分摊，非 Google 官方账单），或按需重新起算本周期。',
+  'settings.caps.loading': '正在加载额度估算数据…',
+  'settings.caps.loadFailed': '额度估算数据加载失败，请检查网络后重试。',
+  'settings.caps.retry': '重新加载',
+  'settings.caps.howItWorksToggle': '这个数怎么来的？',
+  'settings.caps.howStep1Title': '确定信任起点',
+  'settings.caps.howStep1Body':
+    '所有启用成员都绑定至少 1 台设备后，下一次官方配额快照会记为本周期的「信任起点」；此前暂沿用上周定稿值（首周用套餐预设），不参与学习。',
+  'settings.caps.howStep2Title': '只用起点后的数据学习',
+  'settings.caps.howStep2Body':
+    '用「起点后已上报金额 ÷ 起点后官方已用比例」反推满池额度；起点前的补传只影响成员份额和「起点前缺口」，不会拉偏周限。',
+  'settings.caps.howStep3Title': '约每 10 分钟自动重算',
+  'settings.caps.howStep3Body':
+    '约每 10 分钟重算一次：系统取早于当前时间 2 分钟前且最接近的官方快照，将消费账本严格对齐到同一时刻，从信任起点重新计算一遍（不叠加误差）；随着用量增多，误差范围（±%）会自然收窄。',
+  'settings.caps.howStep4Title': '周期结束自动定稿',
+  'settings.caps.howStep4Body':
+    '周期重置时立即把本周期最新估算定稿存入下方历史表，下一周期第 1 秒即可无缝承接为开局参考值，再用新周期数据重新学习。',
+  'settings.caps.howStep5Title': '偏离提醒规则',
+  'settings.caps.howStep5Body':
+    '起点后官方已用满 5% 且当前估算与上周定稿相差超过 8% 时，顶部会亮起提醒，便于排查官方调额或设备漏采；恢复后自动消失。',
+  'settings.caps.pool7dTitle': '7D 周限',
+  'settings.caps.pool5hTitle': '5H 窗口',
+  'settings.caps.pool5hExpand': '展开 5H 详情',
+  'settings.caps.pool5hCollapse': '收起 5H 详情',
+  'settings.caps.pool5hAlertPill': '偏离 {pct}%',
+  'settings.caps.alertLower':
+    '本周周限比上周低 {pct}%：可能是官方调整了额度，也可能有设备漏采。确认是官方调整可点「重新学习」。',
+  'settings.caps.alertHigher':
+    '本周周限比上周高 {pct}%：可能是官方调整了额度，也可能有设备漏采。确认是官方调整可点「重新学习」。',
+  'settings.caps.alertLower5h':
+    '本周期 5H 估算比上周期低 {pct}%：可能是官方调整了额度，也可能有设备漏采。确认是官方调整可点「重新学习」。',
+  'settings.caps.alertHigher5h':
+    '本周期 5H 估算比上周期高 {pct}%：可能是官方调整了额度，也可能有设备漏采。确认是官方调整可点「重新学习」。',
+  'settings.caps.alertRelearnBtn': '重新学习',
+  'settings.caps.chartAria':
+    '{pool} {win} 估算曲线：当前估算 {cap}（{sd}），参考基准 {prior}，{status}',
+  'settings.caps.chartStatusNotJoined': '还有 {count} 人未接入，暂未开始学习',
+  'settings.caps.chartStatusWaiting': '等待下一次官方快照作为信任起点',
+  'settings.caps.chartStatusLearning': '已按信任起点后数据学习',
+  'settings.caps.chartStatusAlert': '当前触发偏离提醒',
+  'settings.caps.chartTickStart': '周期开始',
+  'settings.caps.chartTickDay': '第 {n} 天',
+  'settings.caps.chartTickHour': '+{n}h',
+  'settings.caps.chartPriorPrev': '上周定稿 {cap}',
+  'settings.caps.chartPriorPrev5h': '上周期 {cap}',
+  'settings.caps.chartPriorPreset': '套餐预设 {cap}',
+  'settings.caps.chartTrustStart': '信任起点',
+  'settings.caps.chartShadeNotJoined': '还有 {count} 人未接入（暂不学习）',
+  'settings.caps.chartShadePreTrust': '起点前（不参与学习）',
+  'settings.caps.chartAlertSpan': '偏离提醒时段',
+  'settings.caps.chartLegendEstimate': '当前估算与误差带',
+  'settings.caps.chartLegendPriorPrev': '上周定稿参考',
+  'settings.caps.chartLegendPriorPrev5h': '上周期定稿参考',
+  'settings.caps.chartLegendPriorPreset': '套餐预设参考',
+  'settings.caps.chartLegendTrust': '信任起点',
+  'settings.caps.chartLegendAlert': '偏离提醒时段',
+  'settings.caps.chartEmptyHint': '本周期尚无采样点，收到官方快照后会自动绘制曲线。',
+  'settings.caps.ledgerTitle': '本周期账本',
+  'settings.caps.ledgerNotJoinedTitle': '还有 {count} 人未接入',
+  'settings.caps.ledgerNotJoinedDesc':
+    '还有 {count} 位启用成员未绑定活跃设备。全员接入后才会定下信任起点并开始学习，此前暂沿用参考值。',
+  'settings.caps.ledgerNotJoinedOfficial': '当前官方已用 {pct}',
+  'settings.caps.ledgerWaitingTitle': '全员已接入，等待信任起点',
+  'settings.caps.ledgerWaitingDesc':
+    '等待下一次已结算官方快照到达后定下本周期信任起点，随后自动开始学习。',
+  'settings.caps.ledgerOfficial': '官方已用',
+  'settings.caps.ledgerReported': '已上报',
+  'settings.caps.ledgerGap': '差额',
+  'settings.caps.ledgerPreSeg': '起点前 {pct}',
+  'settings.caps.ledgerPostSeg': '起点后 {pct}',
+  'settings.caps.ledgerKeyPre': '起点前：官方 {official} / 已上报 {reported}',
+  'settings.caps.ledgerKeyPost': '起点后：官方 {official} / 已上报 {reported}',
+  'settings.caps.ledgerKeyPreGap': '起点前缺口 {pct}：补传少了或未补传，本周期内显示，下一周期消失',
+  'settings.caps.ledgerKeySyncing': '同步中 {pct}：日志还在上报路上，几分钟后消失',
+  'settings.caps.ledgerKeyZeroGap': '当前无差额，已上报与官方进度对齐',
+  'settings.caps.formulaLearned': '起点后已上报 {uPost} ÷ 起点后官方已用 {pPost} = {cap}（±{sd}%）',
+  'settings.caps.formulaLearnedBlendedPrev':
+    '起点后已上报 {uPost} ÷ 起点后官方已用 {pPost} = {obs} → 结合上周定稿，当前估算 {cap}（±{sd}%）',
+  'settings.caps.formulaLearnedBlendedPreset':
+    '起点后已上报 {uPost} ÷ 起点后官方已用 {pPost} = {obs} → 结合套餐预设，当前估算 {cap}（±{sd}%）',
+  'settings.caps.formulaEarlyPrev':
+    '起点后官方已用 {pPost}（不足 2%），暂沿用上周定稿 {cap}（±{sd}%）',
+  'settings.caps.formulaEarlyPreset':
+    '起点后官方已用 {pPost}（不足 2%），暂沿用套餐预设 {cap}（±{sd}%）',
+  'settings.caps.formulaNoUsagePrev': '起点后尚无已结算上报用量，暂沿用上周定稿 {cap}（±{sd}%）',
+  'settings.caps.formulaNoUsagePreset': '起点后尚无已结算上报用量，暂沿用套餐预设 {cap}（±{sd}%）',
+  'settings.caps.formulaWaitingPrev': '暂未开始学习，当前沿用上周定稿 {cap}（±{sd}%）',
+  'settings.caps.formulaWaitingPreset': '暂未开始学习，当前沿用套餐预设 {cap}（±{sd}%）',
+  'settings.caps.coarseWarningWithStep':
+    '官方剩余百分比跳变步长偏粗（约 {step} 个百分点），估算收敛可能稍慢。',
+  'settings.caps.coarseWarningNoStep': '官方剩余百分比更新步长偏粗，估算收敛可能稍慢。',
+  'settings.caps.historyTitle': '历史定稿周期',
+  'settings.caps.historyEmpty': '暂无已定稿的历史周期，本周期结束后会自动记录。',
+  'settings.caps.historyTableAria': '{pool} {win} 历史定稿周期表',
+  'settings.caps.historyColPeriod': '周期',
+  'settings.caps.historyColCap': '定稿额度',
+  'settings.caps.historyColRange': '误差范围',
+  'settings.caps.historyColDelta': '较上周期',
+  'settings.caps.historyShowMore': '展开全部 {count} 个周期',
+  'settings.caps.historyShowLess': '收起历史周期',
   'settings.caps.reset': '重置窗口计数',
-  'settings.caps.recalibrate': '重新校准基准',
+  'settings.caps.recalibrate': '重新学习',
   'settings.caps.resetToast': '已重置 {label} 统计起点',
-  'settings.caps.recalibrateToast': '已触发 {label} 自动重新校准',
+  'settings.caps.recalibrateToast': '已重置 {label} 信任起点，将从下一次官方快照起重新学习',
   'settings.caps.resetFailed': '重置失败，请稍后重试',
-  'settings.caps.recalibrateFailed': '触发校准失败，请稍后重试',
-  'settings.caps.confirmResetTitle': '重置窗口统计起点',
-  'settings.caps.confirmRecalibrateTitle': '重新校准估算基准',
+  'settings.caps.recalibrateFailed': '操作失败，请检查网络后重试',
+  'settings.caps.confirmResetTitle': '重置 {label} 窗口计数？',
+  'settings.caps.confirmRecalibrateTitle': '重新学习 {label} 估算？',
   'settings.caps.confirmResetDesc':
-    '将从当前时刻重新起算 {label} 的成员消耗，仅建议在官方配额异常提前清零时使用。',
+    '将从当前时刻重新起算 {label} 的成员消耗。仅建议在官方配额异常提前清零时使用。',
   'settings.caps.confirmRecalibrateDesc':
-    '将重置 {label} 的校准样本，并在采集满 3 段干净官方快照后重新推算满池基准。',
-  'settings.caps.confirmResetBtn': '重置窗口',
-  'settings.caps.confirmRecalibrateBtn': '重新校准',
+    '将从现在起重新起算本周期 {label}：下一次已结算官方快照会成为新的信任起点，只用之后的新数据学习。上周定稿值与已记录的成员用量不受影响。',
+  'settings.caps.confirmResetBtn': '重置计数',
+  'settings.caps.confirmRecalibrateBtn': '重新学习',
 
   // ── Surplus sharing card ──────────────────────────────────────────────
   'settings.surplus.title': '7 日末期余量共享',
@@ -491,7 +571,7 @@ export const adminZh = {
   'modals.create.planAria': '订阅套餐',
   'modals.create.planTipLabel': '订阅套餐估算基准说明',
   'modals.create.planTip':
-    '预设金额仅为初始估算基准（非 Google 官方额度），积累 3 段官方快照后将自动校准，也可随时在设置中手动调整。',
+    '套餐仅用于提供初始估算基准（非 Google 官方美元额度），系统会随全组实际使用自动学习并持续修正。',
   'modals.create.managerSectionTitle': '家庭组组长（固定占 1 / 6 席位）',
   'modals.create.selfNameLabel': '组长昵称',
   'modals.create.selfNameDefault': '我',
@@ -611,7 +691,7 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'settings.basic.planAria': 'Plan',
   'settings.basic.planTipLabel': 'Plan estimate baseline',
   'settings.basic.planTip':
-    'Preset amounts are only starting estimates (not official Google quota). They auto-calibrate after 3 official snapshots and can be adjusted manually in settings anytime.',
+    'Plans only provide a starting estimate (not official Google USD quota). The Hub automatically learns and refines it as the group uses the pool.',
   'settings.basic.planLegacy':
     'This group used a legacy custom tier and has been mapped to a standard Google plan; save to finish migrating.',
   'settings.basic.retentionLabel': 'Retention days (7 - 90)',
@@ -641,43 +721,134 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'settings.danger.deleteToast': 'Permanently deleted group "{name}"',
   'settings.danger.deleteFailed': 'Delete failed. Try again later.',
 
-  // ── Window caps card ──────────────────────────────────────────────────
-  'settings.caps.title': 'Window Baselines & Start Points',
-  'settings.caps.tipLabel': 'Window baseline and reset help',
-  'settings.caps.tip':
-    'Full-pool baselines are estimates: presets come from project experience; calibration derives a median from 3 clean official snapshots and overrides the preset; manual saves lock the value so auto-calibration stops overwriting it. Only reset a window when official quota clears abnormally early.',
+  // ── Window caps / Calibration v3 view ─────────────────────────────────
+  'settings.caps.title': 'Pool Limit Estimates',
   'settings.caps.desc':
-    "Tune each pool's 5-hour / 7-day full-pool baseline (a sharing reference, not official Google USD quota), or reset window counting and auto-calibration.",
-  'settings.caps.colPool': 'Pool / Window',
-  'settings.caps.colSource': 'Baseline Source',
-  'settings.caps.colCap': 'Baseline (USD)',
-  'settings.caps.colActions': 'Actions',
-  'settings.caps.tableAria': 'Window baselines table',
-  'settings.caps.sourceTipLabel': 'Baseline source help',
-  'settings.caps.sourceTip':
-    'Preset, calibrated, and manual baselines are all sharing references, not official Google USD quota.',
-  'settings.caps.sourcePreset': 'Preset',
-  'settings.caps.sourceAutoMedian': 'Calibrated',
-  'settings.caps.sourceManual': 'Manual',
-  'settings.caps.capInvalid': 'Baseline amount must be greater than 0',
-  'settings.caps.save': 'Save',
-  'settings.caps.capAria': '{pool} {window} baseline',
-  'settings.caps.capUpdatedToast': 'Updated {pool} {window} baseline to ${value}',
-  'settings.caps.capUpdateFailed': 'Failed to update baseline. Try again later.',
+    'See how each pool estimates its full-cycle reference limit from post-trust usage (a sharing reference, not an official Google bill), or restart learning for the current cycle.',
+  'settings.caps.loading': 'Loading estimate details…',
+  'settings.caps.loadFailed':
+    'Could not load estimate details. Check your connection and try again.',
+  'settings.caps.retry': 'Retry',
+  'settings.caps.howItWorksToggle': 'How this estimate works',
+  'settings.caps.howStep1Title': 'Set the trust start',
+  'settings.caps.howStep1Body':
+    'Once every active member has at least one linked device, the next settled official snapshot becomes this cycle’s trust start. Before then, the previous cycle’s value (or plan preset in week 1) is kept without learning.',
+  'settings.caps.howStep2Title': 'Learn only from post-trust usage',
+  'settings.caps.howStep2Body':
+    'The estimate is derived from post-trust reported spend divided by post-trust official used %. Earlier backfilled history only affects member shares and the pre-trust gap, never the limit.',
+  'settings.caps.howStep3Title': 'Recomputed about every 10 minutes',
+  'settings.caps.howStep3Body':
+    'About every 10 minutes, the latest official reading older than 2 minutes is paired with spend aligned to the exact same timestamp and recomputed from the trust start rather than compounding previous steps, so the uncertainty range (±%) narrows as usage grows.',
+  'settings.caps.howStep4Title': 'Finalized at cycle end',
+  'settings.caps.howStep4Body':
+    'As soon as a cycle resets, its latest estimate is finalized into the history table right away so the next cycle inherits it seamlessly as the starting reference from second 1.',
+  'settings.caps.howStep5Title': 'Deviation alert rule',
+  'settings.caps.howStep5Body':
+    'Once post-trust official usage reaches 5%, an alert appears if the live estimate differs from last cycle’s final value by more than 8%, helping you spot quota changes or missing devices. It clears automatically if the gap resolves.',
+  'settings.caps.pool7dTitle': '7D Weekly Limit',
+  'settings.caps.pool5hTitle': '5H Window',
+  'settings.caps.pool5hExpand': 'Show 5H details',
+  'settings.caps.pool5hCollapse': 'Hide 5H details',
+  'settings.caps.pool5hAlertPill': '{pct}% off',
+  'settings.caps.alertLower':
+    'This week’s limit is {pct}% lower than last week: Google may have adjusted the quota, or a device may be missing reports. If Google adjusted it, select "Relearn".',
+  'settings.caps.alertHigher':
+    'This week’s limit is {pct}% higher than last week: Google may have adjusted the quota, or a device may be missing reports. If Google adjusted it, select "Relearn".',
+  'settings.caps.alertLower5h':
+    'This 5H estimate is {pct}% lower than the previous cycle: Google may have adjusted the quota, or a device may be missing reports. If Google adjusted it, select "Relearn".',
+  'settings.caps.alertHigher5h':
+    'This 5H estimate is {pct}% higher than the previous cycle: Google may have adjusted the quota, or a device may be missing reports. If Google adjusted it, select "Relearn".',
+  'settings.caps.alertRelearnBtn': 'Relearn',
+  'settings.caps.chartAria':
+    '{pool} {win} estimate chart: current estimate {cap} ({sd}), reference {prior}, {status}',
+  'settings.caps.chartStatusNotJoined': '{count} not joined yet, learning paused',
+  'settings.caps.chartStatusWaiting': 'waiting for next official snapshot to set trust start',
+  'settings.caps.chartStatusLearning': 'learning from post-trust usage',
+  'settings.caps.chartStatusAlert': 'deviation alert active',
+  'settings.caps.chartTickStart': 'Start',
+  'settings.caps.chartTickDay': 'Day {n}',
+  'settings.caps.chartTickHour': '+{n}h',
+  'settings.caps.chartPriorPrev': 'Last week {cap}',
+  'settings.caps.chartPriorPrev5h': 'Prev cycle {cap}',
+  'settings.caps.chartPriorPreset': 'Plan preset {cap}',
+  'settings.caps.chartTrustStart': 'Trust start',
+  'settings.caps.chartShadeNotJoined': '{count} not joined (paused)',
+  'settings.caps.chartShadePreTrust': 'Before trust start',
+  'settings.caps.chartAlertSpan': 'Alert window',
+  'settings.caps.chartLegendEstimate': 'Estimate & range',
+  'settings.caps.chartLegendPriorPrev': 'Last week reference',
+  'settings.caps.chartLegendPriorPrev5h': 'Prev cycle reference',
+  'settings.caps.chartLegendPriorPreset': 'Plan preset',
+  'settings.caps.chartLegendTrust': 'Trust start',
+  'settings.caps.chartLegendAlert': 'Deviation alert',
+  'settings.caps.chartEmptyHint':
+    'No samples recorded yet this cycle. The curve updates as official snapshots arrive.',
+  'settings.caps.ledgerTitle': 'Cycle Ledger',
+  'settings.caps.ledgerNotJoinedTitle': '{count} not joined yet',
+  'settings.caps.ledgerNotJoinedDesc':
+    '{count} active member(s) still have no linked device. Learning starts once everyone joins and the next official snapshot arrives.',
+  'settings.caps.ledgerNotJoinedOfficial': 'Official used {pct}',
+  'settings.caps.ledgerWaitingTitle': 'Everyone joined — waiting for trust start',
+  'settings.caps.ledgerWaitingDesc':
+    'Waiting for the next settled official snapshot to mark this cycle’s trust start and begin learning.',
+  'settings.caps.ledgerOfficial': 'Official used',
+  'settings.caps.ledgerReported': 'Reported',
+  'settings.caps.ledgerGap': 'Gap',
+  'settings.caps.ledgerPreSeg': 'Pre-trust {pct}',
+  'settings.caps.ledgerPostSeg': 'Post-trust {pct}',
+  'settings.caps.ledgerKeyPre': 'Pre-trust: official {official} / reported {reported}',
+  'settings.caps.ledgerKeyPost': 'Post-trust: official {official} / reported {reported}',
+  'settings.caps.ledgerKeyPreGap':
+    'Pre-trust gap {pct}: unbackfilled usage before everyone joined; clears next cycle',
+  'settings.caps.ledgerKeySyncing':
+    'Syncing {pct}: recent device logs still in flight; clears in a few minutes',
+  'settings.caps.ledgerKeyZeroGap': 'No gap — reported usage matches the official waterline',
+  'settings.caps.formulaLearned':
+    'Post-trust reported {uPost} ÷ post-trust official {pPost} = {cap} (±{sd}%)',
+  'settings.caps.formulaLearnedBlendedPrev':
+    'Post-trust reported {uPost} ÷ post-trust official {pPost} = {obs} → blended with last cycle: {cap} (±{sd}%)',
+  'settings.caps.formulaLearnedBlendedPreset':
+    'Post-trust reported {uPost} ÷ post-trust official {pPost} = {obs} → blended with plan preset: {cap} (±{sd}%)',
+  'settings.caps.formulaEarlyPrev':
+    'Post-trust official usage is still low ({pPost}, under 2%); using last cycle {cap} (±{sd}%) for now',
+  'settings.caps.formulaEarlyPreset':
+    'Post-trust official usage is still low ({pPost}, under 2%); using plan preset {cap} (±{sd}%) for now',
+  'settings.caps.formulaNoUsagePrev':
+    'No settled post-trust usage reported yet; using last cycle {cap} (±{sd}%) for now',
+  'settings.caps.formulaNoUsagePreset':
+    'No settled post-trust usage reported yet; using plan preset {cap} (±{sd}%) for now',
+  'settings.caps.formulaWaitingPrev': 'Learning not started yet; using last cycle {cap} (±{sd}%)',
+  'settings.caps.formulaWaitingPreset':
+    'Learning not started yet; using plan preset {cap} (±{sd}%)',
+  'settings.caps.coarseWarningWithStep':
+    'Official remaining % moves in coarse steps (~{step} pp), so the estimate may converge more slowly.',
+  'settings.caps.coarseWarningNoStep':
+    'Official remaining % updates in coarse steps, so the estimate may converge more slowly.',
+  'settings.caps.historyTitle': 'Finalized Cycles',
+  'settings.caps.historyEmpty':
+    'No finalized cycles yet — saved automatically when this cycle ends.',
+  'settings.caps.historyTableAria': '{pool} {win} finalized cycles table',
+  'settings.caps.historyColPeriod': 'Cycle',
+  'settings.caps.historyColCap': 'Final limit',
+  'settings.caps.historyColRange': 'Range',
+  'settings.caps.historyColDelta': 'vs. Previous',
+  'settings.caps.historyShowMore': 'Show all {count} cycles',
+  'settings.caps.historyShowLess': 'Show fewer cycles',
   'settings.caps.reset': 'Reset window count',
-  'settings.caps.recalibrate': 'Recalibrate baseline',
+  'settings.caps.recalibrate': 'Relearn',
   'settings.caps.resetToast': 'Reset the {label} counting start',
-  'settings.caps.recalibrateToast': 'Triggered {label} auto-recalibration',
+  'settings.caps.recalibrateToast':
+    'Reset {label} trust start; it will relearn from the next official snapshot',
   'settings.caps.resetFailed': 'Reset failed. Try again later.',
-  'settings.caps.recalibrateFailed': 'Failed to trigger calibration. Try again later.',
-  'settings.caps.confirmResetTitle': 'Reset window counting start',
-  'settings.caps.confirmRecalibrateTitle': 'Recalibrate baseline',
+  'settings.caps.recalibrateFailed': 'Action failed. Check your connection and try again.',
+  'settings.caps.confirmResetTitle': 'Reset {label} window count?',
+  'settings.caps.confirmRecalibrateTitle': 'Relearn {label} estimate?',
   'settings.caps.confirmResetDesc':
-    'Member usage for {label} will be recounted from now on. Only do this when official quota clears abnormally early.',
+    'Member usage for {label} will be recounted from now. Only do this when official quota clears abnormally early.',
   'settings.caps.confirmRecalibrateDesc':
-    'Calibration samples for {label} will be reset, and the full-pool baseline will be recalculated after 3 clean official snapshots.',
-  'settings.caps.confirmResetBtn': 'Reset window',
-  'settings.caps.confirmRecalibrateBtn': 'Recalibrate',
+    'Restarts {label} learning from now: the next settled official snapshot becomes the new trust start, using only usage after it. Last cycle’s final value and recorded member usage are kept.',
+  'settings.caps.confirmResetBtn': 'Reset count',
+  'settings.caps.confirmRecalibrateBtn': 'Relearn',
 
   // ── Surplus sharing card ──────────────────────────────────────────────
   'settings.surplus.title': '7-Day Tail Surplus Sharing',
@@ -1109,7 +1280,7 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'modals.create.planAria': 'Plan',
   'modals.create.planTipLabel': 'Plan estimate baseline',
   'modals.create.planTip':
-    'Preset amounts are only starting estimates (not official Google quota). They auto-calibrate after 3 official snapshots and can be adjusted manually in settings anytime.',
+    'Plans only provide a starting estimate (not official Google USD quota). The Hub automatically learns and refines it as the group uses the pool.',
   'modals.create.managerSectionTitle': 'Family Manager (holds 1 / 6 seats)',
   'modals.create.selfNameLabel': 'Manager name',
   'modals.create.selfNameDefault': 'Me',

@@ -383,7 +383,7 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
       ).cap_usd;
     expect(getCap()).toBe(600);
 
-    // Override cap -> recalibrate restores current plan_tier preset ($600), not hardcoded default
+    // Manual override route is deleted (404); recalibrate restores current plan_tier preset ($600) & cap_rel_sd=0.5
     expect(
       (
         await h.req('/v1/admin/windows/override?group_id=home-ultra', {
@@ -393,17 +393,26 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
           body: JSON.stringify({ pool_id: 'gemini', window_type: '5h', cap_usd: 999 }),
         })
       ).status,
-    ).toBe(200);
+    ).toBe(404);
+
+    h.db.sqlite
+      .prepare(
+        `UPDATE quota_windows SET cap_usd = 999, cap_source = 'auto_median', cap_rel_sd = 0.03 WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND window_type = '5h'`,
+      )
+      .run();
     expect(getCap()).toBe(999);
-    expect(
-      (
-        await h.req('/v1/admin/windows/gemini/5h/recalibrate?group_id=home-ultra', {
-          method: 'POST',
-          cookie: opCookie,
-          sameOrigin: true,
-        })
-      ).status,
-    ).toBe(200);
+    const recalRes = await h.req('/v1/admin/windows/gemini/5h/recalibrate?group_id=home-ultra', {
+      method: 'POST',
+      cookie: opCookie,
+      sameOrigin: true,
+    });
+    expect(recalRes.status).toBe(200);
+    const recalBody = (await recalRes.json()) as {
+      window: { cap_usd: number; cap_source: string; cap_rel_sd: number };
+    };
+    expect(recalBody.window.cap_usd).toBe(600);
+    expect(recalBody.window.cap_source).toBe('preset');
+    expect(recalBody.window.cap_rel_sd).toBe(0.5);
     expect(getCap()).toBe(600);
 
     expect(

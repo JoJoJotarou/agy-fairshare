@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { processAnchorForWindow } from '../src/calibration.js';
+import { processAnchorForWindow, settleWindowCalibration } from '../src/calibration.js';
 import {
   createDefaultGroupConfig,
   DEFAULT_MODEL_RATES,
@@ -257,12 +257,11 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
     ).logs_flushed_until;
     expect(afterBackfillFlush).toBe(beforeFlush);
 
-    // Calibration requires ALL active devices flushed >= t2 + quiet_margin_seconds
-    const calConfig = createDefaultGroupConfig().calibration;
+    // Calibration v3 settle horizon = now - 2m (does NOT block on stale devices.logs_flushed_until)
     const resetAt = '2026-12-07T19:00:00Z';
     h.db.sqlite
       .prepare(
-        `UPDATE devices SET logs_flushed_until = '2026-12-07T15:10:00Z' WHERE group_id = 'home-ultra'`,
+        `UPDATE devices SET logs_flushed_until = '2026-12-05T00:00:00Z' WHERE group_id = 'home-ultra'`,
       )
       .run();
 
@@ -278,7 +277,6 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
         source: 't3_cache',
         account_verified: true,
       },
-      calConfig,
       Date.parse('2026-12-07T15:00:05Z'),
     );
 
@@ -300,7 +298,7 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
       ],
     });
 
-    const waitRes = await processAnchorForWindow(
+    await processAnchorForWindow(
       h.db,
       'home-ultra',
       {
@@ -312,32 +310,27 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
         source: 't3_cache',
         account_verified: true,
       },
-      calConfig,
-      Date.parse('2026-12-07T15:13:00Z'),
+      Date.parse('2026-12-07T15:10:05Z'),
     );
-    expect(waitRes.sampleRecorded).toBe(false);
-
-    h.db.sqlite
-      .prepare(
-        `UPDATE devices SET logs_flushed_until = '2026-12-07T15:12:30Z' WHERE group_id = 'home-ultra'`,
-      )
-      .run();
-    const confirmRes = await processAnchorForWindow(
+    // now = 15:11:30 -> H = 15:09:30 < 15:10:00 -> delayed, not settled yet (trust start established at 15:00)
+    const waitSettle = await settleWindowCalibration(
       h.db,
       'home-ultra',
-      {
-        pool_id: 'gemini',
-        window_type: '5h',
-        remaining_pct: 90,
-        reset_at: resetAt,
-        observed_at: '2026-12-07T15:13:00Z',
-        source: 't3_cache',
-        account_verified: true,
-      },
-      calConfig,
-      Date.parse('2026-12-07T15:13:05Z'),
+      'gemini',
+      '5h',
+      Date.parse('2026-12-07T15:11:30Z'),
     );
-    expect(confirmRes.sampleRecorded).toBe(true);
+    expect(waitSettle.settled).toBe(false);
+
+    // Once now >= 15:12:00 (H = 15:10:30 >= 15:10:00) -> settles even with 2-day-old logs_flushed_until!
+    const confirmSettle = await settleWindowCalibration(
+      h.db,
+      'home-ultra',
+      'gemini',
+      '5h',
+      Date.parse('2026-12-07T15:12:30Z'),
+    );
+    expect(confirmSettle.settled).toBe(true);
 
     // CAS out-of-order anchor cannot overwrite
     const outOfOrder = await processAnchorForWindow(
@@ -348,11 +341,10 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
         window_type: '5h',
         remaining_pct: 99,
         reset_at: resetAt,
-        observed_at: '2026-12-07T15:11:00Z',
+        observed_at: '2026-12-07T15:09:00Z',
         source: 't3_cache',
         account_verified: true,
       },
-      calConfig,
       Date.parse('2026-12-07T15:13:10Z'),
     );
     expect(outOfOrder.ignoredOutOfOrder).toBe(true);
@@ -618,7 +610,7 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
 
     const calBefore = h.db.sqlite
       .prepare(
-        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal:3p:7d'`,
+        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal3:3p:7d'`,
       )
       .get() as { value_json: string };
 
@@ -687,10 +679,23 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
 
     const calAfter = h.db.sqlite
       .prepare(
-        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal:3p:7d'`,
+        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal3:3p:7d'`,
       )
       .get() as { value_json: string };
-    expect(calAfter.value_json).toBe(calBefore.value_json);
+    const calBeforeObj = JSON.parse(calBefore.value_json) as {
+      cycle_start_at: string | null;
+      cycle_end_at: string | null;
+      ring: Array<{ observed_at_ms: number; remaining_pct: number }>;
+    };
+    const calAfterObj = JSON.parse(calAfter.value_json) as {
+      cycle_start_at: string | null;
+      cycle_end_at: string | null;
+      ring: Array<{ observed_at_ms: number; remaining_pct: number }>;
+    };
+    // Spurious reset_at: null MUST NOT clear cycle bounds or alter ring samples
+    expect(calAfterObj.cycle_start_at).toBe(calBeforeObj.cycle_start_at);
+    expect(calAfterObj.cycle_end_at).toBe(calBeforeObj.cycle_end_at);
+    expect(calAfterObj.ring).toEqual(calBeforeObj.ring);
 
     const stateRes = await h.req('/v1/state', { bearer: aliceDeviceToken });
     const state = (await stateRes.json()) as {
@@ -707,6 +712,116 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
     expect(state.pools['3p'].w7d.idle).toBe(false);
     expect(state.pools['3p'].w7d.official_remaining_pct).toBeCloseTo(88.46, 2);
     expect(state.pools['3p'].w7d.user_quota_usd).toBeGreaterThan(0);
+  });
+
+  it('POST /v1/ingest accepts empty events[] for live idle watermark heartbeats and rejects empty backfill batches', async () => {
+    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // Backfill with empty events[] -> 400
+    const emptyBackfillRes = await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(h.getNowMs()),
+        logs_flushed_until: toUtcIso(h.getNowMs()),
+        agent_version: '0.3.0',
+        is_backfill: true,
+        events: [],
+      }),
+    });
+    expect(emptyBackfillRes.status).toBe(400);
+
+    // Live heartbeat with events: [] advances logs_flushed_until, last_seen_at, agent_version, clock_skew_ms
+    const t1Ms = h.advanceNowMs(120_000);
+    const t1Iso = toUtcIso(t1Ms);
+    const clientSentIso = toUtcIso(t1Ms + 2_000);
+    h.db.queryCount = 0;
+    const hbRes = await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: clientSentIso,
+        logs_flushed_until: t1Iso,
+        agent_version: '0.3.1',
+        is_backfill: false,
+        events: [],
+      }),
+    });
+    expect(hbRes.status).toBe(200);
+    // Fast-path skips getGroupConfig / getModelRates / CAS loops: only auth (1) + heartbeat UPDATE (1)
+    expect(h.db.queryCount).toBeLessThanOrEqual(2);
+    const hbBody = (await hbRes.json()) as {
+      accepted_count: number;
+      duplicate_count: number;
+      ignored_count: number;
+      rejected: unknown[];
+      server_time_utc: string;
+      clock_skew_ms: number;
+    };
+    expect(hbBody).toEqual({
+      accepted_count: 0,
+      duplicate_count: 0,
+      ignored_count: 0,
+      rejected: [],
+      server_time_utc: t1Iso,
+      clock_skew_ms: 2000,
+    });
+
+    const devAfterHb = h.db.sqlite
+      .prepare(
+        `SELECT last_seen_at, logs_flushed_until, agent_version, clock_skew_ms
+         FROM devices WHERE group_id = 'home-ultra' AND device_id = ?`,
+      )
+      .get(aliceDeviceId) as {
+      last_seen_at: string;
+      logs_flushed_until: string;
+      agent_version: string;
+      clock_skew_ms: number;
+    };
+    expect(devAfterHb.last_seen_at).toBe(t1Iso);
+    expect(devAfterHb.logs_flushed_until).toBe(t1Iso);
+    expect(devAfterHb.agent_version).toBe('0.3.1');
+    expect(devAfterHb.clock_skew_ms).toBe(2000);
+
+    // Within 60s with unchanged watermark -> canSkipDeviceUpdate skips DB write (only auth = 1 query)
+    const t2Ms = h.advanceNowMs(20_000);
+    h.db.queryCount = 0;
+    const skippedRes = await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(t2Ms),
+        logs_flushed_until: t1Iso,
+        agent_version: '0.3.1',
+        is_backfill: false,
+        events: [],
+      }),
+    });
+    expect(skippedRes.status).toBe(200);
+    expect(h.db.queryCount).toBe(1);
+
+    // Revoked device returns 401
+    h.db.sqlite
+      .prepare(
+        `UPDATE devices SET status = 'revoked' WHERE group_id = 'home-ultra' AND device_id = ?`,
+      )
+      .run(aliceDeviceId);
+    const revokedRes = await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: toUtcIso(t2Ms),
+        logs_flushed_until: toUtcIso(t2Ms),
+        agent_version: '0.3.1',
+        is_backfill: false,
+        events: [],
+      }),
+    });
+    expect(revokedRes.status).toBe(401);
   });
 
   it('conserves sum(remaining) <= physicalRemaining on $20/3 split, never rounds tiny positive cap_usd to 0, and avoids NaN/Infinity on tiny weights', () => {

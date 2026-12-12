@@ -9,7 +9,6 @@ export {
   POOL_LOW_THRESHOLD_MAX,
   POOL_LOW_THRESHOLD_MAX_COUNT,
   POOL_LOW_THRESHOLD_MIN,
-  formatCapSource,
   formatTokens,
   formatUsd,
   normalizePlanTier,

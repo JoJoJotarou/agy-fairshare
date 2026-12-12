@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildActiveEmailExclusivityGuard,
+  buildCalibrationCumulativeRollupsSql,
+  buildCalibrationWindowRollupsSql,
+  buildCapCycleStampFinalizedWithGuardSql,
+  buildCapCycleUpsertWithGuardSql,
+  buildCapPointUpsertWithGuardSql,
   buildConfigKvUpsertWithGuardSql,
+  buildCycleHistory5hCasInsertSql,
+  buildCycleHistory5hCasUpdateSql,
   buildCycleHistoryCasInsertSql,
   buildCycleHistoryCasUpdateSql,
   buildGroupActiveWeightsSumSql,
@@ -13,7 +20,6 @@ import {
   buildQ2RollupsDailySql,
   buildQ2RollupsItemsSql,
   buildQ3RollupsUserSumSql,
-  buildQ4RollupsDeltaSql,
   buildRecentSegmentsGroupByHoursSql,
   buildRecentSegmentsUserByHoursSql,
   buildRollbackCleanupRollupsSql,
@@ -26,14 +32,25 @@ import {
   SQL_ALERT_KV_USER_RANGE,
   SQL_BACKFILL_SELECT_ADMIN,
   SQL_BACKFILL_SELECT_DEVICE,
-  SQL_CONFIG_KV_CAL_RANGE,
+  SQL_CAP_CYCLES_LATEST_BEFORE,
+  SQL_CAP_CYCLES_LATEST_ONE,
+  SQL_CAP_CYCLES_PREV_FINALIZED,
+  SQL_CAP_CYCLES_RECENT,
+  SQL_CAP_CYCLES_SINGLE,
+  SQL_CAP_POINTS_FOR_CYCLE,
+  SQL_CONFIG_KV_CAL3_RANGE,
+  SQL_CONFIG_KV_CYCLE_HISTORIES,
   SQL_CONFIG_KV_INVALIDATE_ALL_CACHES,
   SQL_CONFIG_KV_INVALIDATE_STATE_AND_7D,
   SQL_CONFIG_KV_KEY_AND_STATE_VERSION,
   SQL_CONFIG_KV_STATE_AND_VERSION,
   SQL_CRON_BUMP_USAGE_VERSION_IF_EXPIRED,
+  SQL_CRON_CYCLE_HISTORIES,
   SQL_CRON_EXPIRED_ENROLL_CODES,
   SQL_CRON_GROUPS_RETENTION,
+  SQL_CRON_LEGACY_CAL_KEYS,
+  SQL_CRON_PRUNE_CAP_CYCLES,
+  SQL_CRON_PRUNE_CAP_POINTS,
   SQL_CRON_PRUNE_ROLLUPS,
   SQL_CRON_PRUNE_SEGMENTS,
   SQL_CRON_STALE_ALERTS,
@@ -43,8 +60,10 @@ import {
   SQL_GLOBAL_KV_DELETE,
   SQL_GLOBAL_KV_GET,
   SQL_GLOBAL_KV_UPSERT,
+  SQL_GROUP_DEVICES_COVERAGE,
   SQL_GROUP_FIRST_ACTIVE,
   SQL_GROUP_MEMBER_DISPLAY_NAMES,
+  SQL_GROUP_MEMBERS_COVERAGE,
   SQL_GROUP_MEMBERS_FOR_PROFILE,
   SQL_GROUP_MEMBERS_WITH_PERSON,
   SQL_GROUP_RESTORE_EMAIL_CONFLICT,
@@ -120,7 +139,7 @@ import { createTestD1 } from './d1Mock.js';
 import { insertTestSegment, makeEventId } from './test-helpers.js';
 
 describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime SQL', () => {
-  it('enforces exactly 11 tables (WITHOUT ROWID usage_segments + usage_rollups), 0 triggers, and all required secondary indexes from 0001_initial.sql', () => {
+  it('enforces exactly 13 tables (WITHOUT ROWID usage_segments, usage_rollups, cap_cycles, cap_points), 0 triggers, and all required secondary indexes from 0001_initial.sql + 0002_calibration.sql', () => {
     const db = createTestD1();
     try {
       const tables = (
@@ -132,6 +151,8 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
       ).map((r) => r.name);
 
       expect(tables).toEqual([
+        'cap_cycles',
+        'cap_points',
         'config_kv',
         'devices',
         'global_kv',
@@ -149,6 +170,27 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
         .prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger'`)
         .all();
       expect(triggers).toHaveLength(0);
+
+      // Verify migration 0002_calibration.sql added nullable cap_rel_sd column on quota_windows
+      const qwCols = (
+        db.sqlite.prepare(`PRAGMA table_info(quota_windows)`).all() as Array<{
+          name: string;
+          type: string;
+          notnull: number;
+        }>
+      ).map((c) => ({ name: c.name, type: c.type, notnull: c.notnull }));
+      expect(qwCols).toContainEqual({ name: 'cap_rel_sd', type: 'REAL', notnull: 0 });
+
+      // Verify cap_cycles and cap_points are WITHOUT ROWID
+      const withoutRowidTables = db.sqlite
+        .prepare(
+          `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('cap_cycles', 'cap_points') ORDER BY name`,
+        )
+        .all() as Array<{ name: string; sql: string }>;
+      expect(withoutRowidTables).toHaveLength(2);
+      for (const tbl of withoutRowidTables) {
+        expect(tbl.sql.toUpperCase()).toContain('WITHOUT ROWID');
+      }
 
       const indexes = (
         db.sqlite
@@ -367,8 +409,8 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           ],
         },
         {
-          name: 'Q4_ROLLUPS_DELTA',
-          sql: buildQ4RollupsDeltaSql(2),
+          name: 'Q4_CAL_CUMULATIVE_ROLLUPS',
+          sql: buildCalibrationCumulativeRollupsSql(2),
           binds: [
             'grp-alpha',
             'gemini',
@@ -377,6 +419,34 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
             '2026-12-08T08:00:00Z',
             '2026-12-08T11:00:00Z',
           ],
+        },
+        {
+          name: 'Q4B_CAL_WINDOW_ROLLUPS',
+          sql: buildCalibrationWindowRollupsSql(3),
+          binds: [
+            '2026-12-08T09:00:00Z',
+            '2026-12-08T09:00:00Z',
+            '2026-12-08T11:00:00Z',
+            '2026-12-08T09:00:00Z',
+            '2026-12-08T12:00:00Z',
+            'grp-alpha',
+            'gemini',
+            '2026-12-08T08:00:00Z',
+            '2026-12-08T12:00:00Z',
+            '2026-12-08T08:00:00Z',
+            '2026-12-08T09:00:00Z',
+            '2026-12-08T12:00:00Z',
+          ],
+        },
+        {
+          name: 'Q7B_GROUP_MEMBERS_COVERAGE',
+          sql: SQL_GROUP_MEMBERS_COVERAGE,
+          binds: ['grp-alpha'],
+        },
+        {
+          name: 'Q7C_GROUP_DEVICES_COVERAGE',
+          sql: SQL_GROUP_DEVICES_COVERAGE,
+          binds: ['grp-alpha'],
         },
         {
           name: 'HAS_USAGE_AFTER_ROLLUPS',
@@ -420,9 +490,136 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           binds: ['grp-alpha', 'breakdown_cache:c0'],
         },
         {
-          name: 'CONFIG_KV_CAL_RANGE',
-          sql: SQL_CONFIG_KV_CAL_RANGE,
+          name: 'CONFIG_KV_CAL3_RANGE',
+          sql: SQL_CONFIG_KV_CAL3_RANGE,
           binds: ['grp-alpha'],
+        },
+        {
+          name: 'CONFIG_KV_CYCLE_HISTORIES',
+          sql: SQL_CONFIG_KV_CYCLE_HISTORIES,
+          binds: ['grp-alpha'],
+        },
+        {
+          name: 'CAP_CYCLES_PREV_FINALIZED',
+          sql: SQL_CAP_CYCLES_PREV_FINALIZED,
+          binds: ['grp-alpha', 'gemini', '7d', '2026-12-08T00:00:00Z'],
+        },
+        {
+          name: 'CAP_CYCLES_LATEST_BEFORE',
+          sql: SQL_CAP_CYCLES_LATEST_BEFORE,
+          binds: ['grp-alpha', 'gemini', '7d', '2026-12-08T00:00:00Z'],
+        },
+        {
+          name: 'CAP_CYCLES_SINGLE',
+          sql: SQL_CAP_CYCLES_SINGLE,
+          binds: ['grp-alpha', 'gemini', '7d', '2026-12-01T00:00:00Z'],
+        },
+        {
+          name: 'CAP_CYCLES_LATEST_ONE',
+          sql: SQL_CAP_CYCLES_LATEST_ONE,
+          binds: ['grp-alpha', 'gemini', '7d'],
+        },
+        {
+          name: 'CAP_CYCLES_RECENT',
+          sql: SQL_CAP_CYCLES_RECENT,
+          binds: ['grp-alpha', 'gemini', '7d'],
+        },
+        {
+          name: 'CAP_POINTS_FOR_CYCLE',
+          sql: SQL_CAP_POINTS_FOR_CYCLE,
+          binds: ['grp-alpha', 'gemini', '7d', '2026-12-01T00:00:00Z'],
+        },
+        {
+          name: 'CRON_PRUNE_CAP_POINTS',
+          sql: SQL_CRON_PRUNE_CAP_POINTS,
+          binds: ['grp-alpha', '7d', '2026-10-01T00:00:00Z'],
+        },
+        {
+          name: 'CRON_PRUNE_CAP_CYCLES',
+          sql: SQL_CRON_PRUNE_CAP_CYCLES,
+          binds: ['grp-alpha', '7d', '2025-10-01T00:00:00Z'],
+        },
+        {
+          name: 'CAP_CYCLE_UPSERT_WITH_GUARD',
+          sql: buildCapCycleUpsertWithGuardSql(
+            ` AND EXISTS (SELECT 1 FROM config_kv WHERE group_id = ? AND key = ? AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?)`,
+          ),
+          binds: [
+            'gemini',
+            '7d',
+            '2026-12-01T00:00:00Z',
+            '2026-12-08T00:00:00Z',
+            '2026-12-01T01:00:00Z',
+            0,
+            2400,
+            0.5,
+            'preset',
+            2400,
+            0.1,
+            100,
+            4.2,
+            0,
+            0,
+            nowIso,
+            nowIso,
+            'grp-alpha',
+            'grp-alpha',
+            'cal3:gemini:7d',
+            0,
+          ],
+        },
+        {
+          name: 'CAP_CYCLE_STAMP_FINALIZED_WITH_GUARD',
+          sql: buildCapCycleStampFinalizedWithGuardSql(
+            ` AND EXISTS (SELECT 1 FROM config_kv WHERE group_id = ? AND key = ? AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?)`,
+          ),
+          binds: [
+            '2026-12-08T00:00:00Z',
+            nowIso,
+            nowIso,
+            'grp-alpha',
+            'gemini',
+            '7d',
+            '2026-12-01T00:00:00Z',
+            'grp-alpha',
+            'cal3:gemini:7d',
+            0,
+          ],
+        },
+        {
+          name: 'CAP_POINT_UPSERT_WITH_GUARD',
+          sql: buildCapPointUpsertWithGuardSql(
+            ` AND EXISTS (SELECT 1 FROM config_kv WHERE group_id = ? AND key = ? AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?)`,
+          ),
+          binds: [
+            'gemini',
+            '7d',
+            '2026-12-01T00:00:00Z',
+            '2026-12-01T02:00:00Z',
+            2400,
+            0.1,
+            4.2,
+            4.2,
+            100,
+            0,
+            0,
+            0,
+            0,
+            'grp-alpha',
+            'grp-alpha',
+            'cal3:gemini:7d',
+            0,
+          ],
+        },
+        {
+          name: 'CRON_LEGACY_CAL_KEYS',
+          sql: SQL_CRON_LEGACY_CAL_KEYS,
+          binds: [],
+        },
+        {
+          name: 'CRON_CYCLE_HISTORIES',
+          sql: SQL_CRON_CYCLE_HISTORIES,
+          binds: [],
         },
         {
           name: 'CRON_PRUNE_SEGMENTS',
@@ -913,6 +1110,36 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
         {
           name: 'CYCLE_HISTORY_CAS_INSERT',
           sql: buildCycleHistoryCasInsertSql(DEVICE_ACTIVE_GUARD_SQL),
+          binds: [
+            '{"version":1}',
+            nowIso,
+            'grp-alpha',
+            'gemini',
+            nowIso,
+            'grp-alpha',
+            'mac-1',
+            'dev_tok_hash_a',
+          ],
+        },
+        {
+          name: 'CYCLE_HISTORY_5H_CAS_UPDATE',
+          sql: buildCycleHistory5hCasUpdateSql(DEVICE_ACTIVE_GUARD_SQL),
+          binds: [
+            '{"version":1}',
+            nowIso,
+            'grp-alpha',
+            0,
+            'grp-alpha',
+            'gemini',
+            nowIso,
+            'grp-alpha',
+            'mac-1',
+            'dev_tok_hash_a',
+          ],
+        },
+        {
+          name: 'CYCLE_HISTORY_5H_CAS_INSERT',
+          sql: buildCycleHistory5hCasInsertSql(DEVICE_ACTIVE_GUARD_SQL),
           binds: [
             '{"version":1}',
             nowIso,

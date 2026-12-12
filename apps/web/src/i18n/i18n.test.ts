@@ -107,10 +107,10 @@ describe('i18n foundation', () => {
       'Shared pool remaining is tight; available quota is pool-constrained.',
     );
     expect(translate('zh-CN', 'overview.hero.notePoolSqueezedUncertain')).toBe(
-      '受全池余量限制（含未同步差额或预设估算），可用额已收紧。',
+      '受全池余量限制（含尚未同步或接入前差额），可用额已收紧。',
     );
     expect(translate('en', 'overview.hero.notePoolSqueezedUncertain')).toBe(
-      'Constrained by shared pool remaining (unsynced gap or preset estimate).',
+      'Constrained by shared pool remaining (including pre-trust or syncing gap).',
     );
     expect(translate('zh-CN', 'overview.hero.notePoolSqueezed5h')).toBe(
       '受 7D 可用余量限制，当前 5H 额度同步收紧。',
@@ -119,10 +119,45 @@ describe('i18n foundation', () => {
       'Capped by 7D remaining; 5H headroom narrowed accordingly.',
     );
     expect(translate('zh-CN', 'overview.hero.notePoolSqueezed5hUncertain')).toBe(
-      '受 7D 余量限制（含未同步差额或预设估算），5H 同步收紧。',
+      '受 7D 余量限制（含尚未同步或接入前差额），5H 同步收紧。',
     );
     expect(translate('en', 'overview.hero.notePoolSqueezed5hUncertain')).toBe(
-      'Capped by 7D remaining (unsynced gap or preset estimate).',
+      'Capped by 7D remaining (including pre-trust or syncing gap).',
     );
+    expect(translate('zh-CN', 'overview.hero.gapNotJoined', { count: 2 })).toBe('还有 2 人未接入');
+    expect(translate('en', 'overview.hero.gapNotJoined', { count: 2 })).toBe(
+      '2 members not joined',
+    );
+    expect(translate('zh-CN', 'settings.caps.recalibrate')).toBe('重新学习');
+    expect(translate('en', 'settings.caps.recalibrate')).toBe('Relearn');
+    expect(translate('zh-CN', 'settings.caps.howItWorksToggle')).toBe('这个数怎么来的？');
+    expect(translate('en', 'settings.caps.howItWorksToggle')).toBe('How this estimate works');
+
+    // Removed Calibration v1/v2 / manual-override / legacy keys must stay absent
+    const allKeys = new Set(Object.keys(zhMessages));
+    for (const removed of [
+      'overview.capSource.preset',
+      'overview.capSource.autoMedian',
+      'overview.capSource.adminOverride',
+      'overview.hero.unexplained',
+      'overview.hero.unexplainedLegend',
+      'overview.hero.unexplainedDelta',
+      'settings.caps.colSource',
+      'settings.caps.sourcePreset',
+      'settings.caps.sourceAutoMedian',
+      'settings.caps.sourceManual',
+      'settings.caps.estimateValue',
+      'settings.caps.diagRhoLabel',
+      'settings.caps.diagRhoEnabled',
+      'settings.caps.diagRhoInsufficient',
+      'settings.caps.diagRhoUnstable',
+      'settings.caps.save',
+      'settings.caps.capInvalid',
+      'settings.caps.capAria',
+      'settings.caps.capUpdatedToast',
+      'settings.caps.capUpdateFailed',
+    ]) {
+      expect(allKeys.has(removed)).toBe(false);
+    }
   });
 });

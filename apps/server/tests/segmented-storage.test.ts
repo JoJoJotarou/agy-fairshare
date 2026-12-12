@@ -854,7 +854,9 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
       1,
     );
 
-    // No-op anchor on 3p:5h (different window) with advanced logs_flushed_until while group has active pending_end -> updates devices.logs_flushed_until!
+    // No-op anchor on 3p:5h 30s later skips redundant device write (< 180s heartbeat throttle),
+    // then after >= 180s updates devices.logs_flushed_until and settles matured gemini:5h ring sample
+    // without requiring a redundant quota_windows write on an unchanged gemini:5h anchor!
     await h.req('/v1/anchor', {
       method: 'POST',
       bearer: aliceDeviceToken,
@@ -875,40 +877,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
       }),
     });
     h.advanceNowMs(30_000);
-    const advancedFlushIso = toUtcIso(h.getNowMs());
-    const noopWithPendingRes = await h.req('/v1/anchor', {
-      method: 'POST',
-      bearer: aliceDeviceToken,
-      body: JSON.stringify({
-        schema_version: '2.1.0',
-        logs_flushed_until: advancedFlushIso,
-        anchors: [
-          {
-            pool_id: '3p',
-            window_type: '5h',
-            remaining_pct: 100,
-            reset_at: reset5h,
-            observed_at: toUtcIso(h.getNowMs()),
-            source: 't3_cache',
-            account_verified: true,
-          },
-        ],
-      }),
-    });
-    expect(((await noopWithPendingRes.json()) as { updated_windows: number }).updated_windows).toBe(
-      0,
-    );
-    const devFlushRow = h.db.sqlite
-      .prepare(
-        `SELECT logs_flushed_until FROM devices WHERE group_id = 'home-ultra' AND device_id = ?`,
-      )
-      .get(aliceDeviceId) as { logs_flushed_until: string };
-    expect(devFlushRow.logs_flushed_until).toBe(advancedFlushIso);
-
-    // Condition 5: advance past q2End (120s), flush logs_flushed_until via 3p no-op (since pending_end is active),
-    // then unchanged gemini:5h anchor MUST still write to evaluate/clear pending_end!
-    h.advanceNowMs(3 * 60_000);
-    await h.req('/v1/anchor', {
+    const noopWithinThrottleRes = await h.req('/v1/anchor', {
       method: 'POST',
       bearer: aliceDeviceToken,
       body: JSON.stringify({
@@ -927,8 +896,39 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
         ],
       }),
     });
+    expect(
+      ((await noopWithinThrottleRes.json()) as { updated_windows: number }).updated_windows,
+    ).toBe(0);
+
+    h.advanceNowMs(3 * 60_000);
+    const advancedFlushIso = toUtcIso(h.getNowMs());
+    await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: advancedFlushIso,
+        anchors: [
+          {
+            pool_id: '3p',
+            window_type: '5h',
+            remaining_pct: 100,
+            reset_at: reset5h,
+            observed_at: advancedFlushIso,
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    const devFlushRow = h.db.sqlite
+      .prepare(
+        `SELECT logs_flushed_until FROM devices WHERE group_id = 'home-ultra' AND device_id = ?`,
+      )
+      .get(aliceDeviceId) as { logs_flushed_until: string };
+    expect(devFlushRow.logs_flushed_until).toBe(advancedFlushIso);
     h.advanceNowMs(10_000);
-    const confirmPendingAnchor = await h.req('/v1/anchor', {
+    const unchangedGeminiAnchor = await h.req('/v1/anchor', {
       method: 'POST',
       bearer: aliceDeviceToken,
       body: JSON.stringify({
@@ -948,8 +948,8 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
       }),
     });
     expect(
-      ((await confirmPendingAnchor.json()) as { updated_windows: number }).updated_windows,
-    ).toBe(1);
+      ((await unchangedGeminiAnchor.json()) as { updated_windows: number }).updated_windows,
+    ).toBe(0);
 
     // >= 180s elapsed on no-op anchor updates devices.last_seen_at!
     h.advanceNowMs(185_000);
@@ -1762,7 +1762,7 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
       ],
     });
 
-    // Run 1: fixed 5 calls + 11 groups * 3 calls = 38 calls -> cursor reaches grp-11 (grp-20 untouched)
+    // Run 1: fixed overhead + 4..5 groups * 7 calls <= 40 calls -> cursor advances cleanly (grp-20 untouched)
     const s1 = await runScheduledCleanup(h.db, h.getNowMs());
     expect(s1.d1_calls).toBeLessThanOrEqual(40);
     expect(s1.pruned_events).toBe(0);
@@ -1770,16 +1770,20 @@ describe('Segmented Storage, Atomic Nano-USD Rollups, Cache & Anchor Hardening',
       .prepare(`SELECT value_json FROM global_kv WHERE key = 'cron_prune_cursor'`)
       .get() as { value_json: string };
     const parsedCur1 = JSON.parse(cur1.value_json) as { last_group_id: string };
-    expect(parsedCur1.last_group_id).toBe('grp-11');
+    expect(parsedCur1.last_group_id).toBe('grp-05');
 
-    // Run 2: starts at grp-12 -> prunes grp-20 expired segment & rollup, advances cursor past grp-11
-    const s2 = await runScheduledCleanup(h.db, h.getNowMs());
-    expect(s2.d1_calls).toBeLessThanOrEqual(40);
-    expect(s2.pruned_events).toBe(1);
-    const cur2 = h.db.sqlite
+    // Subsequent 3 bounded runs rotate cursor through grp-06..grp-20 -> prunes grp-20 without starvation
+    let totalPruned = 0;
+    for (let run = 0; run < 3; run++) {
+      const s = await runScheduledCleanup(h.db, h.getNowMs());
+      expect(s.d1_calls).toBeLessThanOrEqual(40);
+      totalPruned += s.pruned_events;
+    }
+    expect(totalPruned).toBe(1);
+    const curFinal = h.db.sqlite
       .prepare(`SELECT value_json FROM global_kv WHERE key = 'cron_prune_cursor'`)
       .get() as { value_json: string };
-    expect(JSON.parse(cur2.value_json)).not.toEqual(parsedCur1);
+    expect(JSON.parse(curFinal.value_json)).not.toEqual(parsedCur1);
 
     expect(
       (

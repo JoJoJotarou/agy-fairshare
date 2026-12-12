@@ -15,7 +15,7 @@
 </div>
 
 > [!NOTE]
-> 当前处于公开 **Beta** 阶段（`v0.1.0-beta.1`），核心功能已完整可用，欢迎试用并通过 [Issues](https://github.com/JoJoJotarou/agy-fairshare/issues) 反馈问题。
+> 当前处于公开 **Beta** 阶段（最新版本见上方 Release 徽章或 [`CHANGELOG.md`](./CHANGELOG.md)），核心功能已完整可用，欢迎试用并通过 [Issues](https://github.com/JoJoJotarou/agy-fairshare/issues) 反馈问题。
 
 ---
 
@@ -70,7 +70,7 @@
 | **7D 优先的双窗公平算法** | 先计算 7 天周期份额（超额成员归零提醒，守规成员的剩余份额不受影响），再用 7 天余量封顶 5 小时窗口；官方剩余 `%` 与上报总和之间的差值单独显示为「未同步差额 `%`」。 |
 | **多家庭组单点自托管** | 后端部署在免费 Cloudflare Workers + D1，一套服务可管理 `1..N` 个独立 Google 家庭组；每位成员拥有一条固定的个人看板链接，换设备打开即可切换所属的全部活跃家庭组。 |
 | **4 端本地采集与防串账** | 支持 **Antigravity App / IDE / CLI (`agy`) / T3 Code**。配合可选的原生 `PreInvocation` 插件（`<50ms` 本地只读），可避免同窗口切号串账，并在超额时于对话内本地提示。 |
-| **双轨估算与基准校准** | 同时统计 API 折算金额与带模型倍率的计额消耗；满池基准先按套餐档位（Pro 1x / Ultra 5x / Ultra 20x）给初值，收集 3 段干净官方快照后取中位数自动校准。 |
+| **双轨估算与周限自动学习** | 同时统计 API 折算金额与带模型倍率的计额消耗；采用「信任起点 + 每周重新学习」机制，全员接入后按起点后实测消耗与官方已用 `%` 每周重新估算满池基准，差额细分为「未接入 / 起点前缺口 / 同步中」，偏离超 8% 时仅在管理端亮起提醒（详见 [`CALIBRATION.md`](./docs/CALIBRATION.md)）。 |
 | **多渠道阈值提醒** | 支持自定义个人预警（80%）、接近上限（95%）、超额追告与全池低水位通知，接入 **企业微信 / 飞书 / Telegram / 通用 Webhook**。 |
 
 ---
@@ -86,7 +86,7 @@ flowchart LR
 
   subgraph Hub["自托管 Hub（Cloudflare Workers + D1）"]
     direction TB
-    A["HTTPS 接收脱敏计数与池水位快照"] --> F["份额计算 · 中位数校准 · 分段聚合"]
+    A["HTTPS 接收脱敏计数与池水位快照"] --> F["份额计算 · 自动校准 · 分段聚合"]
   end
 
   G -->|"仅上传数值 / 断网自动补传"| A
@@ -161,7 +161,7 @@ pnpm exec wrangler deploy -c wrangler.local.jsonc
 
 ### 2. 成员接入（每台电脑 3 步）
 
-**安装采集器**（可通过 `AGY_FAIRSHARE_VERSION=v0.1.0-beta.1` 或 PowerShell `-Version v0.1.0-beta.1` 指定版本，默认安装最新 Release）：
+**安装采集器**（可通过 `AGY_FAIRSHARE_VERSION=vX.Y.Z` 或 PowerShell `-Version vX.Y.Z` 指定版本，默认安装最新 Release）：
 
 - **macOS / Linux / Remote SSH**（首次安装后若提示找不到命令，请执行 `export PATH="$HOME/.local/bin:$PATH"` 或重开终端）：
   ```sh
@@ -221,7 +221,7 @@ agy-fairshare doctor            # 检查本地配置、4 端识别、插件、�
 
 | 组件 | 运行位置 | 职责 |
 | :--- | :--- | :--- |
-| **本机采集器（Go 单文件）** | 每位成员电脑（macOS / Windows / Linux / SSH） | `~/.agy-fairshare/` 收敛为 5 项（`config.json` / `tokens.json` / `state/` / `spool/` / `logs/`）；断网休眠自动补传；支持 `backfill` 与 `proxy` |
+| **本机采集器（Go 单文件）** | 每位成员电脑（macOS / Windows / Linux / SSH） | 本地数据统一收口在 `~/.agy-fairshare/`（配置、凭证、状态、队列与日志）；断网休眠自动补传；支持 `backfill` 与 `proxy` |
 | **云端 Hub + 网页看板** | Cloudflare Workers + D1（全站 1 份） | 分段存储与双窗份额计算、基准自动校准、多渠道群通知、按保留期每日自动清理；成员通过个人链接免密查看 |
 | **可选原生插件（[`plugin/`](./plugin/README.md)）** | `~/.gemini/config/plugins/agy-fairshare` | `<50ms` 本地只读，写入 SHA-256 `0600` 逐轮书签（`turn-accounts.jsonl`）防同窗口切号串账，超额时对话内本地提示 |
 
@@ -240,7 +240,7 @@ agy-fairshare doctor            # 检查本地配置、4 端识别、插件、�
 | 分类 | 链接 |
 | :--- | :--- |
 | **部署与变更** | [管理员部署指南](./docs/DEPLOYMENT.md) · [变更记录（CHANGELOG）](./CHANGELOG.md) |
-| **设计与原理** | [架构与公平算法（DESIGN）](./docs/DESIGN.md) · [4 端归属与防串账原理](./docs/ACCOUNT_ATTRIBUTION.md) · [原生插件说明](./plugin/README.md) |
+| **设计与原理** | [架构与公平算法（DESIGN）](./docs/DESIGN.md) · [周限自动估算原理（CALIBRATION）](./docs/CALIBRATION.md) · [4 端归属与防串账原理](./docs/ACCOUNT_ATTRIBUTION.md) · [原生插件说明](./plugin/README.md) |
 | **隐私与合规** | [隐私说明（PRIVACY）](./docs/PRIVACY.md) · [安全策略（SECURITY）](./SECURITY.md) · [免责声明（DISCLAIMER）](./DISCLAIMER.md) |
 | **参与贡献** | [贡献规范（CONTRIBUTING）](./CONTRIBUTING.md) · 提交前校验：`pnpm check && pnpm check:go` |
 

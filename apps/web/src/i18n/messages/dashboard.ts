@@ -73,10 +73,10 @@ export const dashboardZh = {
   'overview.hero.noteWeekExhausted7d': '7D 份额已用尽，待重置或末期共享开放',
   'overview.hero.notePoolSqueezed': '全组共享池剩余偏紧，当前可用额度受全池余量限制。',
   'overview.hero.notePoolSqueezedUncertain':
-    '受全池余量限制（含未同步差额或预设估算），可用额已收紧。',
+    '受全池余量限制（含尚未同步或接入前差额），可用额已收紧。',
   'overview.hero.notePoolSqueezed5h': '受 7D 可用余量限制，当前 5H 额度同步收紧。',
   'overview.hero.notePoolSqueezed5hUncertain':
-    '受 7D 余量限制（含未同步差额或预设估算），5H 同步收紧。',
+    '受 7D 余量限制（含尚未同步或接入前差额），5H 同步收紧。',
 
   // Overview — official pool card
   'overview.hero.groupPoolTitle': '全池水位 · {win}',
@@ -86,28 +86,27 @@ export const dashboardZh = {
   'overview.hero.poolCapEstimate': '估算满池 {cap}',
   'overview.hero.poolDistAria': '全池成员占用分布',
   'overview.hero.segLabel': '{name} 占池 {pct}%',
-  'overview.hero.unexplained': '未同步差额 {pct}%',
-  'overview.hero.unexplainedLegend': '未同步',
+  'overview.hero.gapNotJoined': '还有 {count} 人未接入',
+  'overview.hero.gapNotJoinedOne': '还有 1 人未接入',
+  'overview.hero.gapPreTrustLabel': '起点前缺口',
+  'overview.hero.gapPreTrustSeg': '起点前缺口 {pct}%',
+  'overview.hero.gapSyncingLabel': '同步中',
+  'overview.hero.gapSyncingSeg': '同步中 {pct}%',
   'overview.hero.remainingLegend': '剩余可用',
   'overview.hero.groupLogged': '全组已上报',
-  'overview.hero.unexplainedDelta': '未同步差额',
-  'overview.hero.unexplainedTip':
-    '官方全池剩余百分比与家庭组已上报消耗之间的差额（可能来自未监控设备、短时预扣或套餐预设误差），绝不会摊派或计入任何已绑定成员的消耗。',
-  'overview.hero.unexplainedTipLabel': '未同步差额说明',
+  'overview.hero.gapStatLabel': '差额',
+  'overview.hero.gapStatTip':
+    '全员接入前会显示未接入人数；接入后拆分为「起点前缺口」（全员就绪前未补传的历史消耗，下周期归零）与「同步中」（设备日志上报途中的短暂延迟）。差额绝不会摊派到任何成员名下。',
+  'overview.hero.gapStatTipLabel': '差额说明',
   'overview.hero.tailBorrow': '末期余量共享',
   'overview.hero.tailOpen': '已开放',
   'overview.hero.tailClosed': '未开放',
   'overview.hero.poolLeftShort': '全池约剩',
 
-  // Overview — cap source
-  'overview.capSource.preset': '预设估算',
-  'overview.capSource.autoMedian': '校准估算',
-  'overview.capSource.adminOverride': '手动基准',
-
   // Overview — pool & window switcher
   'overview.pool.aria': '额度池',
   'overview.pool.capTip':
-    'Google 官方仅公布全池剩余 %，不公布美元额度。满池基准始终是用于家庭公平分摊的估算尺子：初始按套餐经验预设；攒够 3 段干净官方快照后按「本地估算消耗 ÷ 官方降幅」取中位数自动校准（仍为估算）；管理员也可在组配置中手动设定。',
+    'Google 官方仅公布全池剩余 %，不公布美元额度。满池基准仅作家庭公平分摊的参考尺子：全员接入后，系统会根据信任起点后的上报消耗与官方已用 % 自动学习并定期重算，用得越多越准。',
   'overview.pool.capTipLabel': '满池估算基准说明',
   'overview.pool.windowAria': '时间窗口',
   'overview.pool.window5h': '5H',
@@ -490,10 +489,10 @@ export const dashboardEn: Record<keyof typeof dashboardZh, string> = {
   'overview.hero.notePoolSqueezed':
     'Shared pool remaining is tight; available quota is pool-constrained.',
   'overview.hero.notePoolSqueezedUncertain':
-    'Constrained by shared pool remaining (unsynced gap or preset estimate).',
+    'Constrained by shared pool remaining (including pre-trust or syncing gap).',
   'overview.hero.notePoolSqueezed5h': 'Capped by 7D remaining; 5H headroom narrowed accordingly.',
   'overview.hero.notePoolSqueezed5hUncertain':
-    'Capped by 7D remaining (unsynced gap or preset estimate).',
+    'Capped by 7D remaining (including pre-trust or syncing gap).',
 
   // Overview — official pool card
   'overview.hero.groupPoolTitle': 'Shared Pool · {win}',
@@ -503,28 +502,27 @@ export const dashboardEn: Record<keyof typeof dashboardZh, string> = {
   'overview.hero.poolCapEstimate': 'Est. pool {cap}',
   'overview.hero.poolDistAria': 'Pool usage by member',
   'overview.hero.segLabel': '{name} · {pct}% of pool',
-  'overview.hero.unexplained': 'Unsynced gap {pct}%',
-  'overview.hero.unexplainedLegend': 'Unsynced',
+  'overview.hero.gapNotJoined': '{count} members not joined',
+  'overview.hero.gapNotJoinedOne': '1 member not joined',
+  'overview.hero.gapPreTrustLabel': 'Pre-trust gap',
+  'overview.hero.gapPreTrustSeg': 'Pre-trust gap {pct}%',
+  'overview.hero.gapSyncingLabel': 'Syncing',
+  'overview.hero.gapSyncingSeg': 'Syncing {pct}%',
   'overview.hero.remainingLegend': 'Remaining',
   'overview.hero.groupLogged': 'Group reported',
-  'overview.hero.unexplainedDelta': 'Unsynced gap',
-  'overview.hero.unexplainedTip':
-    'The difference between the official pool remaining % and the usage this group reported (unmonitored devices, brief holds, or plan preset error). It is never charged to or counted against any linked member.',
-  'overview.hero.unexplainedTipLabel': 'About the unsynced gap',
+  'overview.hero.gapStatLabel': 'Gap',
+  'overview.hero.gapStatTip':
+    'Before everyone links a device, this shows how many members have not joined yet. Afterward it splits into "Pre-trust gap" (unbackfilled usage before everyone joined; resets next cycle) and "Syncing" (brief upload lag). Gaps are never charged to any member.',
+  'overview.hero.gapStatTipLabel': 'About the gap',
   'overview.hero.tailBorrow': 'End-of-window sharing',
   'overview.hero.tailOpen': 'Open',
   'overview.hero.tailClosed': 'Closed',
   'overview.hero.poolLeftShort': 'Pool left',
 
-  // Overview — cap source
-  'overview.capSource.preset': 'Preset estimate',
-  'overview.capSource.autoMedian': 'Calibrated estimate',
-  'overview.capSource.adminOverride': 'Manual baseline',
-
   // Overview — pool & window switcher
   'overview.pool.aria': 'Quota pools',
   'overview.pool.capTip':
-    'Google only publishes the pool remaining %, never a dollar amount. The baseline is the yardstick for fair splitting: preset from your plan, auto-calibrated from the median of local spend ÷ official drop once 3 clean snapshots exist, and overridable by an admin.',
+    'Google only publishes the pool remaining %, never a dollar amount. This baseline is a fair-split reference: once everyone links a device, it learns automatically from post-trust reported usage vs. official used % and refines as usage grows.',
   'overview.pool.capTipLabel': 'About the full-pool baseline',
   'overview.pool.windowAria': 'Time window',
   'overview.pool.window5h': '5H',

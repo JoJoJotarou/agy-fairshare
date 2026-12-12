@@ -6,7 +6,7 @@
 
 1. **字段、接口或表结构变更，先更新单一契约源**：
    - 前后端共享类型与 Zod 校验契约统一定义在 [`packages/shared/src/schemas.ts`](./packages/shared/src/schemas.ts) 与 [`packages/shared/src/constants.ts`](./packages/shared/src/constants.ts)；
-   - Cloudflare D1 表结构定义在 [`apps/server/migrations/0001_initial.sql`](./apps/server/migrations/0001_initial.sql)（0 触发器，所有热查询须命中索引 `0 SCAN`）。
+   - Cloudflare D1 表结构与增量迁移统一定义在 [`apps/server/migrations/`](./apps/server/migrations/)（0 触发器，所有热查询须命中索引 `0 SCAN`）。
 2. **同步精简文档**：
    - 若行为、架构或部署步骤发生实质变更，同步更新 [`docs/DESIGN.md`](./docs/DESIGN.md)、[`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md)、[`README.md`](./README.md) 与 [`README.en.md`](./README.en.md) 中受影响的概述，避免在文档中复制易漂移的枚举或实现细节。
 3. **红线原则（PR 必拒项）**：

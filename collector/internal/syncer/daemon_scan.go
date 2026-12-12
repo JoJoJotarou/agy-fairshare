@@ -49,6 +49,15 @@ func (d *Daemon) ScanLogs() int {
 	totalEnqueued := 0
 	scanDirty := false
 	fullBindings := make(map[string]bool)
+	incompleteAll := false
+	incompleteBindings := make(map[string]bool)
+	markIncomplete := func(key string) {
+		if key != "" {
+			incompleteBindings[key] = true
+		} else {
+			incompleteAll = true
+		}
+	}
 	now := d.now()
 	wallNow := time.Now()
 
@@ -58,6 +67,7 @@ func (d *Daemon) ScanLogs() int {
 
 		files, err := parser.DiscoverTranscriptFiles(src.rootPath)
 		if err != nil {
+			incompleteAll = true
 			continue
 		}
 
@@ -79,6 +89,9 @@ func (d *Daemon) ScanLogs() int {
 			if !hasCP && !rootInitialized {
 				eofInfo, err := parser.InspectTranscriptEOF(filePath)
 				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						incompleteAll = true
+					}
 					continue
 				}
 				d.scan.SetCheckpoint(filePath, spool.FileCheckpoint{
@@ -107,6 +120,7 @@ func (d *Daemon) ScanLogs() int {
 				// Transient read/parse errors (e.g. truncated app_storage.json mid-write):
 				// skip without advancing checkpoint so events are picked up on the next tick.
 				if transientErr {
+					incompleteAll = true
 					continue
 				}
 
@@ -178,6 +192,13 @@ func (d *Daemon) ScanLogs() int {
 				ExpectedTailFingerprint: expectedTailFP,
 			})
 			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					if !hasMarkers && targetKey != "" {
+						markIncomplete(targetKey)
+					} else {
+						incompleteAll = true
+					}
+				}
 				continue
 			}
 
@@ -245,6 +266,7 @@ func (d *Daemon) ScanLogs() int {
 			}
 
 			if abortCheckpoint {
+				incompleteAll = true
 				continue
 			}
 
@@ -289,6 +311,9 @@ func (d *Daemon) ScanLogs() int {
 				}
 			}
 			if enqueueFailed {
+				for _, evTargetKey := range groupOrderForFile {
+					markIncomplete(evTargetKey)
+				}
 				continue
 			}
 
@@ -355,8 +380,9 @@ func (d *Daemon) ScanLogs() int {
 	}
 
 	// P1-6: Record scan completion timestamp BEFORE uploading.
-	// Never advance pendingScannedAt for bindings currently blocked by ErrSpoolFull so
-	// logs_flushed_until cannot advance past blocked unqueued transcript events.
+	// Never advance pendingScannedAt for bindings currently blocked by ErrSpoolFull or
+	// affected by an incomplete source/file scan so logs_flushed_until cannot advance
+	// past blocked or unread transcript events.
 	scannedAt := d.now()
 	d.mu.Lock()
 	for k, gr := range d.groups {
@@ -365,7 +391,9 @@ func (d *Daemon) ScanLogs() int {
 				gr.spoolBlocked = true
 			} else {
 				gr.spoolBlocked = false
-				gr.pendingScannedAt = scannedAt
+				if !incompleteAll && !incompleteBindings[k] {
+					gr.pendingScannedAt = scannedAt
+				}
 			}
 		}
 	}

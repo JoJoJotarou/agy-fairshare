@@ -13,6 +13,7 @@ import { ApiError, hubApi } from '@/api';
 import { useI18n } from '@/i18n';
 import { clearRecentEventsCache } from '@/lib/recentEventsCache';
 import type {
+  AdminCalibrationResponse,
   AdminOverview,
   BreakdownResponse,
   DashboardResponse,
@@ -257,6 +258,17 @@ export function useAdminOverview(groupId: string | null, config?: SWRConfigurati
   );
 }
 
+export function useAdminCalibration(
+  groupId: string | null,
+  config?: SWRConfiguration<AdminCalibrationResponse>,
+) {
+  return useSWR<AdminCalibrationResponse>(
+    groupId ? (['admin-calibration', groupId] as const) : null,
+    ([, gid]: readonly ['admin-calibration', string]) => hubApi.getAdminCalibration(gid),
+    { ...config, refreshWhenHidden: false },
+  );
+}
+
 export function usePersons(enabled: boolean, config?: SWRConfiguration<PersonsListResponse>) {
   return useSWR<PersonsListResponse>(
     enabled ? (['admin-persons'] as const) : null,
@@ -449,6 +461,7 @@ export function useHubWorkspace({
           (key[0] === 'dashboard' ||
             key[0] === 'breakdown' ||
             key[0] === 'admin-overview' ||
+            key[0] === 'admin-calibration' ||
             key[0] === 'admin-persons' ||
             key[0] === 'my-devices' ||
             key[0] === 'my-profile'),
@@ -528,6 +541,9 @@ export function useHubWorkspace({
       tab === 'settings' ||
       tab === 'profile'),
   );
+  const needAdminCalibration = Boolean(
+    gid && canManageGroup && tab === 'settings' && settingsSub === 'rules',
+  );
   const needMyDevices = Boolean(
     gid && !isOperator && (tab === 'overview' || tab === 'my-devices' || tab === 'profile'),
   );
@@ -561,6 +577,9 @@ export function useHubWorkspace({
     errorRetryInterval: 2000,
   });
   const adminQ = useAdminOverview(needAdmin ? gid : null, { refreshInterval: pollMs });
+  const adminCalibrationQ = useAdminCalibration(needAdminCalibration ? gid : null, {
+    refreshInterval: pollMs,
+  });
   const personsQ = usePersons(needPersons);
   const myDevicesQ = useMyDevices(needMyDevices, gid, { refreshInterval: pollMs });
   const myProfileQ = useMyProfile(gid, needMyProfile);
@@ -599,6 +618,7 @@ export function useHubWorkspace({
     dashboardQ.isValidating ||
     breakdownQ.isValidating ||
     adminQ.isValidating ||
+    adminCalibrationQ.isValidating ||
     personsQ.isValidating ||
     myDevicesQ.isValidating ||
     myProfileQ.isValidating;
@@ -609,6 +629,7 @@ export function useHubWorkspace({
       needDashboard ? dashboardQ.mutate() : null,
       needBreakdown ? breakdownQ.mutate() : null,
       needAdmin ? adminQ.mutate() : null,
+      needAdminCalibration ? adminCalibrationQ.mutate() : null,
       needPersons ? personsQ.mutate() : null,
       needMyDevices ? myDevicesQ.mutate() : null,
       needMyProfile ? myProfileQ.mutate() : null,
@@ -619,6 +640,7 @@ export function useHubWorkspace({
     clearRecentEventsCache();
     await Promise.all([
       needAdmin ? adminQ.mutate() : null,
+      needAdminCalibration ? adminCalibrationQ.mutate() : null,
       needPersons ? personsQ.mutate() : null,
       groupsQ.mutate(),
       needMyProfile ? myProfileQ.mutate() : null,
@@ -654,6 +676,7 @@ export function useHubWorkspace({
       groupsQ.mutate(),
       myProfileQ.mutate(),
       needAdmin ? adminQ.mutate() : null,
+      needAdminCalibration ? adminCalibrationQ.mutate() : null,
       needPersons ? personsQ.mutate() : null,
       needDashboard ? dashboardQ.mutate() : null,
       gid
@@ -728,6 +751,7 @@ export function useHubWorkspace({
     breakdownQ,
     breakdownError: breakdownQ.error ?? null,
     adminQ,
+    adminCalibrationQ,
     personsQ,
     myDevicesQ,
     myProfileQ,

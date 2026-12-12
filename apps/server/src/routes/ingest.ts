@@ -732,6 +732,45 @@ export function createIngestRoutes(deps: RouteDeps) {
       return jsonError(c, 400, 'bad_request', 'logs_flushed_until exceeds server_now + 5m');
     }
     const clockSkewMs = Math.round(parseUtcMs(body.client_sent_at) - nowMs);
+    const lastSeenMs = auth.lastSeenAt ? parseUtcMs(auth.lastSeenAt) : 0;
+    const canSkipDeviceUpdate =
+      (body.is_backfill || body.logs_flushed_until <= (auth.logsFlushedUntil ?? '')) &&
+      Number.isFinite(lastSeenMs) &&
+      nowMs - lastSeenMs < 60_000;
+
+    // Fast-path for lightweight live idle watermark heartbeats (events: [], is_backfill: false)
+    if (body.events.length === 0) {
+      if (!canSkipDeviceUpdate) {
+        const hbRes = await buildDeviceHeartbeatStmt(
+          c.env.DB,
+          auth.groupId,
+          auth.deviceId,
+          auth.tokenHash!,
+          nowIso,
+          true,
+          body.logs_flushed_until,
+          body.agent_version,
+          clockSkewMs,
+        ).run();
+        if ((hbRes.meta?.changes ?? 0) === 0) {
+          return jsonError(
+            c,
+            401,
+            'unauthorized',
+            'Device revoked, member removed, or group archived',
+          );
+        }
+      }
+      const resp: IngestBatchResponse = {
+        accepted_count: 0,
+        duplicate_count: 0,
+        ignored_count: 0,
+        rejected: [],
+        server_time_utc: nowIso,
+        clock_skew_ms: clockSkewMs,
+      };
+      return c.json(resp);
+    }
 
     const [groupConfig, modelRates] = await Promise.all([
       getGroupConfig(c.env.DB, auth.groupId),
@@ -852,11 +891,6 @@ export function createIngestRoutes(deps: RouteDeps) {
     }
 
     const deviceGuardBinds = [auth.groupId, auth.deviceId, auth.tokenHash!];
-    const lastSeenMs = auth.lastSeenAt ? parseUtcMs(auth.lastSeenAt) : 0;
-    const canSkipDeviceUpdate =
-      (body.is_backfill || body.logs_flushed_until <= (auth.logsFlushedUntil ?? '')) &&
-      Number.isFinite(lastSeenMs) &&
-      nowMs - lastSeenMs < 60_000;
 
     let pendingHours = Array.from(eventsByHour.keys()).sort();
     let acceptedCount = 0;

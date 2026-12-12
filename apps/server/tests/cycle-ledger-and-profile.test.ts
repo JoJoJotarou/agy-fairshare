@@ -301,12 +301,12 @@ describe('7D Cycle Ledger, Zero-Overlap Breakdown, and Self-Service Profile/Pref
     expect(ledgerRow).toBeDefined();
     const ledger = JSON.parse(ledgerRow!.value_json) as Pool7dCycleLedger;
     expect(ledger.pools.gemini).toEqual([
-      {
+      expect.objectContaining({
         start_at: '2026-12-01T07:00:00Z',
         scheduled_end_at: '2026-12-08T07:00:00Z',
         ended_at: '2026-12-04T14:00:00Z',
         end_reason: 'early_reset',
-      },
+      }),
       {
         start_at: '2026-12-04T14:00:00Z',
         scheduled_end_at: '2026-12-11T14:00:00Z',
@@ -425,14 +425,14 @@ describe('7D Cycle Ledger, Zero-Overlap Breakdown, and Self-Service Profile/Pref
       .get(CYCLE_HISTORY_7D_KEY) as { value_json: string };
     const ledger = JSON.parse(ledgerRow.value_json) as Pool7dCycleLedger;
     expect(ledger.pools.gemini).toEqual([
-      {
+      expect.objectContaining({
         start_at: '2026-12-01T07:00:00Z',
         scheduled_end_at: '2026-12-08T07:00:00Z',
         ended_at: '2026-12-08T07:00:00Z',
         end_reason: 'expired',
-      },
+      }),
       {
-        start_at: '2026-12-08T15:02:00Z',
+        start_at: '2026-12-08T15:00:00Z',
         scheduled_end_at: '2026-12-15T15:02:00Z',
         ended_at: null,
         end_reason: 'active',

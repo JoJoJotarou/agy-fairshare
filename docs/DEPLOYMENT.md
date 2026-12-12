@@ -45,7 +45,7 @@ cp wrangler.jsonc wrangler.local.jsonc
 
 ## 3. 创建 D1 数据库并应用初始迁移
 
-`v0.1.0` 起为干净的初始基线 Schema（[`apps/server/migrations/0001_initial.sql`](../apps/server/migrations/0001_initial.sql)）：
+D1 表结构与增量迁移统一维护在 [`apps/server/migrations/`](../apps/server/migrations/)，按顺序执行以下命令建库并应用全部迁移：
 
 1. 在仓库根目录登录 Cloudflare（首次运行会打开浏览器授权）：
 

@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 326" width="820" height="326" role="img" aria-label="官方周中下调额度：不操作时本周估算为混合值并触发提醒，点重新学习可立即按新额度重算">
+  <defs>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --border: #e4e4e7;
+        --grid: #ececf0;
+        --fg: #18181b;
+        --muted: #52525b;
+        --subtle: #71717a;
+        --blue: #2563eb;
+        --teal: #0d9488;
+        --green: #16a34a;
+        --warn: #d97706;
+        --warn-soft: rgba(217, 119, 6, 0.11);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111113;
+          --border: #27272a;
+          --grid: #232327;
+          --fg: #fafafa;
+          --muted: #a1a1aa;
+          --subtle: #71717a;
+          --blue: #60a5fa;
+          --teal: #2dd4bf;
+          --green: #4ade80;
+          --warn: #fbbf24;
+          --warn-soft: rgba(251, 191, 36, 0.12);
+        }
+      }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif; }
+      .mono { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; }
+      .pulse {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: cutPulse 2.8s ease-in-out infinite;
+      }
+      @keyframes cutPulse {
+        0%, 100% { transform: scale(1); opacity: 0.7; }
+        50% { transform: scale(2.0); opacity: 0; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .pulse { animation: none !important; }
+      }
+    </style>
+  </defs>
+
+  <!-- Card frame -->
+  <rect x="1" y="1" width="818" height="324" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1.2" />
+
+  <!-- Title -->
+  <text x="24" y="32" class="sans" font-size="14" font-weight="700" fill="var(--fg)">场景：官方在第 3 天悄悄把周限从 $2400 下调到 $1800</text>
+
+  <!-- Plot: L=72, R=788, T=58, B=248, y: 1650..2550 (0.2111px/$), x: day 0..7 -->
+  <!-- Y ticks: 2400(89.7), 2200(131.9), 2000(174.1), 1800(216.3) -->
+  <g>
+    <line x1="72" y1="89.7" x2="788" y2="89.7" stroke="var(--grid)" />
+    <text x="62" y="93.7" text-anchor="end" class="mono" font-size="11" fill="var(--subtle)">$2400</text>
+
+    <line x1="72" y1="131.9" x2="788" y2="131.9" stroke="var(--grid)" />
+    <text x="62" y="135.9" text-anchor="end" class="mono" font-size="11" fill="var(--subtle)">$2200</text>
+
+    <line x1="72" y1="174.1" x2="788" y2="174.1" stroke="var(--grid)" />
+    <text x="62" y="178.1" text-anchor="end" class="mono" font-size="11" fill="var(--subtle)">$2000</text>
+
+    <line x1="72" y1="216.3" x2="788" y2="216.3" stroke="var(--grid)" />
+    <text x="62" y="220.3" text-anchor="end" class="mono" font-size="11" fill="var(--subtle)">$1800</text>
+
+    <line x1="72" y1="248" x2="788" y2="248" stroke="var(--border)" />
+
+    <text x="72" y="268" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">周期开始</text>
+    <text x="174.3" y="268" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 1 天</text>
+    <text x="276.6" y="268" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 2 天</text>
+    <text x="378.9" y="268" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 3 天</text>
+    <text x="481.1" y="268" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 4 天</text>
+    <text x="583.4" y="268" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 5 天</text>
+    <text x="685.7" y="268" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 6 天</text>
+    <text x="788" y="268" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 7 天</text>
+  </g>
+
+  <!-- Official cut vertical marker at Day 3 (378.9) -->
+  <line x1="378.9" y1="58" x2="378.9" y2="248" stroke="var(--warn)" stroke-width="1.6" stroke-dasharray="4 3" />
+  <text x="385" y="72" class="sans" font-size="11.5" font-weight="700" fill="var(--warn)">第 3 天：官方下调</text>
+
+  <!-- Alert shaded period starting at Day 4.2 (501.6) -->
+  <rect x="501.6" y="58" width="286.4" height="190" fill="var(--warn-soft)" />
+
+  <!-- True cap step function: $2400 -> $1800 -->
+  <path d="M72,89.7 L378.9,89.7 L378.9,216.3 L788,216.3" fill="none" stroke="var(--green)" stroke-dasharray="5 4" stroke-width="1.6" />
+  <text x="78" y="81" class="sans" font-size="11" fill="var(--green)">原真实额度 $2400</text>
+  <text x="784" y="232" text-anchor="end" class="sans" font-size="11.5" font-weight="600" fill="var(--green)">调整后真实额度 $1800</text>
+
+  <!-- Blended curve (no manual click) -->
+  <path d="M72,89.7 L378.9,89.7 L394.2,97.5 L409.5,104.5 L424.9,110.7 L440.2,116.2 L455.6,121.2 L470.9,125.7 L486.3,129.8 L501.6,133.6 L516.9,137 L532.3,140.2 L547.6,143.1 L563,145.8 L578.3,148.4 L593.7,150.7 L609,152.9 L624.3,154.9 L639.7,156.9 L655,158.7 L670.4,160.4 L685.7,162 L701.1,163.5 L716.4,164.9 L731.7,166.3 L747.1,167.5 L762.4,168.8 L777.8,169.9 L788,170.6" fill="none" stroke="var(--blue)" stroke-width="2.6" />
+  <text x="784" y="151" text-anchor="end" class="sans" font-size="11.5" font-weight="600" fill="var(--blue)">不操作：本周为混合值 ~$2020</text>
+
+  <!-- Relearn click at Day 4.5 (532.3) -->
+  <circle cx="532.3" cy="140.2" r="5" fill="var(--teal)" class="pulse" />
+  <circle cx="532.3" cy="140.2" r="4.5" fill="var(--teal)" />
+  <path d="M532.3,140.2 L542.5,140.2 L552.7,168 L563,184.4 L573.2,196.1 L583.4,202.6 L593.7,206.5 L603.9,208.9 L614.1,210.6 L624.3,211.8 L634.6,212.6 L644.8,213.2 L655,213.7 L665.3,214.1 L675.5,214.4 L685.7,214.6 L695.9,214.8 L706.2,215 L716.4,215.2 L726.6,215.3 L736.9,215.4 L747.1,215.5 L757.3,215.5 L767.5,215.6 L777.8,215.7 L788,215.7" fill="none" stroke="var(--teal)" stroke-width="2.5" stroke-dasharray="6 3" />
+  <text x="540" y="128" class="sans" font-size="11.5" font-weight="700" fill="var(--teal)">点「重新学习」→ 新起点</text>
+  <text x="784" y="205" text-anchor="end" class="sans" font-size="11.5" font-weight="600" fill="var(--teal)">点后：快速收敛至 $1800</text>
+
+  <!-- Alert bar -->
+  <line x1="501.6" y1="242" x2="788" y2="242" stroke="var(--warn)" stroke-width="5" stroke-linecap="round" />
+
+  <!-- Footer -->
+  <text x="24" y="294" class="sans" font-size="11.5" fill="var(--muted)">• 偏离超过 8% 后管理端亮起提醒：若排查确认没有漏采，可点「重新学习」把信任起点挪到当下，立刻甩掉调额前的旧账。</text>
+  <text x="24" y="312" class="sans" font-size="11.5" fill="var(--muted)">• 即使什么都不点，下一周也会自动用新周期数据重新学，完整收敛到 $1800。</text>
+</svg>

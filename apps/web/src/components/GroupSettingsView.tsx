@@ -3,13 +3,16 @@ import { GroupBasicCard } from '@/components/settings/GroupBasicCard';
 import { SurplusSharingCard } from '@/components/settings/SurplusSharingCard';
 import { WindowCapsCard } from '@/components/settings/WindowCapsCard';
 import { useI18n } from '@/i18n';
-import type { GroupConfig, QuotaWindowRecord } from '@/types';
+import type { AdminCalibrationResponse, GroupConfig } from '@/types';
 
 interface GroupSettingsViewProps {
   section: 'rules' | 'general';
   groupId: string;
   groupConfig: GroupConfig;
-  windows: QuotaWindowRecord[];
+  calibration: AdminCalibrationResponse | null;
+  calibrationLoading?: boolean;
+  calibrationError?: unknown;
+  onRetryCalibration?: () => Promise<void>;
   isOperator?: boolean;
   onRefresh: () => Promise<void>;
   onGroupDeleted: () => Promise<void>;
@@ -20,7 +23,10 @@ export function GroupSettingsView({
   section,
   groupId,
   groupConfig,
-  windows,
+  calibration,
+  calibrationLoading = false,
+  calibrationError = null,
+  onRetryCalibration,
   isOperator = true,
   onRefresh,
   onGroupDeleted,
@@ -53,7 +59,10 @@ export function GroupSettingsView({
         section={section}
         groupId={groupId}
         groupConfig={groupConfig}
-        windows={windows}
+        calibration={calibration}
+        calibrationLoading={calibrationLoading}
+        calibrationError={calibrationError}
+        onRetryCalibration={onRetryCalibration}
         onRefresh={onRefresh}
         notify={notify}
       />

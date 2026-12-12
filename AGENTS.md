@@ -66,7 +66,7 @@
   - 部署与运维手册：[docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)
 - **单一契约源**：
   - 前后端共享类型与 Zod 校验：[packages/shared/src/schemas.ts](./packages/shared/src/schemas.ts)、[packages/shared/src/types.ts](./packages/shared/src/types.ts)
-  - D1 数据库表结构与索引：[apps/server/migrations/0001_initial.sql](./apps/server/migrations/0001_initial.sql)（所有热查询必须命中索引，`0 SCAN`）
+  - D1 数据库表结构与索引：[apps/server/migrations/](./apps/server/migrations/)（所有热查询必须命中索引，`0 SCAN`）
 - **不可触碰的红线**：
   - 禁止引入付费 AI Credits 追踪、借用区（Borrowing Zone）或跨周欠债；
   - 禁止写死固定成员人数（必须支持 2~6 人与 `weight >= 0`）；

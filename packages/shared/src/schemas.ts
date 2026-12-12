@@ -335,13 +335,6 @@ export const FairnessConfigSchema = FairnessConfigBaseSchema.refine(
   },
 );
 
-export const CalibrationConfigSchema = z.strictObject({
-  auto_median_samples: z.literal(3),
-  min_drop_pct: z.number().min(2).max(10),
-  quiet_margin_seconds: z.number().int().min(120).max(300),
-  redrift_threshold_pct: z.literal(25),
-});
-
 export const WecomNotifierConfigSchema = z.strictObject({
   enabled: z.boolean(),
   webhook_url: z.string().optional(),
@@ -395,7 +388,6 @@ export const GroupConfigSchema = z.object({
   plan_tier: PlanTierSchema,
   share_mode: ShareModeSchema.optional(),
   fairness: FairnessConfigSchema,
-  calibration: CalibrationConfigSchema,
   retention_days: z.number().int().min(7).max(90),
   notifiers: NotifiersConfigSchema,
 });
@@ -427,11 +419,16 @@ export const IngestBatchRequestSchema = z
     is_backfill: z.boolean(),
     backfill_id: z.string().regex(BACKFILL_ID_RE).nullish(),
     // Validated per-item against UsageEventInputSchema by Server so invalid items land in rejected[]
-    events: z.array(z.unknown()).min(1).max(MAX_INGEST_EVENTS),
+    // Empty array is allowed for live idle watermark heartbeats (is_backfill: false)
+    events: z.array(z.unknown()).max(MAX_INGEST_EVENTS),
   })
   .refine((d) => !d.backfill_id || d.is_backfill, {
     message: 'backfill_id is only allowed when is_backfill is true',
     path: ['backfill_id'],
+  })
+  .refine((d) => !d.is_backfill || d.events.length >= 1, {
+    message: 'events must contain at least 1 item when is_backfill is true',
+    path: ['events'],
   });
 
 export const QuotaAnchorItemSchema = z.strictObject({
@@ -589,14 +586,6 @@ export const UpdateSharesInputSchema = z.discriminatedUnion('mode', [
   }),
 ]);
 
-export const OverrideWindowCapInputSchema = z.object({
-  pool_id: PoolIdSchema,
-  window_type: WindowTypeSchema,
-  cap_usd: z.number().positive().optional(),
-  reset_accounting_now: z.boolean().optional(),
-  trigger_auto_recalibrate: z.boolean().optional(),
-});
-
 export const IssueEnrollCodeInputSchema = z.object({
   ttl_minutes: z.number().min(1).max(1440).optional(),
 });
@@ -627,4 +616,98 @@ export const RecentEventsResponseSchema = z.object({
   events: z.array(RecentEventItemSchema),
   next_cursor: z.string().nullable(),
   has_more: z.boolean(),
+});
+
+// ---------------------------------------------------------------------------
+// Calibration v3 Admin API Response Schemas (D10)
+// ---------------------------------------------------------------------------
+
+export const CalibrationPriorSourceSchema = z.enum(['prev_cycle', 'preset']);
+
+export const CalibrationCurrentSchema = z.object({
+  cap_usd: z.number().positive(),
+  rel_sd: z.number().positive(),
+  prior_cap_usd: z.number().positive(),
+  prior_rel_sd: z.number().positive(),
+  prior_source: CalibrationPriorSourceSchema,
+  trust_start_at: UtcIsoSchema.nullable(),
+  p_trust_pct: z.number().min(0).max(100).nullable(),
+  p_now_pct: z.number().min(0).max(100).nullable(),
+  u_pre_usd: z.number().min(0),
+  u_post_usd: z.number().min(0),
+  u_post_received_usd: z.number().min(0),
+  p_post_pct: z.number().min(0).max(100),
+  observation_valid: z.boolean(),
+  delta_pp: z.number().positive(),
+  cycle_start_at: UtcIsoSchema.nullable(),
+  cycle_end_at: UtcIsoSchema.nullable(),
+  coarse_granularity_warning: z.boolean(),
+  inferred_step_pp: z.number().positive().nullable(),
+});
+
+export const CalibrationGapsSchema = z.object({
+  pre_trust_gap_pct: z.number().min(0).max(100).nullable(),
+  syncing_pct: z.number().min(0).max(100).nullable(),
+  not_joined_count: z.number().int().min(0),
+});
+
+export const CalibrationAlertSchema = z.object({
+  active: z.boolean(),
+  deviation_pct: z.number().nullable(),
+  prev_cap_usd: z.number().positive().nullable(),
+});
+
+export const CalibrationPointSchema = z.object({
+  point_at: UtcIsoSchema,
+  cap_usd: z.number().positive(),
+  rel_sd: z.number().positive(),
+  p_used_pct: z.number().min(0).max(100),
+  p_post_pct: z.number().min(0).max(100),
+  u_post_usd: z.number().min(0),
+  syncing_pct: z.number().min(0).max(100).nullable(),
+  pre_trust_gap_pct: z.number().min(0).max(100).nullable(),
+  alert: z.boolean(),
+  not_joined_count: z.number().int().min(0),
+});
+
+export const CalibrationCycleRecordSchema = z.object({
+  cycle_start_at: UtcIsoSchema,
+  cycle_end_at: UtcIsoSchema.nullable(),
+  trust_start_at: UtcIsoSchema.nullable(),
+  p_trust_pct: z.number().min(0).max(100).nullable(),
+  prior_cap_usd: z.number().positive(),
+  prior_rel_sd: z.number().positive(),
+  prior_source: CalibrationPriorSourceSchema,
+  cap_usd: z.number().positive(),
+  rel_sd: z.number().positive(),
+  u_post_usd: z.number().min(0),
+  p_post_pct: z.number().min(0).max(100),
+  pre_trust_gap_pct: z.number().min(0).max(100).nullable(),
+  deviation_pct: z.number().nullable(),
+  finalized_at: UtcIsoSchema,
+});
+
+export const CalibrationWindowDetailSchema = z.object({
+  pool_id: PoolIdSchema,
+  window_type: WindowTypeSchema,
+  current: CalibrationCurrentSchema,
+  gaps: CalibrationGapsSchema,
+  alert: CalibrationAlertSchema,
+  points: z.array(CalibrationPointSchema),
+  cycles: z.array(CalibrationCycleRecordSchema),
+});
+
+export const AdminCalibrationResponseSchema = z.object({
+  group_id: z.string(),
+  server_time_utc: UtcIsoSchema,
+  pools: z.object({
+    gemini: z.object({
+      w5h: CalibrationWindowDetailSchema,
+      w7d: CalibrationWindowDetailSchema,
+    }),
+    '3p': z.object({
+      w5h: CalibrationWindowDetailSchema,
+      w7d: CalibrationWindowDetailSchema,
+    }),
+  }),
 });

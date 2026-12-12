@@ -1,6 +1,7 @@
 import { MAX_FAMILY_MEMBERS, MAX_INVITED_MEMBERS } from '@agy-fairshare/shared';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
+import { STATE_CACHE_ADMIN_LOOKUP_VERSION } from '../src/state.js';
 import { buildInitGroupStatements } from '../src/state.js';
 import type { Env } from '../src/types.js';
 import { SqliteD1Mock } from './d1Mock.js';
@@ -1170,7 +1171,7 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
       )
       .get() as { value_json: string };
     const cached = JSON.parse(kvRow.value_json) as Record<string, unknown>;
-    expect(cached.admin_lookup_version).toBe(2);
+    expect(cached.admin_lookup_version).toBe(STATE_CACHE_ADMIN_LOOKUP_VERSION);
     expect(cached.admin_user_id).toBe('mgr');
 
     // Simulate pre-deploy stale cache: admin_user_id = null, missing admin_lookup_version, valid_until in future
@@ -1183,7 +1184,7 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
       )
       .run(JSON.stringify(cached));
 
-    // Read must treat stale cache as a miss, recompute admin_user_id='mgr', and tag admin_lookup_version=2
+    // Read must treat stale cache as a miss, recompute admin_user_id='mgr', and tag current admin_lookup_version
     const stateAfter = await req('/v1/state?group_id=grp-p24', { bearer: ADMIN_TOKEN });
     expect(stateAfter.status).toBe(200);
     expect(await stateAfter.json()).toMatchObject({ user_id: 'mgr' });
@@ -1195,7 +1196,7 @@ describe('v2.2 Full CRUD, Share Allocation, Member Self-Service & Global Rates',
       .get() as { value_json: string };
     expect(JSON.parse(kvAfter.value_json)).toMatchObject({
       admin_user_id: 'mgr',
-      admin_lookup_version: 2,
+      admin_lookup_version: STATE_CACHE_ADMIN_LOOKUP_VERSION,
     });
   });
 });

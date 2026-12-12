@@ -1,7 +1,7 @@
 import {
-  capSourceLabel,
   computeGroupLoggedSpendUsd,
   formatShareHeadline,
+  resolveMemberGapDisplay,
   stateBadge,
   type Tone,
   toneBarClass,
@@ -10,7 +10,6 @@ import {
 } from '@/components/overview/overviewHelpers';
 import { InfoTip } from '@/components/shared/AppPrimitives';
 import { SEG_COLORS } from '@/components/shared/TokenStats';
-import { Badge } from '@/components/ui/badge';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
@@ -66,10 +65,15 @@ export function HeroQuotaCard({
     win === '5h' &&
     w7dSnap.remaining_reason === 'pool_squeezed' &&
     activeSnap.user_remaining_quota_usd <= w7dSnap.user_remaining_quota_usd + 0.02;
-  const basisSnap = is5hCappedBy7d ? w7dSnap : activeSnap;
-  const hasUncertainBasis =
-    (basisSnap.unexplained_pct !== null && basisSnap.unexplained_pct >= 5) ||
-    basisSnap.cap_source === 'preset';
+  const activeGap = resolveMemberGapDisplay(activeSnap);
+  const basisGap = is5hCappedBy7d ? resolveMemberGapDisplay(w7dSnap) : activeGap;
+  const hasUncertainBasis = basisGap.isMaterialGap;
+  const notJoinedText =
+    activeGap.mode === 'not_joined'
+      ? activeGap.notJoinedCount === 1
+        ? t('overview.hero.gapNotJoinedOne')
+        : t('overview.hero.gapNotJoined', { count: activeGap.notJoinedCount })
+      : null;
   const poolSqueezedNoteKey = is5hCappedBy7d
     ? hasUncertainBasis
       ? 'overview.hero.notePoolSqueezed5hUncertain'
@@ -222,7 +226,6 @@ export function HeroQuotaCard({
                     })
                   : t('overview.hero.poolCapEstimate', { cap: formatUsd(activeSnap.cap_usd) })}
               </span>
-              <Badge variant="muted">{capSourceLabel(t, activeSnap.cap_source)}</Badge>
               <InfoTip
                 content={t('overview.pool.capTip')}
                 label={t('overview.pool.capTipLabel')}
@@ -261,23 +264,65 @@ export function HeroQuotaCard({
                 </Tooltip>
               );
             })}
-            {activeSnap.unexplained_pct !== null && activeSnap.unexplained_pct > 0.4 && (
+            {activeGap.mode === 'not_joined' && activeGap.barPct > 0 && notJoinedText && (
               <Tooltip>
                 <TooltipTrigger
                   render={
                     <div
                       tabIndex={0}
-                      aria-label={t('overview.hero.unexplained', {
-                        pct: activeSnap.unexplained_pct.toFixed(1),
-                      })}
+                      aria-label={notJoinedText}
                       className="bg-unexplained-stripe h-full transition-[width] duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-1 motion-reduce:transition-none"
-                      style={{ width: `${Math.min(100, activeSnap.unexplained_pct)}%` }}
+                      style={{ width: `${Math.min(100, activeGap.barPct)}%`, minWidth: '3px' }}
+                    />
+                  }
+                />
+                <TooltipContent>{notJoinedText}</TooltipContent>
+              </Tooltip>
+            )}
+            {activeGap.mode === 'split' && activeGap.preTrustGapPct > 0 && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <div
+                      tabIndex={0}
+                      aria-label={t('overview.hero.gapPreTrustSeg', {
+                        pct: activeGap.preTrustGapPct.toFixed(1),
+                      })}
+                      className="h-full bg-warning/80 transition-[width] duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-1 motion-reduce:transition-none"
+                      style={{
+                        width: `${Math.min(100, activeGap.preTrustGapPct)}%`,
+                        minWidth: '3px',
+                      }}
                     />
                   }
                 />
                 <TooltipContent>
-                  {t('overview.hero.unexplained', {
-                    pct: activeSnap.unexplained_pct.toFixed(1),
+                  {t('overview.hero.gapPreTrustSeg', {
+                    pct: activeGap.preTrustGapPct.toFixed(1),
+                  })}
+                </TooltipContent>
+              </Tooltip>
+            )}
+            {activeGap.mode === 'split' && activeGap.syncingPct > 0 && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <div
+                      tabIndex={0}
+                      aria-label={t('overview.hero.gapSyncingSeg', {
+                        pct: activeGap.syncingPct.toFixed(1),
+                      })}
+                      className="bg-syncing-stripe h-full transition-[width] duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-1 motion-reduce:transition-none"
+                      style={{
+                        width: `${Math.min(100, activeGap.syncingPct)}%`,
+                        minWidth: '3px',
+                      }}
+                    />
+                  }
+                />
+                <TooltipContent>
+                  {t('overview.hero.gapSyncingSeg', {
+                    pct: activeGap.syncingPct.toFixed(1),
                   })}
                 </TooltipContent>
               </Tooltip>
@@ -298,11 +343,24 @@ export function HeroQuotaCard({
                 </span>
               );
             })}
-            {activeSnap.unexplained_pct !== null && activeSnap.unexplained_pct > 0.4 && (
+            {activeGap.mode === 'not_joined' && notJoinedText && (
+              <span className="inline-flex items-center gap-1.5 text-warning">
+                <span className="size-2 shrink-0 rounded-full bg-warning opacity-80" />
+                <span>{notJoinedText}</span>
+              </span>
+            )}
+            {activeGap.mode === 'split' && activeGap.preTrustGapPct > 0 && (
               <span className="inline-flex items-center gap-1.5">
-                <span className="size-2 shrink-0 rounded-full bg-warning opacity-75" />
-                <span>{t('overview.hero.unexplainedLegend')}</span>
-                <span className="text-warning">{activeSnap.unexplained_pct.toFixed(1)}%</span>
+                <span className="size-2 shrink-0 rounded-full bg-warning opacity-80" />
+                <span>{t('overview.hero.gapPreTrustLabel')}</span>
+                <span className="text-warning">{activeGap.preTrustGapPct.toFixed(1)}%</span>
+              </span>
+            )}
+            {activeGap.mode === 'split' && activeGap.syncingPct > 0 && (
+              <span className="inline-flex items-center gap-1.5">
+                <span className="bg-syncing-stripe size-2 shrink-0 rounded-full" />
+                <span>{t('overview.hero.gapSyncingLabel')}</span>
+                <span className="text-info">{activeGap.syncingPct.toFixed(1)}%</span>
               </span>
             )}
             <span className="inline-flex items-center gap-1.5">
@@ -321,23 +379,26 @@ export function HeroQuotaCard({
           </div>
           <div className="flex flex-col gap-0.5">
             <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-              <span>{t('overview.hero.unexplainedDelta')}</span>
+              <span>{t('overview.hero.gapStatLabel')}</span>
               <InfoTip
-                content={t('overview.hero.unexplainedTip')}
-                label={t('overview.hero.unexplainedTipLabel')}
+                content={t('overview.hero.gapStatTip')}
+                label={t('overview.hero.gapStatTipLabel')}
               />
             </span>
             <span
               className={cn(
                 'text-sm font-semibold',
-                activeSnap.unexplained_pct !== null && activeSnap.unexplained_pct > 15
+                activeGap.mode === 'not_joined' ||
+                  (activeGap.mode === 'split' && activeGap.totalGapPct > 15)
                   ? 'text-warning'
                   : 'text-foreground',
               )}
             >
-              {activeSnap.unexplained_pct === null
-                ? '—'
-                : `${activeSnap.unexplained_pct.toFixed(1)}%`}
+              {activeGap.mode === 'not_joined' && notJoinedText
+                ? notJoinedText
+                : activeGap.mode === 'split'
+                  ? `${activeGap.totalGapPct.toFixed(1)}%`
+                  : '—'}
             </span>
           </div>
           {win === '7d' ? (

@@ -1664,7 +1664,7 @@ export async function runInstantUserAlerts(
       .all<Pick<MemberDbRow, 'user_id' | 'display_name' | 'status' | 'share_weight'>>(),
     db
       .prepare(
-        `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+        `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
          FROM quota_windows
          WHERE group_id = ?`,
       )
@@ -2154,7 +2154,7 @@ export async function runPoolLowAlerts(
   const [windowsRes, existingAlertsRes] = await Promise.all([
     db
       .prepare(
-        `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+        `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
          FROM quota_windows
          WHERE group_id = ?`,
       )

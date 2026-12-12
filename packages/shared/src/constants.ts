@@ -107,7 +107,6 @@ export const CLIENT_APP_LABELS: Record<ClientApp, string> = {
 const CAP_SOURCE_LABELS: Record<string, string> = {
   preset: '预设估算',
   auto_median: '校准估算',
-  admin_override: '手动基准',
 };
 
 export function formatCapSource(src: string): string {
@@ -306,12 +305,6 @@ export function createDefaultGroupConfig(
       overspend_step_pct: 3,
       overspend_repeat_minutes: 10,
       state_cache_seconds: 900,
-    },
-    calibration: {
-      auto_median_samples: 3,
-      min_drop_pct: 2.0,
-      quiet_margin_seconds: 120,
-      redrift_threshold_pct: 25,
     },
     retention_days: 30,
     notifiers: {

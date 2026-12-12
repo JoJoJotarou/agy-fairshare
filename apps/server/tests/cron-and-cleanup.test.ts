@@ -1,6 +1,9 @@
 import { NotificationEventSchema } from '@agy-fairshare/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runScheduledCleanup } from '../src/app.js';
+import { cal3KvKey, deserializeCalV3State } from '../src/calEstimator.js';
+import { CRON_CAL_FINALIZE_CURSOR_KEY } from '../src/calibration.js';
+import { CYCLE_HISTORY_5H_KEY, parsePool5hCycleLedger } from '../src/cycleHistory.js';
 import { createDefaultGroupConfig, groupNotifierEnvPrefix, toUtcIso } from '../src/defaults.js';
 import {
   buildAlertDedupeKey,
@@ -192,6 +195,289 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
       .prepare(`SELECT COUNT(*) AS cnt FROM usage_rollups WHERE group_id = 'short-ret'`)
       .get() as { cnt: number };
     expect(shortRollRem.cnt).toBe(0);
+  });
+
+  it('Cron reserves finalization budget and rotates cursor so 10 active groups with cleanup backlog all finalize within bounded runs', async () => {
+    const groupIds = Array.from({ length: 10 }, (_, i) => `grp-${String(i + 1).padStart(2, '0')}`);
+    const t0 = Date.parse('2026-12-01T10:00:00Z');
+    h.setNowMs(t0);
+
+    for (let idx = 0; idx < groupIds.length; idx++) {
+      const gid = groupIds[idx]!;
+      const token = await h.createGroupAndDevice(gid, 'ultra_5x');
+
+      // Seed expired segments (>30d old) so cleanup has real work on every group
+      insertTestSegment(h.db, {
+        groupId: gid,
+        userId: 'alice',
+        deviceId: `${gid}-dev`,
+        batchId: `${gid}-dev:old`,
+        ingestedAt: '2026-10-01T00:00:00Z',
+        events: [
+          {
+            eventId: makeEventId(70_000 + idx),
+            eventTs: '2026-10-01T00:00:00Z',
+            model: 'gemini-4-neon',
+            poolId: 'gemini',
+            apiUsd: 1.0,
+            quotaUsd: 1.0,
+          },
+        ],
+      });
+
+      // Establish initial v2 baseline at 10:05 (100% remaining), then $80 spend at 12:00 -> 60% at 12:55 (true cap $200)
+      h.setNowMs(Date.parse('2026-12-01T10:05:00Z'));
+      await h.req('/v1/anchor', {
+        method: 'POST',
+        bearer: token,
+        body: JSON.stringify({
+          schema_version: '2.1.0',
+          logs_flushed_until: '2026-12-01T10:05:00Z',
+          anchors: [
+            {
+              pool_id: 'gemini',
+              window_type: '5h',
+              remaining_pct: 100.0,
+              reset_at: '2026-12-01T15:00:00Z',
+              observed_at: '2026-12-01T10:05:00Z',
+              source: 't3_cache',
+              account_verified: true,
+            },
+          ],
+        }),
+      });
+
+      // Seed closed 5h cycle [10:00, 15:00] with $80 spend at P=40pp -> true cap $200
+      insertTestSegment(h.db, {
+        groupId: gid,
+        userId: 'alice',
+        deviceId: `${gid}-dev`,
+        batchId: `${gid}-dev:c1`,
+        ingestedAt: '2026-12-01T12:00:00Z',
+        events: [
+          {
+            eventId: makeEventId(80_000 + idx),
+            eventTs: '2026-12-01T12:00:00Z',
+            model: 'gemini-4-neon',
+            poolId: 'gemini',
+            apiUsd: 80.0,
+            quotaUsd: 80.0,
+          },
+        ],
+      });
+
+      h.setNowMs(Date.parse('2026-12-01T13:00:00Z'));
+      await h.req('/v1/anchor', {
+        method: 'POST',
+        bearer: token,
+        body: JSON.stringify({
+          schema_version: '2.1.0',
+          logs_flushed_until: '2026-12-01T13:00:00Z',
+          anchors: [
+            {
+              pool_id: 'gemini',
+              window_type: '5h',
+              remaining_pct: 60.0,
+              reset_at: '2026-12-01T15:00:00Z',
+              observed_at: '2026-12-01T12:55:00Z',
+              source: 't3_cache',
+              account_verified: true,
+            },
+          ],
+        }),
+      });
+
+      // Roll over at 15:10 while device logs are still behind 15:00 (14:55) so Cycle 1 stays pending
+      h.setNowMs(Date.parse('2026-12-01T15:10:00Z'));
+      await h.req('/v1/anchor', {
+        method: 'POST',
+        bearer: token,
+        body: JSON.stringify({
+          schema_version: '2.1.0',
+          logs_flushed_until: '2026-12-01T14:55:00Z',
+          anchors: [
+            {
+              pool_id: 'gemini',
+              window_type: '5h',
+              remaining_pct: 100.0,
+              reset_at: '2026-12-01T20:10:00Z',
+              observed_at: '2026-12-01T15:10:00Z',
+              source: 't3_cache',
+              account_verified: true,
+            },
+          ],
+        }),
+      });
+      // Advance device flush watermark past cycle end (15:00 + 2m) so cron can finalize each group
+      h.db.sqlite
+        .prepare(
+          `UPDATE devices SET logs_flushed_until = '2026-12-01T15:05:00Z'
+           WHERE group_id = ?`,
+        )
+        .run(gid);
+      h.setNowMs(t0);
+    }
+
+    // Run cron after 24h grace: every run must stay <= 40 D1 calls, never starve finalization,
+    // persist the rotating cursor, and finalize all 10 groups within <= 10 runs.
+    const cronMs = Date.parse('2026-12-02T16:00:00Z');
+    let totalFinalized = 0;
+    let totalPruned = 0;
+    let sawCursor = false;
+
+    for (let run = 0; run < 10; run++) {
+      h.db.queryCount = 0;
+      const stats = await runScheduledCleanup(h.db, cronMs + run * 60_000);
+      expect(h.db.queryCount).toBeLessThanOrEqual(40);
+      expect(stats.d1_calls).toBeLessThanOrEqual(40);
+      totalFinalized += stats.finalized_cal_cycles;
+      totalPruned += stats.pruned_events;
+      if (run === 0) {
+        expect(stats.finalized_cal_cycles).toBeGreaterThanOrEqual(1);
+        const cursorRow = h.db.sqlite
+          .prepare(`SELECT value_json FROM global_kv WHERE key = ?`)
+          .get(CRON_CAL_FINALIZE_CURSOR_KEY) as { value_json: string } | undefined;
+        expect(cursorRow).toBeDefined();
+        sawCursor = true;
+      }
+    }
+
+    expect(sawCursor).toBe(true);
+    expect(totalFinalized).toBe(10);
+    expect(totalPruned).toBe(10);
+
+    for (const gid of groupIds) {
+      const ledger = parsePool5hCycleLedger(
+        (
+          h.db.sqlite
+            .prepare(`SELECT value_json FROM config_kv WHERE group_id = ? AND key = ?`)
+            .get(gid, CYCLE_HISTORY_5H_KEY) as { value_json: string }
+        ).value_json,
+      );
+      expect(ledger.pools.gemini[0]?.cal_finalized).toBe(true);
+      const cal = deserializeCalV3State(
+        (
+          h.db.sqlite
+            .prepare(`SELECT value_json FROM config_kv WHERE group_id = ? AND key = ?`)
+            .get(gid, cal3KvKey('gemini', '5h')) as { value_json: string }
+        ).value_json,
+        '5h',
+      );
+      expect(cal.prev_final_cap_usd).toBeCloseTo(200, 0);
+      const finalizedRow = h.db.sqlite
+        .prepare(
+          `SELECT cap_usd, finalized_at FROM cap_cycles
+           WHERE group_id = ? AND pool_id = 'gemini' AND window_type = '5h' AND finalized_at IS NOT NULL`,
+        )
+        .get(gid) as { cap_usd: number; finalized_at: string } | undefined;
+      expect(finalizedRow).toBeDefined();
+      expect(finalizedRow!.cap_usd).toBeCloseTo(200, 0);
+    }
+  });
+
+  it('Cron enforces PK-prefix retention on cap_points (7d 8 cycles, 5h 48h), cap_cycles (7d 400d, 5h 14d), and cleans legacy cal:*/cal2:* keys', async () => {
+    await h.seedGroupWithMembers('home-ultra');
+    const nowIso = '2026-12-07T14:30:00Z';
+    h.setNowMs(Date.parse(nowIso));
+
+    // Seed old and recent cap_cycles + cap_points rows for both 7d and 5h
+    const insertCycle = h.db.sqlite.prepare(
+      `INSERT INTO cap_cycles (
+         group_id, pool_id, window_type, cycle_start_at, cycle_end_at, trust_start_at, p_trust_pct,
+         prior_cap_usd, prior_rel_sd, prior_source, cap_usd, rel_sd, u_post_usd, p_post_pct,
+         pre_trust_gap_pct, deviation_pct, finalized_at, updated_at
+       ) VALUES ('home-ultra', 'gemini', ?, ?, ?, NULL, NULL, 1000, 0.5, 'preset', 1000, 0.1, 100, 10, 0, 0, ?, ?)`,
+    );
+    // 7d cycles: >400d old (pruned) vs 300d old (kept)
+    insertCycle.run(
+      '7d',
+      '2025-10-01T00:00:00Z',
+      '2025-10-08T00:00:00Z',
+      '2025-10-09T00:00:00Z',
+      nowIso,
+    );
+    insertCycle.run(
+      '7d',
+      '2026-02-15T00:00:00Z',
+      '2026-02-22T00:00:00Z',
+      '2026-02-23T00:00:00Z',
+      nowIso,
+    );
+    // 5h cycles: >14d old (pruned) vs 5d old (kept)
+    insertCycle.run(
+      '5h',
+      '2026-11-20T00:00:00Z',
+      '2026-11-20T05:00:00Z',
+      '2026-11-21T05:00:00Z',
+      nowIso,
+    );
+    insertCycle.run(
+      '5h',
+      '2026-12-02T10:00:00Z',
+      '2026-12-02T15:00:00Z',
+      '2026-12-03T15:00:00Z',
+      nowIso,
+    );
+
+    const insertPoint = h.db.sqlite.prepare(
+      `INSERT INTO cap_points (
+         group_id, pool_id, window_type, cycle_start_at, point_at,
+         cap_usd, rel_sd, p_used_pct, p_post_pct, u_post_usd,
+         syncing_pct, pre_trust_gap_pct, alert, not_joined_count
+       ) VALUES ('home-ultra', 'gemini', ?, ?, ?, 1000, 0.1, 10, 10, 100, 0, 0, 0, 0)`,
+    );
+    // 7d points: >8 cycles (60d old -> pruned) vs 4 cycles (28d old -> kept)
+    insertPoint.run('7d', '2026-10-01T00:00:00Z', '2026-10-01T01:00:00Z');
+    insertPoint.run('7d', '2026-11-10T00:00:00Z', '2026-11-10T01:00:00Z');
+    // 5h points: >48h old (pruned) vs 12h old (kept)
+    insertPoint.run('5h', '2026-12-05T00:00:00Z', '2026-12-05T00:10:00Z');
+    insertPoint.run('5h', '2026-12-07T02:00:00Z', '2026-12-07T02:10:00Z');
+
+    // Seed legacy cal:* and cal2:* keys alongside active cal3:* key
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         VALUES ('home-ultra', 'cal:gemini:5h', '{"legacy":1}', ?),
+                ('home-ultra', 'cal2:gemini:5h', '{"version":2}', ?),
+                ('home-ultra', 'cal2:gemini:rho', '{"n":3}', ?),
+                ('home-ultra', 'cal2:roster_changed_at', '{"updated_at":"2026-12-01T00:00:00Z"}', ?),
+                ('home-ultra', 'cal3:gemini:5h', '{"version":3,"rev":1}', ?)`,
+      )
+      .run(nowIso, nowIso, nowIso, nowIso, nowIso);
+
+    h.db.queryCount = 0;
+    const stats = await runScheduledCleanup(h.db, h.getNowMs());
+    expect(stats.d1_calls).toBeLessThanOrEqual(40);
+    expect(h.db.queryCount).toBeLessThanOrEqual(40);
+    expect(stats.pruned_legacy_cal_keys).toBe(4);
+    expect(stats.pruned_cap_points).toBe(2);
+    expect(stats.pruned_cap_cycles).toBe(2);
+
+    // Active cal3:* preserved; legacy cal:* and cal2:* removed
+    expect(h.hasKv('home-ultra', 'cal3:gemini:5h')).toBe(true);
+    expect(h.hasKv('home-ultra', 'cal2:gemini:5h')).toBe(false);
+    expect(h.hasKv('home-ultra', 'cal2:gemini:rho')).toBe(false);
+    expect(h.hasKv('home-ultra', 'cal:gemini:5h')).toBe(false);
+
+    // Recent rows survived
+    const remCycles = h.db.sqlite
+      .prepare(
+        `SELECT window_type, cycle_start_at FROM cap_cycles WHERE group_id = 'home-ultra' ORDER BY window_type, cycle_start_at`,
+      )
+      .all() as Array<{ window_type: string; cycle_start_at: string }>;
+    expect(remCycles).toEqual([
+      { window_type: '5h', cycle_start_at: '2026-12-02T10:00:00Z' },
+      { window_type: '7d', cycle_start_at: '2026-02-15T00:00:00Z' },
+    ]);
+    const remPoints = h.db.sqlite
+      .prepare(
+        `SELECT window_type, cycle_start_at FROM cap_points WHERE group_id = 'home-ultra' ORDER BY window_type, cycle_start_at`,
+      )
+      .all() as Array<{ window_type: string; cycle_start_at: string }>;
+    expect(remPoints).toEqual([
+      { window_type: '5h', cycle_start_at: '2026-12-07T02:00:00Z' },
+      { window_type: '7d', cycle_start_at: '2026-11-10T00:00:00Z' },
+    ]);
   });
 
   it('hard-deleting a member cleans up alert:<uid>:* in config_kv', async () => {
@@ -769,36 +1055,36 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
       expect(r.status).toBe(200);
     };
 
-    // Initial anchor at T + 30s -> pool_low fires (1); ingest 80% -> WARN_80 fires (2)
-    await postAnchor(45, t0 + 30_000);
+    // Initial anchor at T + 30s (remaining 20%, consistent with $24 / $30 preset = 80% used) -> pool_low fires (1); ingest 80% -> WARN_80 fires (2)
+    await postAnchor(20, t0 + 30_000);
     expect(h.webhooks).toHaveLength(1);
     await postIngest(100, 1_600_000);
     expect(h.webhooks).toHaveLength(2);
 
     // Backward jitter (+30s -> 0s -> -35s) MUST NOT re-fire pool_low or WARN_80
     h.advanceNowMs(30_000);
-    await postAnchor(44, t0);
+    await postAnchor(19, t0);
     await postIngest(101, 20_000);
     expect(h.webhooks).toHaveLength(2);
 
     h.advanceNowMs(30_000);
-    await postAnchor(43, t0 - 35_000);
+    await postAnchor(18, t0 - 35_000);
     await postIngest(102, 20_000);
     expect(h.webhooks).toHaveLength(2);
 
     // Cumulative forward drift (0s -> +40s -> +80s), including skipped ingest at +40s, MUST NOT re-fire
     h.advanceNowMs(30_000);
-    await postAnchor(42, t0);
+    await postAnchor(17, t0);
     h.advanceNowMs(30_000);
-    await postAnchor(41, t0 + 40_000);
+    await postAnchor(16, t0 + 40_000);
     h.advanceNowMs(30_000);
-    await postAnchor(40, t0 + 80_000);
+    await postAnchor(15, t0 + 80_000);
     await postIngest(103, 20_000);
     expect(h.webhooks).toHaveLength(2);
 
     // True rollover (T -> T + 5h) MUST fire both pool_low and personal alerts again
     h.advanceNowMs(5 * 3600_000);
-    await postAnchor(45, t0 + 5 * 3600_000);
+    await postAnchor(20, t0 + 5 * 3600_000);
     expect(h.webhooks).toHaveLength(3);
     await postIngest(104, 1_600_000);
     expect(h.webhooks).toHaveLength(4);

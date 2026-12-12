@@ -1,3 +1,5 @@
+import { computeGapBreakdown, computeGroupReadyAt, PRIOR_PRESET_REL_SD } from './calEstimator.js';
+import type { CapCycleDbRow } from './calibration.js';
 import {
   buildPool7dCycleTimeline,
   CYCLE_DURATION_MS,
@@ -9,6 +11,7 @@ import {
   type ResolvedPoolCycleSlot,
 } from './cycleHistory.js';
 import {
+  SQL_CAP_CYCLES_LATEST_ONE,
   SQL_CONFIG_KV_INVALIDATE_ALL_CACHES,
   SQL_CONFIG_KV_INVALIDATE_STATE_AND_7D,
   SQL_CONFIG_KV_KEY_AND_STATE_VERSION,
@@ -43,6 +46,7 @@ import {
   type BreakdownPoolQueryPlan,
   parseSegmentEvents,
   queryBreakdownWindow,
+  queryCalibrationWindowUsage,
   queryDualWindowPoolTotals,
 } from './storage/usageStore.js';
 import type {
@@ -63,7 +67,7 @@ import type {
   WindowSnapshot,
 } from './types.js';
 
-export const STATE_CACHE_ADMIN_LOOKUP_VERSION = 2;
+export const STATE_CACHE_ADMIN_LOOKUP_VERSION = 4;
 
 export interface CachedGroupState {
   schema_version: string;
@@ -160,10 +164,6 @@ export async function getGroupConfig(
         typeof rawFairness?.state_cache_seconds === 'number'
           ? rawFairness.state_cache_seconds
           : defaults.fairness.state_cache_seconds,
-    },
-    calibration: {
-      ...defaults.calibration,
-      ...raw.calibration,
     },
     retention_days:
       typeof raw.retention_days === 'number' ? raw.retention_days : defaults.retention_days,
@@ -293,14 +293,14 @@ export function buildInitGroupStatements(
         db
           .prepare(
             `INSERT INTO quota_windows (
-               group_id, pool_id, window_type, cap_usd, cap_source, remaining_pct,
+               group_id, pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct,
                reset_at, accounting_started_at, source, observed_at, updated_at
              )
-             SELECT ?, ?, ?, ?, 'preset', NULL, NULL, NULL, NULL, NULL, ?
+             SELECT ?, ?, ?, ?, 'preset', ?, NULL, NULL, NULL, NULL, NULL, ?
              FROM (SELECT 1)
              WHERE 1 = 1${guardSql}`,
           )
-          .bind(groupId, pool, win, preset[pool][win], nowIso, ...guardBinds),
+          .bind(groupId, pool, win, preset[pool][win], PRIOR_PRESET_REL_SD, nowIso, ...guardBinds),
       );
     }
   }
@@ -396,7 +396,7 @@ export async function getOrComputeGroupState(
 
     const normalizedTier = normalizePlanTier(groupRow.plan_tier);
 
-    const [membersRes, devicesRes, windowsRes, groupConfig] = await Promise.all([
+    const [membersRes, devicesRes, windowsRes, groupConfig, liveCyclesBatch] = await Promise.all([
       db
         .prepare(
           `SELECT group_id, user_id, person_id, display_name, google_email, role, status, share_weight, joined_at, created_at
@@ -406,20 +406,28 @@ export async function getOrComputeGroupState(
         )
         .bind(groupId)
         .all<MemberDbRow>(),
-      // Q7: covering index active_devices_health
-      db
-        .prepare(SQL_Q7_ACTIVE_DEVICES_HEALTH)
-        .bind(groupId)
-        .all<{ user_id: string; last_seen_at: string; logs_flushed_until: string }>(),
+      // Q7: covering index active_devices_health (includes enrolled_at for D2 readiness)
+      db.prepare(SQL_Q7_ACTIVE_DEVICES_HEALTH).bind(groupId).all<{
+        user_id: string;
+        enrolled_at: string;
+        last_seen_at: string;
+        logs_flushed_until: string;
+      }>(),
       db
         .prepare(
-          `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+          `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
            FROM quota_windows
            WHERE group_id = ?`,
         )
         .bind(groupId)
         .all<QuotaWindowRecord>(),
       getGroupConfig(db, groupId, { name: groupRow.name, plan_tier: normalizedTier }),
+      db.batch([
+        db.prepare(SQL_CAP_CYCLES_LATEST_ONE).bind(groupId, 'gemini', '5h'),
+        db.prepare(SQL_CAP_CYCLES_LATEST_ONE).bind(groupId, 'gemini', '7d'),
+        db.prepare(SQL_CAP_CYCLES_LATEST_ONE).bind(groupId, '3p', '5h'),
+        db.prepare(SQL_CAP_CYCLES_LATEST_ONE).bind(groupId, '3p', '7d'),
+      ]),
     ]);
 
     const members = membersRes.results ?? [];
@@ -428,6 +436,25 @@ export async function getOrComputeGroupState(
     for (const w of windowsRes.results ?? []) {
       winMap.set(`${w.pool_id}:${w.window_type}`, w);
     }
+
+    const latestCycleMap = new Map<string, CapCycleDbRow>();
+    for (const res of liveCyclesBatch) {
+      const row = res?.results?.[0] as CapCycleDbRow | undefined;
+      if (row) {
+        latestCycleMap.set(`${row.pool_id}:${row.window_type}`, row);
+      }
+    }
+
+    const ready = computeGroupReadyAt(
+      members,
+      devices
+        .map((d) => ({
+          user_id: d.user_id,
+          status: 'active',
+          enrolled_at_ms: parseUtcMs(d.enrolled_at),
+        }))
+        .filter((d) => Number.isFinite(d.enrolled_at_ms)),
+    );
 
     // Latest active device watermark per user
     const userLatestSeen = new Map<string, { last_seen_at: string; logs_flushed_until: string }>();
@@ -477,6 +504,7 @@ export async function getOrComputeGroupState(
         window_type: '7d',
         cap_usd: preset[poolId]['7d'],
         cap_source: 'preset',
+        cap_rel_sd: PRIOR_PRESET_REL_SD,
         remaining_pct: null,
         reset_at: null,
         accounting_started_at: null,
@@ -488,6 +516,7 @@ export async function getOrComputeGroupState(
         window_type: '5h',
         cap_usd: preset[poolId]['5h'],
         cap_source: 'preset',
+        cap_rel_sd: PRIOR_PRESET_REL_SD,
         remaining_pct: null,
         reset_at: null,
         accounting_started_at: null,
@@ -599,6 +628,75 @@ export async function getOrComputeGroupState(
       const cap7dRounded = roundPositiveCapUsd(w7.cap_usd);
       const cap5hRounded = roundPositiveCapUsd(w5.cap_usd);
 
+      // D7 gap breakdown per window (member payload: gap fields + legacy unexplained_pct; NO rel_sd!)
+      const computeWindowGaps = async (
+        winType: '5h' | '7d',
+        winRec: QuotaWindowRecord,
+        timing: ReturnType<typeof computeWindowEffectiveTiming>,
+        legacyUnexp: number | null,
+      ): Promise<{
+        pre_trust_gap_pct: number | null;
+        syncing_pct: number | null;
+        not_joined_count: number | null;
+        unexplained_pct: number | null;
+      }> => {
+        if (!timing.activeWindow || timing.officialRemainingPct === null) {
+          return {
+            pre_trust_gap_pct: null,
+            syncing_pct: null,
+            not_joined_count: ready.not_joined_count,
+            unexplained_pct: legacyUnexp !== null ? round2(legacyUnexp) : null,
+          };
+        }
+        const liveRow = latestCycleMap.get(`${poolId}:${winType}`);
+        const matchesActive =
+          liveRow !== undefined &&
+          liveRow.finalized_at === null &&
+          liveRow.trust_start_at !== null &&
+          liveRow.p_trust_pct !== null &&
+          (liveRow.cycle_end_at === null ||
+            timing.resetAtIso === null ||
+            Math.abs(parseUtcMs(liveRow.cycle_end_at) - parseUtcMs(timing.resetAtIso)) <= 60_000);
+
+        if (ready.not_joined_count > 0 || !matchesActive) {
+          return {
+            pre_trust_gap_pct: null,
+            syncing_pct: null,
+            not_joined_count: ready.not_joined_count,
+            unexplained_pct: legacyUnexp !== null ? round2(legacyUnexp) : null,
+          };
+        }
+
+        const usageSplit = await queryCalibrationWindowUsage(db, groupId, poolId, {
+          cycleStartIso: liveRow.cycle_start_at,
+          trustStartIso: liveRow.trust_start_at!,
+          settledIso: null,
+          receivedEndIso: nowIso,
+        });
+        const pNowPct = Math.max(0, Math.min(100, 100 - timing.officialRemainingPct));
+        const dpNowPct = Math.max(0, pNowPct - liveRow.p_trust_pct!);
+        const gap = computeGapBreakdown({
+          p_trust_pct: liveRow.p_trust_pct!,
+          u_pre_usd: usageSplit.u_pre_usd,
+          dp_now_pct: dpNowPct,
+          u_post_received_usd: usageSplit.u_post_received_usd,
+          cap_usd: winRec.cap_usd,
+        });
+        const preGap = round2(gap.pre_trust_gap_pct);
+        const syncGap = round2(gap.syncing_pct);
+        return {
+          pre_trust_gap_pct: preGap,
+          syncing_pct: syncGap,
+          not_joined_count: 0,
+          unexplained_pct: round2(gap.pre_trust_gap_pct + gap.syncing_pct),
+        };
+      };
+
+      const [gaps7d, gaps5h] = await Promise.all([
+        computeWindowGaps('7d', w7, t7, alloc.unexp7),
+        computeWindowGaps('5h', w5, t5, alloc.unexp5),
+      ]);
+
       for (const m of members) {
         const uid = m.user_id;
         const fairSharePct = round2(alloc.wHat7d[uid] * 100);
@@ -610,7 +708,10 @@ export async function getOrComputeGroupState(
           official_remaining_pct:
             t7.officialRemainingPct !== null ? round2(t7.officialRemainingPct) : null,
           logged_group_used_pct: round2(loggedGroupUsed7dPct),
-          unexplained_pct: alloc.unexp7 !== null ? round2(alloc.unexp7) : null,
+          unexplained_pct: gaps7d.unexplained_pct,
+          pre_trust_gap_pct: gaps7d.pre_trust_gap_pct,
+          syncing_pct: gaps7d.syncing_pct,
+          not_joined_count: gaps7d.not_joined_count,
           tail_borrow_open: t7.tailBorrowOpen,
           shared_borrow_usd: round2(alloc.sharedBorrow7d),
           reset_at: t7.resetAtIso,
@@ -634,7 +735,10 @@ export async function getOrComputeGroupState(
           official_remaining_pct:
             t5.officialRemainingPct !== null ? round2(t5.officialRemainingPct) : null,
           logged_group_used_pct: round2(loggedGroupUsed5hPct),
-          unexplained_pct: alloc.unexp5 !== null ? round2(alloc.unexp5) : null,
+          unexplained_pct: gaps5h.unexplained_pct,
+          pre_trust_gap_pct: gaps5h.pre_trust_gap_pct,
+          syncing_pct: gaps5h.syncing_pct,
+          not_joined_count: gaps5h.not_joined_count,
           tail_borrow_open: t5.tailBorrowOpen,
           shared_borrow_usd: round2(alloc.sharedBorrow5h),
           reset_at: t5.resetAtIso,
@@ -995,7 +1099,7 @@ export async function getOrComputeBreakdown(
       getModelRates(db, groupId),
       db
         .prepare(
-          `SELECT pool_id, window_type, cap_usd, cap_source, remaining_pct, reset_at, accounting_started_at, source, observed_at
+          `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
            FROM quota_windows
            WHERE group_id = ? AND window_type = '7d'`,
         )

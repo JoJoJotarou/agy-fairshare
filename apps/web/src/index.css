@@ -193,6 +193,17 @@
   opacity: 0.72;
 }
 
+.bg-syncing-stripe {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--info),
+    var(--info) 3px,
+    transparent 3px,
+    transparent 6px
+  );
+  opacity: 0.85;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   @keyframes toastIn {
     from {

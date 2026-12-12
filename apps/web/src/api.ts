@@ -1,6 +1,14 @@
 import type {
+  AdminCalibrationResponse,
   AdminOverview,
   BreakdownResponse,
+  CalibrationAlert,
+  CalibrationCurrent,
+  CalibrationCycleRecord,
+  CalibrationGaps,
+  CalibrationPoint,
+  CalibrationPriorSource,
+  CalibrationWindowDetail,
   CreatePersonInput,
   CycleEndReason,
   DashboardResponse,
@@ -31,6 +39,14 @@ import type {
 } from '@agy-fairshare/shared/types';
 
 export type {
+  AdminCalibrationResponse,
+  CalibrationAlert,
+  CalibrationCurrent,
+  CalibrationCycleRecord,
+  CalibrationGaps,
+  CalibrationPoint,
+  CalibrationPriorSource,
+  CalibrationWindowDetail,
   CycleEndReason,
   LocalePreference,
   ThemePreference,
@@ -164,6 +180,11 @@ export const hubApi = {
 
   getAdminOverview: (groupId: string) =>
     requestJson<AdminOverview>(`/v1/admin/overview?group_id=${encodeURIComponent(groupId)}`),
+
+  getAdminCalibration: (groupId: string) =>
+    requestJson<AdminCalibrationResponse>(
+      `/v1/admin/calibration?group_id=${encodeURIComponent(groupId)}`,
+    ),
 
   // Global People Directory (Operator)
   listPersons: () => requestJson<PersonsListResponse>('/v1/admin/persons'),
@@ -322,15 +343,6 @@ export const hubApi = {
     }),
 
   // Windows & Notifications
-  overrideWindowCap: (groupId: string, poolId: PoolId, windowType: WindowType, capUsd: number) =>
-    requestJson<{ window: unknown; state_version: number }>(
-      `/v1/admin/windows/override?group_id=${encodeURIComponent(groupId)}`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ pool_id: poolId, window_type: windowType, cap_usd: capUsd }),
-      },
-    ),
-
   resetWindow: (groupId: string, pool: PoolId, win: WindowType) =>
     requestJson<{ window: unknown; state_version: number }>(
       `/v1/admin/windows/${pool}/${win}/reset?group_id=${encodeURIComponent(groupId)}`,

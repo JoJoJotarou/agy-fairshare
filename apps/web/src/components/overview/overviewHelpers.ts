@@ -138,12 +138,6 @@ export function resolveShareProgressTone(snap: WindowSnapshot): Tone {
   return 'ok';
 }
 
-export function capSourceLabel(t: TranslateFn, source: string): string {
-  if (source === 'auto_median') return t('overview.capSource.autoMedian');
-  if (source === 'admin_override') return t('overview.capSource.adminOverride');
-  return t('overview.capSource.preset');
-}
-
 export function memberStatusLabel(t: TranslateFn, status: 'active' | 'paused' | 'removed'): string {
   if (status === 'paused') return t('memberStatus.paused');
   if (status === 'removed') return t('memberStatus.removed');
@@ -200,6 +194,80 @@ export function rowStatusLabel(
     return { text: t('overview.rowStatus.squeezed'), tone: 'warn' };
   }
   return { text: t('overview.rowStatus.normal'), tone: 'muted' };
+}
+
+export type MemberGapDisplay =
+  | {
+      mode: 'not_joined';
+      notJoinedCount: number;
+      barPct: number;
+      isMaterialGap: boolean;
+    }
+  | {
+      mode: 'split';
+      preTrustGapPct: number;
+      syncingPct: number;
+      totalGapPct: number;
+      isMaterialGap: boolean;
+    }
+  | {
+      mode: 'none';
+      isMaterialGap: false;
+    };
+
+function cleanGapPct(val: number | null | undefined): number {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return 0;
+  const rounded = Math.round(Math.min(100, val) * 10) / 10;
+  return rounded > 0 ? rounded : 0;
+}
+
+/**
+ * Resolve the member-facing D7 gap breakdown from a WindowSnapshot:
+ * - Before trust start (`not_joined_count > 0`): show "N not joined yet".
+ * - After trust start (`pre_trust_gap_pct` / `syncing_pct` present): show split gaps (> 0 only).
+ * - Before any official snapshot / trust start with everyone joined: 'none'.
+ */
+export function resolveMemberGapDisplay(
+  snap: Pick<
+    WindowSnapshot,
+    'not_joined_count' | 'pre_trust_gap_pct' | 'syncing_pct' | 'unexplained_pct'
+  >,
+): MemberGapDisplay {
+  const notJoined =
+    typeof snap.not_joined_count === 'number' &&
+    Number.isFinite(snap.not_joined_count) &&
+    snap.not_joined_count > 0
+      ? Math.trunc(snap.not_joined_count)
+      : 0;
+
+  if (notJoined > 0) {
+    const barPct = cleanGapPct(snap.unexplained_pct);
+    return {
+      mode: 'not_joined',
+      notJoinedCount: notJoined,
+      barPct,
+      isMaterialGap: true,
+    };
+  }
+
+  const hasSplitFields =
+    (snap.pre_trust_gap_pct !== undefined && snap.pre_trust_gap_pct !== null) ||
+    (snap.syncing_pct !== undefined && snap.syncing_pct !== null);
+
+  if (hasSplitFields) {
+    const preTrustGapPct = cleanGapPct(snap.pre_trust_gap_pct);
+    const syncingPct = cleanGapPct(snap.syncing_pct);
+    const totalGapPct = Math.round(Math.min(100, preTrustGapPct + syncingPct) * 10) / 10;
+    return {
+      mode: 'split',
+      preTrustGapPct,
+      syncingPct,
+      totalGapPct,
+      isMaterialGap: totalGapPct >= 5,
+    };
+  }
+
+  return { mode: 'none', isMaterialGap: false };
 }
 
 export function formatShareHeadline(

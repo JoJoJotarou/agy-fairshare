@@ -1,10 +1,11 @@
 import {
+  buildCalibrationCumulativeRollupsSql,
+  buildCalibrationWindowRollupsSql,
+  buildPoolDualWindowRollupsSql,
   buildQ1RollupsSql,
   buildQ2RollupsDailySql,
   buildQ2RollupsItemsSql,
   buildQ3RollupsUserSumSql,
-  buildQ4RollupsDeltaSql,
-  buildPoolDualWindowRollupsSql,
   buildRecentSegmentsGroupByHoursSql,
   buildRecentSegmentsUserByHoursSql,
   buildSegmentsByHoursSql,
@@ -501,90 +502,184 @@ export async function queryPoolDualWindowSum(
   return sumDualWindowQuota(results, poolId, minStartIso, start7dIso, start5hIso, endIso);
 }
 
-export async function queryCalibrationDelta(
+export interface CumulativePoolUsageResult {
+  quota_usd: number;
+  d1_calls: number;
+}
+
+/**
+ * Single segmented/rollup cumulative usage query U(startIso..endIso) for calibration v3.
+ * Reuses the same PK-indexed rollup interior + <=2 edge-hour segment unpack pattern used for `spent`.
+ */
+export async function queryCumulativePoolUsage(
   db: D1Database,
   groupId: string,
   poolId: PoolId,
-  t1Ms: number,
-  t2Ms: number,
-  quietMarginMs: number,
-): Promise<{
-  quiet1_events: number;
-  quiet2_events: number;
-  delta_quota_usd: number;
-  unpriced_count: number;
-}> {
-  const q1Start = toUtcIso(t1Ms - quietMarginMs);
-  const q1End = toUtcIso(t1Ms + quietMarginMs);
-  const q2Start = toUtcIso(t2Ms - quietMarginMs);
-  const q2End = toUtcIso(t2Ms + quietMarginMs);
-  const t1Iso = toUtcIso(t1Ms);
-  const t2Iso = toUtcIso(t2Ms);
+  startIso: string,
+  endIso: string,
+  opts?: { startInclusive?: boolean },
+): Promise<CumulativePoolUsageResult> {
+  const startInclusive = opts?.startInclusive !== false;
+  if (endIso < startIso || (!startInclusive && endIso <= startIso)) {
+    return {
+      quota_usd: 0,
+      d1_calls: 0,
+    };
+  }
 
-  const edgeSet = new Set<string>();
-  const addHourSpan = (fromIso: string, toIso: string) => {
-    let cur = floorUtcHour(fromIso);
-    const last = floorUtcHour(toIso);
-    while (cur <= last) {
-      edgeSet.add(cur);
-      cur = nextUtcHour(cur);
-    }
-  };
-  addHourSpan(q1Start, q1End);
-  addHourSpan(q2Start, q2End);
-  edgeSet.add(floorUtcHour(t1Iso));
-  edgeSet.add(floorUtcHour(t2Iso));
-  const edgeHours = Array.from(edgeSet).sort();
+  const startHour = floorUtcHour(startIso);
+  const endHour = floorUtcHour(endIso);
+  const edgeHours = startHour === endHour ? [startHour] : [startHour, endHour];
+  const hasInteriorSpan = nextUtcHour(startHour) < endHour;
 
-  const segSql = buildSegmentsByHoursSql(edgeHours.length);
-
-  const t1Hour = floorUtcHour(t1Iso);
-  const t2Hour = floorUtcHour(t2Iso);
-  const hasInteriorSpan = nextUtcHour(t1Hour) < t2Hour;
-
-  const stmts: D1PreparedStatement[] = [db.prepare(segSql).bind(groupId, ...edgeHours)];
+  const stmts: D1PreparedStatement[] = [
+    db.prepare(buildSegmentsByHoursSql(edgeHours.length)).bind(groupId, ...edgeHours),
+  ];
   if (hasInteriorSpan) {
     stmts.push(
       db
-        .prepare(buildQ4RollupsDeltaSql(edgeHours.length))
-        .bind(groupId, poolId, t1Hour, t2Hour, ...edgeHours),
+        .prepare(buildCalibrationCumulativeRollupsSql(edgeHours.length))
+        .bind(groupId, poolId, startHour, endHour, ...edgeHours),
+    );
+  }
+
+  const batchRes = await db.batch(stmts);
+  const segRows = (batchRes[0]?.results ?? []) as Array<{ user_id: string; events_json: string }>;
+
+  let totalNano = 0;
+
+  if (hasInteriorSpan && batchRes[1]?.results) {
+    const r = batchRes[1].results[0] as { total_quota_nano?: number } | undefined;
+    totalNano += Number(r?.total_quota_nano ?? 0);
+  }
+
+  for (const seg of segRows) {
+    for (const ev of parseSegmentEvents(seg.events_json)) {
+      if (ev.p !== poolId) continue;
+      const afterStart = startInclusive ? ev.ts >= startIso : ev.ts > startIso;
+      if (afterStart && ev.ts <= endIso) {
+        totalNano += ev.qn;
+      }
+    }
+  }
+
+  return {
+    quota_usd: totalNano / NANO_PER_USD,
+    d1_calls: stmts.length,
+  };
+}
+
+export interface CalibrationWindowUsageResult {
+  /** Reported quota USD in `[cycleStartIso, trustStartIso]`. */
+  u_pre_usd: number;
+  /** Reported quota USD in `(trustStartIso, settledIso]` (0 when `settledIso === null`). */
+  u_post_settled_usd: number;
+  /** Reported quota USD in `(trustStartIso, receivedEndIso]`. */
+  u_post_received_usd: number;
+  d1_calls: number;
+}
+
+/**
+ * Single-batch (<= 2 D1 queries) Calibration v3 usage query returning `U_pre`, `U_post` (settled),
+ * and `U_post_received` simultaneously with exact second-level boundary precision and 0 SCAN.
+ */
+export async function queryCalibrationWindowUsage(
+  db: D1Database,
+  groupId: string,
+  poolId: PoolId,
+  opts: {
+    cycleStartIso: string;
+    trustStartIso: string;
+    settledIso: string | null;
+    receivedEndIso: string;
+  },
+): Promise<CalibrationWindowUsageResult> {
+  const { cycleStartIso, trustStartIso, settledIso, receivedEndIso } = opts;
+  const maxEndIso =
+    settledIso !== null && settledIso > receivedEndIso ? settledIso : receivedEndIso;
+  if (maxEndIso < cycleStartIso) {
+    return {
+      u_pre_usd: 0,
+      u_post_settled_usd: 0,
+      u_post_received_usd: 0,
+      d1_calls: 0,
+    };
+  }
+
+  const cycleStartHour = floorUtcHour(cycleStartIso);
+  const trustStartHour = floorUtcHour(trustStartIso);
+  const maxEndHour = floorUtcHour(maxEndIso);
+  const settledHour = settledIso !== null ? floorUtcHour(settledIso) : null;
+  const receivedEndHour = floorUtcHour(receivedEndIso);
+
+  const edgeSet = new Set<string>([cycleStartHour, trustStartHour, receivedEndHour, maxEndHour]);
+  if (settledHour !== null) edgeSet.add(settledHour);
+  const edgeHours = Array.from(edgeSet).sort();
+
+  const hasInteriorSpan = nextUtcHour(cycleStartHour) < maxEndHour;
+  const stmts: D1PreparedStatement[] = [
+    db.prepare(buildSegmentsByHoursSql(edgeHours.length)).bind(groupId, ...edgeHours),
+  ];
+  if (hasInteriorSpan) {
+    // Interior hours are guaranteed NOT in edgeHours, so strict hour inequalities are exact.
+    const settledUpperBound = settledHour ?? trustStartHour;
+    stmts.push(
+      db
+        .prepare(buildCalibrationWindowRollupsSql(edgeHours.length))
+        .bind(
+          trustStartHour,
+          trustStartHour,
+          settledUpperBound,
+          trustStartHour,
+          receivedEndHour,
+          groupId,
+          poolId,
+          cycleStartHour,
+          maxEndHour,
+          ...edgeHours,
+        ),
     );
   }
 
   const batchRes = await db.batch(stmts);
   const segRows = (batchRes[0]?.results ?? []) as Array<{ events_json: string }>;
 
-  let quiet1Events = 0;
-  let quiet2Events = 0;
-  let deltaNano = 0;
-  let unpricedCount = 0;
+  let preNano = 0;
+  let postSettledNano = 0;
+  let postReceivedNano = 0;
 
-  if (hasInteriorSpan && batchRes[1]?.results?.[0]) {
-    const r = batchRes[1].results[0] as {
-      delta_quota_nano?: number;
-      unpriced_count?: number;
-    };
-    deltaNano += Number(r.delta_quota_nano ?? 0);
-    unpricedCount += Number(r.unpriced_count ?? 0);
+  if (hasInteriorSpan && batchRes[1]?.results) {
+    const r = batchRes[1].results[0] as
+      | { pre_nano?: number; post_settled_nano?: number; post_received_nano?: number }
+      | undefined;
+    preNano += Number(r?.pre_nano ?? 0);
+    if (settledIso !== null) {
+      postSettledNano += Number(r?.post_settled_nano ?? 0);
+    }
+    postReceivedNano += Number(r?.post_received_nano ?? 0);
   }
 
   for (const seg of segRows) {
     for (const ev of parseSegmentEvents(seg.events_json)) {
-      if (ev.p !== poolId) continue;
-      if (ev.ts >= q1Start && ev.ts <= q1End) quiet1Events += 1;
-      if (ev.ts >= q2Start && ev.ts <= q2End) quiet2Events += 1;
-      if (ev.ts > t1Iso && ev.ts <= t2Iso) {
-        deltaNano += ev.qn;
-        if (ev.u === 1) unpricedCount += 1;
+      if (ev.p !== poolId || ev.ts < cycleStartIso || ev.ts > maxEndIso) continue;
+      if (ev.ts <= trustStartIso) {
+        preNano += ev.qn;
+      } else {
+        if (settledIso !== null && ev.ts <= settledIso) {
+          postSettledNano += ev.qn;
+        }
+        if (ev.ts <= receivedEndIso) {
+          postReceivedNano += ev.qn;
+        }
       }
     }
   }
 
   return {
-    quiet1_events: quiet1Events,
-    quiet2_events: quiet2Events,
-    delta_quota_usd: deltaNano / NANO_PER_USD,
-    unpriced_count: unpricedCount,
+    u_pre_usd: preNano / NANO_PER_USD,
+    u_post_settled_usd: postSettledNano / NANO_PER_USD,
+    u_post_received_usd: postReceivedNano / NANO_PER_USD,
+    d1_calls: stmts.length,
   };
 }
 

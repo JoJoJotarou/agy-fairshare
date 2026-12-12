@@ -606,6 +606,49 @@ func (c *Client) IngestBatch(ctx context.Context, hubURL, token string, batch mo
 	return &out, nil
 }
 
+// SendWatermarkHeartbeat sends an empty-events live POST /v1/ingest request to advance
+// the member's logs_flushed_until watermark when the local spool is empty.
+func (c *Client) SendWatermarkHeartbeat(ctx context.Context, hubURL, token string, logsFlushedUntil time.Time) (*model.IngestBatchResponse, error) {
+	if _, err := ValidateHubURL(hubURL, c.allowInsecureLoopback()); err != nil {
+		return nil, err
+	}
+	if logsFlushedUntil.IsZero() {
+		return nil, errors.New("logs_flushed_until must be non-zero")
+	}
+
+	batch := model.IngestBatch{
+		SchemaVersion:    model.SchemaVersion,
+		BatchID:          "",
+		ClientSentAt:     c.now().Format("2006-01-02T15:04:05Z"),
+		LogsFlushedUntil: logsFlushedUntil.UTC().Format("2006-01-02T15:04:05Z"),
+		AgentVersion:     c.agentVersion(),
+		IsBackfill:       false,
+		Events:           []model.UsageEvent{},
+	}
+
+	body, err := json.Marshal(batch)
+	if err != nil {
+		return nil, fmt.Errorf("marshal watermark heartbeat: %w", err)
+	}
+
+	var out model.IngestBatchResponse
+	if _, err := c.doJSON(ctx, jsonRequestOpts{
+		Method:      http.MethodPost,
+		HubURL:      hubURL,
+		Path:        "/v1/ingest",
+		Token:       token,
+		BodyBytes:   body,
+		DecodeLabel: "ingest response",
+		Out:         &out,
+	}); err != nil {
+		return nil, err
+	}
+	if err := ValidateIngestBatchResponse(&out, 0); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // IngestEvents chunks events at <=100 items and <=256KB per request and uploads all chunks.
 // Automatically halves chunks on HTTP 413 down to 1 event.
 // Partial HTTP 200 rejected[] items are collected into IngestSummary without aborting valid chunks.

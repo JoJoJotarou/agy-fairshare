@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 426" width="820" height="426" role="img" aria-label="周中配好的第一周：信任起点定下前后，周限估算随时间收敛的过程">
+  <defs>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --panel: #f4f4f5;
+        --border: #e4e4e7;
+        --grid: #ececf0;
+        --fg: #18181b;
+        --muted: #52525b;
+        --subtle: #71717a;
+        --blue: #2563eb;
+        --blue-soft: rgba(37, 99, 235, 0.14);
+        --green: #16a34a;
+        --hatch-stroke: #d4d4d8;
+        --badge-fg: #ffffff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111113;
+          --panel: #1f1f23;
+          --border: #27272a;
+          --grid: #232327;
+          --fg: #fafafa;
+          --muted: #a1a1aa;
+          --subtle: #71717a;
+          --blue: #60a5fa;
+          --blue-soft: rgba(96, 165, 250, 0.18);
+          --green: #4ade80;
+          --hatch-stroke: #3f3f46;
+          --badge-fg: #111113;
+        }
+      }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif; }
+      .mono { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; }
+      .pulse {
+        transform-box: fill-box;
+        transform-origin: center;
+        animation: trustPulse 2.8s ease-in-out infinite;
+      }
+      @keyframes trustPulse {
+        0%, 100% { transform: scale(1); opacity: 0.7; }
+        50% { transform: scale(1.75); opacity: 0; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .pulse { animation: none !important; }
+      }
+    </style>
+    <pattern id="hatchNotDeployed" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="var(--bg)" />
+      <line x1="0" y1="0" x2="0" y2="8" stroke="var(--hatch-stroke)" stroke-width="3" />
+    </pattern>
+  </defs>
+
+  <!-- Card frame -->
+  <rect x="1" y="1" width="818" height="424" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1.2" />
+
+  <!-- Title -->
+  <text x="24" y="31" class="sans" font-size="14" font-weight="700" fill="var(--fg)">周中配好的第一周：信任起点如何定下、周限如何收敛</text>
+
+  <!-- Plot coordinates: L=72, R=788, T=68, B=268, x: day 0..7 (102.286px/day), y: $1500..$2800 -->
+  <!-- Y ticks: 2700(83.4), 2400(129.5), 2100(175.7), 1800(221.8), 1500(268) -->
+  <g>
+    <line x1="72" y1="83.4" x2="788" y2="83.4" stroke="var(--grid)" stroke-width="1" />
+    <text x="62" y="87.4" text-anchor="end" class="mono" font-size="11" fill="var(--subtle)">$2700</text>
+
+    <line x1="72" y1="129.5" x2="788" y2="129.5" stroke="var(--grid)" stroke-width="1" />
+    <text x="62" y="133.5" text-anchor="end" class="mono" font-size="11" fill="var(--subtle)">$2400</text>
+
+    <line x1="72" y1="175.7" x2="788" y2="175.7" stroke="var(--grid)" stroke-width="1" />
+    <text x="62" y="179.7" text-anchor="end" class="mono" font-size="11" fill="var(--subtle)">$2100</text>
+
+    <line x1="72" y1="221.8" x2="788" y2="221.8" stroke="var(--grid)" stroke-width="1" />
+    <text x="62" y="225.8" text-anchor="end" class="mono" font-size="11" fill="var(--subtle)">$1800</text>
+
+    <line x1="72" y1="268" x2="788" y2="268" stroke="var(--border)" stroke-width="1" />
+    <text x="62" y="272" text-anchor="end" class="mono" font-size="11" fill="var(--subtle)">$1500</text>
+
+    <!-- X ticks -->
+    <text x="72" y="286" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">周期开始</text>
+    <text x="174.3" y="286" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 1 天</text>
+    <text x="276.6" y="286" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 2 天</text>
+    <text x="378.9" y="286" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 3 天</text>
+    <text x="481.1" y="286" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 4 天</text>
+    <text x="583.4" y="286" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 5 天</text>
+    <text x="685.7" y="286" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 6 天</text>
+    <text x="788" y="286" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">第 7 天</text>
+  </g>
+
+  <!-- Region 1: Day 0..3 not deployed -->
+  <rect x="72" y="68" width="306.9" height="200" fill="url(#hatchNotDeployed)" opacity="0.7" />
+  <text x="225.4" y="160" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="var(--muted)">还没部署</text>
+  <text x="225.4" y="178" text-anchor="middle" class="sans" font-size="11" fill="var(--subtle)">（这段用量靠成员补传，只分份额）</text>
+
+  <!-- Region 2: Day 3..4 waiting for all members -->
+  <rect x="378.9" y="68" width="102.2" height="200" fill="var(--panel)" opacity="0.82" />
+  <text x="430" y="102" text-anchor="middle" class="sans" font-size="11" fill="var(--muted)">还有人未接入</text>
+  <text x="430" y="117" text-anchor="middle" class="sans" font-size="10.5" fill="var(--subtle)">暂不学习</text>
+
+  <!-- Truth line $2400 (y=129.5) -->
+  <line x1="378.9" y1="129.5" x2="788" y2="129.5" stroke="var(--green)" stroke-dasharray="5 4" stroke-width="1.5" />
+  <text x="784" y="118" text-anchor="end" class="sans" font-size="11.5" font-weight="600" fill="var(--green)">真实周限 $2400</text>
+
+  <!-- Uncertainty band (post-trust) -->
+  <path d="M481.1,75.7 L491.4,75.7 L501.6,75.7 L511.8,75.7 L522.1,75.7 L532.3,75.7 L542.5,78.9 L552.7,84.6 L563,89.2 L573.2,93 L583.4,96.2 L593.7,98.9 L603.9,101.2 L614.1,103.1 L624.3,104.9 L634.6,106.4 L644.8,107.7 L655,108.9 L665.3,110 L675.5,111 L685.7,111.9 L695.9,112.7 L706.2,113.4 L716.4,114.1 L726.6,114.7 L736.9,115.3 L747.1,115.8 L757.3,116.3 L767.5,116.7 L777.8,117.2 L788,117.6 L788,142.1 L777.8,142.5 L767.5,143 L757.3,143.5 L747.1,144.1 L736.9,144.7 L726.6,145.3 L716.4,146 L706.2,146.8 L695.9,147.6 L685.7,148.5 L675.5,149.6 L665.3,150.7 L655,152 L644.8,153.4 L634.6,155 L624.3,156.9 L614.1,159 L603.9,161.6 L593.7,164.5 L583.4,168.1 L573.2,172.4 L563,177.8 L552.7,184.6 L542.5,193.5 L532.3,205.6 L522.1,222.4 L511.8,246.5 L501.6,260.3 L491.4,260.3 L481.1,260.3 Z" fill="var(--blue-soft)" />
+
+  <!-- Estimate line -->
+  <path d="M378.9,191.1 L389.1,191.1 L399.3,191.1 L409.5,191.1 L419.8,191.1 L430,191.1 L440.2,191.1 L450.5,191.1 L460.7,191.1 L470.9,191.1 L481.1,191.1 L491.4,179.7 L501.6,161.7 L511.8,149.7 L522.1,142.8 L532.3,138.7 L542.5,136.2 L552.7,134.6 L563,133.5 L573.2,132.7 L583.4,132.1 L593.7,131.7 L603.9,131.4 L614.1,131.1 L624.3,130.9 L634.6,130.7 L644.8,130.6 L655,130.5 L665.3,130.4 L675.5,130.3 L685.7,130.2 L695.9,130.1 L706.2,130.1 L716.4,130 L726.6,130 L736.9,130 L747.1,129.9 L757.3,129.9 L767.5,129.9 L777.8,129.9 L788,129.8" fill="none" stroke="var(--blue)" stroke-width="2.6" stroke-linejoin="round" />
+  <text x="385" y="210" class="sans" font-size="11.5" font-weight="600" fill="var(--blue)">预设 $2000</text>
+
+  <!-- Vertical milestone markers: 1(3.0=378.9), 2(3.3=409.5), 3(3.65=445.3), 4(4.0=481.1, GREEN), 5(5.0=583.4), 6(7.0=788) -->
+  <g>
+    <!-- 1 -->
+    <line x1="378.9" y1="64" x2="378.9" y2="268" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
+    <circle cx="378.9" cy="54" r="9.5" fill="var(--blue)" />
+    <text x="378.9" y="58" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="var(--badge-fg)">1</text>
+
+    <!-- 2 -->
+    <line x1="409.5" y1="64" x2="409.5" y2="268" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
+    <circle cx="409.5" cy="54" r="9.5" fill="var(--blue)" />
+    <text x="409.5" y="58" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="var(--badge-fg)">2</text>
+
+    <!-- 3 -->
+    <line x1="445.3" y1="64" x2="445.3" y2="268" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
+    <circle cx="445.3" cy="54" r="9.5" fill="var(--blue)" />
+    <text x="445.3" y="58" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="var(--badge-fg)">3</text>
+
+    <!-- 4: Trust Start -->
+    <line x1="481.1" y1="64" x2="481.1" y2="268" stroke="var(--green)" stroke-width="2.2" />
+    <circle cx="481.1" cy="54" r="9.5" fill="var(--green)" class="pulse" />
+    <circle cx="481.1" cy="54" r="9.5" fill="var(--green)" />
+    <text x="481.1" y="58" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="var(--badge-fg)">4</text>
+    <rect x="489" y="74" width="144" height="22" rx="6" fill="var(--bg)" stroke="var(--green)" stroke-width="1" />
+    <text x="561" y="89" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="var(--green)">信任起点（已用 45%）</text>
+
+    <!-- 5 -->
+    <line x1="583.4" y1="64" x2="583.4" y2="268" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
+    <circle cx="583.4" cy="54" r="9.5" fill="var(--blue)" />
+    <text x="583.4" y="58" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="var(--badge-fg)">5</text>
+
+    <!-- 6 -->
+    <line x1="788" y1="64" x2="788" y2="268" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3" />
+    <circle cx="788" cy="54" r="9.5" fill="var(--blue)" />
+    <text x="788" y="58" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="var(--badge-fg)">6</text>
+  </g>
+
+  <!-- Divider -->
+  <line x1="24" y1="302" x2="796" y2="302" stroke="var(--border)" stroke-width="1" />
+
+  <!-- 6 numbered captions in 2 columns x 3 rows -->
+  <g transform="translate(24, 316)">
+    <!-- Row 1 -->
+    <circle cx="9" cy="9" r="8.5" fill="var(--blue)" />
+    <text x="9" y="13" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="var(--badge-fg)">1</text>
+    <text x="24" y="13" class="sans" font-size="11.5" fill="var(--fg)"><tspan font-weight="700">部署建组</tspan><tspan fill="var(--muted)">：暂无设备，先沿用套餐预设 $2000。</tspan></text>
+
+    <circle cx="404" cy="9" r="8.5" fill="var(--green)" />
+    <text x="404" y="13" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="var(--badge-fg)">4</text>
+    <text x="419" y="13" class="sans" font-size="11.5" fill="var(--fg)"><tspan font-weight="700" fill="var(--green)">成员 C 接入，全员到齐</tspan><tspan fill="var(--muted)">：下一读数记为信任起点（45%）。</tspan></text>
+
+    <!-- Row 2 -->
+    <circle cx="9" cy="40" r="8.5" fill="var(--blue)" />
+    <text x="9" y="44" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="var(--badge-fg)">2</text>
+    <text x="24" y="44" class="sans" font-size="11.5" fill="var(--fg)"><tspan font-weight="700">管理员绑设备</tspan><tspan fill="var(--muted)">：看板显示「还有 2 人未接入」，不学习。</tspan></text>
+
+    <circle cx="404" cy="40" r="8.5" fill="var(--blue)" />
+    <text x="404" y="44" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="var(--badge-fg)">5</text>
+    <text x="419" y="44" class="sans" font-size="11.5" fill="var(--fg)"><tspan font-weight="700">只用起点后数据学习</tspan><tspan fill="var(--muted)">：起点后再用约 5% 就基本收敛。</tspan></text>
+
+    <!-- Row 3 -->
+    <circle cx="9" cy="71" r="8.5" fill="var(--blue)" />
+    <text x="9" y="75" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="var(--badge-fg)">3</text>
+    <text x="24" y="75" class="sans" font-size="11.5" fill="var(--fg)"><tspan font-weight="700">成员 B 接入并补传</tspan><tspan fill="var(--muted)">：补传只分份额，仍等全员到齐。</tspan></text>
+
+    <circle cx="404" cy="71" r="8.5" fill="var(--blue)" />
+    <text x="404" y="75" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="var(--badge-fg)">6</text>
+    <text x="419" y="75" class="sans" font-size="11.5" fill="var(--fg)"><tspan font-weight="700">周期结束定稿</tspan><tspan fill="var(--muted)">：$2400 写入历史表，供下周开头沿用。</tspan></text>
+  </g>
+</svg>

@@ -15,7 +15,7 @@
 </div>
 
 > [!NOTE]
-> Currently in public **Beta** (`v0.1.0-beta.1`). Core features are ready for everyday use; bug reports and feedback are welcome via [Issues](https://github.com/JoJoJotarou/agy-fairshare/issues).
+> Currently in public **Beta** (see the Release badge above or [`CHANGELOG.md`](./CHANGELOG.md) for the latest version). Core features are ready for everyday use; bug reports and feedback are welcome via [Issues](https://github.com/JoJoJotarou/agy-fairshare/issues).
 
 ---
 
@@ -70,7 +70,7 @@ Pages through official 7-day reset cycles with same-pace comparison against the 
 | **7D-First Fair Share** | Computes 7-day remaining share first (overspending members drop to `$0` remaining without cutting into others' shares), then caps 5-hour windows by 7-day headroom. Any gap between official `%` and reported spend is shown separately as **Unsynced gap `%`**. |
 | **Single Self-Hosted Hub for N Groups** | Runs on the free Cloudflare Workers + D1 tier. One deployment manages `1..N` independent Google Family Groups, and each member gets one permanent personal dashboard link that works across devices and switches between their active groups. |
 | **4-Client Attribution** | Covers **Antigravity App / IDE / CLI (`agy`) / T3 Code**. The optional `<50ms` read-only `PreInvocation` plugin prevents misattribution when switching accounts in the same window and shows inline overspend reminders. |
-| **Dual Valuation & Auto-Calibration** | Tracks both list-price API estimates and pool-weighted quota spend. Pool baselines start from plan presets (`Pro 1x` / `Ultra 5x` / `Ultra 20x`) and calibrate automatically to the median of 3 clean official-snapshot intervals. |
+| **Dual Valuation & Weekly Cap Learning** | Tracks both list-price API estimates and pool-weighted quota spend. Uses a trust-start + relearn-every-cycle estimator (`Pro 1x` / `Ultra 5x` / `Ultra 20x` presets on week 1, then relearned from post-trust spend vs. official `%` each cycle), splits gaps into not-joined / pre-trust gap / syncing, and flags `> 8%` deviations in the admin UI (see [`docs/CALIBRATION.md`](./docs/CALIBRATION.md), ZH). |
 | **Multi-Channel Alerts** | Configurable personal warnings (80%), near-limit (95%), overspend repeat reminders, and pool-low notifications via **WeCom**, **Feishu**, **Telegram**, and **Generic Webhook**. |
 
 ---
@@ -86,7 +86,7 @@ flowchart LR
 
   subgraph Hub["Self-Hosted Hub (Cloudflare Workers + D1)"]
     direction TB
-    A["HTTPS numeric counts & pool snapshots"] --> F["Fair-Share Engine · Median Calibration · Rollups"]
+    A["HTTPS numeric counts & pool snapshots"] --> F["Fair-Share Engine · Auto-Calibration · Rollups"]
   end
 
   G -->|"Numbers only / offline spool"| A
@@ -161,7 +161,7 @@ Open your deployed URL and sign in with `ADMIN_TOKENS`: create a family group wi
 
 ### 2. Member Setup (3 Steps per Machine)
 
-**Install the collector** (set `AGY_FAIRSHARE_VERSION=v0.1.0-beta.1` or PowerShell `-Version v0.1.0-beta.1` to pin a version; defaults to latest release):
+**Install the collector** (set `AGY_FAIRSHARE_VERSION=vX.Y.Z` or PowerShell `-Version vX.Y.Z` to pin a version; defaults to latest release):
 
 - **macOS / Linux / Remote SSH** (if `agy-fairshare` is not found right after install, run `export PATH="$HOME/.local/bin:$PATH"` or open a new shell):
   ```sh
@@ -221,7 +221,7 @@ agy-fairshare doctor            # Check local config, 4-client attribution, plug
 
 | Component | Where It Runs | Responsibility |
 | :--- | :--- | :--- |
-| **Local Collector (Static Go Binary)** | Each member's machine (macOS / Windows / Linux / SSH) | Clean 5-item layout under `~/.agy-fairshare/` (`config.json`, `tokens.json`, `state/`, `spool/`, `logs/`); offline spooling, `backfill`, and `proxy` management |
+| **Local Collector (Static Go Binary)** | Each member's machine (macOS / Windows / Linux / SSH) | Unified local directory under `~/.agy-fairshare/` (config, tokens, state, spool, and logs); offline spooling, `backfill`, and `proxy` management |
 | **Cloudflare Workers + D1 Hub & Web UI** | Self-hosted Cloudflare Worker + D1 (1 per Hub) | Segmented storage, dual-window fairness, auto-calibration, group notifications, daily retention cleanup; passwordless member access via global personal link |
 | **Optional Native Plugin ([`plugin/`](./plugin/README.md))** | `~/.gemini/config/plugins/agy-fairshare` | `<50ms` read-only `PreInvocation` hook; writes SHA-256 `0600` bookmarks to `turn-accounts.jsonl` for same-window account switching and inline warnings |
 
@@ -240,7 +240,7 @@ All 4 clients are attributed via structured local state or explicit single-accou
 | Category | Links |
 | :--- | :--- |
 | **Deployment & Releases** | [Deployment Guide (ZH)](./docs/DEPLOYMENT.md) · [Release Notes (`CHANGELOG.md`)](./CHANGELOG.md) |
-| **Design & Attribution** | [Architecture & Fairness (`DESIGN.md`, ZH)](./docs/DESIGN.md) · [4-Client Attribution (ZH)](./docs/ACCOUNT_ATTRIBUTION.md) · [Native Plugin (`plugin/`)](./plugin/README.md) |
+| **Design & Attribution** | [Architecture & Fairness (`DESIGN.md`, ZH)](./docs/DESIGN.md) · [Weekly Cap Calibration (`CALIBRATION.md`, ZH)](./docs/CALIBRATION.md) · [4-Client Attribution (ZH)](./docs/ACCOUNT_ATTRIBUTION.md) · [Native Plugin (`plugin/`)](./plugin/README.md) |
 | **Privacy & Compliance** | [Privacy (`PRIVACY.md`)](./docs/PRIVACY.md) · [Security (`SECURITY.md`)](./SECURITY.md) · [Disclaimer (`DISCLAIMER.md`)](./DISCLAIMER.md) |
 | **Contributing** | [Contributing Guide (`CONTRIBUTING.md`)](./CONTRIBUTING.md) · Pre-commit gate: `pnpm check && pnpm check:go` |
 

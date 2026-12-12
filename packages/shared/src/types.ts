@@ -1,7 +1,14 @@
 import type { z } from 'zod';
 import type {
+  AdminCalibrationResponseSchema,
   AlertStatusSchema,
-  CalibrationConfigSchema,
+  CalibrationAlertSchema,
+  CalibrationCurrentSchema,
+  CalibrationCycleRecordSchema,
+  CalibrationGapsSchema,
+  CalibrationPointSchema,
+  CalibrationPriorSourceSchema,
+  CalibrationWindowDetailSchema,
   CapSourceSchema,
   ClientAppSchema,
   CreateGroupInputSchema,
@@ -28,7 +35,6 @@ import type {
   NotificationEventSchema,
   NotificationSeveritySchema,
   NotifiersConfigSchema,
-  OverrideWindowCapInputSchema,
   PlanTierSchema,
   PoolIdSchema,
   QuotaAnchorBatchRequestSchema,
@@ -78,7 +84,6 @@ export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
 export type ModelRateEntry = z.infer<typeof ModelRateEntrySchema>;
 export type ModelRates = z.infer<typeof ModelRatesSchema>;
 export type FairnessConfig = z.infer<typeof FairnessConfigSchema>;
-export type CalibrationConfig = z.infer<typeof CalibrationConfigSchema>;
 export type WecomNotifierConfig = z.infer<typeof WecomNotifierConfigSchema>;
 export type FeishuNotifierConfig = z.infer<typeof FeishuNotifierConfigSchema>;
 export type TelegramNotifierConfig = z.infer<typeof TelegramNotifierConfigSchema>;
@@ -101,7 +106,6 @@ export type CreatePersonInput = z.infer<typeof CreatePersonInputSchema>;
 export type UpdatePersonInput = z.infer<typeof UpdatePersonInputSchema>;
 export type ShareEntryInput = z.infer<typeof ShareEntryInputSchema>;
 export type UpdateSharesInput = z.infer<typeof UpdateSharesInputSchema>;
-export type OverrideWindowCapInput = z.infer<typeof OverrideWindowCapInputSchema>;
 export type IssueEnrollCodeInput = z.infer<typeof IssueEnrollCodeInputSchema>;
 export type RecentEventItem = z.infer<typeof RecentEventItemSchema>;
 export type RecentEventsResponse = z.infer<typeof RecentEventsResponseSchema>;
@@ -109,6 +113,15 @@ export type ThemePreference = z.infer<typeof ThemePreferenceSchema>;
 export type LocalePreference = z.infer<typeof LocalePreferenceSchema>;
 export type UserPreferencesPatch = z.infer<typeof UserPreferencesPatchSchema>;
 export type UpdateMeProfileInput = z.infer<typeof UpdateMeProfileInputSchema>;
+
+export type CalibrationPriorSource = z.infer<typeof CalibrationPriorSourceSchema>;
+export type CalibrationCurrent = z.infer<typeof CalibrationCurrentSchema>;
+export type CalibrationGaps = z.infer<typeof CalibrationGapsSchema>;
+export type CalibrationAlert = z.infer<typeof CalibrationAlertSchema>;
+export type CalibrationPoint = z.infer<typeof CalibrationPointSchema>;
+export type CalibrationCycleRecord = z.infer<typeof CalibrationCycleRecordSchema>;
+export type CalibrationWindowDetail = z.infer<typeof CalibrationWindowDetailSchema>;
+export type AdminCalibrationResponse = z.infer<typeof AdminCalibrationResponseSchema>;
 
 // ---------------------------------------------------------------------------
 // Response & Domain DTO Interfaces
@@ -246,6 +259,7 @@ export interface QuotaWindowRecord {
   window_type: WindowType;
   cap_usd: number;
   cap_source: CapSource;
+  cap_rel_sd?: number | null;
   remaining_pct: number | null;
   reset_at: string | null;
   accounting_started_at: string | null;
@@ -267,6 +281,9 @@ export interface WindowSnapshot {
   official_remaining_pct: number | null;
   logged_group_used_pct: number;
   unexplained_pct: number | null;
+  pre_trust_gap_pct?: number | null;
+  syncing_pct?: number | null;
+  not_joined_count?: number | null;
   tail_borrow_open: boolean;
   shared_borrow_usd: number;
   reset_at: string | null;
@@ -423,21 +440,6 @@ export interface BackfillRollbackResponse {
   deleted_count: number;
   has_more?: boolean;
   server_time_utc: string;
-}
-
-export interface CalibrationAnchorPoint {
-  observed_at: string;
-  remaining_pct: number;
-  reset_at: string | null;
-}
-
-export interface CalibrationState {
-  version: number;
-  start_anchor: CalibrationAnchorPoint | null;
-  pending_end: CalibrationAnchorPoint | null;
-  samples: number[];
-  redrift_samples: number[];
-  redrift_direction: 'up' | 'down' | null;
 }
 
 export interface AlertWindowState {

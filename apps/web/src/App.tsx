@@ -849,7 +849,12 @@ function AppShellContent({
                               section={ws.settingsSub}
                               groupId={gid}
                               groupConfig={adminOverview.group_config}
-                              windows={adminOverview.windows}
+                              calibration={ws.adminCalibrationQ.data ?? null}
+                              calibrationLoading={ws.adminCalibrationQ.isLoading}
+                              calibrationError={ws.adminCalibrationQ.error ?? null}
+                              onRetryCalibration={async () => {
+                                await ws.adminCalibrationQ.mutate();
+                              }}
                               isOperator={ws.isOperator}
                               onRefresh={ws.refreshAdmin}
                               onGroupDeleted={async () => {
