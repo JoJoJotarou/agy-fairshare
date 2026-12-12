@@ -544,6 +544,171 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
     expect(state.pools.gemini.w5h.user_quota_usd).toBe(0);
   });
 
+  it('ignores spurious reset_at: null from another device while active 3P window is unexpired, preserving telemetry and prior in-cycle usage', async () => {
+    const { aliceDeviceToken, bobEnrollCode } = await h.seedGroupWithMembers('home-ultra');
+    const bobEnrollRes = await h.req('/v1/enroll', {
+      method: 'POST',
+      body: JSON.stringify({
+        enroll_code: bobEnrollCode,
+        device_id: 'bob-mac-mini',
+        os: 'macos',
+        agent_version: '0.1.0',
+      }),
+    });
+    expect(bobEnrollRes.status).toBe(200);
+    const { device_token: bobDeviceToken } = (await bobEnrollRes.json()) as {
+      device_token: string;
+    };
+
+    // Member A reports active 3P 7d & 5h windows plus historical in-cycle Claude spend
+    h.setNowMs(Date.parse('2026-12-12T03:10:30Z'));
+    const anchor1 = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: '2026-12-12T03:10:00Z',
+        anchors: [
+          {
+            pool_id: '3p',
+            window_type: '5h',
+            remaining_pct: 86.98,
+            reset_at: '2026-12-12T06:22:57Z',
+            observed_at: '2026-12-12T03:10:23Z',
+            source: 't3_cache',
+            account_verified: true,
+          },
+          {
+            pool_id: '3p',
+            window_type: '7d',
+            remaining_pct: 88.46,
+            reset_at: '2026-12-14T11:20:20Z',
+            observed_at: '2026-12-12T03:10:23Z',
+            source: 't3_cache',
+            account_verified: true,
+          },
+          {
+            pool_id: 'gemini',
+            window_type: '7d',
+            remaining_pct: 40.0,
+            reset_at: '2026-12-14T02:07:13Z',
+            observed_at: '2026-12-12T03:10:23Z',
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(anchor1.status).toBe(200);
+
+    const ingestRes = await h.req('/v1/ingest', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        client_sent_at: '2026-12-12T03:10:30Z',
+        logs_flushed_until: '2026-12-12T03:10:30Z',
+        agent_version: '0.1.0',
+        is_backfill: true,
+        backfill_id: 'bf_20261212T031030Z_abcd1234',
+        events: [makeTestUsageEvent(951, 'claude-opus-5-5-high', 500_000, '2026-12-07T11:25:00Z')],
+      }),
+    });
+    expect(ingestRes.status).toBe(200);
+
+    const calBefore = h.db.sqlite
+      .prepare(
+        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal:3p:7d'`,
+      )
+      .get() as { value_json: string };
+
+    // Member B later reports a newer Gemini anchor alongside spurious idle (reset_at: null) 3P anchors
+    h.setNowMs(Date.parse('2026-12-12T03:20:30Z'));
+    const spuriousAnchor = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: bobDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: '2026-12-12T03:20:25Z',
+        anchors: [
+          {
+            pool_id: 'gemini',
+            window_type: '7d',
+            remaining_pct: 39.55,
+            reset_at: '2026-12-14T02:07:13Z',
+            observed_at: '2026-12-12T03:20:25Z',
+            source: 'agy_cli',
+            account_verified: true,
+          },
+          {
+            pool_id: '3p',
+            window_type: '5h',
+            remaining_pct: 100,
+            reset_at: null,
+            observed_at: '2026-12-12T03:20:25Z',
+            source: 'agy_cli',
+            account_verified: true,
+          },
+          {
+            pool_id: '3p',
+            window_type: '7d',
+            remaining_pct: 100,
+            reset_at: null,
+            observed_at: '2026-12-12T03:20:25Z',
+            source: 'agy_cli',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(spuriousAnchor.status).toBe(200);
+    const spuriousBody = (await spuriousAnchor.json()) as {
+      updated_windows: number;
+      ignored_out_of_order: number;
+    };
+    // Only gemini:7d should update; both unexpired 3P windows must be ignored without mutation
+    expect(spuriousBody.updated_windows).toBe(1);
+    expect(spuriousBody.ignored_out_of_order).toBe(0);
+
+    const win3p7d = h.db.sqlite
+      .prepare(
+        `SELECT remaining_pct, reset_at, accounting_started_at, observed_at FROM quota_windows WHERE group_id = 'home-ultra' AND pool_id = '3p' AND window_type = '7d'`,
+      )
+      .get() as {
+      remaining_pct: number | null;
+      reset_at: string | null;
+      accounting_started_at: string | null;
+      observed_at: string | null;
+    };
+    expect(win3p7d.remaining_pct).toBeCloseTo(88.46, 2);
+    expect(win3p7d.reset_at).toBe('2026-12-14T11:20:20Z');
+    expect(win3p7d.accounting_started_at).toBe('2026-12-07T11:20:20Z');
+    expect(win3p7d.observed_at).toBe('2026-12-12T03:10:23Z');
+
+    const calAfter = h.db.sqlite
+      .prepare(
+        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal:3p:7d'`,
+      )
+      .get() as { value_json: string };
+    expect(calAfter.value_json).toBe(calBefore.value_json);
+
+    const stateRes = await h.req('/v1/state', { bearer: aliceDeviceToken });
+    const state = (await stateRes.json()) as {
+      pools: {
+        '3p': {
+          w7d: {
+            idle: boolean;
+            official_remaining_pct: number | null;
+            user_quota_usd: number;
+          };
+        };
+      };
+    };
+    expect(state.pools['3p'].w7d.idle).toBe(false);
+    expect(state.pools['3p'].w7d.official_remaining_pct).toBeCloseTo(88.46, 2);
+    expect(state.pools['3p'].w7d.user_quota_usd).toBeGreaterThan(0);
+  });
+
   it('conserves sum(remaining) <= physicalRemaining on $20/3 split, never rounds tiny positive cap_usd to 0, and avoids NaN/Infinity on tiny weights', () => {
     const rounded = conserveRoundAllocations(
       { alice: 20 / 3, bob: 20 / 3, carol: 20 / 3 },

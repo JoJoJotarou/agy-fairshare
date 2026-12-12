@@ -4,6 +4,7 @@ import { authenticateDevice, extractBearerToken } from '../auth.js';
 import {
   calibrationKvKey,
   detectWindowRollover,
+  isSpuriousIdleReset,
   normalizeAnchorObservedAt,
   parseCalibrationState,
   processAnchorForWindow,
@@ -124,10 +125,14 @@ export function createAnchorRoutes(deps: RouteDeps) {
     for (const anchor of body.anchors) {
       const winRow = winMap.get(`${anchor.pool_id}:${anchor.window_type}`);
       const calState = calMap.get(calibrationKvKey(anchor.pool_id, anchor.window_type));
-      const { obsIso } = normalizeAnchorObservedAt(anchor.observed_at, nowMs, clockSkewMs);
+      const { obsMs, obsIso } = normalizeAnchorObservedAt(anchor.observed_at, nowMs, clockSkewMs);
 
       if (winRow && winRow.observed_at !== null && obsIso <= winRow.observed_at) {
         ignoredOutOfOrder += 1;
+        continue;
+      }
+
+      if (winRow && isSpuriousIdleReset(winRow.reset_at, anchor.reset_at, obsMs)) {
         continue;
       }
 

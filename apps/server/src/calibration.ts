@@ -75,6 +75,24 @@ export function detectWindowRollover(
   return Math.abs(parseUtcMs(existingResetAt) - parseUtcMs(incomingResetAt)) > ROLLOVER_SHIFT_MS;
 }
 
+/**
+ * Guard against spurious idle/unstarted anchors (`reset_at: null`, e.g. from another member's
+ * device or CLI probe reporting an empty/epoch-0 3P bucket) overwriting an unexpired active
+ * window (`existingResetAt > obsMs + ROLLOVER_SHIFT_MS`).
+ * An active window cannot legitimately reset to idle before its scheduled `reset_at` (within
+ * 60s clock-skew tolerance); accepting such an anchor blanks out pool telemetry and advances
+ * `accounting_started_at` to `obsMs`, truncating prior usage in the active cycle.
+ */
+export function isSpuriousIdleReset(
+  existingResetAt: string | null,
+  incomingResetAt: string | null,
+  obsMs: number,
+): boolean {
+  if (existingResetAt === null || incomingResetAt !== null) return false;
+  const existingResetMs = parseUtcMs(existingResetAt);
+  return Number.isFinite(existingResetMs) && existingResetMs > obsMs + ROLLOVER_SHIFT_MS;
+}
+
 export interface SampleApplicationResult {
   nextState: CalibrationState;
   newCapUsd: number | null;
@@ -337,6 +355,19 @@ export async function processAnchorForWindow(
       return {
         updated: false,
         ignoredOutOfOrder: true,
+        rolledOver: false,
+        accountingStartedChanged: false,
+        sampleRecorded: false,
+        capUpdated: false,
+      };
+    }
+
+    // Never allow a spurious idle anchor (reset_at: null) to wipe an unexpired active window
+    // or advance accounting_started_at past in-cycle usage.
+    if (isSpuriousIdleReset(winRow.reset_at, item.reset_at, obsMs)) {
+      return {
+        updated: false,
+        ignoredOutOfOrder: false,
         rolledOver: false,
         accountingStartedChanged: false,
         sampleRecorded: false,

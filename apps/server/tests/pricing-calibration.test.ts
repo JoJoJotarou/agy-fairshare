@@ -3,6 +3,7 @@ import {
   applyCalibrationSample,
   detectWindowRollover,
   emptyCalibrationState,
+  isSpuriousIdleReset,
   processAnchorForWindow,
 } from '../src/calibration.js';
 import { createDefaultGroupConfig, DEFAULT_MODEL_RATES, toUtcIso } from '../src/defaults.js';
@@ -68,6 +69,32 @@ describe('pricing: dual-track USD, Carbon 3.0x, suffix stripping, BYOM ignore, f
       expect(orchCarbon.canonical_model).toBe('gemini-4-carbon');
       expect(orchCarbon.quota_multiplier).toBe(3.0);
       expect(orchCarbon.quota_usd).toBeCloseTo(12.0, 6);
+    }
+
+    const flashWorker = priceUsageEvent(
+      'gemini-flash-worker-agy',
+      { input_tokens: 1_000_000, cache_read_tokens: 0, cache_creation_tokens: 0, output_tokens: 0 },
+      DEFAULT_MODEL_RATES,
+    );
+    expect(flashWorker.ignored).toBe(false);
+    if (!flashWorker.ignored) {
+      expect(flashWorker.canonical_model).toBe('gemini-4-hydrogen');
+      expect(flashWorker.pool_id).toBe('gemini');
+      expect(flashWorker.is_unpriced).toBe(0);
+      expect(flashWorker.api_usd).toBeCloseTo(1.5, 6);
+    }
+
+    const hydrogenOrch = priceUsageEvent(
+      'gemini-4-hydrogen-orchestrator-high',
+      { input_tokens: 1_000_000, cache_read_tokens: 0, cache_creation_tokens: 0, output_tokens: 0 },
+      DEFAULT_MODEL_RATES,
+    );
+    expect(hydrogenOrch.ignored).toBe(false);
+    if (!hydrogenOrch.ignored) {
+      expect(hydrogenOrch.canonical_model).toBe('gemini-4-hydrogen');
+      expect(hydrogenOrch.pool_id).toBe('gemini');
+      expect(hydrogenOrch.is_unpriced).toBe(0);
+      expect(hydrogenOrch.api_usd).toBeCloseTo(1.5, 6);
     }
   });
 
@@ -222,6 +249,21 @@ describe('calibration: 3-sample median lock, quiet margin, redrift, admin_overri
     expect(detectWindowRollover('2026-12-07T17:00:00Z', '2026-12-07T17:01:00Z')).toBe(false);
     expect(detectWindowRollover('2026-12-07T17:00:00Z', '2026-12-07T17:01:01Z')).toBe(true);
     expect(detectWindowRollover('2026-12-07T17:00:00Z', '2026-12-07T17:01:30Z')).toBe(true);
+  });
+
+  it('flags spurious idle resets only when existing reset_at is strictly > obsMs + 60s', () => {
+    const resetAt = '2026-12-14T11:20:20Z';
+    // Unexpired active window (> 60s before reset_at) receiving reset_at: null -> spurious
+    expect(isSpuriousIdleReset(resetAt, null, Date.parse('2026-12-12T03:20:25Z'))).toBe(true);
+    expect(isSpuriousIdleReset(resetAt, null, Date.parse('2026-12-14T11:19:19Z'))).toBe(true);
+    // Within 60s clock-skew tolerance or after reset_at -> legitimate transition to idle
+    expect(isSpuriousIdleReset(resetAt, null, Date.parse('2026-12-14T11:19:20Z'))).toBe(false);
+    expect(isSpuriousIdleReset(resetAt, null, Date.parse('2026-12-14T11:25:00Z'))).toBe(false);
+    // Already idle or incoming active reset_at -> never spurious
+    expect(isSpuriousIdleReset(null, null, Date.parse('2026-12-12T03:20:25Z'))).toBe(false);
+    expect(
+      isSpuriousIdleReset(resetAt, '2026-12-14T11:20:20Z', Date.parse('2026-12-12T03:20:25Z')),
+    ).toBe(false);
   });
 
   it('rejects noisy quiet-margin samples via Q4 and locks after 3 clean non-overlapping samples in D1', async () => {

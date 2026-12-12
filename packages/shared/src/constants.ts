@@ -170,6 +170,8 @@ export const DEFAULT_MODEL_RATES: ModelRates = {
     'gemini-pro-orchestrator-neon': 'gemini-4-neon',
     'gemini-pro-orchestrator-argon': 'gemini-4-argon',
     'gemini-pro-orchestrator': 'gemini-4-carbon',
+    'gemini-4-hydrogen-orchestrator': 'gemini-4-hydrogen',
+    'gemini-flash-worker-agy': 'gemini-4-hydrogen',
   },
   models: {
     'gemini-4-neon': {
