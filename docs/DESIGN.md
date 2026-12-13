@@ -25,15 +25,15 @@
 Google 官方仅返回 **Gemini** 与 **3P** 两池在 **5 小时（`5h`）** 和 **7 天（`7d`）** 窗口的总剩余百分比，不提供个人明细与官方美元额度。
 
 1. **双轨美元估值**：`api_usd` 按模型表折算直观 API 金额；`quota_usd = api_usd × quota_multiplier` 计入共享池实际消耗。
-2. **估算满池基准 `C` 与自动校准（Calibration v3，详见 [`CALIBRATION.md`](./CALIBRATION.md)）**：`C` 仅作内部公平分摊尺子，采用「**信任起点 + 每周重新学习**」模型（不再支持管理员手动覆盖，保留「重新学习」从当前时刻重新起算本周）：
-   - **信任起点**：按 `(池子, 窗口, 周期)` 各自确定，待全部启用成员（含 `0%` 权重）均绑定至少 1 台活跃设备后，取 `max(周期开始, group_ready_at)` 之后的第一个已结算官方读数；起点之前不学习（沿用参考值），起点前的补传历史只参与分份额、不拉偏周限；
-   - **每周重新学习**：开周沿用上一周期定稿值（首周用 `pro_1x` / `ultra_5x` / `ultra_20x` 套餐预设）并主动放宽先验误差（7D `±20%`、5H `±12%`、预设 `±50%`）；每次重算以 `now − 2 分钟` 为结算筛选线，取早于且最接近它的官方快照并将消费账本严格对齐到同一时刻，起点后官方增量 `≥ 2%` 起约每 10 分钟从起点重新计算 `U_post ÷ ΔP_post` 并与先验在对数空间精度加权融合（用掉约 `5%` 后本周数据占主导），周期重置时立即将最新估算定稿写入历史表，使下周期第 1 秒无缝承接；
-   - **差额三拆与偏离提醒**：信任起点前显示「还有 N 人未接入」，起点后拆分为「起点前缺口 `%`」与「同步中 `%`」（成员看板隐藏 `±%` 误差范围）；存在上周定稿、起点后已用 `≥ 5%` 且本周估算与上周定稿偏离 `> 8%` 时，仅在管理端实时亮起提醒并在恢复后自动熄灭。
+2. **估算满池基准 `C` 与稳健标定（详见 [`CALIBRATION.md`](./CALIBRATION.md)）**：`C` 仅作内部公平分摊尺子，采用「**7D 静默中位数 15% 阶梯标定 + 5H 比例联动 + 手动锁定优先**」模型：
+   - **多设备中位数与静默走平**：按 `device_id` 独立保存各活跃设备最新官方读数并取跨设备中位数（不依赖组长本人设备，自动过滤单机偏移）；仅在全组停用满 `30 分钟`、静默窗收齐 `≥ 2` 次无剧烈回弹读数且在线设备水线齐平时才算账；
+   - **15% 阶梯一步除法与暴跌人工确认**：完整周期从 `0%` 起步，每跨过 `15% / 30% / 45% / 60% / 75% / 90%` 档位直接用 `U ÷ P` 校对（周中首周采用同设备增量差分 `ΔU ÷ ΔP`）；若实测值骤降 `> 15%` 则先稳住不自动砍并由管理员一键确认或排查漏采，同时内置物理防穿底托底保护，周期重置时立即定稿（无 24h 宽限期）；
+   - **5H 简化联动与手动锁定**：5H 默认按固定比例跟随 7D（Gemini `1/4`、3P `1/2`），并彻底修复 5H 空闲 `100%` 滑动 `reset_at` 假切换；7D 与 5H 均支持管理员随时手动设定并锁定固定上限。
 3. **先守 7 天，再分 5 小时（无跨周借债 / 无付费 AI Credits）**：
    - 先用闭式加权注水算法（Water-Filling）计算 7 天剩余可用额 `W`（超支者归零，守规成员份额受保护，总分配不超过物理余量）；
    - 再算 5 小时可用额 `A` 并严格受 `W` 封顶（7 天耗尽者新 5 小时为 `$0`）；
    - **5 小时窗口永不借用**；**7 天末期余量共享默认关闭**，可由管理员按需在组设置开启。
-4. **梯度告警与周期台账**：非借用期按个人份额进度触发预警、临近红线、触顶及超额追告，并支持多档池低水位通知；在 `reset_at` 变更时记录官方周期台账 `cycle_history_7d` / `cycle_history_5h`，供明细对比与闭合周期校准定稿复用。
+4. **梯度告警与周期台账**：非借用期按个人份额进度触发预警、临近红线、触顶及超额追告，并支持多档池低水位通知；在 7D `reset_at` 变更时记录官方周期台账 `cycle_history_7d`，供明细对比与 7D 立即定稿复用。
 
 ---
 
@@ -46,11 +46,11 @@ Google 官方仅返回 **Gemini** 与 **3P** 两池在 **5 小时（`5h`）** �
 
 ## 4. 代码单一事实源（Source of Truth）
 
-| 维度 | 代码文件 |
-| :--- | :--- |
-| **API 契约、Zod 校验与参数范围** | [`packages/shared/src/schemas.ts`](../packages/shared/src/schemas.ts) |
-| **套餐初值、默认费率/倍率与默认配置** | [`packages/shared/src/constants.ts`](../packages/shared/src/constants.ts) |
-| **Cloudflare D1 表结构、外键与索引** | [`apps/server/migrations/`](../apps/server/migrations/) |
-| **Calibration v3 估算与诊断引擎** | [`apps/server/src/calEstimator.ts`](../apps/server/src/calEstimator.ts)、[`apps/server/src/calibration.ts`](../apps/server/src/calibration.ts)（图解说明见 [`CALIBRATION.md`](./CALIBRATION.md)） |
-| **双窗注水公平算法与告警状态机** | [`apps/server/src/fairness.ts`](../apps/server/src/fairness.ts) |
-| **分段存储、三段拼接与纳美元汇总** | [`apps/server/src/storage/usageStore.ts`](../apps/server/src/storage/usageStore.ts) |
+| 维度                                  | 代码文件                                                                                                                                                                                          |
+| :------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **API 契约、Zod 校验与参数范围**      | [`packages/shared/src/schemas.ts`](../packages/shared/src/schemas.ts)                                                                                                                             |
+| **套餐初值、默认费率/倍率与默认配置** | [`packages/shared/src/constants.ts`](../packages/shared/src/constants.ts)                                                                                                                         |
+| **Cloudflare D1 表结构、外键与索引**  | [`apps/server/migrations/`](../apps/server/migrations/)                                                                                                                                           |
+| **7D 静默中位数标定与 5H 联动引擎**   | [`apps/server/src/calEstimator.ts`](../apps/server/src/calEstimator.ts)、[`apps/server/src/calibration.ts`](../apps/server/src/calibration.ts)（原理说明见 [`CALIBRATION.md`](./CALIBRATION.md)） |
+| **双窗注水公平算法与告警状态机**      | [`apps/server/src/fairness.ts`](../apps/server/src/fairness.ts)                                                                                                                                   |
+| **分段存储、三段拼接与纳美元汇总**    | [`apps/server/src/storage/usageStore.ts`](../apps/server/src/storage/usageStore.ts)                                                                                                               |

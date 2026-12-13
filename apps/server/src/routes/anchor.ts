@@ -2,40 +2,31 @@ import { QuotaAnchorBatchRequestSchema } from '@agy-fairshare/shared';
 import { Hono } from 'hono';
 import { authenticateDevice, extractBearerToken } from '../auth.js';
 import {
-  cal3KvKey,
-  computeGroupReadyAt,
-  deserializeCalV3State,
-  type CalV3State,
+  calKvKey,
+  deserializeCalV4State,
+  milestoneStepForPct,
+  type CalV4State,
 } from '../calEstimator.js';
 import {
+  EVAL_THROTTLE_MS,
   finalizePendingClosedCyclesForGroup,
-  hasPendingFinalizeCyclesInLedgers,
-  hasUnsettledRingSample,
+  hasPendingFinalizeCyclesInLedger,
   isSpuriousIdleReset,
-  isTrustStartInvalidForReadiness,
   loadGroupDeviceHealth,
-  needsAnchorForReadiness,
   normalizeAnchorObservedAt,
   processAnchorForWindow,
   ROLLOVER_SHIFT_MS,
-  SETTLE_THROTTLE_MS,
-  settleWindowCalibration,
-  toDeviceEnrollRefs,
-  wasLastSettledEvictedByRebound,
+  settle7dCalibration,
 } from '../calibration.js';
 import {
   classifyCycleBoundary,
-  CYCLE_HISTORY_5H_KEY,
-  CYCLE_HISTORY_7D_KEY,
-  parsePool5hCycleLedger,
   parsePool7dCycleLedger,
-  type Pool5hCycleLedger,
   type Pool7dCycleLedger,
 } from '../cycleHistory.js';
 import {
-  DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL,
-  SQL_CONFIG_KV_CAL3_RANGE,
-  SQL_CONFIG_KV_CYCLE_HISTORIES,
+  SQL_CONFIG_KV_CAL4_RANGE,
+  SQL_CONFIG_KV_CYCLE_HISTORY_7D,
+  SQL_DEVICE_HEARTBEAT_WITH_WATERMARK,
 } from '../db/queries.js';
 import { parseUtcMs, POOLS, toUtcIso, WINDOWS } from '../defaults.js';
 import {
@@ -47,7 +38,9 @@ import {
 import { runPoolLowAlerts } from '../notify.js';
 import { buildBumpStateVersionStatements, getGroupConfig } from '../state.js';
 import { hasPoolUsageAfter } from '../storage/usageStore.js';
-import type { Env, PoolId, QuotaWindowRecord, WindowType } from '../types.js';
+import type { Env, PoolId, QuotaWindowRecord } from '../types.js';
+
+const QUIET_SAMPLE_REFRESH_MS = 4 * 60 * 1000;
 
 export function createAnchorRoutes(deps: RouteDeps) {
   const router = new Hono<{ Bindings: Env }>();
@@ -73,7 +66,6 @@ export function createAnchorRoutes(deps: RouteDeps) {
       return jsonError(c, 400, 'bad_request', 'logs_flushed_until exceeds server_now + 5m');
     }
 
-    // P1-5: Reject future observed_at (> now + 5m) and implausible reset_at
     for (const item of body.anchors) {
       const obsMs = parseUtcMs(item.observed_at);
       if (obsMs > nowMs + MAX_FUTURE_WATERMARK_MS) {
@@ -103,8 +95,7 @@ export function createAnchorRoutes(deps: RouteDeps) {
 
     const clockSkewMs = auth.clockSkewMs ?? 0;
 
-    // Prefetch groupConfig, quota_windows, cal3:* states, ledgers, and member/device readiness in parallel
-    const [groupConfig, windowsRes, cal3Res, ledgersRes, sharedHealth] = await Promise.all([
+    const [groupConfig, windowsRes, cal4Res, ledger7dRow, sharedHealth] = await Promise.all([
       getGroupConfig(c.env.DB, auth.groupId),
       c.env.DB.prepare(
         `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
@@ -113,49 +104,35 @@ export function createAnchorRoutes(deps: RouteDeps) {
       )
         .bind(auth.groupId)
         .all<QuotaWindowRecord>(),
-      c.env.DB.prepare(SQL_CONFIG_KV_CAL3_RANGE)
+      c.env.DB.prepare(SQL_CONFIG_KV_CAL4_RANGE)
         .bind(auth.groupId)
         .all<{ key: string; value_json: string }>(),
-      c.env.DB.prepare(SQL_CONFIG_KV_CYCLE_HISTORIES)
+      c.env.DB.prepare(SQL_CONFIG_KV_CYCLE_HISTORY_7D)
         .bind(auth.groupId)
-        .all<{ key: string; value_json: string }>(),
+        .first<{ key: string; value_json: string }>(),
       loadGroupDeviceHealth(c.env.DB, auth.groupId),
     ]);
-
-    const ready = computeGroupReadyAt(
-      sharedHealth.members,
-      toDeviceEnrollRefs(sharedHealth.devices),
-    );
 
     const winMap = new Map<string, QuotaWindowRecord>();
     for (const w of windowsRes.results ?? []) {
       winMap.set(`${w.pool_id}:${w.window_type}`, w);
     }
 
-    const cal3RawMap = new Map<string, string>();
-    for (const row of cal3Res.results ?? []) {
-      cal3RawMap.set(row.key, row.value_json);
+    const cal4RawMap = new Map<string, string>();
+    for (const row of cal4Res.results ?? []) {
+      cal4RawMap.set(row.key, row.value_json);
     }
 
-    let ledger7dJson: string | null = null;
-    let ledger5hJson: string | null = null;
-    for (const row of ledgersRes.results ?? []) {
-      if (row.key === CYCLE_HISTORY_7D_KEY) ledger7dJson = row.value_json;
-      else if (row.key === CYCLE_HISTORY_5H_KEY) ledger5hJson = row.value_json;
-    }
-    const hasAnyPendingFinalize = hasPendingFinalizeCyclesInLedgers(
-      ledger7dJson,
-      ledger5hJson,
-      nowMs,
-    );
+    let ledger7dJson: string | null = ledger7dRow?.value_json ?? null;
+    const hasAnyPendingFinalize = hasPendingFinalizeCyclesInLedger(ledger7dJson, nowMs);
 
-    const cal3Map = new Map<string, CalV3State>();
+    const cal4Map = new Map<string, CalV4State>();
     for (const poolId of POOLS) {
       for (const winType of WINDOWS) {
-        const kvKey = cal3KvKey(poolId, winType);
-        const raw = cal3RawMap.get(kvKey);
+        const kvKey = calKvKey(poolId, winType);
+        const raw = cal4RawMap.get(kvKey);
         if (raw !== undefined) {
-          cal3Map.set(kvKey, deserializeCalV3State(raw, winType));
+          cal4Map.set(kvKey, deserializeCalV4State(raw));
         }
       }
     }
@@ -174,27 +151,20 @@ export function createAnchorRoutes(deps: RouteDeps) {
     let invalidate7d = false;
     let ignoredOutOfOrder = 0;
     let authFailed = false;
-    let anyRollover = false;
+    let any7dRollover = false;
     const updatedPools = new Set<PoolId>();
-    const settleTargets = new Map<string, { poolId: PoolId; windowType: WindowType }>();
+    const settle7dPools = new Set<PoolId>();
 
     for (const anchor of body.anchors) {
       const winRow = winMap.get(`${anchor.pool_id}:${anchor.window_type}`);
-      const kvKey = cal3KvKey(anchor.pool_id, anchor.window_type);
+      const kvKey = calKvKey(anchor.pool_id, anchor.window_type);
       const { obsMs, obsIso } = normalizeAnchorObservedAt(anchor.observed_at, nowMs, clockSkewMs);
-
-      if (winRow && winRow.observed_at !== null && obsIso <= winRow.observed_at) {
-        ignoredOutOfOrder += 1;
-        continue;
-      }
+      const existingCal = cal4Map.get(kvKey);
 
       if (winRow && isSpuriousIdleReset(winRow.reset_at, anchor.reset_at, obsMs)) {
         continue;
       }
 
-      // No-op gate: skip quota_windows write when remaining_pct unchanged, no rollover / notable
-      // reset_at shift, no post-obs usage, and readiness does not need a fresh trust-start anchor.
-      const existingCal = cal3Map.get(kvKey);
       const boundary = winRow
         ? classifyCycleBoundary({
             windowType: anchor.window_type,
@@ -205,6 +175,28 @@ export function createAnchorRoutes(deps: RouteDeps) {
             observedAtMs: obsMs,
           })
         : 'new_cycle';
+
+      // Per-device monotonic guard when staying in same cycle
+      const prevDevSnap = existingCal?.device_anchors[auth.deviceId];
+      if (boundary !== 'new_cycle') {
+        if (prevDevSnap && obsMs <= prevDevSnap.observed_at_ms) {
+          ignoredOutOfOrder += 1;
+          continue;
+        }
+        if (
+          !prevDevSnap &&
+          (!existingCal || Object.keys(existingCal.device_anchors).length === 0) &&
+          winRow?.observed_at &&
+          obsIso <= winRow.observed_at
+        ) {
+          ignoredOutOfOrder += 1;
+          continue;
+        }
+      } else if (winRow?.observed_at && obsIso <= winRow.observed_at) {
+        ignoredOutOfOrder += 1;
+        continue;
+      }
+
       const resetChangedNotably =
         boundary === 'new_cycle' ||
         (boundary === 'minor_jitter' &&
@@ -212,16 +204,33 @@ export function createAnchorRoutes(deps: RouteDeps) {
           winRow?.reset_at !== undefined &&
           anchor.reset_at !== null &&
           Math.abs(parseUtcMs(anchor.reset_at) - parseUtcMs(winRow.reset_at)) > ROLLOVER_SHIFT_MS);
-      const needsReadinessAnchor = needsAnchorForReadiness(existingCal, ready.group_ready_at_ms);
 
+      // Determine whether 7D needs another quiet median sample in median_ring
+      const latestRingMs =
+        existingCal && existingCal.median_ring.length > 0
+          ? existingCal.median_ring[existingCal.median_ring.length - 1]!.observed_at_ms
+          : 0;
+      const usedPct = Math.max(0, Math.min(100, 100 - anchor.remaining_pct));
+      const needs7dQuietSample =
+        anchor.window_type === '7d' &&
+        anchor.reset_at !== null &&
+        obsMs - latestRingMs >= QUIET_SAMPLE_REFRESH_MS &&
+        (!existingCal ||
+          existingCal.median_ring.length < 2 ||
+          existingCal.drop_alert !== null ||
+          (!existingCal.is_full_cycle && existingCal.trust_start_at === null) ||
+          milestoneStepForPct(usedPct) > existingCal.last_calibrated_step);
+
+      // No-op gate: skip DB write when this device's reading is unchanged, no rollover/shift,
+      // no pending 7D calibration sample needed, and no post-obs usage.
       if (
         winRow &&
         winRow.observed_at !== null &&
-        winRow.remaining_pct !== null &&
-        Math.abs(anchor.remaining_pct - winRow.remaining_pct) < 0.01 &&
+        prevDevSnap !== undefined &&
+        Math.abs(anchor.remaining_pct - prevDevSnap.remaining_pct) < 0.01 &&
         !resetChangedNotably &&
+        !needs7dQuietSample &&
         !(winRow.accounting_started_at && winRow.observed_at < winRow.accounting_started_at) &&
-        !needsReadinessAnchor &&
         !(await checkUsageAfter(anchor.pool_id, winRow.observed_at))
       ) {
         continue;
@@ -240,17 +249,16 @@ export function createAnchorRoutes(deps: RouteDeps) {
       if (res.updated) {
         updatedWindows += 1;
         if (res.calState) {
-          cal3Map.set(kvKey, res.calState);
+          cal4Map.set(kvKey, res.calState);
         }
         if (res.windowRecord) {
           winMap.set(`${anchor.pool_id}:${anchor.window_type}`, res.windowRecord);
         }
-        if (res.ledgerJson !== undefined) {
-          if (anchor.window_type === '7d') ledger7dJson = res.ledgerJson;
-          else ledger5hJson = res.ledgerJson;
+        if (res.ledgerJson !== undefined && anchor.window_type === '7d') {
+          ledger7dJson = res.ledgerJson;
         }
-        if (res.rolledOver) {
-          anyRollover = true;
+        if (res.rolledOver && anchor.window_type === '7d') {
+          any7dRollover = true;
         }
         if (
           anchor.window_type === '7d' &&
@@ -262,10 +270,9 @@ export function createAnchorRoutes(deps: RouteDeps) {
           invalidate7d = true;
         }
         updatedPools.add(anchor.pool_id);
-        settleTargets.set(`${anchor.pool_id}:${anchor.window_type}`, {
-          poolId: anchor.pool_id,
-          windowType: anchor.window_type,
-        });
+        if (anchor.window_type === '7d') {
+          settle7dPools.add(anchor.pool_id);
+        }
       }
       if (res.ignoredOutOfOrder) ignoredOutOfOrder += 1;
     }
@@ -275,17 +282,11 @@ export function createAnchorRoutes(deps: RouteDeps) {
     }
 
     let heartbeatUpdated = false;
-
     if (updatedWindows === 0) {
       const lastSeenMs = auth.lastSeenAt ? parseUtcMs(auth.lastSeenAt) : 0;
       const needsHeartbeat = !Number.isFinite(lastSeenMs) || nowMs - lastSeenMs >= 180_000;
       if (needsHeartbeat) {
-        const devUpdate = await c.env.DB.prepare(
-          `UPDATE devices
-           SET last_seen_at = ?,
-               logs_flushed_until = CASE WHEN ? > logs_flushed_until THEN ? ELSE logs_flushed_until END
-           WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}`,
-        )
+        const devUpdate = await c.env.DB.prepare(SQL_DEVICE_HEARTBEAT_WITH_WATERMARK)
           .bind(
             nowIso,
             body.logs_flushed_until,
@@ -307,7 +308,6 @@ export function createAnchorRoutes(deps: RouteDeps) {
       }
     }
 
-    // Keep the prefetched device health snapshot in sync with this request's device watermark update.
     if (updatedWindows > 0 || heartbeatUpdated) {
       for (const dev of sharedHealth.devices) {
         if (dev.device_id === auth.deviceId) {
@@ -319,40 +319,21 @@ export function createAnchorRoutes(deps: RouteDeps) {
       }
     }
 
-    // Include any window whose trust start became invalid under readiness, whose settled reading
-    // was evicted by a rebound, or that has a matured unsettled ring sample (observed_at <= now - 2m).
-    for (const poolId of POOLS) {
-      for (const winType of WINDOWS) {
-        const cal = cal3Map.get(cal3KvKey(poolId, winType));
-        if (!cal) continue;
-        const winKey = `${poolId}:${winType}`;
-        if (
-          isTrustStartInvalidForReadiness(cal, ready.group_ready_at_ms) ||
-          wasLastSettledEvictedByRebound(cal) ||
-          hasUnsettledRingSample(cal, nowMs, ready.group_ready_at_ms)
-        ) {
-          settleTargets.set(winKey, { poolId, windowType: winType });
-        }
-      }
-    }
-
-    // Scheme B: immediately finalize any rolled-over or expired cycles BEFORE settling active cycles,
-    // so all 4 windows rolling over simultaneously finalize in ONE request and inherit the finalized prior.
-    let anyCapOrTrustUpdated = false;
+    // Immediate 7D closed/expired cycle finalization BEFORE evaluating active cycles
+    let anyCapOrCalUpdated = false;
     let parsedLedger7d: Pool7dCycleLedger | null = null;
-    let parsedLedger5h: Pool5hCycleLedger | null = null;
-    if (anyRollover || hasAnyPendingFinalize) {
+    if (any7dRollover || hasAnyPendingFinalize) {
       const finRes = await finalizePendingClosedCyclesForGroup(c.env.DB, auth.groupId, nowMs, {
-        maxCycles: 4,
-        maxD1Calls: 24,
+        maxCycles: 2,
+        maxD1Calls: 20,
         health: sharedHealth,
         planTier: groupConfig.plan_tier,
-        prefetchedLedgers: { ledger7dJson, ledger5hJson },
+        prefetchedLedger7dJson: ledger7dJson,
         skipStateVersionBump: true,
       });
       if (finRes.updatedCalStates) {
         for (const [k, v] of finRes.updatedCalStates.entries()) {
-          cal3Map.set(k, v);
+          cal4Map.set(k, v);
         }
       }
       if (finRes.updatedWindows) {
@@ -360,69 +341,52 @@ export function createAnchorRoutes(deps: RouteDeps) {
           winMap.set(k, v);
         }
       }
-      if (finRes.updatedLedgers) {
-        parsedLedger7d = finRes.updatedLedgers.ledger7d;
-        parsedLedger5h = finRes.updatedLedgers.ledger5h;
+      if (finRes.updatedLedger7d) {
+        parsedLedger7d = finRes.updatedLedger7d;
       }
       if (finRes.finalizedCount > 0 || (finRes.closedCount ?? 0) > 0) {
-        anyCapOrTrustUpdated = true;
+        anyCapOrCalUpdated = true;
       }
     }
 
-    // Throttled live settlement (settle horizon = now - 2m): share prefetched device health, cal3, windows, ledgers.
-    const eligibleTargets = Array.from(settleTargets.values()).filter(({ poolId, windowType }) => {
-      const cal = cal3Map.get(cal3KvKey(poolId, windowType));
-      if (!cal || cal.ring.length === 0 || !cal.cycle_start_at) return false;
-      const bypassThrottle =
-        isTrustStartInvalidForReadiness(cal, ready.group_ready_at_ms) ||
-        wasLastSettledEvictedByRebound(cal);
+    // Also consider any pool with >= 2 median samples ready for 7D quiet-milestone evaluation
+    for (const poolId of POOLS) {
+      const cal7 = cal4Map.get(calKvKey(poolId, '7d'));
       if (
-        !bypassThrottle &&
-        cal.trust_start_at !== null &&
-        cal.last_settled_at_ms !== null &&
-        nowMs - cal.last_settled_at_ms < SETTLE_THROTTLE_MS
+        cal7 &&
+        cal7.cycle_start_at !== null &&
+        cal7.median_ring.length >= 2 &&
+        (cal7.last_eval_at_ms === null || nowMs - cal7.last_eval_at_ms >= EVAL_THROTTLE_MS)
       ) {
-        return false;
+        settle7dPools.add(poolId);
       }
-      return true;
-    });
+    }
 
-    for (const { poolId, windowType } of eligibleTargets) {
-      const kvKey = cal3KvKey(poolId, windowType);
-      const winKey = `${poolId}:${windowType}`;
-      const cal = cal3Map.get(kvKey);
-      const win = winMap.get(winKey);
-      if (windowType === '7d' && parsedLedger7d === null) {
+    for (const poolId of settle7dPools) {
+      const kvKey = calKvKey(poolId, '7d');
+      const cal7 = cal4Map.get(kvKey);
+      if (!cal7 || cal7.median_ring.length < 2 || !cal7.cycle_start_at) continue;
+      if (parsedLedger7d === null) {
         parsedLedger7d = parsePool7dCycleLedger(ledger7dJson);
-      } else if (windowType === '5h' && parsedLedger5h === null) {
-        parsedLedger5h = parsePool5hCycleLedger(ledger5hJson);
       }
-      const ledgerEntries =
-        windowType === '7d' ? parsedLedger7d!.pools[poolId] : parsedLedger5h!.pools[poolId];
-      const settleRes = await settleWindowCalibration(
-        c.env.DB,
-        auth.groupId,
-        poolId,
-        windowType,
-        nowMs,
-        {
-          calState: cal,
-          health: sharedHealth,
-          planTier: groupConfig.plan_tier,
-          windowRecord: win,
-          ledgerEntries,
-        },
-      );
+      const settleRes = await settle7dCalibration(c.env.DB, auth.groupId, poolId, nowMs, {
+        calState: cal7,
+        health: sharedHealth,
+        planTier: groupConfig.plan_tier,
+        window7d: winMap.get(`${poolId}:7d`),
+        window5h: winMap.get(`${poolId}:5h`),
+        ledgerEntries: parsedLedger7d.pools[poolId],
+      });
       if (settleRes.calState) {
-        cal3Map.set(kvKey, settleRes.calState);
+        cal4Map.set(kvKey, settleRes.calState);
       }
-      if (settleRes.capUpdated || settleRes.trustStartChanged || settleRes.reverted) {
-        anyCapOrTrustUpdated = true;
+      if (settleRes.capUpdated || settleRes.trustStartChanged || settleRes.dropAlertChanged) {
+        anyCapOrCalUpdated = true;
         updatedPools.add(poolId);
       }
     }
 
-    if (updatedWindows > 0 || anyCapOrTrustUpdated) {
+    if (updatedWindows > 0 || anyCapOrCalUpdated) {
       await c.env.DB.batch(
         buildBumpStateVersionStatements(
           c.env.DB,

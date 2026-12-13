@@ -44,8 +44,8 @@ export interface CronCleanupStats {
  * Strictly bounded within <= 40 D1 calls per invocation (under Cloudflare D1 Free 50-call limit):
  * 1. Q11: Indexed expired web_sessions cleanup (reserved budget, runs FIRST)
  * 2. Indexed expired enroll:* keys cleanup in config_kv with json_valid() guard (runs SECOND)
- * 3. Load per-group retention_days & prune stale alert:* and legacy cal:* / cal2:* keys
- * 4. Finalize pending calibration v3 closed cycles BEFORE retention pruning (unused calls recycle)
+ * 3. Load per-group retention_days & prune stale alert:* and legacy cal:* / cal2:* / cal3:* / cycle_history_5h keys
+ * 4. Finalize pending calibration v4 closed cycles BEFORE retention pruning (unused calls recycle)
  * 5. Round-robin per-group retention pruning on WITHOUT ROWID `usage_segments` (200-segment chunks),
  *    `usage_rollups`, `cap_points` (7d 8 cycles / 5h 48h), and `cap_cycles` (7d 400d / 5h 14d).
  */
@@ -104,7 +104,7 @@ export async function runScheduledCleanup(
     d1Calls += 1;
   }
 
-  // Lazily delete legacy v1/v2 calibration KV keys ('cal:*', 'cal2:*') via idx_config_kv_key (0 SCANs; never touches 'cal3:*')
+  // Lazily delete legacy v1/v2/v3 calibration KV keys ('cal:*', 'cal2:*', 'cal3:*', 'cycle_history_5h') via idx_config_kv_key (0 SCANs; never touches 'cal4:*')
   let prunedLegacyCalKeys = 0;
   if (d1Calls < MAX_CRON_D1_CALLS) {
     const legacyCalRes = await db.prepare(SQL_CRON_LEGACY_CAL_KEYS).run();
@@ -112,7 +112,7 @@ export async function runScheduledCleanup(
     prunedLegacyCalKeys = legacyCalRes.meta?.changes ?? 0;
   }
 
-  // 4. Finalize pending calibration v3 closed cycles BEFORE retention pruning using a bounded slice,
+  // 4. Finalize pending calibration v4 closed cycles BEFORE retention pruning using a bounded slice,
   //    so large multi-group pruning can never starve finalization (and unused calls recycle to pruning).
   let finalizedCalCycles = 0;
   if (activeGroupIds.size > 0 && d1Calls < MAX_CRON_D1_CALLS) {

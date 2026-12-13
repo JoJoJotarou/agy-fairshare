@@ -238,6 +238,56 @@ type T3Instance struct {
 	HasFileTokenStorageEnv bool
 }
 
+// T3DeploymentInfo captures T3 Code runtime mode signals from desktop-settings.json and settings.json
+// so doctor and enroll can warn about WSL backends, pure remote clients, and linked environments.
+type T3DeploymentInfo struct {
+	WSLBackendEnabled     bool
+	WSLOnly               bool
+	WSLDistro             string
+	LocalEnvironmentFalse bool
+	LinkedEnvironmentsOn  bool
+}
+
+// InspectT3DeploymentMode reads optional desktop-settings.json and settings.json inside userdataDir.
+// Missing or unreadable files are tolerated and simply yield zero-value flags.
+func InspectT3DeploymentMode(userdataDir string) T3DeploymentInfo {
+	var info T3DeploymentInfo
+	if strings.TrimSpace(userdataDir) == "" {
+		return info
+	}
+
+	if raw, err := os.ReadFile(filepath.Join(userdataDir, "desktop-settings.json")); err == nil {
+		var ds map[string]any
+		if json.Unmarshal(raw, &ds) == nil && ds != nil {
+			if b, ok := ds["wslBackendEnabled"].(bool); ok {
+				info.WSLBackendEnabled = b
+			} else if mode, ok := asNonEmptyString(ds["wslMode"]); ok && strings.EqualFold(mode, "wsl") {
+				info.WSLBackendEnabled = true
+			}
+			if b, ok := ds["wslOnly"].(bool); ok && b {
+				info.WSLOnly = true
+			}
+			if d, ok := asNonEmptyString(ds["wslDistro"]); ok {
+				info.WSLDistro = d
+			}
+			if b, ok := ds["localEnvironmentEnabled"].(bool); ok && !b {
+				info.LocalEnvironmentFalse = true
+			}
+		}
+	}
+
+	if raw, err := os.ReadFile(filepath.Join(userdataDir, "settings.json")); err == nil {
+		var s map[string]any
+		if json.Unmarshal(raw, &s) == nil && s != nil {
+			if b, ok := s["linkedEnvironmentsEnabled"].(bool); ok && b {
+				info.LinkedEnvironmentsOn = true
+			}
+		}
+	}
+
+	return info
+}
+
 // DiscoverT3Instances reads <userdataDir>/settings.json and discovers eligible Antigravity
 // provider instances, automatically excluding disabled, proxy, and API-key instances when
 // skipProxyAndAPIKey is true. A disabled/proxy/API-key default "antigravity" entry in

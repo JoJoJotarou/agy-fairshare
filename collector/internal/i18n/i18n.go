@@ -314,6 +314,12 @@ const (
 	KeyDoctorT3NeedAttrAct       Key = "doctor.t3_need_attr_act"
 	KeyDoctorT3Ready             Key = "doctor.t3_ready"
 	KeyDoctorT3ReadyNeedAttr     Key = "doctor.t3_ready_need_attr"
+	KeyDoctorT3WSLBackendSub     Key = "doctor.t3_wsl_backend_sub"
+	KeyDoctorT3WSLBackendAct     Key = "doctor.t3_wsl_backend_act"
+	KeyDoctorT3RemoteClientSub   Key = "doctor.t3_remote_client_sub"
+	KeyDoctorT3RemoteClientAct   Key = "doctor.t3_remote_client_act"
+	KeyDoctorT3LinkedEnvSub      Key = "doctor.t3_linked_env_sub"
+	KeyDoctorT3ModeWarnSummary   Key = "doctor.t3_mode_warn_summary"
 	KeyDoctorPluginActive        Key = "doctor.plugin_active"
 	KeyDoctorPluginActiveMarkers Key = "doctor.plugin_active_markers"
 	KeyDoctorPluginMissing       Key = "doctor.plugin_missing"
@@ -618,6 +624,12 @@ var catalog = map[Lang]map[Key]string{
 		KeyDoctorT3NeedAttrAct:       "Configure attribution for instance %s (pick one):\n· Multi-account: add `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` to this provider's environment in T3\n· Single family account: run `agy-fairshare trust --t3 %s`",
 		KeyDoctorT3Ready:             "%d/%d instance(s) ready",
 		KeyDoctorT3ReadyNeedAttr:     "%d/%d instance(s) ready, %d need attribution",
+		KeyDoctorT3WSLBackendSub:     "! WSL backend enabled (%s) — Linux ~/.t3/ logs live inside WSL",
+		KeyDoctorT3WSLBackendAct:     "T3 Code WSL backend is enabled (%s): install and enroll the Linux `agy-fairshare` binary inside WSL so WSL usage is tracked",
+		KeyDoctorT3RemoteClientSub:   "! Remote-only client mode (localEnvironmentEnabled=false) — no local T3 server logs here",
+		KeyDoctorT3RemoteClientAct:   "T3 Code is configured as a remote client (localEnvironmentEnabled=false): install and enroll `agy-fairshare` on each remote T3 Server machine",
+		KeyDoctorT3LinkedEnvSub:      "Linked Environments enabled — make sure remote linked machines also run `agy-fairshare`",
+		KeyDoctorT3ModeWarnSummary:   "Remote/WSL backend detected (requires collector on backend host)",
 		KeyDoctorPluginActive:        "Installed v%s (active; per-turn markers will appear after your first conversation)",
 		KeyDoctorPluginActiveMarkers: "Installed v%s (recording per-turn account markers)",
 		KeyDoctorPluginMissing:       "Not installed (switching accounts between App and IDE may mix attribution)",
@@ -920,6 +932,12 @@ var catalog = map[Lang]map[Key]string{
 		KeyDoctorT3NeedAttrAct:       "实例 %s 需二选一配置账号识别：\n· 多账号：在 T3 该 Provider 环境变量添加 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`\n· 单账号：运行 `agy-fairshare trust --t3 %s`",
 		KeyDoctorT3Ready:             "%d/%d 个实例已就绪",
 		KeyDoctorT3ReadyNeedAttr:     "%d/%d 个实例已就绪，%d 个待配置账号识别",
+		KeyDoctorT3WSLBackendSub:     "! 已启用 WSL 后端（%s）— Antigravity 日志落在 WSL Linux 内的 ~/.t3/",
+		KeyDoctorT3WSLBackendAct:     "检测到 T3 Code 开启了 WSL 后端（%s）：Windows 侧采集器无法直接覆盖 WSL 内部日志，请在 WSL Linux 中安装并注册 Linux 版 `agy-fairshare`",
+		KeyDoctorT3RemoteClientSub:   "! 当前为纯远端 Client 模式（localEnvironmentEnabled=false）— 本机无 T3 Server 日志",
+		KeyDoctorT3RemoteClientAct:   "检测到 T3 Code 处于纯远端 Client 模式：请在运行 T3 Server 的远端机器上安装并注册 `agy-fairshare`",
+		KeyDoctorT3LinkedEnvSub:      "已开启多机互联（Linked Environments）— 请确保委派任务的目标远端机器也安装了 `agy-fairshare`",
+		KeyDoctorT3ModeWarnSummary:   "检测到 WSL/远端后端模式（需在后端机器安装采集器）",
 		KeyDoctorPluginActive:        "已安装 v%s（生效中，首次对话后自动生成归属记录）",
 		KeyDoctorPluginActiveMarkers: "已安装 v%s（已记录逐轮账号归属）",
 		KeyDoctorPluginMissing:       "未安装（同时用 App 和 IDE 切换账号时易串账）",

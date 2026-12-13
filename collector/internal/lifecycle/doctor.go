@@ -751,35 +751,90 @@ func checkCLIClient(resolver *identity.Resolver, homeDir, goos string, cfg *conf
 }
 
 func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.DeviceConfig, groups []config.GroupBinding, rt *identity.Router, redactEmails bool, lang i18n.Lang) DoctorCheck {
-	userdataDir := filepath.Join(homeDir, ".t3", "userdata")
-	cachesDir := filepath.Join(homeDir, ".t3", "caches")
-	skipProxy := true
+	t3Cfg := config.T3AutoDiscoveryConfig{
+		Enabled:                     true,
+		UserdataDir:                 filepath.Join(homeDir, ".t3", "userdata"),
+		CachesDir:                   filepath.Join(homeDir, ".t3", "caches"),
+		SkipProxyAndAPIKeyInstances: true,
+	}
 	if cfg != nil {
 		if cfg.T3AutoDiscovery.UserdataDir != "" {
-			userdataDir = cfg.T3AutoDiscovery.UserdataDir
+			t3Cfg.UserdataDir = cfg.T3AutoDiscovery.UserdataDir
 		}
 		if cfg.T3AutoDiscovery.CachesDir != "" {
-			cachesDir = cfg.T3AutoDiscovery.CachesDir
+			t3Cfg.CachesDir = cfg.T3AutoDiscovery.CachesDir
 		}
-		skipProxy = cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances
+		t3Cfg.ExtraHomes = cfg.T3AutoDiscovery.ExtraHomes
+		t3Cfg.SkipProxyAndAPIKeyInstances = cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances
 	}
 
-	instances, err := resolver.DiscoverT3Instances(userdataDir, cachesDir, skipProxy)
-	if err != nil {
+	homes := t3Cfg.ResolveHomes(os.Getenv("T3CODE_HOME"))
+	var instances []parser.T3Instance
+	var firstErr error
+	var modeLines, modeSubLines, modeFixHints, modeActions []string
+	modeWarn := false
+
+	for _, t3Home := range homes {
+		discovered, err := resolver.DiscoverT3Instances(t3Home.UserdataDir, t3Home.CachesDir, t3Cfg.SkipProxyAndAPIKeyInstances)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		instances = append(instances, discovered...)
+
+		modeInfo := parser.InspectT3DeploymentMode(t3Home.UserdataDir)
+		if modeInfo.WSLBackendEnabled || modeInfo.WSLOnly {
+			distro := modeInfo.WSLDistro
+			if distro == "" {
+				distro = "default"
+			}
+			modeWarn = true
+			modeLines = append(modeLines, fmt.Sprintf("T3 WSL backend detected (distro=%s, wslOnly=%v, home=%s)", distro, modeInfo.WSLOnly, t3Home.BaseDir))
+			modeSubLines = append(modeSubLines, i18n.T(lang, i18n.KeyDoctorT3WSLBackendSub, distro))
+			modeFixHints = append(modeFixHints, fmt.Sprintf("T3 WSL backend (%s): install and enroll Linux agy-fairshare inside WSL", distro))
+			modeActions = append(modeActions, i18n.T(lang, i18n.KeyDoctorT3WSLBackendAct, distro))
+		}
+		if modeInfo.LocalEnvironmentFalse {
+			modeWarn = true
+			modeLines = append(modeLines, fmt.Sprintf("T3 remote-only client mode detected (localEnvironmentEnabled=false, home=%s)", t3Home.BaseDir))
+			modeSubLines = append(modeSubLines, i18n.T(lang, i18n.KeyDoctorT3RemoteClientSub))
+			modeFixHints = append(modeFixHints, "T3 remote-only client: install and enroll agy-fairshare on each remote T3 Server machine")
+			modeActions = append(modeActions, i18n.T(lang, i18n.KeyDoctorT3RemoteClientAct))
+		}
+		if modeInfo.LinkedEnvironmentsOn {
+			modeLines = append(modeLines, fmt.Sprintf("T3 linkedEnvironmentsEnabled=true (home=%s)", t3Home.BaseDir))
+			modeSubLines = append(modeSubLines, i18n.T(lang, i18n.KeyDoctorT3LinkedEnvSub))
+		}
+	}
+
+	if len(instances) == 0 && firstErr != nil && !modeWarn {
 		return DoctorCheck{
 			Name:           "client_t3",
 			Status:         "warn",
-			Summary:        fmt.Sprintf("failed to inspect T3 Code instances: %v", err),
+			Summary:        fmt.Sprintf("failed to inspect T3 Code instances: %v", firstErr),
 			displaySummary: i18n.T(lang, i18n.KeyDoctorT3ListErr),
 			displayAction:  i18n.T(lang, i18n.KeyDoctorCfgVerboseAct),
 		}
 	}
 	if len(instances) == 0 {
+		if modeWarn {
+			return DoctorCheck{
+				Name:            "client_t3",
+				Status:          "warn",
+				Summary:         "T3 Code WSL/remote backend detected (no local instances tracked)",
+				Detail:          strings.Join(modeLines, "\n"),
+				FixHint:         strings.Join(modeFixHints, "; "),
+				displaySummary:  i18n.T(lang, i18n.KeyDoctorT3ModeWarnSummary),
+				displaySubLines: modeSubLines,
+				displayAction:   strings.Join(modeActions, "\n"),
+			}
+		}
 		return DoctorCheck{
-			Name:           "client_t3",
-			Status:         "info",
-			Summary:        "no T3 Code Antigravity instances discovered",
-			displaySummary: i18n.T(lang, i18n.KeyDoctorT3None),
+			Name:            "client_t3",
+			Status:          "info",
+			Summary:         "no T3 Code Antigravity instances discovered",
+			Detail:          strings.Join(modeLines, "\n"),
+			displaySummary:  i18n.T(lang, i18n.KeyDoctorT3None),
+			displaySubLines: modeSubLines,
 		}
 	}
 
@@ -853,11 +908,18 @@ func checkT3Clients(resolver *identity.Resolver, homeDir string, cfg *config.Dev
 		actions = append(actions, i18n.T(lang, i18n.KeyDoctorT3NeedAttrAct, label, displayInstID))
 	}
 
+	lines = append(lines, modeLines...)
+	subLines = append(subLines, modeSubLines...)
+	fixHints = append(fixHints, modeFixHints...)
+	actions = append(actions, modeActions...)
+
 	status := "ok"
 	dispSummary := i18n.T(lang, i18n.KeyDoctorT3Ready, okCount, len(instances))
 	if warnCount > 0 {
 		status = "warn"
 		dispSummary = i18n.T(lang, i18n.KeyDoctorT3ReadyNeedAttr, okCount, len(instances), warnCount)
+	} else if modeWarn {
+		status = "warn"
 	}
 	return DoctorCheck{
 		Name:            "client_t3",
@@ -1270,6 +1332,9 @@ func redactDoctorReport(report *DoctorReport, cfgPath, dataDir, homeDir, pluginD
 	if cfg != nil {
 		addCustomPath(cfg.T3AutoDiscovery.UserdataDir, "<redacted-t3-userdata>")
 		addCustomPath(cfg.T3AutoDiscovery.CachesDir, "<redacted-t3-caches>")
+		for _, eh := range cfg.T3AutoDiscovery.ExtraHomes {
+			addCustomPath(eh, "<redacted-t3-home>")
+		}
 		for _, wr := range cfg.WatchRoots {
 			addCustomPath(wr.Path, "<redacted-watch-root>")
 		}

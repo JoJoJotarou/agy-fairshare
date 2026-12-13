@@ -47,6 +47,17 @@ export const WINDOW_DURATION_SECONDS: Record<WindowType, number> = {
   '7d': 7 * 86400,
 };
 
+export const WINDOW_5H_TO_7D_RATIO: Record<PoolId, number> = {
+  gemini: 0.25,
+  '3p': 0.5,
+};
+
+export const CAL_MILESTONE_STEP_PCT = 15;
+export const CAL_MILESTONES_PCT = [15, 30, 45, 60, 75, 90] as const;
+export const CAL_QUIET_GAP_MINUTES = 30;
+export const CAL_DROP_CONFIRM_THRESHOLD_PCT = 15;
+export const CAL_DEVICE_SPREAD_WARN_PP = 2;
+
 export const TIER_PRESETS: Record<PlanTier, Record<PoolId, Record<WindowType, number>>> = {
   pro_1x: {
     gemini: { '5h': 30, '7d': 120 },
@@ -107,6 +118,7 @@ export const CLIENT_APP_LABELS: Record<ClientApp, string> = {
 const CAP_SOURCE_LABELS: Record<string, string> = {
   preset: '预设估算',
   auto_median: '校准估算',
+  admin_override: '手动锁定',
 };
 
 export function formatCapSource(src: string): string {

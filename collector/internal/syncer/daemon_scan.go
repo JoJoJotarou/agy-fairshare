@@ -567,24 +567,25 @@ func (d *Daemon) collectLogSources() []logSource {
 		})
 	}
 
-	if cfgSnap.T3AutoDiscovery.Enabled && cfgSnap.T3AutoDiscovery.UserdataDir != "" {
+	for _, home := range cfgSnap.T3AutoDiscovery.ResolveHomes(os.Getenv("T3CODE_HOME")) {
 		instances, err := d.identity.DiscoverT3Instances(
-			cfgSnap.T3AutoDiscovery.UserdataDir,
-			cfgSnap.T3AutoDiscovery.CachesDir,
+			home.UserdataDir,
+			home.CachesDir,
 			cfgSnap.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
 		)
-		if err == nil {
-			for _, inst := range instances {
-				sources = append(sources, logSource{
-					rootID:         "t3:" + inst.InstanceID,
-					clientApp:      "t3-code",
-					rootPath:       inst.BrainDir,
-					t3InstanceID:   inst.InstanceID,
-					oauthTokenPath: inst.OAuthTokenPath,
-					accountEmail:   inst.AccountEmail,
-					isGcpTos:       inst.IsGcpTos,
-				})
-			}
+		if err != nil {
+			continue
+		}
+		for _, inst := range instances {
+			sources = append(sources, logSource{
+				rootID:         home.RootPrefix + inst.InstanceID,
+				clientApp:      "t3-code",
+				rootPath:       inst.BrainDir,
+				t3InstanceID:   inst.InstanceID,
+				oauthTokenPath: inst.OAuthTokenPath,
+				accountEmail:   inst.AccountEmail,
+				isGcpTos:       inst.IsGcpTos,
+			})
 		}
 	}
 	return sources

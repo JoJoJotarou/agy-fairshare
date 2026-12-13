@@ -2,13 +2,15 @@ import type { z } from 'zod';
 import type {
   AdminCalibrationResponseSchema,
   AlertStatusSchema,
-  CalibrationAlertSchema,
-  CalibrationCurrentSchema,
+  Calibration5hDetailSchema,
+  Calibration7dDetailSchema,
   CalibrationCycleRecordSchema,
+  CalibrationDropAlertSchema,
   CalibrationGapsSchema,
   CalibrationPointSchema,
   CalibrationPriorSourceSchema,
-  CalibrationWindowDetailSchema,
+  CalibrationQuietStatusSchema,
+  CalibrationSampleSchema,
   CapSourceSchema,
   ClientAppSchema,
   CreateGroupInputSchema,
@@ -51,6 +53,7 @@ import type {
   UpdateMeProfileInputSchema,
   UpdatePersonInputSchema,
   UpdateSharesInputSchema,
+  UpdateWindowCapInputSchema,
   UsageEventInputSchema,
   UserPreferencesPatchSchema,
   WecomNotifierConfigSchema,
@@ -114,13 +117,16 @@ export type LocalePreference = z.infer<typeof LocalePreferenceSchema>;
 export type UserPreferencesPatch = z.infer<typeof UserPreferencesPatchSchema>;
 export type UpdateMeProfileInput = z.infer<typeof UpdateMeProfileInputSchema>;
 
+export type UpdateWindowCapInput = z.infer<typeof UpdateWindowCapInputSchema>;
 export type CalibrationPriorSource = z.infer<typeof CalibrationPriorSourceSchema>;
-export type CalibrationCurrent = z.infer<typeof CalibrationCurrentSchema>;
+export type CalibrationQuietStatus = z.infer<typeof CalibrationQuietStatusSchema>;
+export type CalibrationSample = z.infer<typeof CalibrationSampleSchema>;
+export type CalibrationDropAlert = z.infer<typeof CalibrationDropAlertSchema>;
 export type CalibrationGaps = z.infer<typeof CalibrationGapsSchema>;
-export type CalibrationAlert = z.infer<typeof CalibrationAlertSchema>;
 export type CalibrationPoint = z.infer<typeof CalibrationPointSchema>;
 export type CalibrationCycleRecord = z.infer<typeof CalibrationCycleRecordSchema>;
-export type CalibrationWindowDetail = z.infer<typeof CalibrationWindowDetailSchema>;
+export type Calibration7dDetail = z.infer<typeof Calibration7dDetailSchema>;
+export type Calibration5hDetail = z.infer<typeof Calibration5hDetailSchema>;
 export type AdminCalibrationResponse = z.infer<typeof AdminCalibrationResponseSchema>;
 
 // ---------------------------------------------------------------------------

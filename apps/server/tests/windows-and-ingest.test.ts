@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { processAnchorForWindow, settleWindowCalibration } from '../src/calibration.js';
+import { processAnchorForWindow, settle7dCalibration } from '../src/calibration.js';
 import {
   createDefaultGroupConfig,
   DEFAULT_MODEL_RATES,
@@ -257,11 +257,11 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
     ).logs_flushed_until;
     expect(afterBackfillFlush).toBe(beforeFlush);
 
-    // Calibration v3 settle horizon = now - 2m (does NOT block on stale devices.logs_flushed_until)
-    const resetAt = '2026-12-07T19:00:00Z';
+    // 7D quiet-median milestone calibration: requires >= 30m quiet after usage + >= 2 quiet samples
+    const resetAt = '2026-12-14T14:00:00Z';
     h.db.sqlite
       .prepare(
-        `UPDATE devices SET logs_flushed_until = '2026-12-05T00:00:00Z' WHERE group_id = 'home-ultra'`,
+        `UPDATE devices SET enrolled_at = '2026-12-07T14:00:00Z', logs_flushed_until = '2026-12-07T15:50:00Z' WHERE group_id = 'home-ultra'`,
       )
       .run();
 
@@ -270,14 +270,14 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
       'home-ultra',
       {
         pool_id: 'gemini',
-        window_type: '5h',
+        window_type: '7d',
         remaining_pct: 100,
         reset_at: resetAt,
-        observed_at: '2026-12-07T15:00:00Z',
+        observed_at: '2026-12-07T14:05:00Z',
         source: 't3_cache',
         account_verified: true,
       },
-      Date.parse('2026-12-07T15:00:05Z'),
+      Date.parse('2026-12-07T14:05:05Z'),
     );
 
     insertTestSegment(h.db, {
@@ -292,8 +292,8 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
           poolId: 'gemini',
           inputTokens: 1000,
           outputTokens: 100,
-          apiUsd: 20.0,
-          quotaUsd: 20.0,
+          apiUsd: 120.0,
+          quotaUsd: 120.0,
         },
       ],
     });
@@ -303,8 +303,8 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
       'home-ultra',
       {
         pool_id: 'gemini',
-        window_type: '5h',
-        remaining_pct: 90,
+        window_type: '7d',
+        remaining_pct: 80,
         reset_at: resetAt,
         observed_at: '2026-12-07T15:10:00Z',
         source: 't3_cache',
@@ -312,25 +312,52 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
       },
       Date.parse('2026-12-07T15:10:05Z'),
     );
-    // now = 15:11:30 -> H = 15:09:30 < 15:10:00 -> delayed, not settled yet (trust start established at 15:00)
-    const waitSettle = await settleWindowCalibration(
+    // Only 5 min after usage -> active_usage, must NOT calibrate yet!
+    const waitSettle = await settle7dCalibration(
       h.db,
       'home-ultra',
       'gemini',
-      '5h',
       Date.parse('2026-12-07T15:11:30Z'),
     );
     expect(waitSettle.settled).toBe(false);
 
-    // Once now >= 15:12:00 (H = 15:10:30 >= 15:10:00) -> settles even with 2-day-old logs_flushed_until!
-    const confirmSettle = await settleWindowCalibration(
+    // After 30m quiet (15:36 & 15:41), 2 quiet samples settle at 20% used ($120 / 20% = $600)
+    await processAnchorForWindow(
+      h.db,
+      'home-ultra',
+      {
+        pool_id: 'gemini',
+        window_type: '7d',
+        remaining_pct: 80,
+        reset_at: resetAt,
+        observed_at: '2026-12-07T15:36:00Z',
+        source: 't3_cache',
+        account_verified: true,
+      },
+      Date.parse('2026-12-07T15:36:05Z'),
+    );
+    await processAnchorForWindow(
+      h.db,
+      'home-ultra',
+      {
+        pool_id: 'gemini',
+        window_type: '7d',
+        remaining_pct: 80,
+        reset_at: resetAt,
+        observed_at: '2026-12-07T15:41:00Z',
+        source: 't3_cache',
+        account_verified: true,
+      },
+      Date.parse('2026-12-07T15:41:05Z'),
+    );
+    const confirmSettle = await settle7dCalibration(
       h.db,
       'home-ultra',
       'gemini',
-      '5h',
-      Date.parse('2026-12-07T15:12:30Z'),
+      Date.parse('2026-12-07T15:41:10Z'),
     );
     expect(confirmSettle.settled).toBe(true);
+    expect(confirmSettle.capUsd).toBeCloseTo(600, 1);
 
     // CAS out-of-order anchor cannot overwrite
     const outOfOrder = await processAnchorForWindow(
@@ -338,14 +365,14 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
       'home-ultra',
       {
         pool_id: 'gemini',
-        window_type: '5h',
+        window_type: '7d',
         remaining_pct: 99,
         reset_at: resetAt,
         observed_at: '2026-12-07T15:09:00Z',
         source: 't3_cache',
         account_verified: true,
       },
-      Date.parse('2026-12-07T15:13:10Z'),
+      Date.parse('2026-12-07T15:42:10Z'),
     );
     expect(outOfOrder.ignoredOutOfOrder).toBe(true);
 
@@ -610,7 +637,7 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
 
     const calBefore = h.db.sqlite
       .prepare(
-        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal3:3p:7d'`,
+        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal4:3p:7d'`,
       )
       .get() as { value_json: string };
 
@@ -679,23 +706,23 @@ describe('Windows, Ingest, Calibration & State Cache', () => {
 
     const calAfter = h.db.sqlite
       .prepare(
-        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal3:3p:7d'`,
+        `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal4:3p:7d'`,
       )
       .get() as { value_json: string };
     const calBeforeObj = JSON.parse(calBefore.value_json) as {
       cycle_start_at: string | null;
       cycle_end_at: string | null;
-      ring: Array<{ observed_at_ms: number; remaining_pct: number }>;
+      median_ring: Array<{ observed_at_ms: number; remaining_pct: number }>;
     };
     const calAfterObj = JSON.parse(calAfter.value_json) as {
       cycle_start_at: string | null;
       cycle_end_at: string | null;
-      ring: Array<{ observed_at_ms: number; remaining_pct: number }>;
+      median_ring: Array<{ observed_at_ms: number; remaining_pct: number }>;
     };
-    // Spurious reset_at: null MUST NOT clear cycle bounds or alter ring samples
+    // Spurious reset_at: null MUST NOT clear cycle bounds or alter median_ring samples
     expect(calAfterObj.cycle_start_at).toBe(calBeforeObj.cycle_start_at);
     expect(calAfterObj.cycle_end_at).toBe(calBeforeObj.cycle_end_at);
-    expect(calAfterObj.ring).toEqual(calBeforeObj.ring);
+    expect(calAfterObj.median_ring).toEqual(calBeforeObj.median_ring);
 
     const stateRes = await h.req('/v1/state', { bearer: aliceDeviceToken });
     const state = (await stateRes.json()) as {

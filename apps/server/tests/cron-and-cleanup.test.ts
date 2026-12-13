@@ -1,9 +1,9 @@
 import { NotificationEventSchema } from '@agy-fairshare/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runScheduledCleanup } from '../src/app.js';
-import { cal3KvKey, deserializeCalV3State } from '../src/calEstimator.js';
+import { calKvKey, deserializeCalV4State } from '../src/calEstimator.js';
 import { CRON_CAL_FINALIZE_CURSOR_KEY } from '../src/calibration.js';
-import { CYCLE_HISTORY_5H_KEY, parsePool5hCycleLedger } from '../src/cycleHistory.js';
+import { CYCLE_HISTORY_7D_KEY, parsePool7dCycleLedger } from '../src/cycleHistory.js';
 import { createDefaultGroupConfig, groupNotifierEnvPrefix, toUtcIso } from '../src/defaults.js';
 import {
   buildAlertDedupeKey,
@@ -197,9 +197,9 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
     expect(shortRollRem.cnt).toBe(0);
   });
 
-  it('Cron reserves finalization budget and rotates cursor so 10 active groups with cleanup backlog all finalize within bounded runs', async () => {
+  it('Cron reserves finalization budget and rotates cursor so 10 active groups with cleanup backlog all finalize 7D cycles within bounded runs', async () => {
     const groupIds = Array.from({ length: 10 }, (_, i) => `grp-${String(i + 1).padStart(2, '0')}`);
-    const t0 = Date.parse('2026-12-01T10:00:00Z');
+    const t0 = Date.parse('2026-12-01T00:00:00Z');
     h.setNowMs(t0);
 
     for (let idx = 0; idx < groupIds.length; idx++) {
@@ -225,21 +225,21 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
         ],
       });
 
-      // Establish initial v2 baseline at 10:05 (100% remaining), then $80 spend at 12:00 -> 60% at 12:55 (true cap $200)
-      h.setNowMs(Date.parse('2026-12-01T10:05:00Z'));
+      // Full 7D cycle [2026-12-01T00:00:00Z, 2026-12-08T00:00:00Z] with $300 spend at 50% used -> $600 cap
+      h.setNowMs(Date.parse('2026-12-01T00:05:00Z'));
       await h.req('/v1/anchor', {
         method: 'POST',
         bearer: token,
         body: JSON.stringify({
           schema_version: '2.1.0',
-          logs_flushed_until: '2026-12-01T10:05:00Z',
+          logs_flushed_until: '2026-12-01T00:05:00Z',
           anchors: [
             {
               pool_id: 'gemini',
-              window_type: '5h',
+              window_type: '7d',
               remaining_pct: 100.0,
-              reset_at: '2026-12-01T15:00:00Z',
-              observed_at: '2026-12-01T10:05:00Z',
+              reset_at: '2026-12-08T00:00:00Z',
+              observed_at: '2026-12-01T00:05:00Z',
               source: 't3_cache',
               account_verified: true,
             },
@@ -247,80 +247,49 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
         }),
       });
 
-      // Seed closed 5h cycle [10:00, 15:00] with $80 spend at P=40pp -> true cap $200
       insertTestSegment(h.db, {
         groupId: gid,
         userId: 'alice',
         deviceId: `${gid}-dev`,
         batchId: `${gid}-dev:c1`,
-        ingestedAt: '2026-12-01T12:00:00Z',
+        ingestedAt: '2026-12-04T12:00:00Z',
         events: [
           {
             eventId: makeEventId(80_000 + idx),
-            eventTs: '2026-12-01T12:00:00Z',
+            eventTs: '2026-12-04T12:00:00Z',
             model: 'gemini-4-neon',
             poolId: 'gemini',
-            apiUsd: 80.0,
-            quotaUsd: 80.0,
+            apiUsd: 300.0,
+            quotaUsd: 300.0,
           },
         ],
       });
 
-      h.setNowMs(Date.parse('2026-12-01T13:00:00Z'));
+      // Single reading right before expiry (no quiet milestone ran) -> expired cycle finalized by cron fallback
+      h.setNowMs(Date.parse('2026-12-07T23:50:00Z'));
       await h.req('/v1/anchor', {
         method: 'POST',
         bearer: token,
         body: JSON.stringify({
           schema_version: '2.1.0',
-          logs_flushed_until: '2026-12-01T13:00:00Z',
+          logs_flushed_until: '2026-12-07T23:50:00Z',
           anchors: [
             {
               pool_id: 'gemini',
-              window_type: '5h',
-              remaining_pct: 60.0,
-              reset_at: '2026-12-01T15:00:00Z',
-              observed_at: '2026-12-01T12:55:00Z',
+              window_type: '7d',
+              remaining_pct: 50.0,
+              reset_at: '2026-12-08T00:00:00Z',
+              observed_at: '2026-12-07T23:50:00Z',
               source: 't3_cache',
               account_verified: true,
             },
           ],
         }),
       });
-
-      // Roll over at 15:10 while device logs are still behind 15:00 (14:55) so Cycle 1 stays pending
-      h.setNowMs(Date.parse('2026-12-01T15:10:00Z'));
-      await h.req('/v1/anchor', {
-        method: 'POST',
-        bearer: token,
-        body: JSON.stringify({
-          schema_version: '2.1.0',
-          logs_flushed_until: '2026-12-01T14:55:00Z',
-          anchors: [
-            {
-              pool_id: 'gemini',
-              window_type: '5h',
-              remaining_pct: 100.0,
-              reset_at: '2026-12-01T20:10:00Z',
-              observed_at: '2026-12-01T15:10:00Z',
-              source: 't3_cache',
-              account_verified: true,
-            },
-          ],
-        }),
-      });
-      // Advance device flush watermark past cycle end (15:00 + 2m) so cron can finalize each group
-      h.db.sqlite
-        .prepare(
-          `UPDATE devices SET logs_flushed_until = '2026-12-01T15:05:00Z'
-           WHERE group_id = ?`,
-        )
-        .run(gid);
       h.setNowMs(t0);
     }
 
-    // Run cron after 24h grace: every run must stay <= 40 D1 calls, never starve finalization,
-    // persist the rotating cursor, and finalize all 10 groups within <= 10 runs.
-    const cronMs = Date.parse('2026-12-02T16:00:00Z');
+    const cronMs = Date.parse('2026-12-08T01:00:00Z');
     let totalFinalized = 0;
     let totalPruned = 0;
     let sawCursor = false;
@@ -347,31 +316,30 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
     expect(totalPruned).toBe(10);
 
     for (const gid of groupIds) {
-      const ledger = parsePool5hCycleLedger(
+      const ledger = parsePool7dCycleLedger(
         (
           h.db.sqlite
             .prepare(`SELECT value_json FROM config_kv WHERE group_id = ? AND key = ?`)
-            .get(gid, CYCLE_HISTORY_5H_KEY) as { value_json: string }
+            .get(gid, CYCLE_HISTORY_7D_KEY) as { value_json: string }
         ).value_json,
       );
       expect(ledger.pools.gemini[0]?.cal_finalized).toBe(true);
-      const cal = deserializeCalV3State(
+      const cal = deserializeCalV4State(
         (
           h.db.sqlite
             .prepare(`SELECT value_json FROM config_kv WHERE group_id = ? AND key = ?`)
-            .get(gid, cal3KvKey('gemini', '5h')) as { value_json: string }
+            .get(gid, calKvKey('gemini', '7d')) as { value_json: string }
         ).value_json,
-        '5h',
       );
-      expect(cal.prev_final_cap_usd).toBeCloseTo(200, 0);
+      expect(cal.prev_final_cap_usd).toBeCloseTo(600, 0);
       const finalizedRow = h.db.sqlite
         .prepare(
           `SELECT cap_usd, finalized_at FROM cap_cycles
-           WHERE group_id = ? AND pool_id = 'gemini' AND window_type = '5h' AND finalized_at IS NOT NULL`,
+           WHERE group_id = ? AND pool_id = 'gemini' AND window_type = '7d' AND finalized_at IS NOT NULL`,
         )
         .get(gid) as { cap_usd: number; finalized_at: string } | undefined;
       expect(finalizedRow).toBeDefined();
-      expect(finalizedRow!.cap_usd).toBeCloseTo(200, 0);
+      expect(finalizedRow!.cap_usd).toBeCloseTo(600, 0);
     }
   });
 
@@ -433,15 +401,15 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
     insertPoint.run('5h', '2026-12-05T00:00:00Z', '2026-12-05T00:10:00Z');
     insertPoint.run('5h', '2026-12-07T02:00:00Z', '2026-12-07T02:10:00Z');
 
-    // Seed legacy cal:* and cal2:* keys alongside active cal3:* key
+    // Seed legacy cal:*, cal2:*, cal3:*, and cycle_history_5h keys alongside active cal4:* key
     h.db.sqlite
       .prepare(
         `INSERT INTO config_kv (group_id, key, value_json, updated_at)
          VALUES ('home-ultra', 'cal:gemini:5h', '{"legacy":1}', ?),
                 ('home-ultra', 'cal2:gemini:5h', '{"version":2}', ?),
-                ('home-ultra', 'cal2:gemini:rho', '{"n":3}', ?),
-                ('home-ultra', 'cal2:roster_changed_at', '{"updated_at":"2026-12-01T00:00:00Z"}', ?),
-                ('home-ultra', 'cal3:gemini:5h', '{"version":3,"rev":1}', ?)`,
+                ('home-ultra', 'cal3:gemini:5h', '{"version":3,"rev":1}', ?),
+                ('home-ultra', 'cycle_history_5h', '{"version":1,"pools":{"gemini":[],"3p":[]}}', ?),
+                ('home-ultra', 'cal4:gemini:7d', '{"version":4,"rev":1}', ?)`,
       )
       .run(nowIso, nowIso, nowIso, nowIso, nowIso);
 
@@ -453,10 +421,11 @@ describe('Cron, Retention Pruning, Cache Invalidation & Alert Delivery', () => {
     expect(stats.pruned_cap_points).toBe(2);
     expect(stats.pruned_cap_cycles).toBe(2);
 
-    // Active cal3:* preserved; legacy cal:* and cal2:* removed
-    expect(h.hasKv('home-ultra', 'cal3:gemini:5h')).toBe(true);
+    // Active cal4:* preserved; legacy cal:*, cal2:*, cal3:*, cycle_history_5h removed
+    expect(h.hasKv('home-ultra', 'cal4:gemini:7d')).toBe(true);
+    expect(h.hasKv('home-ultra', 'cal3:gemini:5h')).toBe(false);
+    expect(h.hasKv('home-ultra', 'cycle_history_5h')).toBe(false);
     expect(h.hasKv('home-ultra', 'cal2:gemini:5h')).toBe(false);
-    expect(h.hasKv('home-ultra', 'cal2:gemini:rho')).toBe(false);
     expect(h.hasKv('home-ultra', 'cal:gemini:5h')).toBe(false);
 
     // Recent rows survived

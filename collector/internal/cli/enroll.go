@@ -40,6 +40,7 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 		configFlag     string
 		emails         csvFlag
 		t3Instances    csvFlag
+		t3Homes        csvFlag
 		nonInteractive bool
 		trustCLI       bool
 	)
@@ -50,6 +51,7 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 	fs.StringVar(&proxyFlag, "proxy", "", "Optional explicit proxy URL (http/https/socks5/socks5h) or 'direct' to bypass OS system proxy")
 	fs.Var(&emails, "email", "Local family email allowlist (comma-separated or repeated; never uploaded)")
 	fs.Var(&t3Instances, "t3-instance", "Local T3 Code provider instance ID allowlist (comma-separated or repeated)")
+	fs.Var(&t3Homes, "t3-home", "Optional custom T3CODE_HOME / --base-dir path to monitor (comma-separated or repeated)")
 	fs.StringVar(&configFlag, "config", "", "Path to config.json")
 	fs.BoolVar(&nonInteractive, "non-interactive", false, "Skip interactive TTY prompts for T3/CLI single-account trust")
 	fs.BoolVar(&trustCLI, "trust-cli", false, "Trust antigravity-cli in single-account mode for this group")
@@ -157,6 +159,12 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 	if proxyFlagSet {
 		cfg.ProxyURL = normalizedProxy
 	}
+	if envT3 := strings.TrimSpace(os.Getenv("T3CODE_HOME")); envT3 != "" {
+		cfg.T3AutoDiscovery.AddExtraHome(envT3)
+	}
+	for _, h := range t3Homes {
+		cfg.T3AutoDiscovery.AddExtraHome(h)
+	}
 
 	// Automatically include member's Google email returned by Hub (no manual --email needed!)
 	if strings.TrimSpace(resp.GoogleEmail) != "" {
@@ -225,10 +233,10 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 	if !nonInteractive && isInteractiveStdinFunc(stdin) {
 		promptReader := bufio.NewReader(stdin)
 
-		if cfg.T3AutoDiscovery.Enabled && cfg.T3AutoDiscovery.UserdataDir != "" {
+		for _, t3Home := range cfg.T3AutoDiscovery.ResolveHomes(os.Getenv("T3CODE_HOME")) {
 			if instances, discErr := resolver.DiscoverT3Instances(
-				cfg.T3AutoDiscovery.UserdataDir,
-				cfg.T3AutoDiscovery.CachesDir,
+				t3Home.UserdataDir,
+				t3Home.CachesDir,
 				cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
 			); discErr == nil {
 				for _, inst := range instances {
@@ -315,6 +323,7 @@ func cmdEnroll(args []string, flagLang string, stdin io.Reader, stdout, stderr i
 	fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollConfigLine, cfgPath))
 	fmt.Fprintln(stdout, i18n.T(lang, i18n.KeyEnrollStateCacheLine, binding.StateCachePath))
 	warnUnmatchedBindings(cfg, lang, stderr)
+	warnT3RemoteOrWSLModes(cfg, lang, stderr)
 
 	nextStepCfgArg := ""
 	if defPath, defErr := config.DefaultConfigPath(); defErr != nil || filepath.Clean(cfgPath) != filepath.Clean(defPath) {
@@ -366,10 +375,10 @@ func detectLocalAccountEmails(cfg *config.DeviceConfig) []string {
 		}
 	}
 
-	if cfg.T3AutoDiscovery.Enabled && cfg.T3AutoDiscovery.UserdataDir != "" {
+	for _, t3Home := range cfg.T3AutoDiscovery.ResolveHomes(os.Getenv("T3CODE_HOME")) {
 		if instances, err := resolver.DiscoverT3Instances(
-			cfg.T3AutoDiscovery.UserdataDir,
-			cfg.T3AutoDiscovery.CachesDir,
+			t3Home.UserdataDir,
+			t3Home.CachesDir,
 			cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
 		); err == nil {
 			for _, inst := range instances {
@@ -447,6 +456,25 @@ func warnUnmatchedBindings(cfg *config.DeviceConfig, lang i18n.Lang, stderr io.W
 				stderr,
 				i18n.T(lang, i18n.KeyEnrollWarnUnmatched, redactedFamily, redactedDetected),
 			)
+		}
+	}
+}
+
+func warnT3RemoteOrWSLModes(cfg *config.DeviceConfig, lang i18n.Lang, stderr io.Writer) {
+	if cfg == nil || stderr == nil {
+		return
+	}
+	for _, t3Home := range cfg.T3AutoDiscovery.ResolveHomes(os.Getenv("T3CODE_HOME")) {
+		mode := parser.InspectT3DeploymentMode(t3Home.UserdataDir)
+		if mode.WSLBackendEnabled || mode.WSLOnly {
+			distro := mode.WSLDistro
+			if distro == "" {
+				distro = "default"
+			}
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyDoctorT3WSLBackendAct, distro))
+		}
+		if mode.LocalEnvironmentFalse {
+			fmt.Fprintln(stderr, i18n.T(lang, i18n.KeyDoctorT3RemoteClientAct))
 		}
 	}
 }

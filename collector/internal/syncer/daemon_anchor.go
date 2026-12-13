@@ -28,20 +28,26 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
 	if !cfgSnap.T3AutoDiscovery.Enabled || !cfgSnap.T3AutoDiscovery.ReadT3LimitsCache {
 		return nil
 	}
-	userdataDir := cfgSnap.T3AutoDiscovery.UserdataDir
-	cachesDir := cfgSnap.T3AutoDiscovery.CachesDir
-	if userdataDir == "" || cachesDir == "" {
+	homes := cfgSnap.T3AutoDiscovery.ResolveHomes(os.Getenv("T3CODE_HOME"))
+	if len(homes) == 0 {
 		return nil
 	}
 
 	// P1-12: Strictly enumerate eligible instances from settings.json (cached by mtime/size);
 	// NEVER blindly scan caches_dir!
-	instances, err := d.identity.DiscoverT3Instances(
-		userdataDir,
-		cachesDir,
-		cfgSnap.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
-	)
-	if err != nil || len(instances) == 0 {
+	var instances []parser.T3Instance
+	for _, home := range homes {
+		discovered, err := d.identity.DiscoverT3Instances(
+			home.UserdataDir,
+			home.CachesDir,
+			cfgSnap.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
+		)
+		if err != nil || len(discovered) == 0 {
+			continue
+		}
+		instances = append(instances, discovered...)
+	}
+	if len(instances) == 0 {
 		return nil
 	}
 

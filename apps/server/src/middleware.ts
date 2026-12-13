@@ -8,7 +8,7 @@ import {
   SESSION_COOKIE_NAME,
   verifyCsrf,
 } from './auth.js';
-import { cal3KvKey, PRIOR_PRESET_REL_SD } from './calEstimator.js';
+import { calKvKey, LEGACY_REL_SD_SENTINEL } from './calEstimator.js';
 import { SQL_GROUP_FIRST_ACTIVE } from './db/queries.js';
 import { POOLS, round2, TIER_PRESETS, WINDOWS } from './defaults.js';
 import type {
@@ -329,10 +329,10 @@ export function buildPresetCapSyncStatements(
         db
           .prepare(
             `UPDATE quota_windows
-             SET cap_usd = ?, cap_rel_sd = ?, updated_at = ?
+             SET cap_usd = ?, cap_rel_sd = NULL, updated_at = ?
              WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cap_source = 'preset'${guardSql}`,
           )
-          .bind(capUsd, PRIOR_PRESET_REL_SD, nowIso, groupId, pool, win, ...guardBinds),
+          .bind(capUsd, nowIso, groupId, pool, win, ...guardBinds),
         db
           .prepare(
             `UPDATE cap_cycles
@@ -342,9 +342,9 @@ export function buildPresetCapSyncStatements(
           )
           .bind(
             capUsd,
-            PRIOR_PRESET_REL_SD,
+            LEGACY_REL_SD_SENTINEL,
             capUsd,
-            PRIOR_PRESET_REL_SD,
+            LEGACY_REL_SD_SENTINEL,
             nowIso,
             groupId,
             pool,
@@ -354,7 +354,7 @@ export function buildPresetCapSyncStatements(
         db
           .prepare(
             `DELETE FROM config_kv
-             WHERE group_id = ? AND key IN (?, ?, ?)
+             WHERE group_id = ? AND key IN (?, ?, ?, ?)
                AND EXISTS (
                  SELECT 1 FROM quota_windows
                  WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cap_source = 'preset'
@@ -362,7 +362,8 @@ export function buildPresetCapSyncStatements(
           )
           .bind(
             groupId,
-            cal3KvKey(pool, win),
+            calKvKey(pool, win),
+            `cal3:${pool}:${win}`,
             `cal2:${pool}:${win}`,
             `cal:${pool}:${win}`,
             groupId,

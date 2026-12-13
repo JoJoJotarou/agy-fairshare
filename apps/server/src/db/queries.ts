@@ -179,8 +179,8 @@ export const SQL_GROUP_MEMBERS_COVERAGE = `SELECT user_id, status, joined_at
  FROM members
  WHERE group_id = ?`;
 
-// Q7c: All group devices for calibration readiness & settle horizon (PK prefix lookup on (group_id, device_id))
-export const SQL_GROUP_DEVICES_COVERAGE = `SELECT device_id, user_id, status, enrolled_at, last_seen_at, logs_flushed_until
+// Q7c: All group devices for calibration readiness & flush checks (PK prefix lookup on (group_id, device_id))
+export const SQL_GROUP_DEVICES_COVERAGE = `SELECT device_id, user_id, status, agent_version, enrolled_at, last_seen_at, logs_flushed_until
  FROM devices
  WHERE group_id = ?`;
 
@@ -200,13 +200,13 @@ export const SQL_CONFIG_KV_KEY_AND_STATE_VERSION = `SELECT key, value_json, upda
  FROM config_kv
  WHERE group_id = ? AND key IN (?, 'state_version')`;
 
-export const SQL_CONFIG_KV_CAL3_RANGE = `SELECT key, value_json
+export const SQL_CONFIG_KV_CAL4_RANGE = `SELECT key, value_json
  FROM config_kv
- WHERE group_id = ? AND key >= 'cal3:' AND key < 'cal3;'`;
+ WHERE group_id = ? AND key >= 'cal4:' AND key < 'cal4;'`;
 
-export const SQL_CONFIG_KV_CYCLE_HISTORIES = `SELECT key, value_json
+export const SQL_CONFIG_KV_CYCLE_HISTORY_7D = `SELECT key, value_json
  FROM config_kv
- WHERE group_id = ? AND key IN ('cycle_history_7d', 'cycle_history_5h')`;
+ WHERE group_id = ? AND key = 'cycle_history_7d'`;
 
 // Calibration v3 formal tables (cap_cycles, cap_points) — all 0-SCAN WITHOUT ROWID PK lookups/ranges
 export const SQL_CAP_CYCLES_PREV_FINALIZED = `SELECT cap_usd, cycle_start_at
@@ -600,11 +600,13 @@ export const SQL_CRON_STALE_ALERTS = `DELETE FROM config_kv
 
 export const SQL_CRON_LEGACY_CAL_KEYS = `DELETE FROM config_kv
  WHERE (key >= 'cal:' AND key < 'cal;')
-    OR (key >= 'cal2:' AND key < 'cal2;')`;
+    OR (key >= 'cal2:' AND key < 'cal2;')
+    OR (key >= 'cal3:' AND key < 'cal3;')
+    OR key = 'cycle_history_5h'`;
 
 export const SQL_CRON_CYCLE_HISTORIES = `SELECT group_id, key, value_json
  FROM config_kv
- WHERE key IN ('cycle_history_7d', 'cycle_history_5h')`;
+ WHERE key = 'cycle_history_7d'`;
 
 export const SQL_BACKFILL_SELECT_DEVICE = `SELECT bucket_hour, batch_id, user_id, device_id, event_count, events_json
  FROM usage_segments
@@ -738,8 +740,12 @@ export function buildRecentSegmentsUserByHoursSql(hourCount: number): string {
  LIMIT ?`;
 }
 
-// Earliest usage rollup bucket_hour per pool (uses PK prefix (group_id, pool_id, bucket_hour))
+// Earliest & latest usage rollup bucket_hour per pool (uses PK prefix (group_id, pool_id, bucket_hour))
 export const SQL_EARLIEST_POOL_USAGE_HOUR = `SELECT MIN(bucket_hour) AS min_hour
+ FROM usage_rollups
+ WHERE group_id = ? AND pool_id = ?`;
+
+export const SQL_LATEST_POOL_USAGE_HOUR = `SELECT MAX(bucket_hour) AS max_hour
  FROM usage_rollups
  WHERE group_id = ? AND pool_id = ?`;
 
@@ -808,21 +814,73 @@ export function buildCycleHistoryCasInsertSql(deviceExistsSql = ''): string {
  ON CONFLICT(group_id, key) DO NOTHING`;
 }
 
-export function buildCycleHistory5hCasUpdateSql(deviceExistsSql = ''): string {
+export const SQL_DEVICE_HEARTBEAT_WITH_WATERMARK = `UPDATE devices
+ SET last_seen_at = ?,
+     logs_flushed_until = CASE WHEN ? > logs_flushed_until THEN ? ELSE logs_flushed_until END
+ WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}`;
+
+export const SQL_DEVICE_HEARTBEAT_ONLY = `UPDATE devices
+ SET last_seen_at = ?
+ WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}`;
+
+export function buildAnchorQuotaWindowUpdateSql(guardSql = ''): string {
+  return `UPDATE quota_windows
+ SET remaining_pct = ?, reset_at = ?, accounting_started_at = ?,
+     source = ?, observed_at = ?, updated_at = ?
+ WHERE group_id = ? AND pool_id = ? AND window_type = ?
+   AND (observed_at IS NULL OR observed_at = ?)${guardSql}`;
+}
+
+export function buildCalKvAnchorUpdateSql(guardSql = ''): string {
   return `UPDATE config_kv
  SET value_json = ?, updated_at = ?
- WHERE group_id = ? AND key = 'cycle_history_5h'
+ WHERE group_id = ? AND key = ?
    AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
    AND EXISTS (
      SELECT 1 FROM quota_windows
-     WHERE group_id = ? AND pool_id = ? AND window_type = '5h' AND observed_at = ?
-   )${deviceExistsSql}`;
+     WHERE group_id = ? AND pool_id = ? AND window_type = ? AND observed_at = ?
+   )${guardSql}`;
 }
 
-export function buildCycleHistory5hCasInsertSql(deviceExistsSql = ''): string {
+export function buildCalKvAnchorInsertSql(guardSql = ''): string {
   return `INSERT INTO config_kv (group_id, key, value_json, updated_at)
- SELECT qw.group_id, 'cycle_history_5h', ?, ?
+ SELECT qw.group_id, ?, ?, ?
  FROM quota_windows qw
- WHERE qw.group_id = ? AND qw.pool_id = ? AND qw.window_type = '5h' AND qw.observed_at = ?${deviceExistsSql}
+ WHERE qw.group_id = ? AND qw.pool_id = ? AND qw.window_type = ? AND qw.observed_at = ?${guardSql}
  ON CONFLICT(group_id, key) DO NOTHING`;
+}
+
+export function buildWindowCapUpdateSql(guardSql = '', skipManualOverride = false): string {
+  const overrideClause = skipManualOverride ? ` AND cap_source != 'admin_override'` : '';
+  return `UPDATE quota_windows
+ SET cap_usd = ?, cap_rel_sd = NULL, cap_source = ?, updated_at = ?
+ WHERE group_id = ? AND pool_id = ? AND window_type = ?${overrideClause}${guardSql}`;
+}
+
+export function buildCalKvCasUpdateSql(guardSql = ''): string {
+  return `UPDATE config_kv
+ SET value_json = ?, updated_at = ?
+ WHERE group_id = ? AND key = ?
+   AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?${guardSql}`;
+}
+
+export function buildDeleteLegacyCalKeysSql(guardSql = ''): string {
+  return `DELETE FROM config_kv
+ WHERE group_id = ? AND key IN (?, ?, ?)${guardSql}`;
+}
+
+export function buildResetLiveCapCycleSql(guardSql = ''): string {
+  return `UPDATE cap_cycles
+ SET trust_start_at = NULL, p_trust_pct = NULL,
+     cap_usd = ?, rel_sd = ?, u_post_usd = 0, p_post_pct = 0,
+     pre_trust_gap_pct = NULL, deviation_pct = NULL, updated_at = ?
+ WHERE group_id = ? AND pool_id = ? AND window_type = '7d'
+   AND cycle_start_at = ? AND finalized_at IS NULL${guardSql}`;
+}
+
+export function buildApplyMeasuredCapCycleSql(guardSql = ''): string {
+  return `UPDATE cap_cycles
+ SET cap_usd = ?, u_post_usd = ?, p_post_pct = ?, updated_at = ?
+ WHERE group_id = ? AND pool_id = ? AND window_type = '7d'
+   AND cycle_start_at = ? AND finalized_at IS NULL${guardSql}`;
 }

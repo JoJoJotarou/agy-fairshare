@@ -325,15 +325,20 @@ func resolveHookIdentity(resolver *identity.Resolver, cfg *config.DeviceConfig, 
 		return "", identity.Hint{}, false, false
 	}
 
-	slashedLower := strings.ToLower(filepath.ToSlash(filepath.Clean(trimmedPath)))
-	switch {
-	case strings.Contains(slashedLower, "/.t3/userdata/"):
-		src := resolveT3HookSource(resolver, cfg, trimmedPath)
-		if src.ClientApp == "" {
-			return "t3-code", identity.Hint{}, true, false
-		}
+	// 1. Check all configured/discovered T3 Code homes FIRST so custom T3CODE_HOME / --base-dir
+	//    paths are accurately resolved as t3-code and never fall through to "/antigravity/".
+	if src := resolveT3HookSource(resolver, cfg, trimmedPath); src.ClientApp != "" {
 		h, tErr := resolver.Resolve(cfg, src)
 		return "t3-code", h, true, tErr
+	}
+
+	slashedLower := strings.ToLower(filepath.ToSlash(filepath.Clean(trimmedPath)))
+	switch {
+	case strings.Contains(slashedLower, "/.t3/userdata/"),
+		strings.Contains(slashedLower, "/providers/antigravity/") && strings.Contains(slashedLower, "/antigravity-acp/"):
+		// Structural T3 Code fallback (e.g. unconfigured custom T3CODE_HOME): never misclassify
+		// as antigravity-app or write bogus turn-accounts markers.
+		return "t3-code", identity.Hint{}, true, false
 
 	case strings.Contains(slashedLower, "/antigravity-cli/"):
 		h, tErr := resolver.Resolve(cfg, identity.Source{ClientApp: "antigravity-cli", RootPath: trimmedPath})
@@ -372,27 +377,29 @@ func resolveHookIdentity(resolver *identity.Resolver, cfg *config.DeviceConfig, 
 }
 
 func resolveT3HookSource(resolver *identity.Resolver, cfg *config.DeviceConfig, transcriptPath string) identity.Source {
-	if cfg == nil || !cfg.T3AutoDiscovery.Enabled || cfg.T3AutoDiscovery.UserdataDir == "" {
-		return identity.Source{}
-	}
-	instances, err := resolver.DiscoverT3Instances(
-		cfg.T3AutoDiscovery.UserdataDir,
-		cfg.T3AutoDiscovery.CachesDir,
-		cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
-	)
-	if err != nil {
+	if cfg == nil || !cfg.T3AutoDiscovery.Enabled {
 		return identity.Source{}
 	}
 	cleanTx := filepath.Clean(transcriptPath)
-	for _, inst := range instances {
-		cleanBrain := filepath.Clean(inst.BrainDir)
-		if cleanTx == cleanBrain || strings.HasPrefix(cleanTx, cleanBrain+string(filepath.Separator)) {
-			return identity.Source{
-				ClientApp:      "t3-code",
-				T3InstanceID:   inst.InstanceID,
-				OAuthTokenPath: inst.OAuthTokenPath,
-				AccountEmail:   inst.AccountEmail,
-				IsGcpTos:       inst.IsGcpTos,
+	for _, home := range cfg.T3AutoDiscovery.ResolveHomes(os.Getenv("T3CODE_HOME")) {
+		instances, err := resolver.DiscoverT3Instances(
+			home.UserdataDir,
+			home.CachesDir,
+			cfg.T3AutoDiscovery.SkipProxyAndAPIKeyInstances,
+		)
+		if err != nil {
+			continue
+		}
+		for _, inst := range instances {
+			cleanBrain := filepath.Clean(inst.BrainDir)
+			if cleanTx == cleanBrain || strings.HasPrefix(cleanTx, cleanBrain+string(filepath.Separator)) {
+				return identity.Source{
+					ClientApp:      "t3-code",
+					T3InstanceID:   inst.InstanceID,
+					OAuthTokenPath: inst.OAuthTokenPath,
+					AccountEmail:   inst.AccountEmail,
+					IsGcpTos:       inst.IsGcpTos,
+				}
 			}
 		}
 	}

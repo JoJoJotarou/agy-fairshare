@@ -2,13 +2,15 @@ import type {
   AdminCalibrationResponse,
   AdminOverview,
   BreakdownResponse,
-  CalibrationAlert,
-  CalibrationCurrent,
+  Calibration5hDetail,
+  Calibration7dDetail,
   CalibrationCycleRecord,
+  CalibrationDropAlert,
   CalibrationGaps,
   CalibrationPoint,
   CalibrationPriorSource,
-  CalibrationWindowDetail,
+  CalibrationQuietStatus,
+  CalibrationSample,
   CreatePersonInput,
   CycleEndReason,
   DashboardResponse,
@@ -33,6 +35,7 @@ import type {
   ThemePreference,
   UpdateMeProfileInput,
   UpdatePersonInput,
+  UpdateWindowCapInput,
   UserPreferences,
   UserPreferencesPatch,
   WindowType,
@@ -40,17 +43,20 @@ import type {
 
 export type {
   AdminCalibrationResponse,
-  CalibrationAlert,
-  CalibrationCurrent,
+  Calibration5hDetail,
+  Calibration7dDetail,
   CalibrationCycleRecord,
+  CalibrationDropAlert,
   CalibrationGaps,
   CalibrationPoint,
   CalibrationPriorSource,
-  CalibrationWindowDetail,
+  CalibrationQuietStatus,
+  CalibrationSample,
   CycleEndReason,
   LocalePreference,
   ThemePreference,
   UpdateMeProfileInput,
+  UpdateWindowCapInput,
   UserPreferences,
   UserPreferencesPatch,
 };
@@ -343,6 +349,23 @@ export const hubApi = {
     }),
 
   // Windows & Notifications
+  updateWindowCap: (
+    groupId: string,
+    pool: PoolId,
+    win: WindowType,
+    payload: UpdateWindowCapInput,
+  ) =>
+    requestJson<{ window: unknown; state_version: number }>(
+      `/v1/admin/windows/${pool}/${win}/cap?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'PUT', body: JSON.stringify(payload) },
+    ),
+
+  applyMeasured7dCap: (groupId: string, pool: PoolId) =>
+    requestJson<{ window: unknown; state_version: number }>(
+      `/v1/admin/windows/${pool}/7d/apply-measured?group_id=${encodeURIComponent(groupId)}`,
+      { method: 'POST' },
+    ),
+
   resetWindow: (groupId: string, pool: PoolId, win: WindowType) =>
     requestJson<{ window: unknown; state_version: number }>(
       `/v1/admin/windows/${pool}/${win}/reset?group_id=${encodeURIComponent(groupId)}`,

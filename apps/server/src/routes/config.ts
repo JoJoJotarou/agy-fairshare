@@ -1,6 +1,5 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { resolveWindowCapRelSd } from '../calibration.js';
 import { SQL_GROUP_MEMBERS_WITH_PERSON } from '../db/queries.js';
 import { normalizePlanTier, toUtcIso, validateGroupConfig } from '../defaults.js';
 import {
@@ -86,10 +85,7 @@ export function createConfigRoutes(deps: RouteDeps) {
       getModelRates(c.env.DB, groupId),
     ]);
 
-    const windows = (windowsRes.results ?? []).map((w) => ({
-      ...w,
-      cap_rel_sd: resolveWindowCapRelSd(w),
-    }));
+    const windows = windowsRes.results ?? [];
 
     return c.json({
       members: toMemberRecordsWithNormalizedShares(membersRes.results ?? []),

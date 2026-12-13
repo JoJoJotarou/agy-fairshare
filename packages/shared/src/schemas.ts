@@ -619,30 +619,48 @@ export const RecentEventsResponseSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
-// Calibration v3 Admin API Response Schemas (D10)
+// Calibration Admin API Schemas (7D Quiet-Median Milestones + 5H Ratio Link)
 // ---------------------------------------------------------------------------
+
+export const UpdateWindowCapInputSchema = z.discriminatedUnion('mode', [
+  z.object({
+    mode: z.literal('manual'),
+    cap_usd: z.number().finite().positive().max(1_000_000),
+  }),
+  z.object({
+    mode: z.literal('auto'),
+  }),
+]);
 
 export const CalibrationPriorSourceSchema = z.enum(['prev_cycle', 'preset']);
 
-export const CalibrationCurrentSchema = z.object({
-  cap_usd: z.number().positive(),
-  rel_sd: z.number().positive(),
-  prior_cap_usd: z.number().positive(),
-  prior_rel_sd: z.number().positive(),
-  prior_source: CalibrationPriorSourceSchema,
-  trust_start_at: UtcIsoSchema.nullable(),
-  p_trust_pct: z.number().min(0).max(100).nullable(),
-  p_now_pct: z.number().min(0).max(100).nullable(),
-  u_pre_usd: z.number().min(0),
-  u_post_usd: z.number().min(0),
-  u_post_received_usd: z.number().min(0),
-  p_post_pct: z.number().min(0).max(100),
-  observation_valid: z.boolean(),
-  delta_pp: z.number().positive(),
-  cycle_start_at: UtcIsoSchema.nullable(),
-  cycle_end_at: UtcIsoSchema.nullable(),
-  coarse_granularity_warning: z.boolean(),
-  inferred_step_pp: z.number().positive().nullable(),
+export const CalibrationQuietStatusSchema = z.enum([
+  'ready',
+  'not_joined',
+  'idle_window',
+  'below_threshold',
+  'active_usage',
+  'waiting_samples',
+  'waiting_rebound',
+  'waiting_flush',
+]);
+
+export const CalibrationSampleSchema = z.object({
+  measured_at: UtcIsoSchema,
+  p_used_pct: z.number().min(0).max(100),
+  u_usd: z.number().min(0),
+  implied_cap_usd: z.number().positive(),
+  milestone_pct: z.number().int().min(0).max(100),
+  is_diff_mode: z.boolean(),
+});
+
+export const CalibrationDropAlertSchema = z.object({
+  active: z.boolean(),
+  measured_cap_usd: z.number().positive().nullable(),
+  deviation_pct: z.number().nullable(),
+  measured_at: UtcIsoSchema.nullable(),
+  p_used_pct: z.number().min(0).max(100).nullable(),
+  u_usd: z.number().min(0).nullable(),
 });
 
 export const CalibrationGapsSchema = z.object({
@@ -651,21 +669,12 @@ export const CalibrationGapsSchema = z.object({
   not_joined_count: z.number().int().min(0),
 });
 
-export const CalibrationAlertSchema = z.object({
-  active: z.boolean(),
-  deviation_pct: z.number().nullable(),
-  prev_cap_usd: z.number().positive().nullable(),
-});
-
 export const CalibrationPointSchema = z.object({
   point_at: UtcIsoSchema,
   cap_usd: z.number().positive(),
-  rel_sd: z.number().positive(),
   p_used_pct: z.number().min(0).max(100),
-  p_post_pct: z.number().min(0).max(100),
-  u_post_usd: z.number().min(0),
-  syncing_pct: z.number().min(0).max(100).nullable(),
-  pre_trust_gap_pct: z.number().min(0).max(100).nullable(),
+  p_measured_pct: z.number().min(0).max(100),
+  u_measured_usd: z.number().min(0),
   alert: z.boolean(),
   not_joined_count: z.number().int().min(0),
 });
@@ -673,28 +682,58 @@ export const CalibrationPointSchema = z.object({
 export const CalibrationCycleRecordSchema = z.object({
   cycle_start_at: UtcIsoSchema,
   cycle_end_at: UtcIsoSchema.nullable(),
-  trust_start_at: UtcIsoSchema.nullable(),
-  p_trust_pct: z.number().min(0).max(100).nullable(),
   prior_cap_usd: z.number().positive(),
-  prior_rel_sd: z.number().positive(),
   prior_source: CalibrationPriorSourceSchema,
   cap_usd: z.number().positive(),
-  rel_sd: z.number().positive(),
-  u_post_usd: z.number().min(0),
-  p_post_pct: z.number().min(0).max(100),
-  pre_trust_gap_pct: z.number().min(0).max(100).nullable(),
+  u_measured_usd: z.number().min(0),
+  p_measured_pct: z.number().min(0).max(100),
   deviation_pct: z.number().nullable(),
   finalized_at: UtcIsoSchema,
 });
 
-export const CalibrationWindowDetailSchema = z.object({
+export const Calibration7dDetailSchema = z.object({
   pool_id: PoolIdSchema,
-  window_type: WindowTypeSchema,
-  current: CalibrationCurrentSchema,
+  cap_usd: z.number().positive(),
+  cap_source: CapSourceSchema,
+  manual_locked: z.boolean(),
+  preset_cap_usd: z.number().positive(),
+  prior_cap_usd: z.number().positive(),
+  prior_source: CalibrationPriorSourceSchema,
+  cycle_start_at: UtcIsoSchema.nullable(),
+  cycle_end_at: UtcIsoSchema.nullable(),
+  is_full_cycle: z.boolean(),
+  trust_start_at: UtcIsoSchema.nullable(),
+  p_now_pct: z.number().min(0).max(100).nullable(),
+  u_total_usd: z.number().min(0),
+  u_post_usd: z.number().min(0),
+  p_delta_pct: z.number().min(0).max(100).nullable(),
+  last_calibrated_step: z.number().int().min(0).max(6),
+  next_milestone_pct: z.number().int().min(15).max(90).nullable(),
+  quiet_status: CalibrationQuietStatusSchema,
+  not_joined_count: z.number().int().min(0),
+  device_readings_count: z.number().int().min(0),
+  device_spread_pp: z.number().min(0).nullable(),
+  device_spread_warning: z.boolean(),
+  last_sample: CalibrationSampleSchema.nullable(),
+  drop_alert: CalibrationDropAlertSchema,
   gaps: CalibrationGapsSchema,
-  alert: CalibrationAlertSchema,
   points: z.array(CalibrationPointSchema),
   cycles: z.array(CalibrationCycleRecordSchema),
+});
+
+export const Calibration5hDetailSchema = z.object({
+  pool_id: PoolIdSchema,
+  cap_usd: z.number().positive(),
+  cap_source: CapSourceSchema,
+  manual_locked: z.boolean(),
+  linked_to_7d: z.boolean(),
+  ratio_of_7d: z.number().positive(),
+  derived_cap_usd: z.number().positive(),
+  p_now_pct: z.number().min(0).max(100).nullable(),
+  reset_at: UtcIsoSchema.nullable(),
+  idle: z.boolean(),
+  device_readings_count: z.number().int().min(0),
+  device_spread_pp: z.number().min(0).nullable(),
 });
 
 export const AdminCalibrationResponseSchema = z.object({
@@ -702,12 +741,12 @@ export const AdminCalibrationResponseSchema = z.object({
   server_time_utc: UtcIsoSchema,
   pools: z.object({
     gemini: z.object({
-      w5h: CalibrationWindowDetailSchema,
-      w7d: CalibrationWindowDetailSchema,
+      w5h: Calibration5hDetailSchema,
+      w7d: Calibration7dDetailSchema,
     }),
     '3p': z.object({
-      w5h: CalibrationWindowDetailSchema,
-      w7d: CalibrationWindowDetailSchema,
+      w5h: Calibration5hDetailSchema,
+      w7d: Calibration7dDetailSchema,
     }),
   }),
 });

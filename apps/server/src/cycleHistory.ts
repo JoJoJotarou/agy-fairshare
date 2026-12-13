@@ -8,7 +8,6 @@ import type {
 } from './types.js';
 
 export const CYCLE_HISTORY_7D_KEY = 'cycle_history_7d';
-export const CYCLE_HISTORY_5H_KEY = 'cycle_history_5h';
 export const CYCLE_DURATION_SECONDS = 7 * 86400;
 export const CYCLE_DURATION_MS = CYCLE_DURATION_SECONDS * 1000;
 export const CYCLE_5H_DURATION_SECONDS = 5 * 3600;
@@ -17,14 +16,13 @@ export const BREAKDOWN_CLOCK_SKEW_MS = 120_000;
 export const CYCLE_TRUNCATION_TOLERANCE_SECONDS = 60;
 
 const LEDGER_MAX_ENTRIES_PER_POOL = MAX_BREAKDOWN_HISTORY_CYCLES + 2;
-const LEDGER_5H_MAX_ENTRIES_PER_POOL = 16;
 const LEDGER_PRUNE_AGE_MS = 95 * 86400_000;
-const LEDGER_5H_PRUNE_AGE_MS = 14 * 86400_000;
 const JITTER_WINDOW_MS = 3600_000;
 const JITTER_5H_WINDOW_MS = 60_000;
 const PRE_EXPIRY_GUARD_MS = 300_000;
 const PRE_EXPIRY_5H_GUARD_MS = 60_000;
 const EARLY_RESET_TOLERANCE_MS = 60_000;
+const IDLE_FULL_REMAINING_PCT = 99.9;
 
 export type Recorded7dCycleEndReason = 'active' | 'expired' | 'early_reset' | 'manual_reset';
 
@@ -45,8 +43,6 @@ export interface Recorded7dCycle {
   cal_finalized?: boolean;
 }
 
-export type Recorded5hCycle = Recorded7dCycle;
-
 /**
  * Chronological (oldest-first, newest-last) per-pool 7D cycle ledger persisted in config_kv.
  */
@@ -54,16 +50,6 @@ export interface Pool7dCycleLedger {
   version: 1;
   rev?: number;
   pools: Record<PoolId, Recorded7dCycle[]>;
-}
-
-/**
- * Lightweight chronological per-pool 5H cycle ledger persisted in config_kv (`cycle_history_5h`)
- * for calibration v3 closed-cycle finalization after 24h grace.
- */
-export interface Pool5hCycleLedger {
-  version: 1;
-  rev?: number;
-  pools: Record<PoolId, Recorded5hCycle[]>;
 }
 
 export interface ClosingCycleAnchorMeta {
@@ -153,6 +139,16 @@ export function classifyCycleBoundary(input: CycleBoundaryInput): CycleBoundaryD
   }
 
   if (windowType === '5h') {
+    // Google slides reset_at forward every poll (now + 5h) while a 5h window sits idle at 100%;
+    // treat 100% -> 100% sliding reset_at as minor_jitter rather than creating spurious rollovers.
+    if (
+      prevRemainingPct !== null &&
+      nextRemainingPct !== null &&
+      prevRemainingPct >= IDLE_FULL_REMAINING_PCT &&
+      nextRemainingPct >= IDLE_FULL_REMAINING_PCT
+    ) {
+      return 'minor_jitter';
+    }
     return Math.abs(deltaMs) <= JITTER_5H_WINDOW_MS ? 'minor_jitter' : 'new_cycle';
   }
 
@@ -214,17 +210,6 @@ export function findImmediatePrevLedgerEntry<T extends Recorded7dCycle>(
 }
 
 export function emptyPool7dCycleLedger(): Pool7dCycleLedger {
-  return {
-    version: 1,
-    rev: 0,
-    pools: {
-      gemini: [],
-      '3p': [],
-    },
-  };
-}
-
-export function emptyPool5hCycleLedger(): Pool5hCycleLedger {
   return {
     version: 1,
     rev: 0,
@@ -398,33 +383,6 @@ export function parsePool7dCycleLedger(rawJson: string | null | undefined): Pool
   }
 }
 
-export function parsePool5hCycleLedger(rawJson: string | null | undefined): Pool5hCycleLedger {
-  if (!rawJson) return emptyPool5hCycleLedger();
-  try {
-    const parsed = JSON.parse(rawJson) as Partial<Pool5hCycleLedger> | null;
-    if (!parsed || typeof parsed !== 'object') return emptyPool5hCycleLedger();
-    const parsedRev = Number(parsed.rev ?? 0);
-    const rev = Number.isFinite(parsedRev) ? Math.trunc(parsedRev) : 0;
-    const rawPools = parsed.pools as Partial<Record<PoolId, unknown>> | undefined;
-    return {
-      version: 1,
-      rev,
-      pools: {
-        gemini: sanitizeRecordedEntries<Recorded5hCycle>(
-          rawPools?.gemini,
-          LEDGER_5H_MAX_ENTRIES_PER_POOL,
-        ),
-        '3p': sanitizeRecordedEntries<Recorded5hCycle>(
-          rawPools?.['3p'],
-          LEDGER_5H_MAX_ENTRIES_PER_POOL,
-        ),
-      },
-    };
-  } catch {
-    return emptyPool5hCycleLedger();
-  }
-}
-
 export function prunePool7dCycleEntries(
   entries: Recorded7dCycle[],
   nowMs: number,
@@ -432,15 +390,6 @@ export function prunePool7dCycleEntries(
   const cutoffIso = toUtcIso(nowMs - LEDGER_PRUNE_AGE_MS);
   const kept = entries.filter((e) => e.ended_at === null || e.ended_at > cutoffIso);
   return kept.slice(-LEDGER_MAX_ENTRIES_PER_POOL);
-}
-
-export function prunePool5hCycleEntries(
-  entries: Recorded5hCycle[],
-  nowMs: number,
-): Recorded5hCycle[] {
-  const cutoffIso = toUtcIso(nowMs - LEDGER_5H_PRUNE_AGE_MS);
-  const kept = entries.filter((e) => e.ended_at === null || e.ended_at > cutoffIso);
-  return kept.slice(-LEDGER_5H_MAX_ENTRIES_PER_POOL);
 }
 
 export function reconcilePool7dCycleLedger(
@@ -643,207 +592,6 @@ export function reconcileManualReset7dCycleLedger(
   }
 
   return reconcilePool7dCycleLedger(existing, {
-    prevResetAt: currentResetAt,
-    prevRemainingPct: null,
-    nextResetAt: null,
-    nextRemainingPct: null,
-    observedAtIso: nowIso,
-    nowMs,
-    manualReset: true,
-    ...closingMeta,
-  });
-}
-
-export function reconcilePool5hCycleLedger(
-  existing: Recorded5hCycle[],
-  event: Reconcile7dCycleEvent,
-): { next: Recorded5hCycle[]; changed: boolean } {
-  const next = existing.map((e) => ({ ...e }));
-  const obsMs = parseUtcMs(event.observedAtIso);
-  let changed = false;
-
-  if (next.length === 0) {
-    if (event.prevResetAt) {
-      const prevEndMs = parseUtcMs(event.prevResetAt);
-      if (Number.isFinite(prevEndMs)) {
-        next.push({
-          start_at: toUtcIso(prevEndMs - CYCLE_5H_DURATION_MS),
-          scheduled_end_at: toUtcIso(prevEndMs),
-          ended_at: null,
-          end_reason: 'active',
-        });
-        changed = true;
-      }
-    } else if (event.nextResetAt) {
-      const nextEndMs = parseUtcMs(event.nextResetAt);
-      if (Number.isFinite(nextEndMs)) {
-        next.push({
-          start_at: toUtcIso(nextEndMs - CYCLE_5H_DURATION_MS),
-          scheduled_end_at: toUtcIso(nextEndMs),
-          ended_at: null,
-          end_reason: 'active',
-        });
-        return { next: prunePool5hCycleEntries(next, event.nowMs), changed: true };
-      }
-    }
-    if (next.length === 0) {
-      return { next: [], changed: false };
-    }
-  }
-
-  const tail = next[next.length - 1]!;
-  if (tail.ended_at !== null) {
-    if (event.nextResetAt === null) {
-      return { next: prunePool5hCycleEntries(next, event.nowMs), changed };
-    }
-    const nextResetMs = parseUtcMs(event.nextResetAt);
-    const lastEndedMs = parseUtcMs(tail.ended_at);
-    if (!Number.isFinite(nextResetMs) || nextResetMs <= lastEndedMs) {
-      return { next: prunePool5hCycleEntries(next, event.nowMs), changed };
-    }
-    const startMs = Math.max(lastEndedMs, nextResetMs - CYCLE_5H_DURATION_MS);
-    next.push({
-      start_at: toUtcIso(startMs),
-      scheduled_end_at: toUtcIso(nextResetMs),
-      ended_at: null,
-      end_reason: 'active',
-    });
-    return { next: prunePool5hCycleEntries(next, event.nowMs), changed: true };
-  }
-
-  const active = tail;
-  const activeStartMs = parseUtcMs(active.start_at);
-  const prevScheduledEndMs = parseUtcMs(active.scheduled_end_at);
-
-  const boundary = classifyCycleBoundary({
-    windowType: '5h',
-    prevResetAt: active.scheduled_end_at,
-    nextResetAt: event.nextResetAt,
-    prevRemainingPct: event.prevRemainingPct,
-    nextRemainingPct: event.nextRemainingPct,
-    observedAtMs: obsMs,
-    manualReset: event.manualReset,
-  });
-
-  if (event.nextResetAt === null) {
-    if (boundary === 'new_cycle') {
-      const boundedEndMs = Number.isFinite(obsMs)
-        ? Math.min(prevScheduledEndMs, Math.max(activeStartMs + 1000, obsMs))
-        : prevScheduledEndMs;
-      active.ended_at = toUtcIso(boundedEndMs);
-      active.end_reason = event.manualReset ? 'manual_reset' : 'expired';
-      stampClosingMeta(active, event);
-      return { next: prunePool5hCycleEntries(next, event.nowMs), changed: true };
-    }
-    return { next: prunePool5hCycleEntries(next, event.nowMs), changed };
-  }
-
-  const nextResetMs = parseUtcMs(event.nextResetAt);
-  if (!Number.isFinite(nextResetMs)) {
-    return { next: prunePool5hCycleEntries(next, event.nowMs), changed };
-  }
-
-  const deltaMs = nextResetMs - prevScheduledEndMs;
-  if (boundary === 'same_cycle') {
-    return { next: prunePool5hCycleEntries(next, event.nowMs), changed };
-  }
-
-  if (boundary === 'minor_jitter') {
-    const nextEndIso = toUtcIso(nextResetMs);
-    if (active.scheduled_end_at !== nextEndIso) {
-      active.scheduled_end_at = nextEndIso;
-      return { next: prunePool5hCycleEntries(next, event.nowMs), changed: true };
-    }
-    return { next: prunePool5hCycleEntries(next, event.nowMs), changed };
-  }
-
-  if (event.manualReset && Math.abs(deltaMs) <= JITTER_5H_WINDOW_MS) {
-    if (Number.isFinite(obsMs) && obsMs > activeStartMs && obsMs < prevScheduledEndMs) {
-      const cutoffIso = toUtcIso(obsMs);
-      active.ended_at = cutoffIso;
-      active.end_reason = 'manual_reset';
-      stampClosingMeta(active, event);
-      next.push({
-        start_at: cutoffIso,
-        scheduled_end_at: toUtcIso(nextResetMs),
-        ended_at: null,
-        end_reason: 'active',
-      });
-      return { next: prunePool5hCycleEntries(next, event.nowMs), changed: true };
-    }
-    return { next: prunePool5hCycleEntries(next, event.nowMs), changed };
-  }
-
-  const nextStartMs = nextResetMs - CYCLE_5H_DURATION_MS;
-  if (nextStartMs < prevScheduledEndMs - EARLY_RESET_TOLERANCE_MS) {
-    const cutoffMs = Math.max(activeStartMs + 1000, nextStartMs);
-    const endedAtIso = toUtcIso(cutoffMs);
-    active.ended_at = endedAtIso;
-    active.end_reason = event.manualReset ? 'manual_reset' : 'early_reset';
-    stampClosingMeta(active, event);
-    next.push({
-      start_at: endedAtIso,
-      scheduled_end_at: toUtcIso(nextResetMs),
-      ended_at: null,
-      end_reason: 'active',
-    });
-  } else {
-    active.ended_at = active.scheduled_end_at;
-    active.end_reason = event.manualReset ? 'manual_reset' : 'expired';
-    stampClosingMeta(active, event);
-    const openStartMs = Math.max(prevScheduledEndMs, nextStartMs);
-    next.push({
-      start_at: toUtcIso(openStartMs),
-      scheduled_end_at: toUtcIso(nextResetMs),
-      ended_at: null,
-      end_reason: 'active',
-    });
-  }
-
-  return { next: prunePool5hCycleEntries(next, event.nowMs), changed: true };
-}
-
-export function reconcileManualReset5hCycleLedger(
-  existing: Recorded5hCycle[],
-  currentResetAt: string | null,
-  nowIso: string,
-  nowMs: number,
-  closingMeta?: ClosingCycleAnchorMeta,
-): { next: Recorded5hCycle[]; changed: boolean } {
-  if (currentResetAt !== null) {
-    const resetMs = parseUtcMs(currentResetAt);
-    if (Number.isFinite(resetMs) && resetMs > nowMs) {
-      const next = existing.map((e) => ({ ...e }));
-      if (next.length === 0) {
-        next.push({
-          start_at: toUtcIso(resetMs - CYCLE_5H_DURATION_MS),
-          scheduled_end_at: toUtcIso(resetMs),
-          ended_at: null,
-          end_reason: 'active',
-        });
-      }
-      const tail = next[next.length - 1]!;
-      if (tail.ended_at === null) {
-        const activeStartMs = parseUtcMs(tail.start_at);
-        const schedEndMs = parseUtcMs(tail.scheduled_end_at);
-        if (nowMs > activeStartMs && nowMs < schedEndMs) {
-          tail.ended_at = nowIso;
-          tail.end_reason = 'manual_reset';
-          stampClosingMeta(tail, closingMeta);
-          next.push({
-            start_at: nowIso,
-            scheduled_end_at: toUtcIso(schedEndMs),
-            ended_at: null,
-            end_reason: 'active',
-          });
-          return { next: prunePool5hCycleEntries(next, nowMs), changed: true };
-        }
-      }
-      return { next: prunePool5hCycleEntries(next, nowMs), changed: false };
-    }
-  }
-
-  return reconcilePool5hCycleLedger(existing, {
     prevResetAt: currentResetAt,
     prevRemainingPct: null,
     nextResetAt: null,

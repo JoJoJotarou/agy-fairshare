@@ -12,6 +12,7 @@ import {
   buildUserSegmentsByHoursSql,
   SQL_HAS_USAGE_AFTER_ROLLUPS,
   SQL_HAS_USAGE_AFTER_SEGMENTS,
+  SQL_LATEST_POOL_USAGE_HOUR,
   SQL_RECENT_POOL_HOURS,
   SQL_RECENT_POOL_USER_HOURS,
   SQL_RECENT_SEGMENTS_GROUP_FIRST,
@@ -704,6 +705,68 @@ export async function hasPoolUsageAfter(
     }
   }
   return false;
+}
+
+export interface LatestPoolUsageResult {
+  last_usage_iso: string | null;
+  d1_calls: number;
+}
+
+/**
+ * Find the exact latest event timestamp for `(groupId, poolId)` using 0-SCAN indexed queries:
+ * 1. `MAX(bucket_hour)` on `usage_rollups` (O(1) PK prefix right-edge seek).
+ * 2. If `max_hour` is older than `nowMs - quietGapMs - 1h`, every event in that hour is already
+ *    guaranteed older than `nowMs - quietGapMs`, so we return `<hour>:59:59Z` without unpacking
+ *    segments (1 D1 call total).
+ * 3. Otherwise unpack that single bucket hour's segments (<= 2 D1 calls total) for second-level max ts.
+ */
+export async function queryLatestPoolUsageTs(
+  db: D1Database,
+  groupId: string,
+  poolId: PoolId,
+  opts?: { nowMs?: number; quietGapMs?: number },
+): Promise<LatestPoolUsageResult> {
+  const row = await db
+    .prepare(SQL_LATEST_POOL_USAGE_HOUR)
+    .bind(groupId, poolId)
+    .first<{ max_hour: string | null }>();
+  let d1Calls = 1;
+  const maxHour = row?.max_hour ?? null;
+  if (!maxHour) {
+    return { last_usage_iso: null, d1_calls: d1Calls };
+  }
+
+  const maxHourMs = Date.parse(maxHour);
+  if (
+    opts?.nowMs !== undefined &&
+    opts?.quietGapMs !== undefined &&
+    Number.isFinite(maxHourMs) &&
+    maxHourMs + 3_600_000 <= opts.nowMs - opts.quietGapMs
+  ) {
+    return {
+      last_usage_iso: toUtcIso(maxHourMs + 3_599_000),
+      d1_calls: d1Calls,
+    };
+  }
+
+  const segRes = await db
+    .prepare(SQL_HAS_USAGE_AFTER_SEGMENTS)
+    .bind(groupId, maxHour)
+    .all<{ events_json: string }>();
+  d1Calls += 1;
+
+  let maxTs: string | null = null;
+  for (const seg of segRes.results ?? []) {
+    for (const ev of parseSegmentEvents(seg.events_json)) {
+      if (ev.p === poolId && (maxTs === null || ev.ts > maxTs)) {
+        maxTs = ev.ts;
+      }
+    }
+  }
+  return {
+    last_usage_iso: maxTs ?? maxHour,
+    d1_calls: d1Calls,
+  };
 }
 
 const CYCLE_DAY_MS = 86_400_000;

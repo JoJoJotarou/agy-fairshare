@@ -54,12 +54,108 @@ type QuotaProbeConfig struct {
 
 // T3AutoDiscoveryConfig configures automatic discovery of T3 Code Antigravity instances and caches.
 type T3AutoDiscoveryConfig struct {
-	Enabled                     bool   `json:"enabled"`
-	UserdataDir                 string `json:"userdata_dir"`
-	CachesDir                   string `json:"caches_dir"`
-	SkipProxyAndAPIKeyInstances bool   `json:"skip_proxy_and_api_key_instances"`
-	ReadT3LimitsCache           bool   `json:"read_t3_limits_cache"`
-	EnableUsageHomeProbe        bool   `json:"enable_usage_home_probe"`
+	Enabled                     bool     `json:"enabled"`
+	UserdataDir                 string   `json:"userdata_dir"`
+	CachesDir                   string   `json:"caches_dir"`
+	ExtraHomes                  []string `json:"extra_homes,omitempty"`
+	SkipProxyAndAPIKeyInstances bool     `json:"skip_proxy_and_api_key_instances"`
+	ReadT3LimitsCache           bool     `json:"read_t3_limits_cache"`
+	EnableUsageHomeProbe        bool     `json:"enable_usage_home_probe"`
+}
+
+// T3HomeDir describes one resolved T3 Code home directory (userdata + caches) and its rootID prefix.
+type T3HomeDir struct {
+	BaseDir     string
+	UserdataDir string
+	CachesDir   string
+	IsPrimary   bool
+	RootPrefix  string
+}
+
+// ResolveHomes returns all deduplicated T3 Code homes: the primary configured (UserdataDir, CachesDir),
+// plus optional runtime envT3Home (T3CODE_HOME) and configured ExtraHomes.
+// Primary preserves the legacy "t3:" root prefix so existing scan.json checkpoints stay compatible;
+// extra homes use a collision-free "t3:<sha8>:" prefix.
+func (t T3AutoDiscoveryConfig) ResolveHomes(envT3Home string) []T3HomeDir {
+	if !t.Enabled {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []T3HomeDir
+
+	normKey := func(p string) string {
+		clean := filepath.Clean(strings.TrimSpace(p))
+		if runtime.GOOS == "windows" {
+			return strings.ToLower(clean)
+		}
+		return clean
+	}
+
+	if ud := strings.TrimSpace(t.UserdataDir); ud != "" {
+		cleanUD := filepath.Clean(ud)
+		cleanCD := strings.TrimSpace(t.CachesDir)
+		if cleanCD == "" {
+			cleanCD = filepath.Join(filepath.Dir(cleanUD), "caches")
+		} else {
+			cleanCD = filepath.Clean(cleanCD)
+		}
+		seen[normKey(cleanUD)] = struct{}{}
+		out = append(out, T3HomeDir{
+			BaseDir:     filepath.Dir(cleanUD),
+			UserdataDir: cleanUD,
+			CachesDir:   cleanCD,
+			IsPrimary:   true,
+			RootPrefix:  "t3:",
+		})
+	}
+
+	addBase := func(rawBase string) {
+		trimmed := strings.TrimSpace(rawBase)
+		if trimmed == "" {
+			return
+		}
+		cleanBase := filepath.Clean(trimmed)
+		ud := filepath.Join(cleanBase, "userdata")
+		cd := filepath.Join(cleanBase, "caches")
+		key := normKey(ud)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		sum := sha256.Sum256([]byte(filepath.ToSlash(cleanBase)))
+		out = append(out, T3HomeDir{
+			BaseDir:     cleanBase,
+			UserdataDir: ud,
+			CachesDir:   cd,
+			IsPrimary:   len(out) == 0,
+			RootPrefix:  "t3:" + hex.EncodeToString(sum[:4]) + ":",
+		})
+	}
+
+	if envT3Home != "" {
+		addBase(envT3Home)
+	}
+	for _, extra := range t.ExtraHomes {
+		addBase(extra)
+	}
+	return out
+}
+
+// AddExtraHome normalizes and appends a custom T3 home base directory if not already covered.
+func (t *T3AutoDiscoveryConfig) AddExtraHome(baseDir string) bool {
+	trimmed := strings.TrimSpace(baseDir)
+	if trimmed == "" {
+		return false
+	}
+	cleanBase := filepath.Clean(trimmed)
+	targetUD := filepath.Join(cleanBase, "userdata")
+	for _, existing := range t.ResolveHomes("") {
+		if existing.UserdataDir == targetUD || (runtime.GOOS == "windows" && strings.EqualFold(existing.UserdataDir, targetUD)) {
+			return false
+		}
+	}
+	t.ExtraHomes = append(t.ExtraHomes, cleanBase)
+	return true
 }
 
 // WatchRoot represents a local Antigravity brain log directory.

@@ -1,64 +1,65 @@
+import { WINDOW_5H_TO_7D_RATIO } from '@agy-fairshare/shared';
 import { randomTokenHex } from './auth.js';
 import {
-  appendRingSample,
+  aggregateDeviceAnchors,
+  appendMedianSample,
+  areOnlineDevicesFlushed,
   bucketCapPointAt,
-  cal3KvKey,
-  checkGranularity,
+  calKvKey,
   computeGapBreakdown,
   computeGroupReadyAt,
-  cyclePrior,
-  deserializeCalV3State,
-  estimateCycle,
-  evaluateDeviation,
-  filterValidAnchors,
-  MIN_DP_POST_PCT,
-  PRIOR_CYCLE_REL_SD_5H,
-  PRIOR_CYCLE_REL_SD_7D,
-  PRIOR_PRESET_REL_SD,
-  REBOUND_FILTER_TOLERANCE_PP,
+  computeRolloverFallbackRemaining,
+  computeSameDeviceDeltaPct,
+  derive5hCapFrom7d,
+  deserializeCalV4State,
+  DEVICE_SPREAD_WARN_PP,
+  DROP_CONFIRM_THRESHOLD_RATIO,
+  evaluateMilestoneCapDecision,
+  evaluateQuietWindow,
+  FULL_CYCLE_INITIAL_USED_PCT,
+  FULL_CYCLE_READY_GRACE_MS,
+  LEGACY_REL_SD_SENTINEL,
+  MILESTONE_STEP_PCT,
+  nextMilestonePct,
+  QUIET_GAP_MS,
   SATURATED_REMAINING_PCT,
-  selectLatestSettledAnchor,
-  selectTrustStart,
-  serializeCalV3State,
-  updateDelta,
-  type CalV3State,
+  serializeCalV4State,
+  upsertDeviceAnchor,
+  type CalV4State,
   type DeviceEnrollRef,
-  type RingAnchorSample,
-  type TrustStartAnchor,
 } from './calEstimator.js';
 import {
   classifyCycleBoundary,
-  CYCLE_HISTORY_5H_KEY,
   CYCLE_HISTORY_7D_KEY,
   findImmediatePrevLedgerEntry,
   getCycleEntryStartKey,
-  parsePool5hCycleLedger,
   parsePool7dCycleLedger,
-  reconcilePool5hCycleLedger,
   reconcilePool7dCycleLedger,
   type ClosingCycleAnchorMeta,
-  type Pool5hCycleLedger,
   type Pool7dCycleLedger,
-  type Recorded5hCycle,
   type Recorded7dCycle,
 } from './cycleHistory.js';
 import {
+  buildAnchorQuotaWindowUpdateSql,
+  buildCalKvAnchorInsertSql,
+  buildCalKvAnchorUpdateSql,
+  buildCalKvCasUpdateSql,
   buildCapCycleStampFinalizedWithGuardSql,
   buildCapCycleUpsertWithGuardSql,
   buildCapPointUpsertWithGuardSql,
-  buildCycleHistory5hCasInsertSql,
-  buildCycleHistory5hCasUpdateSql,
   buildCycleHistoryCasInsertSql,
   buildCycleHistoryCasUpdateSql,
+  buildWindowCapUpdateSql,
   DEVICE_ACTIVE_GUARD_SQL,
-  DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL,
   SQL_CAP_CYCLES_LATEST_BEFORE,
   SQL_CAP_CYCLES_RECENT,
   SQL_CAP_CYCLES_SINGLE,
   SQL_CAP_POINTS_FOR_CYCLE,
-  SQL_CONFIG_KV_CAL3_RANGE,
-  SQL_CONFIG_KV_CYCLE_HISTORIES,
+  SQL_CONFIG_KV_CAL4_RANGE,
+  SQL_CONFIG_KV_CYCLE_HISTORY_7D,
   SQL_CRON_CYCLE_HISTORIES,
+  SQL_DEVICE_HEARTBEAT_ONLY,
+  SQL_DEVICE_HEARTBEAT_WITH_WATERMARK,
   SQL_GLOBAL_KV_GET,
   SQL_GLOBAL_KV_UPSERT,
   SQL_GROUP_DEVICES_COVERAGE,
@@ -71,7 +72,6 @@ import {
   parseUtcMs,
   POOLS,
   round2,
-  round4,
   roundPositiveCapUsd,
   TIER_PRESETS,
   toUtcIso,
@@ -79,13 +79,19 @@ import {
   WINDOWS,
 } from './defaults.js';
 import { buildBumpStateVersionStatements } from './state.js';
-import { queryCalibrationWindowUsage } from './storage/usageStore.js';
+import {
+  queryCalibrationWindowUsage,
+  queryCumulativePoolUsage,
+  queryLatestPoolUsageTs,
+} from './storage/usageStore.js';
 import type {
   AdminCalibrationResponse,
+  Calibration5hDetail,
+  Calibration7dDetail,
   CalibrationCycleRecord,
   CalibrationPoint,
   CalibrationPriorSource,
-  CalibrationWindowDetail,
+  CalibrationQuietStatus,
   CapSource,
   PlanTier,
   PoolId,
@@ -95,12 +101,11 @@ import type {
 } from './types.js';
 
 export const ROLLOVER_SHIFT_MS = 60_000;
-export const SETTLE_THROTTLE_MS = 10 * 60 * 1000;
-export const FLUSH_SAFETY_MARGIN_MS = 2 * 60 * 1000;
+export const EVAL_THROTTLE_MS = 10 * 60 * 1000;
 export const CRON_CAL_FINALIZE_CURSOR_KEY = 'cron_cal_finalize_cursor';
 export { SATURATED_REMAINING_PCT };
 
-/** Cron retention horizons for formal calibration tables (D9). */
+/** Cron retention horizons for formal calibration tables. */
 export const CAP_POINTS_7D_RETENTION_MS = 8 * 7 * 86400 * 1000;
 export const CAP_POINTS_5H_RETENTION_MS = 48 * 3600 * 1000;
 export const CAP_CYCLES_7D_RETENTION_MS = 400 * 86400 * 1000;
@@ -137,6 +142,48 @@ export interface CapPointDbRow {
   pre_trust_gap_pct: number | null;
   alert: number;
   not_joined_count: number;
+}
+
+export interface GroupMemberCoverageRow {
+  user_id: string;
+  status: string;
+  joined_at: string;
+}
+
+export interface GroupDeviceHealthRow {
+  device_id: string;
+  user_id: string;
+  status: string;
+  agent_version?: string;
+  enrolled_at: string;
+  last_seen_at: string;
+  logs_flushed_until: string;
+}
+
+export interface GroupDeviceHealthSnapshot {
+  activeMemberIds: Set<string>;
+  members: GroupMemberCoverageRow[];
+  devices: GroupDeviceHealthRow[];
+}
+
+export interface DeviceAuthGuard {
+  deviceId: string;
+  tokenHash: string;
+  clockSkewMs?: number;
+  logsFlushedUntil?: string;
+}
+
+export interface AnchorProcessResult {
+  updated: boolean;
+  ignoredOutOfOrder: boolean;
+  rolledOver: boolean;
+  accountingStartedChanged: boolean;
+  resetAtChanged?: boolean;
+  cycleHistoryChanged?: boolean;
+  authFailed?: boolean;
+  calState?: CalV4State;
+  windowRecord?: QuotaWindowRecord;
+  ledgerJson?: string | null;
 }
 
 /**
@@ -183,255 +230,21 @@ export function normalizeAnchorObservedAt(
   return { obsMs: normalizedMs, obsIso: toUtcIso(normalizedMs) };
 }
 
-/**
- * Resolve the admin-facing `cap_rel_sd` for a quota window row.
- * For pre-migration rows where `cap_rel_sd` is NULL:
- *   - 'preset' -> PRIOR_PRESET_REL_SD (0.50)
- *   - 'auto_median' / legacy 'admin_override' -> PRIOR_CYCLE_REL_SD_5H (0.12) or PRIOR_CYCLE_REL_SD_7D (0.20)
- */
-export function resolveWindowCapRelSd(win: {
-  window_type?: WindowType;
-  cap_rel_sd?: number | null;
-  cap_source: CapSource;
-}): number {
-  if (typeof win.cap_rel_sd === 'number' && Number.isFinite(win.cap_rel_sd) && win.cap_rel_sd > 0) {
-    return round4(win.cap_rel_sd);
-  }
-  if (win.cap_source === 'preset') {
-    return PRIOR_PRESET_REL_SD;
-  }
-  return win.window_type === '5h' ? PRIOR_CYCLE_REL_SD_5H : PRIOR_CYCLE_REL_SD_7D;
-}
-
-/**
- * Pick the final non-rebounded, non-saturated anchor for a closing cycle from its ring buffer
- * within a finite horizon, falling back to the window row's last snapshot if the ring was empty.
- * Never uses an infinite horizon.
- */
-export function selectFinalNonSaturatedAnchor(
-  ring: readonly RingAnchorSample[],
-  fallbackWin?: { observed_at: string | null; remaining_pct: number | null } | null,
-  afterObservedAtMs?: number,
-  settleHorizonMs?: number,
-): { observedAtIso: string; remainingPct: number } | null {
-  let effectiveHorizonMs: number | null = null;
-  if (settleHorizonMs !== undefined) {
-    if (!Number.isFinite(settleHorizonMs)) return null;
-    effectiveHorizonMs = settleHorizonMs;
-  } else {
-    let maxObsMs = -Infinity;
-    for (const pt of ring) {
-      if (Number.isFinite(pt.observed_at_ms) && pt.observed_at_ms > maxObsMs) {
-        maxObsMs = pt.observed_at_ms;
-      }
-    }
-    if (Number.isFinite(maxObsMs)) {
-      effectiveHorizonMs = maxObsMs;
-    }
-  }
-
-  if (effectiveHorizonMs !== null) {
-    const fromRing = selectLatestSettledAnchor(
-      ring,
-      effectiveHorizonMs,
-      afterObservedAtMs !== undefined ? { afterObservedAtMs } : undefined,
-    );
-    if (fromRing) {
-      return {
-        observedAtIso: toUtcIso(fromRing.observed_at_ms),
-        remainingPct: fromRing.remaining_pct,
-      };
-    }
-  }
-
-  if (
-    afterObservedAtMs === undefined &&
-    fallbackWin?.observed_at &&
-    typeof fallbackWin.remaining_pct === 'number' &&
-    Number.isFinite(fallbackWin.remaining_pct) &&
-    fallbackWin.remaining_pct > SATURATED_REMAINING_PCT
-  ) {
-    const fallbackMs = parseUtcMs(fallbackWin.observed_at);
-    if (
-      Number.isFinite(fallbackMs) &&
-      (settleHorizonMs === undefined || fallbackMs <= settleHorizonMs)
-    ) {
-      return {
-        observedAtIso: fallbackWin.observed_at,
-        remainingPct: fallbackWin.remaining_pct,
-      };
-    }
-  }
-  return null;
-}
-
-/**
- * Return true when an existing persisted trust start is no longer valid under the current
- * group readiness (`groupReadyAtMs`) or manual D8 relearn timestamp.
- */
-export function isTrustStartInvalidForReadiness(
-  calState: CalV3State | undefined,
-  groupReadyAtMs: number | null,
-): boolean {
-  if (!calState || calState.trust_start_at === null) return false;
-  if (groupReadyAtMs === null || !Number.isFinite(groupReadyAtMs)) return true;
-  const trustMs = parseUtcMs(calState.trust_start_at);
-  if (!Number.isFinite(trustMs)) return true;
-  if (trustMs < groupReadyAtMs) return true;
-  if (
-    calState.manual_reset_at_ms !== null &&
-    Number.isFinite(calState.manual_reset_at_ms) &&
-    trustMs < calState.manual_reset_at_ms
-  ) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Return true when the previously settled post-trust anchor was subsequently evicted by a
- * pre-deduct rebound (a later anchor in the same cycle rebounded higher).
- */
-export function wasLastSettledEvictedByRebound(calState: CalV3State | undefined): boolean {
-  if (!calState || calState.last_settled_obs_ms === null) return false;
-  const inRawRing = calState.ring.some((pt) => pt.observed_at_ms === calState.last_settled_obs_ms);
-  if (!inRawRing) return false;
-  const valid = filterValidAnchors(calState.ring);
-  return !valid.some((pt) => pt.observed_at_ms === calState.last_settled_obs_ms);
-}
-
-/**
- * Return true when the anchor no-op dedupe gate MUST NOT skip an incoming anchor because
- * v3 state is missing, awaiting a post-relearn anchor, or group readiness (`groupReadyAtMs`)
- * requires a fresh anchor at/after `max(cycle_start_at, group_ready_at, manual_reset_at_ms)`
- * to establish or move the trust start.
- */
-export function needsAnchorForReadiness(
-  calState: CalV3State | undefined,
-  groupReadyAtMs: number | null,
-): boolean {
-  if (!calState) return true;
-  if (
-    calState.manual_reset_at_ms !== null &&
-    !calState.ring.some((pt) => pt.observed_at_ms >= calState.manual_reset_at_ms!)
-  ) {
-    return true;
-  }
-  if (groupReadyAtMs === null || !Number.isFinite(groupReadyAtMs)) {
-    return false;
-  }
-  const cycleStartMs = calState.cycle_start_at ? parseUtcMs(calState.cycle_start_at) : Number.NaN;
-  let floorMs = Number.isFinite(cycleStartMs)
-    ? Math.max(cycleStartMs, groupReadyAtMs)
-    : groupReadyAtMs;
-  if (calState.manual_reset_at_ms !== null && Number.isFinite(calState.manual_reset_at_ms)) {
-    floorMs = Math.max(floorMs, calState.manual_reset_at_ms);
-  }
-  const trustMs = calState.trust_start_at !== null ? parseUtcMs(calState.trust_start_at) : null;
-  const trustStillValid = trustMs !== null && Number.isFinite(trustMs) && trustMs >= floorMs;
-  if (trustStillValid) return false;
-
-  const valid = filterValidAnchors(calState.ring);
-  return !valid.some((pt) => pt.observed_at_ms >= floorMs);
-}
-
-/**
- * Return true when `calState` needs settlement: either trust start was invalidated by readiness,
- * the last settled reading was evicted by a rebound, or there is a matured valid non-saturated
- * ring sample (`observed_at_ms <= nowMs - FLUSH_SAFETY_MARGIN_MS`) awaiting trust-start selection
- * or post-trust settlement (ΔP_post >= MIN_DP_POST_PCT) after the 10-minute settle throttle.
- */
-export function hasUnsettledRingSample(
-  calState: CalV3State | undefined,
-  nowMs: number,
-  groupReadyAtMs?: number | null,
-): boolean {
-  if (!calState || !calState.cycle_start_at) return false;
-  if (groupReadyAtMs !== undefined && isTrustStartInvalidForReadiness(calState, groupReadyAtMs)) {
-    return true;
-  }
-  if (wasLastSettledEvictedByRebound(calState)) {
-    return true;
-  }
-  if (calState.ring.length === 0) return false;
-  if (
-    calState.trust_start_at !== null &&
-    calState.last_settled_at_ms !== null &&
-    nowMs - calState.last_settled_at_ms < SETTLE_THROTTLE_MS
-  ) {
-    return false;
-  }
-  const valid = filterValidAnchors(calState.ring);
-  if (valid.length === 0) return false;
-
-  const cycleStartMs = parseUtcMs(calState.cycle_start_at);
-  if (!Number.isFinite(cycleStartMs)) return false;
-
-  const settleHorizonMs = computeSettleHorizonMs(nowMs);
-
-  if (calState.trust_start_at === null || calState.p_trust_pct === null) {
-    if (groupReadyAtMs === null) return false;
-    let floorMs = cycleStartMs;
-    if (groupReadyAtMs !== undefined && Number.isFinite(groupReadyAtMs)) {
-      floorMs = Math.max(floorMs, groupReadyAtMs);
-    }
-    if (calState.manual_reset_at_ms !== null && Number.isFinite(calState.manual_reset_at_ms)) {
-      floorMs = Math.max(floorMs, calState.manual_reset_at_ms);
-    }
-    return valid.some((pt) => pt.observed_at_ms >= floorMs && pt.observed_at_ms <= settleHorizonMs);
-  }
-
-  const trustStartMs = parseUtcMs(calState.trust_start_at);
-  if (!Number.isFinite(trustStartMs)) return false;
-  let matured: RingAnchorSample | null = null;
-  for (let i = valid.length - 1; i >= 0; i--) {
-    const pt = valid[i]!;
-    if (pt.observed_at_ms <= settleHorizonMs) {
-      matured = pt;
-      break;
-    }
-  }
-  if (!matured || matured.observed_at_ms <= trustStartMs) return false;
-  if (
-    calState.last_settled_obs_ms !== null &&
-    matured.observed_at_ms <= calState.last_settled_obs_ms
-  ) {
-    return false;
-  }
-  const dpPostPct = 100 - matured.remaining_pct - calState.p_trust_pct;
-  return dpPostPct >= MIN_DP_POST_PCT;
-}
-
-export interface GroupMemberCoverageRow {
-  user_id: string;
-  status: string;
-  joined_at?: string;
-}
-
-export interface GroupDeviceHealthRow {
-  device_id?: string;
-  user_id: string;
-  status: 'active' | 'revoked';
-  enrolled_at: string;
-  last_seen_at: string;
-  logs_flushed_until: string;
-}
-
-export interface GroupDeviceHealthSnapshot {
-  activeMemberIds: Set<string>;
-  members: GroupMemberCoverageRow[];
-  devices: GroupDeviceHealthRow[];
-}
-
 export function toDeviceEnrollRefs(devices: readonly GroupDeviceHealthRow[]): DeviceEnrollRef[] {
   const out: DeviceEnrollRef[] = [];
   for (const d of devices) {
     const enrolledMs = parseUtcMs(d.enrolled_at);
     if (!Number.isFinite(enrolledMs)) continue;
+    const lastSeenMs = parseUtcMs(d.last_seen_at);
+    const flushedMs = parseUtcMs(d.logs_flushed_until);
     out.push({
+      device_id: d.device_id,
       user_id: d.user_id,
       status: d.status,
+      agent_version: d.agent_version,
       enrolled_at_ms: enrolledMs,
+      last_seen_at_ms: Number.isFinite(lastSeenMs) ? lastSeenMs : undefined,
+      logs_flushed_until_ms: Number.isFinite(flushedMs) ? flushedMs : undefined,
     });
   }
   return out;
@@ -441,54 +254,34 @@ export async function loadGroupDeviceHealth(
   db: D1Database,
   groupId: string,
 ): Promise<GroupDeviceHealthSnapshot> {
-  const results = await db.batch([
+  const [membersRes, devicesRes] = await db.batch([
     db.prepare(SQL_GROUP_MEMBERS_COVERAGE).bind(groupId),
     db.prepare(SQL_GROUP_DEVICES_COVERAGE).bind(groupId),
   ]);
-  const members = (results[0]?.results ?? []) as GroupMemberCoverageRow[];
+  const members = (membersRes?.results ?? []) as GroupMemberCoverageRow[];
+  const devices = (devicesRes?.results ?? []) as GroupDeviceHealthRow[];
   const activeMemberIds = new Set(
     members.filter((m) => m.status === 'active').map((m) => m.user_id),
   );
-  const devices = (results[1]?.results ?? []) as GroupDeviceHealthRow[];
   return { activeMemberIds, members, devices };
 }
 
-/**
- * Compute the calibration settle horizon `nowMs - FLUSH_SAFETY_MARGIN_MS` (`now - 2m`).
- * Calibration never depends on per-device `logs_flushed_until` watermarks so an idle
- * online member cannot freeze live calibration or rollover finalization.
- */
-export function computeSettleHorizonMs(nowMs: number): number {
-  return nowMs - FLUSH_SAFETY_MARGIN_MS;
-}
-
-/**
- * Resolve the prior cap from the IMMEDIATELY previous cycle located via the cycle ledger (D3/D6).
- * If the immediately previous cycle is awaiting finalization (or has no v3 `cap_cycles` row),
- * returns `capUsd: null` so the caller uses the preset prior (`prior_source: 'preset'`) and
- * NEVER skips back to an older cycle.
- */
 export async function resolveImmediatePrevFinalizedCap(
   db: D1Database,
   groupId: string,
   poolId: PoolId,
-  windowType: WindowType,
   cycleStartIso: string,
   ledgerEntries?: readonly Recorded7dCycle[],
 ): Promise<{ capUsd: number | null; cycleStartAt: string | null; d1Calls: number }> {
   let d1Calls = 0;
   let entries = ledgerEntries;
   if (entries === undefined) {
-    const ledgerKey = windowType === '7d' ? CYCLE_HISTORY_7D_KEY : CYCLE_HISTORY_5H_KEY;
     const row = await db
       .prepare(SQL_Q9_CONFIG_KV_GET)
-      .bind(groupId, ledgerKey)
+      .bind(groupId, CYCLE_HISTORY_7D_KEY)
       .first<{ value_json: string }>();
     d1Calls += 1;
-    entries =
-      windowType === '7d'
-        ? parsePool7dCycleLedger(row?.value_json).pools[poolId]
-        : parsePool5hCycleLedger(row?.value_json).pools[poolId];
+    entries = parsePool7dCycleLedger(row?.value_json).pools[poolId];
   }
 
   const prevLedgerEntry = findImmediatePrevLedgerEntry(entries, cycleStartIso);
@@ -496,7 +289,7 @@ export async function resolveImmediatePrevFinalizedCap(
     const prevStartKey = getCycleEntryStartKey(prevLedgerEntry);
     const prevRow = await db
       .prepare(SQL_CAP_CYCLES_SINGLE)
-      .bind(groupId, poolId, windowType, prevStartKey)
+      .bind(groupId, poolId, '7d', prevStartKey)
       .first<{ cap_usd: number; cycle_start_at: string; finalized_at: string | null }>();
     d1Calls += 1;
     if (
@@ -507,14 +300,12 @@ export async function resolveImmediatePrevFinalizedCap(
     ) {
       return { capUsd: prevRow.cap_usd, cycleStartAt: prevRow.cycle_start_at, d1Calls };
     }
-    return { capUsd: null, cycleStartAt: null, d1Calls };
   }
 
-  // No preceding ledger entry (e.g. direct fixture or pruned ledger): inspect only the single
-  // immediately preceding cap_cycles row without skipping an unfinalized one.
+  // Fallback to latest finalized row strictly before cycleStartIso (handles skipped low-usage weeks)
   const latestBefore = await db
     .prepare(SQL_CAP_CYCLES_LATEST_BEFORE)
-    .bind(groupId, poolId, windowType, cycleStartIso)
+    .bind(groupId, poolId, '7d', cycleStartIso)
     .first<{ cap_usd: number; cycle_start_at: string; finalized_at: string | null }>();
   d1Calls += 1;
   if (
@@ -528,115 +319,37 @@ export async function resolveImmediatePrevFinalizedCap(
   return { capUsd: null, cycleStartAt: null, d1Calls };
 }
 
-/**
- * Resolve trust start for an active cycle per D2 & D8:
- * - Persists the first valid settled anchor at/after `max(cycleStartMs, groupReadyAtMs, manualResetAtMs?)`.
- * - Moves it later if readiness moved later (`groupReadyAtMs > trust_start_at`), if a manual D8 relearn
- *   occurred (`manualResetAtMs > trust_start_at`), if the group became unready (`groupReadyAtMs === null`),
- *   or if a later ring sample proved the persisted trust start was a pre-deduct dip.
- */
-export function resolveTrustStartForCycle(
-  calState: CalV3State,
-  cycleStartMs: number,
-  groupReadyAtMs: number | null,
-  settleHorizonMs: number,
-): { trustStart: TrustStartAnchor | null; changed: boolean } {
-  if (groupReadyAtMs === null || !Number.isFinite(groupReadyAtMs)) {
-    return {
-      trustStart: null,
-      changed: calState.trust_start_at !== null || calState.p_trust_pct !== null,
-    };
-  }
-
-  let effectiveFloorMs = Math.max(cycleStartMs, groupReadyAtMs);
-  if (calState.manual_reset_at_ms !== null && Number.isFinite(calState.manual_reset_at_ms)) {
-    effectiveFloorMs = Math.max(effectiveFloorMs, calState.manual_reset_at_ms);
-  }
-
-  if (calState.trust_start_at !== null && calState.p_trust_pct !== null) {
-    const existingMs = parseUtcMs(calState.trust_start_at);
-    const existingRemPct = Math.max(0, Math.min(100, 100 - calState.p_trust_pct));
-    const reboundedLater = calState.ring.some(
-      (pt) =>
-        pt.observed_at_ms > existingMs &&
-        pt.remaining_pct > existingRemPct + REBOUND_FILTER_TOLERANCE_PP,
-    );
-    if (Number.isFinite(existingMs) && existingMs >= effectiveFloorMs && !reboundedLater) {
-      return {
-        trustStart: {
-          observed_at_ms: existingMs,
-          remaining_pct: existingRemPct,
-          p_trust_pct: calState.p_trust_pct,
-        },
-        changed: false,
-      };
-    }
-  }
-
-  const picked = selectTrustStart(calState.ring, cycleStartMs, groupReadyAtMs, settleHorizonMs, {
-    manualResetAtMs: calState.manual_reset_at_ms,
-  });
-  const nextIso = picked ? toUtcIso(picked.observed_at_ms) : null;
-  const changed =
-    nextIso !== calState.trust_start_at || (picked?.p_trust_pct ?? null) !== calState.p_trust_pct;
-  return { trustStart: picked, changed };
-}
-
 export function buildClosingMetaFromCalState(
-  calState: CalV3State,
+  calState: CalV4State,
   winRow: QuotaWindowRecord,
 ): ClosingCycleAnchorMeta {
-  const validRing = filterValidAnchors(calState.ring);
-  const firstValid = validRing.length > 0 ? validRing[0]! : null;
-  const trustStartMs =
-    calState.trust_start_at !== null ? parseUtcMs(calState.trust_start_at) : undefined;
-  const validFallbackWin =
-    winRow.observed_at &&
-    (!winRow.accounting_started_at || winRow.observed_at >= winRow.accounting_started_at)
-      ? winRow
-      : null;
-  const closingAnchor =
-    trustStartMs !== undefined && Number.isFinite(trustStartMs)
-      ? selectFinalNonSaturatedAnchor(calState.ring, null, trustStartMs)
-      : selectFinalNonSaturatedAnchor(calState.ring, validFallbackWin);
+  const firstPt = calState.median_ring[0] ?? null;
+  const fallbackLast = computeRolloverFallbackRemaining(calState.median_ring);
+  const lastObsIso = fallbackLast
+    ? toUtcIso(fallbackLast.observedAtMs)
+    : (winRow.observed_at ?? null);
+  const lastRemPct = fallbackLast
+    ? fallbackLast.medianRemainingPct
+    : (winRow.remaining_pct ?? null);
 
   return {
-    prevAccountingStartAt: winRow.accounting_started_at ?? calState.cycle_start_at,
-    prevCalCycleStartAt: calState.cycle_start_at ?? winRow.accounting_started_at,
-    prevTrustStartAt: calState.trust_start_at,
-    prevPTrustPct: calState.p_trust_pct,
-    prevFirstObservedAt: firstValid ? toUtcIso(firstValid.observed_at_ms) : null,
-    prevFirstRemainingPct: firstValid ? firstValid.remaining_pct : null,
-    prevLastObservedAt: closingAnchor?.observedAtIso ?? null,
-    prevLastRemainingPct: closingAnchor?.remainingPct ?? null,
-    prevManualResetAtMs: calState.manual_reset_at_ms,
+    prevAccountingStartAt: winRow.accounting_started_at ?? null,
+    prevCalCycleStartAt: calState.cycle_start_at ?? winRow.accounting_started_at ?? null,
+    prevTrustStartAt: calState.trust_start_at ?? null,
+    prevPTrustPct: calState.p_trust_pct ?? null,
+    prevFirstObservedAt: firstPt ? toUtcIso(firstPt.observed_at_ms) : null,
+    prevFirstRemainingPct: firstPt ? firstPt.remaining_pct : null,
+    prevLastObservedAt: lastObsIso,
+    prevLastRemainingPct: lastRemPct,
   };
 }
 
-export interface DeviceAuthGuard {
-  deviceId: string;
-  tokenHash: string;
-  clockSkewMs?: number;
-  logsFlushedUntil?: string;
-}
-
-export interface AnchorProcessResult {
-  updated: boolean;
-  ignoredOutOfOrder: boolean;
-  rolledOver: boolean;
-  accountingStartedChanged: boolean;
-  resetAtChanged?: boolean;
-  cycleHistoryChanged?: boolean;
-  authFailed?: boolean;
-  calState?: CalV3State;
-  windowRecord?: QuotaWindowRecord;
-  ledgerJson?: string | null;
-}
-
 /**
- * Hot-path official quota anchor ingestion (Calibration v3):
- * Atomically updates `quota_windows`, appends the anchor to `cal3:{pool}:{window}` ring (<= 16 pts),
- * and reconciles `cycle_history_7d` / `cycle_history_5h` on rollover.
+ * Hot-path official quota anchor ingestion:
+ * - Updates per-device anchor snapshots in `cal4:{pool}:{window}` (strictly monotonic per device).
+ * - Computes cross-device median remaining_pct so a single offset device never causes ping-pong.
+ * - Treats 5h idle `100% -> 100%` sliding `reset_at` as minor_jitter (zero spurious rollovers).
+ * - Reconciles `cycle_history_7d` for 7d windows on rollover.
  */
 export async function processAnchorForWindow(
   db: D1Database,
@@ -646,8 +359,8 @@ export async function processAnchorForWindow(
   deviceAuth?: DeviceAuthGuard,
 ): Promise<AnchorProcessResult> {
   const nowIso = toUtcIso(nowMs);
-  const kvKey = cal3KvKey(item.pool_id, item.window_type);
-  const ledgerKey = item.window_type === '7d' ? CYCLE_HISTORY_7D_KEY : CYCLE_HISTORY_5H_KEY;
+  const kvKey = calKvKey(item.pool_id, item.window_type);
+  const deviceKey = deviceAuth?.deviceId ?? `source:${item.source}`;
   const { obsMs, obsIso } = normalizeAnchorObservedAt(
     item.observed_at,
     nowMs,
@@ -655,32 +368,29 @@ export async function processAnchorForWindow(
   );
 
   for (let attempt = 0; attempt < 3; attempt++) {
-    const [winBatchRes, kvBatchRes, ledgerBatchRes] = await db.batch([
+    const readStmts: D1PreparedStatement[] = [
       db.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, item.pool_id, item.window_type),
       db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, kvKey),
-      db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, ledgerKey),
-    ]);
-
-    const winRow = (winBatchRes?.results?.[0] as QuotaWindowRecord | undefined) ?? null;
+    ];
+    if (item.window_type === '7d') {
+      readStmts.push(db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, CYCLE_HISTORY_7D_KEY));
+    }
+    const readResults = await db.batch(readStmts);
+    const winRow = (readResults[0]?.results?.[0] as QuotaWindowRecord | undefined) ?? null;
     const kvRow =
-      (kvBatchRes?.results?.[0] as { value_json: string; updated_at: string } | undefined) ?? null;
-    const ledgerKvRow =
-      (ledgerBatchRes?.results?.[0] as { value_json: string; updated_at: string } | undefined) ??
+      (readResults[1]?.results?.[0] as { value_json: string; updated_at: string } | undefined) ??
       null;
+    const ledgerKvRow =
+      item.window_type === '7d'
+        ? ((readResults[2]?.results?.[0] as
+            | { value_json: string; updated_at: string }
+            | undefined) ?? null)
+        : null;
 
     if (!winRow) {
       return {
         updated: false,
         ignoredOutOfOrder: false,
-        rolledOver: false,
-        accountingStartedChanged: false,
-      };
-    }
-
-    if (winRow.observed_at !== null && obsIso <= winRow.observed_at) {
-      return {
-        updated: false,
-        ignoredOutOfOrder: true,
         rolledOver: false,
         accountingStartedChanged: false,
       };
@@ -696,7 +406,7 @@ export async function processAnchorForWindow(
     }
 
     const hadKvRow = kvRow !== null;
-    const currentCal = deserializeCalV3State(kvRow?.value_json, item.window_type);
+    const currentCal = deserializeCalV4State(kvRow?.value_json);
     const prevCalRev = currentCal.rev;
 
     const boundary = classifyCycleBoundary({
@@ -708,6 +418,37 @@ export async function processAnchorForWindow(
       observedAtMs: obsMs,
     });
     const rolledOver = boundary === 'new_cycle';
+
+    // Per-device monotonicity when staying in the same cycle; global guard if no per-device entry and rolled over
+    if (!rolledOver) {
+      const prevDev = currentCal.device_anchors[deviceKey];
+      if (prevDev && obsMs <= prevDev.observed_at_ms) {
+        return {
+          updated: false,
+          ignoredOutOfOrder: true,
+          rolledOver: false,
+          accountingStartedChanged: false,
+        };
+      }
+      if (!prevDev && Object.keys(currentCal.device_anchors).length === 0) {
+        if (winRow.observed_at !== null && obsIso <= winRow.observed_at) {
+          return {
+            updated: false,
+            ignoredOutOfOrder: true,
+            rolledOver: false,
+            accountingStartedChanged: false,
+          };
+        }
+      }
+    } else if (winRow.observed_at !== null && obsIso <= winRow.observed_at) {
+      return {
+        updated: false,
+        ignoredOutOfOrder: true,
+        rolledOver: false,
+        accountingStartedChanged: false,
+      };
+    }
+
     const durationMs = WINDOW_DURATION_SECONDS[item.window_type] * 1000;
     const incomingDefaultStart = item.reset_at
       ? toUtcIso(parseUtcMs(item.reset_at) - durationMs)
@@ -736,91 +477,110 @@ export async function processAnchorForWindow(
       }
     } else if (nextAccountingStartedAt === null && incomingDefaultStart !== null) {
       nextAccountingStartedAt = incomingDefaultStart;
+    } else if (
+      item.window_type === '5h' &&
+      boundary === 'minor_jitter' &&
+      item.remaining_pct >= 99.9 &&
+      (winRow.remaining_pct === null || winRow.remaining_pct >= 99.9) &&
+      incomingDefaultStart !== null
+    ) {
+      // Smoothly slide accounting_started_at alongside idle 100% 5h reset_at
+      if (!nextAccountingStartedAt || incomingDefaultStart > nextAccountingStartedAt) {
+        nextAccountingStartedAt = incomingDefaultStart;
+      }
     }
 
+    const incomingDevSnap = {
+      remaining_pct: item.remaining_pct,
+      reset_at: item.reset_at,
+      observed_at_ms: obsMs,
+      source: item.source,
+    };
+
     let closingMeta: ClosingCycleAnchorMeta | undefined;
-    let nextRing: RingAnchorSample[];
     let nextCycleStartAt = currentCal.cycle_start_at;
     let nextCycleEndAt = currentCal.cycle_end_at;
+    let nextIsFullCycle = currentCal.is_full_cycle;
     let nextTrustStartAt = currentCal.trust_start_at;
     let nextPTrustPct = currentCal.p_trust_pct;
-    let nextManualResetAtMs = currentCal.manual_reset_at_ms;
-    let nextLastSettledAtMs = currentCal.last_settled_at_ms;
-    let nextLastSettledObsMs = currentCal.last_settled_obs_ms;
+    let nextTrustByDevice = currentCal.trust_start_by_device;
+    let nextDeviceAnchors = currentCal.device_anchors;
+    let nextMedianRing = currentCal.median_ring;
+    let nextLastStep = currentCal.last_calibrated_step;
+    let nextLastSample = currentCal.last_sample;
+    let nextDropAlert = currentCal.drop_alert;
+    let nextLastEvalMs = currentCal.last_eval_at_ms;
+    let effectiveRemainingPct = item.remaining_pct;
 
     if (rolledOver) {
-      closingMeta = buildClosingMetaFromCalState(currentCal, winRow);
-      nextRing = item.reset_at
-        ? appendRingSample([], { observed_at_ms: obsMs, remaining_pct: item.remaining_pct })
-        : [];
+      if (item.window_type === '7d') {
+        closingMeta = buildClosingMetaFromCalState(currentCal, winRow);
+      }
       nextCycleStartAt = item.reset_at ? nextAccountingStartedAt : null;
       nextCycleEndAt = item.reset_at;
+      nextIsFullCycle = false;
       nextTrustStartAt = null;
       nextPTrustPct = null;
-      nextManualResetAtMs = null;
-      nextLastSettledAtMs = null;
-      nextLastSettledObsMs = null;
+      nextTrustByDevice = {};
+      nextDeviceAnchors = item.reset_at ? { [deviceKey]: incomingDevSnap } : {};
+      nextMedianRing = item.reset_at
+        ? [{ observed_at_ms: obsMs, remaining_pct: item.remaining_pct }]
+        : [];
+      nextLastStep = 0;
+      nextLastSample = null;
+      nextDropAlert = null;
+      nextLastEvalMs = null;
+      effectiveRemainingPct = item.remaining_pct;
     } else {
-      nextRing = item.reset_at
-        ? appendRingSample(currentCal.ring, {
-            observed_at_ms: obsMs,
-            remaining_pct: item.remaining_pct,
-          })
-        : currentCal.ring;
       if (nextCycleStartAt === null && nextAccountingStartedAt !== null && item.reset_at !== null) {
         nextCycleStartAt = nextAccountingStartedAt;
       }
       if (item.reset_at !== null) {
         nextCycleEndAt = item.reset_at;
       }
+      const up = upsertDeviceAnchor(currentCal.device_anchors, deviceKey, incomingDevSnap);
+      nextDeviceAnchors = up.next;
+      const agg = aggregateDeviceAnchors(
+        nextDeviceAnchors,
+        nowMs,
+        nextCycleEndAt ?? item.reset_at,
+        item.window_type,
+      );
+      effectiveRemainingPct = agg.medianRemainingPct ?? item.remaining_pct;
+      nextMedianRing = item.reset_at
+        ? appendMedianSample(currentCal.median_ring, {
+            observed_at_ms: obsMs,
+            remaining_pct: effectiveRemainingPct,
+          })
+        : currentCal.median_ring;
     }
 
-    // Refuse late anchors belonging to an already-finalized cycle (check both ledger and cap_cycles PK).
-    const parsedLedger7d =
-      item.window_type === '7d' ? parsePool7dCycleLedger(ledgerKvRow?.value_json) : null;
-    const parsedLedger5h =
-      item.window_type === '5h' ? parsePool5hCycleLedger(ledgerKvRow?.value_json) : null;
-    const poolLedgerEntries: Recorded7dCycle[] =
-      item.window_type === '7d'
-        ? (parsedLedger7d?.pools[item.pool_id] ?? [])
-        : (parsedLedger5h?.pools[item.pool_id] ?? []);
-
-    const ledgerTail =
-      poolLedgerEntries.length > 0 ? poolLedgerEntries[poolLedgerEntries.length - 1]! : null;
-    const ledgerSaysFinalized =
-      poolLedgerEntries.some(
-        (entry) =>
-          entry.cal_finalized === true &&
-          nextCycleStartAt !== null &&
-          (getCycleEntryStartKey(entry) === nextCycleStartAt ||
-            entry.start_at === nextCycleStartAt),
-      ) ||
-      (!rolledOver &&
-        item.reset_at !== null &&
-        ledgerTail !== null &&
-        ledgerTail.ended_at !== null &&
-        ledgerTail.cal_finalized === true &&
-        classifyCycleBoundary({
-          windowType: item.window_type,
-          prevResetAt: ledgerTail.scheduled_end_at,
-          nextResetAt: item.reset_at,
-          observedAtMs: obsMs,
-        }) !== 'new_cycle');
-    if (ledgerSaysFinalized) {
-      return {
-        updated: false,
-        ignoredOutOfOrder: true,
-        rolledOver: false,
-        accountingStartedChanged: false,
-      };
-    }
-
-    if (nextCycleStartAt !== null) {
-      const existingCycle = await db
-        .prepare(SQL_CAP_CYCLES_SINGLE)
-        .bind(groupId, item.pool_id, item.window_type, nextCycleStartAt)
-        .first<{ finalized_at: string | null }>();
-      if (existingCycle && existingCycle.finalized_at !== null) {
+    // Refuse late anchors belonging to an already-finalized 7d cycle
+    let parsedLedger7d: Pool7dCycleLedger | null = null;
+    if (item.window_type === '7d') {
+      parsedLedger7d = parsePool7dCycleLedger(ledgerKvRow?.value_json);
+      const poolEntries = parsedLedger7d.pools[item.pool_id];
+      const ledgerTail = poolEntries.length > 0 ? poolEntries[poolEntries.length - 1]! : null;
+      const ledgerSaysFinalized =
+        poolEntries.some(
+          (entry) =>
+            entry.cal_finalized === true &&
+            nextCycleStartAt !== null &&
+            (getCycleEntryStartKey(entry) === nextCycleStartAt ||
+              entry.start_at === nextCycleStartAt),
+        ) ||
+        (!rolledOver &&
+          item.reset_at !== null &&
+          ledgerTail !== null &&
+          ledgerTail.ended_at !== null &&
+          ledgerTail.cal_finalized === true &&
+          classifyCycleBoundary({
+            windowType: '7d',
+            prevResetAt: ledgerTail.scheduled_end_at,
+            nextResetAt: item.reset_at,
+            observedAtMs: obsMs,
+          }) !== 'new_cycle');
+      if (ledgerSaysFinalized) {
         return {
           updated: false,
           ignoredOutOfOrder: true,
@@ -828,35 +588,51 @@ export async function processAnchorForWindow(
           accountingStartedChanged: false,
         };
       }
+      if (nextCycleStartAt !== null) {
+        const existingCycle = await db
+          .prepare(SQL_CAP_CYCLES_SINGLE)
+          .bind(groupId, item.pool_id, '7d', nextCycleStartAt)
+          .first<{ finalized_at: string | null }>();
+        if (existingCycle && existingCycle.finalized_at !== null) {
+          return {
+            updated: false,
+            ignoredOutOfOrder: true,
+            rolledOver: false,
+            accountingStartedChanged: false,
+          };
+        }
+      }
     }
 
-    const nextCalState: CalV3State = {
+    const nextCalState: CalV4State = {
       ...currentCal,
       rev: prevCalRev + 1,
       cycle_start_at: nextCycleStartAt,
       cycle_end_at: nextCycleEndAt,
+      is_full_cycle: nextIsFullCycle,
       trust_start_at: nextTrustStartAt,
       p_trust_pct: nextPTrustPct,
-      manual_reset_at_ms: nextManualResetAtMs,
-      last_settled_at_ms: nextLastSettledAtMs,
-      last_settled_obs_ms: nextLastSettledObsMs,
-      ring: nextRing,
+      trust_start_by_device: nextTrustByDevice,
+      device_anchors: nextDeviceAnchors,
+      median_ring: nextMedianRing,
+      last_calibrated_step: nextLastStep,
+      last_sample: nextLastSample,
+      drop_alert: nextDropAlert,
+      last_eval_at_ms: nextLastEvalMs,
       fin_token: null,
     };
-    const calJson = serializeCalV3State(nextCalState);
+    const calJson = serializeCalV4State(nextCalState);
 
     let nextLedgerJson: string | null = null;
     const hadLedgerRow = ledgerKvRow !== null;
     let prevLedgerRev = 0;
-
-    if (item.window_type === '7d') {
-      const parsedLedger = parsedLedger7d!;
-      prevLedgerRev = parsedLedger.rev ?? 0;
-      const reconciled = reconcilePool7dCycleLedger(parsedLedger.pools[item.pool_id], {
+    if (item.window_type === '7d' && parsedLedger7d) {
+      prevLedgerRev = parsedLedger7d.rev ?? 0;
+      const reconciled = reconcilePool7dCycleLedger(parsedLedger7d.pools[item.pool_id], {
         prevResetAt: winRow.reset_at,
         prevRemainingPct: winRow.remaining_pct,
         nextResetAt: item.reset_at,
-        nextRemainingPct: item.remaining_pct,
+        nextRemainingPct: effectiveRemainingPct,
         observedAtIso: obsIso,
         nowMs,
         ...closingMeta,
@@ -866,36 +642,16 @@ export async function processAnchorForWindow(
           version: 1,
           rev: prevLedgerRev + 1,
           pools: {
-            ...parsedLedger.pools,
-            [item.pool_id]: reconciled.next,
-          },
-        };
-        nextLedgerJson = JSON.stringify(nextLedger);
-      }
-    } else {
-      const parsedLedger = parsedLedger5h!;
-      prevLedgerRev = parsedLedger.rev ?? 0;
-      const reconciled = reconcilePool5hCycleLedger(parsedLedger.pools[item.pool_id], {
-        prevResetAt: winRow.reset_at,
-        prevRemainingPct: winRow.remaining_pct,
-        nextResetAt: item.reset_at,
-        nextRemainingPct: item.remaining_pct,
-        observedAtIso: obsIso,
-        nowMs,
-        ...closingMeta,
-      });
-      if (reconciled.changed) {
-        const nextLedger: Pool5hCycleLedger = {
-          version: 1,
-          rev: prevLedgerRev + 1,
-          pools: {
-            ...parsedLedger.pools,
+            ...parsedLedger7d.pools,
             [item.pool_id]: reconciled.next,
           },
         };
         nextLedgerJson = JSON.stringify(nextLedger);
       }
     }
+
+    const nextObsIso =
+      winRow.observed_at !== null && winRow.observed_at > obsIso ? winRow.observed_at : obsIso;
 
     const statements: D1PreparedStatement[] = [];
     const deviceExistsSql = deviceAuth ? DEVICE_ACTIVE_GUARD_SQL : '';
@@ -919,32 +675,22 @@ export async function processAnchorForWindow(
         ? hadLedgerRow
           ? ` AND EXISTS (
                 SELECT 1 FROM config_kv
-                WHERE group_id = ? AND key = ? AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
+                WHERE group_id = ? AND key = 'cycle_history_7d' AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
               )`
           : ` AND NOT EXISTS (
                 SELECT 1 FROM config_kv
-                WHERE group_id = ? AND key = ?
+                WHERE group_id = ? AND key = 'cycle_history_7d'
               )`
         : '';
     const ledgerGuardBinds =
-      nextLedgerJson !== null
-        ? hadLedgerRow
-          ? [groupId, ledgerKey, prevLedgerRev]
-          : [groupId, ledgerKey]
-        : [];
+      nextLedgerJson !== null ? (hadLedgerRow ? [groupId, prevLedgerRev] : [groupId]) : [];
 
     if (deviceAuth) {
       if (deviceAuth.logsFlushedUntil) {
         statements.push(
           db
-            .prepare(
-              `UPDATE devices
-               SET last_seen_at = CASE WHEN ? > last_seen_at THEN ? ELSE last_seen_at END,
-                   logs_flushed_until = CASE WHEN ? > logs_flushed_until THEN ? ELSE logs_flushed_until END
-               WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}`,
-            )
+            .prepare(SQL_DEVICE_HEARTBEAT_WITH_WATERMARK)
             .bind(
-              nowIso,
               nowIso,
               deviceAuth.logsFlushedUntil,
               deviceAuth.logsFlushedUntil,
@@ -956,55 +702,39 @@ export async function processAnchorForWindow(
       } else {
         statements.push(
           db
-            .prepare(
-              `UPDATE devices
-               SET last_seen_at = CASE WHEN ? > last_seen_at THEN ? ELSE last_seen_at END
-               WHERE group_id = ? AND device_id = ? AND token_hash = ? AND status = 'active'${DEVICE_ROW_ACTIVE_MEMBER_GUARD_SQL}`,
-            )
-            .bind(nowIso, nowIso, groupId, deviceAuth.deviceId, deviceAuth.tokenHash),
+            .prepare(SQL_DEVICE_HEARTBEAT_ONLY)
+            .bind(nowIso, groupId, deviceAuth.deviceId, deviceAuth.tokenHash),
         );
       }
     }
 
-    const winStmtIdx = statements.length;
+    const winUpdateIdx = statements.length;
     statements.push(
       db
         .prepare(
-          `UPDATE quota_windows
-           SET remaining_pct = ?, reset_at = ?, accounting_started_at = ?, source = ?, observed_at = ?, updated_at = ?
-           WHERE group_id = ? AND pool_id = ? AND window_type = ?
-             AND (observed_at IS NULL OR observed_at < ?)${calGuardSql}${ledgerGuardSql}${deviceExistsSql}`,
+          buildAnchorQuotaWindowUpdateSql(`${deviceExistsSql}${calGuardSql}${ledgerGuardSql}`),
         )
         .bind(
-          item.remaining_pct,
+          effectiveRemainingPct,
           item.reset_at,
           nextAccountingStartedAt,
           item.source,
-          obsIso,
+          nextObsIso,
           nowIso,
           groupId,
           item.pool_id,
           item.window_type,
-          obsIso,
+          winRow.observed_at,
+          ...deviceExistsBinds,
           ...calGuardBinds,
           ...ledgerGuardBinds,
-          ...deviceExistsBinds,
         ),
     );
 
     if (hadKvRow) {
       statements.push(
         db
-          .prepare(
-            `UPDATE config_kv
-             SET value_json = ?, updated_at = ?
-             WHERE group_id = ? AND key = ?
-               AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
-               AND EXISTS (
-                 SELECT 1 FROM quota_windows
-                 WHERE group_id = ? AND pool_id = ? AND window_type = ? AND observed_at = ?
-               )${deviceExistsSql}`,
-          )
+          .prepare(buildCalKvAnchorUpdateSql(deviceExistsSql))
           .bind(
             calJson,
             nowIso,
@@ -1014,51 +744,32 @@ export async function processAnchorForWindow(
             groupId,
             item.pool_id,
             item.window_type,
-            obsIso,
+            nextObsIso,
             ...deviceExistsBinds,
           ),
       );
     } else {
       statements.push(
         db
-          .prepare(
-            `INSERT INTO config_kv (group_id, key, value_json, updated_at)
-             SELECT ?, ?, ?, ?
-             FROM (SELECT 1)
-             WHERE EXISTS (
-               SELECT 1 FROM quota_windows
-               WHERE group_id = ? AND pool_id = ? AND window_type = ? AND observed_at = ?
-             )${deviceExistsSql}
-             ON CONFLICT(group_id, key) DO NOTHING`,
-          )
+          .prepare(buildCalKvAnchorInsertSql(deviceExistsSql))
           .bind(
-            groupId,
             kvKey,
             calJson,
             nowIso,
             groupId,
             item.pool_id,
             item.window_type,
-            obsIso,
+            nextObsIso,
             ...deviceExistsBinds,
           ),
       );
     }
 
-    if (nextLedgerJson !== null) {
-      const updateSql =
-        item.window_type === '7d'
-          ? buildCycleHistoryCasUpdateSql(deviceExistsSql)
-          : buildCycleHistory5hCasUpdateSql(deviceExistsSql);
-      const insertSql =
-        item.window_type === '7d'
-          ? buildCycleHistoryCasInsertSql(deviceExistsSql)
-          : buildCycleHistory5hCasInsertSql(deviceExistsSql);
-
+    if (nextLedgerJson !== null && item.window_type === '7d') {
       if (hadLedgerRow) {
         statements.push(
           db
-            .prepare(updateSql)
+            .prepare(buildCycleHistoryCasUpdateSql(deviceExistsSql))
             .bind(
               nextLedgerJson,
               nowIso,
@@ -1066,21 +777,20 @@ export async function processAnchorForWindow(
               prevLedgerRev,
               groupId,
               item.pool_id,
-              obsIso,
+              nextObsIso,
               ...deviceExistsBinds,
             ),
         );
       } else {
         statements.push(
           db
-            .prepare(insertSql)
-            .bind(nextLedgerJson, nowIso, groupId, item.pool_id, obsIso, ...deviceExistsBinds),
+            .prepare(buildCycleHistoryCasInsertSql(deviceExistsSql))
+            .bind(nextLedgerJson, nowIso, groupId, item.pool_id, nextObsIso, ...deviceExistsBinds),
         );
       }
     }
 
     const batchRes = await db.batch(statements);
-
     if (deviceAuth && (batchRes[0]?.meta?.changes ?? 0) === 0) {
       return {
         updated: false,
@@ -1091,126 +801,111 @@ export async function processAnchorForWindow(
       };
     }
 
-    if ((batchRes[winStmtIdx]?.meta?.changes ?? 0) === 0) {
-      const latest = await db
-        .prepare(
-          `SELECT observed_at FROM quota_windows WHERE group_id = ? AND pool_id = ? AND window_type = ?`,
-        )
-        .bind(groupId, item.pool_id, item.window_type)
-        .first<{ observed_at: string | null }>();
-      if (latest?.observed_at && obsIso <= latest.observed_at) {
-        return {
-          updated: false,
-          ignoredOutOfOrder: true,
-          rolledOver: false,
-          accountingStartedChanged: false,
-        };
-      }
-      continue;
+    if ((batchRes[winUpdateIdx]?.meta?.changes ?? 0) > 0) {
+      const updatedWin: QuotaWindowRecord = {
+        ...winRow,
+        remaining_pct: effectiveRemainingPct,
+        reset_at: item.reset_at,
+        accounting_started_at: nextAccountingStartedAt,
+        source: item.source,
+        observed_at: nextObsIso,
+      };
+      return {
+        updated: true,
+        ignoredOutOfOrder: false,
+        rolledOver,
+        accountingStartedChanged: nextAccountingStartedAt !== winRow.accounting_started_at,
+        resetAtChanged: winRow.reset_at !== item.reset_at,
+        cycleHistoryChanged: nextLedgerJson !== null,
+        calState: nextCalState,
+        windowRecord: updatedWin,
+        ledgerJson: nextLedgerJson ?? ledgerKvRow?.value_json ?? null,
+      };
     }
-
-    const updatedWin: QuotaWindowRecord = {
-      ...winRow,
-      remaining_pct: item.remaining_pct,
-      reset_at: item.reset_at,
-      accounting_started_at: nextAccountingStartedAt,
-      source: item.source,
-      observed_at: obsIso,
-    };
-
-    return {
-      updated: true,
-      ignoredOutOfOrder: false,
-      rolledOver,
-      accountingStartedChanged: nextAccountingStartedAt !== winRow.accounting_started_at,
-      resetAtChanged: item.reset_at !== winRow.reset_at,
-      cycleHistoryChanged: nextLedgerJson !== null,
-      calState: nextCalState,
-      windowRecord: updatedWin,
-      ...(nextLedgerJson !== null ? { ledgerJson: nextLedgerJson } : {}),
-    };
   }
 
   return {
     updated: false,
-    ignoredOutOfOrder: true,
+    ignoredOutOfOrder: false,
     rolledOver: false,
     accountingStartedChanged: false,
   };
 }
 
-export interface SettleWindowOptions {
-  calState?: CalV3State;
+export interface Settle7dOptions {
+  calState?: CalV4State;
   health?: GroupDeviceHealthSnapshot;
   planTier?: PlanTier;
-  windowRecord?: QuotaWindowRecord;
+  window7d?: QuotaWindowRecord;
+  window5h?: QuotaWindowRecord;
   ledgerEntries?: readonly Recorded7dCycle[];
+  force?: boolean;
 }
 
-export interface SettleWindowResult {
+export interface Settle7dResult {
   settled: boolean;
   capUpdated: boolean;
   trustStartChanged: boolean;
-  reverted?: boolean;
-  d1Calls?: number;
-  calState?: CalV3State;
+  dropAlertChanged: boolean;
+  d1Calls: number;
+  calState?: CalV4State;
   capUsd?: number;
-  capRelSd?: number;
 }
 
 /**
- * Throttled Calibration v3 settle-on-flush for a single (pool, window):
- * - Throttled to <= 1 post-trust settlement per (pool, window) per 10 minutes
- *   (bypassed immediately when readiness invalidates trust start, rebound evicts the settled
- *   observation, or the immediately previous cycle just finalized)
- * - Computes group readiness (`computeGroupReadyAt`) and trust start (`selectTrustStart`)
- * - Moves trust start later if readiness moves later or D8 relearn was triggered
- * - Recomputes estimate from scratch via `cyclePrior` + `estimateCycle` on `(U_post, ΔP_post)`
- * - Evaluates stateless D6 deviation alert (`evaluateDeviation`) & D7 gaps (`computeGapBreakdown`)
- * - Atomically writes `quota_windows`, live `cap_cycles` row (`finalized_at IS NULL`),
- *   bucketed `cap_points` row (7d -> 1h, 5h -> 10m), and internal `cal3:*` state.
+ * 7D quiet-median 15%-milestone calibration evaluator:
+ * - Zero D1 writes during active usage, before 30m quiet + 2 samples, or when same milestone bracket.
+ * - Direct `U / P` division at 15% / 30% / 45% / 60% / 75% / 90% milestones.
+ * - >15% downward plunge holds cap and sets admin confirmation alert.
+ * - Emergency physical floor rescue prevents `cap < u_total` lockout.
+ * - Automatically updates linked 5H window (`cap7d * ratio`) unless 5H is manually locked.
  */
-export async function settleWindowCalibration(
+export async function settle7dCalibration(
   db: D1Database,
   groupId: string,
   poolId: PoolId,
-  windowType: WindowType,
   nowMs: number,
-  opts?: SettleWindowOptions,
-): Promise<SettleWindowResult> {
+  opts?: Settle7dOptions,
+): Promise<Settle7dResult> {
   const nowIso = toUtcIso(nowMs);
-  const kvKey = cal3KvKey(poolId, windowType);
+  const kvKey = calKvKey(poolId, '7d');
   let d1Calls = 0;
 
   let calState = opts?.calState;
-  let winRow = opts?.windowRecord;
+  let win7 = opts?.window7d;
+  let win5 = opts?.window5h;
   let planTier = opts?.planTier;
 
-  if (!calState || !winRow || !planTier) {
+  if (!calState || !win7 || !win5 || !planTier) {
     const fetchStmts: D1PreparedStatement[] = [];
-    const winIdx = !winRow ? fetchStmts.length : -1;
-    if (!winRow) {
-      fetchStmts.push(db.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, windowType));
-    }
+    const w7Idx = !win7 ? fetchStmts.length : -1;
+    if (!win7) fetchStmts.push(db.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, '7d'));
+    const w5Idx = !win5 ? fetchStmts.length : -1;
+    if (!win5) fetchStmts.push(db.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, '5h'));
     const kvIdx = !calState ? fetchStmts.length : -1;
-    if (!calState) {
-      fetchStmts.push(db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, kvKey));
-    }
+    if (!calState) fetchStmts.push(db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, kvKey));
     const grpIdx = !planTier ? fetchStmts.length : -1;
     if (!planTier) {
       fetchStmts.push(db.prepare(`SELECT plan_tier FROM groups WHERE group_id = ?`).bind(groupId));
     }
     const batchRes = await db.batch(fetchStmts);
     d1Calls += fetchStmts.length;
-    if (winIdx >= 0) {
-      winRow = (batchRes[winIdx]?.results?.[0] as QuotaWindowRecord | undefined) ?? undefined;
-    }
+    if (w7Idx >= 0)
+      win7 = (batchRes[w7Idx]?.results?.[0] as QuotaWindowRecord | undefined) ?? undefined;
+    if (w5Idx >= 0)
+      win5 = (batchRes[w5Idx]?.results?.[0] as QuotaWindowRecord | undefined) ?? undefined;
     if (kvIdx >= 0) {
       const kvRow = (batchRes[kvIdx]?.results?.[0] as { value_json: string } | undefined) ?? null;
       if (!kvRow) {
-        return { settled: false, capUpdated: false, trustStartChanged: false, d1Calls };
+        return {
+          settled: false,
+          capUpdated: false,
+          trustStartChanged: false,
+          dropAlertChanged: false,
+          d1Calls,
+        };
       }
-      calState = deserializeCalV3State(kvRow.value_json, windowType);
+      calState = deserializeCalV4State(kvRow.value_json);
     }
     if (grpIdx >= 0) {
       const gRow = batchRes[grpIdx]?.results?.[0] as { plan_tier?: string } | undefined;
@@ -1218,17 +913,46 @@ export async function settleWindowCalibration(
     }
   }
 
-  if (!calState || !winRow || calState.ring.length === 0 || !calState.cycle_start_at) {
-    return { settled: false, capUpdated: false, trustStartChanged: false, calState, d1Calls };
+  if (!calState || !win7 || calState.median_ring.length === 0 || !calState.cycle_start_at) {
+    return {
+      settled: false,
+      capUpdated: false,
+      trustStartChanged: false,
+      dropAlertChanged: false,
+      calState,
+      d1Calls,
+    };
   }
 
   const cycleStartIso = calState.cycle_start_at;
   const cycleStartMs = parseUtcMs(cycleStartIso);
   if (!Number.isFinite(cycleStartMs)) {
-    return { settled: false, capUpdated: false, trustStartChanged: false, calState, d1Calls };
+    return {
+      settled: false,
+      capUpdated: false,
+      trustStartChanged: false,
+      dropAlertChanged: false,
+      calState,
+      d1Calls,
+    };
   }
-  const cycleEndIso = calState.cycle_end_at ?? winRow.reset_at;
-  const presetCapUsd = TIER_PRESETS[planTier ?? 'ultra_5x'][poolId][windowType];
+  const cycleEndIso = calState.cycle_end_at ?? win7.reset_at;
+  const presetCapUsd = TIER_PRESETS[planTier ?? 'ultra_5x'][poolId]['7d'];
+
+  if (
+    !opts?.force &&
+    calState.last_eval_at_ms !== null &&
+    nowMs - calState.last_eval_at_ms < EVAL_THROTTLE_MS
+  ) {
+    return {
+      settled: false,
+      capUpdated: false,
+      trustStartChanged: false,
+      dropAlertChanged: false,
+      calState,
+      d1Calls,
+    };
+  }
 
   const health = opts?.health
     ? opts.health
@@ -1236,241 +960,228 @@ export async function settleWindowCalibration(
         d1Calls += 2;
         return h;
       });
-
-  const ready = computeGroupReadyAt(health.members, toDeviceEnrollRefs(health.devices));
-  const trustInvalidForReadiness = isTrustStartInvalidForReadiness(
-    calState,
-    ready.group_ready_at_ms,
-  );
-  const reboundEvicted = wasLastSettledEvictedByRebound(calState);
-
-  if (
-    !trustInvalidForReadiness &&
-    !reboundEvicted &&
-    calState.trust_start_at !== null &&
-    calState.last_settled_at_ms !== null &&
-    nowMs - calState.last_settled_at_ms < SETTLE_THROTTLE_MS
-  ) {
-    return { settled: false, capUpdated: false, trustStartChanged: false, calState, d1Calls };
-  }
-
-  let existingCycleRow: CapCycleDbRow | undefined;
-  let prevFinalCapUsd: number | null;
-  if (opts?.ledgerEntries !== undefined) {
-    const prevLedgerEntry = findImmediatePrevLedgerEntry(opts.ledgerEntries, cycleStartIso);
-    const prevLookupStmt = prevLedgerEntry
-      ? db
-          .prepare(SQL_CAP_CYCLES_SINGLE)
-          .bind(groupId, poolId, windowType, getCycleEntryStartKey(prevLedgerEntry))
-      : db.prepare(SQL_CAP_CYCLES_LATEST_BEFORE).bind(groupId, poolId, windowType, cycleStartIso);
-    const [existingRes, prevRes] = await db.batch([
-      db.prepare(SQL_CAP_CYCLES_SINGLE).bind(groupId, poolId, windowType, cycleStartIso),
-      prevLookupStmt,
-    ]);
-    d1Calls += 2;
-    existingCycleRow = (existingRes?.results?.[0] as CapCycleDbRow | undefined) ?? undefined;
-    const prevRow = prevRes?.results?.[0] as
-      | { cap_usd?: number; finalized_at?: string | null }
-      | undefined;
-    prevFinalCapUsd =
-      prevRow &&
-      prevRow.finalized_at !== null &&
-      prevRow.finalized_at !== undefined &&
-      typeof prevRow.cap_usd === 'number' &&
-      prevRow.cap_usd > 0
-        ? prevRow.cap_usd
-        : null;
-  } else {
-    const [existingRow, prevFinalRes] = await Promise.all([
-      db
-        .prepare(SQL_CAP_CYCLES_SINGLE)
-        .bind(groupId, poolId, windowType, cycleStartIso)
-        .first<CapCycleDbRow>()
-        .then((r) => {
-          d1Calls += 1;
-          return r ?? undefined;
-        }),
-      resolveImmediatePrevFinalizedCap(db, groupId, poolId, windowType, cycleStartIso),
-    ]);
-    d1Calls += prevFinalRes.d1Calls;
-    existingCycleRow = existingRow;
-    prevFinalCapUsd = prevFinalRes.capUsd;
-  }
-
-  // Never modify or re-open an already-finalized cycle.
-  if (existingCycleRow && existingCycleRow.finalized_at !== null) {
-    return { settled: false, capUpdated: false, trustStartChanged: false, calState, d1Calls };
-  }
-
-  const prior = cyclePrior(prevFinalCapUsd, presetCapUsd, windowType);
-  const priorSource: CalibrationPriorSource = prevFinalCapUsd !== null ? 'prev_cycle' : 'preset';
-  const priorChanged =
-    existingCycleRow !== undefined &&
-    (existingCycleRow.prior_source !== priorSource ||
-      Math.abs(existingCycleRow.prior_cap_usd - prior.cap_usd) > 1e-6);
-
-  const latestRing = calState.ring[calState.ring.length - 1]!;
-  const pNowPct = Math.max(0, Math.min(100, 100 - latestRing.remaining_pct));
-  const pointAt = bucketCapPointAt(Math.max(cycleStartMs, nowMs), windowType);
-
-  let trustStart: TrustStartAnchor | null = null;
-  let trustStartChanged = false;
-  let nextDelta = calState.delta;
-  let est = prior;
-  let uPostSettled = 0;
-  let dpPostPct = 0;
-  let preTrustGapPct: number | null = null;
-  let syncingPct: number | null = null;
-  let alertActive = false;
-  let deviationPct: number | null = null;
-  let nextLastSettledAtMs = calState.last_settled_at_ms;
-  let nextLastSettledObsMs = calState.last_settled_obs_ms;
-  let learnedFromPostTrust = false;
-  let reverted = false;
-
-  if (ready.group_ready_at_ms === null) {
-    // Group not ready (active member without active device): clear trust start, hold prior.
-    trustStartChanged = calState.trust_start_at !== null || calState.p_trust_pct !== null;
-    if (trustStartChanged || calState.last_settled_obs_ms !== null) {
-      reverted = true;
-    }
-    nextLastSettledObsMs = null;
-    const needsWindowReset =
-      Math.abs(winRow.cap_usd - prior.cap_usd) > 1e-6 ||
-      Math.abs(resolveWindowCapRelSd(winRow) - prior.rel_sd) > 1e-4;
-    const throttledUnready =
-      calState.last_settled_at_ms !== null &&
-      nowMs - calState.last_settled_at_ms < SETTLE_THROTTLE_MS;
-    if (!trustStartChanged && !needsWindowReset && !priorChanged && throttledUnready) {
-      return { settled: false, capUpdated: false, trustStartChanged: false, calState, d1Calls };
-    }
-    // Throttle repeated unready point writes to 10 minutes; cleared immediately once group becomes ready.
-    nextLastSettledAtMs = nowMs;
-  } else {
-    const settleHorizonMs = computeSettleHorizonMs(nowMs);
-
-    const resolved = resolveTrustStartForCycle(
+  const deviceRefs = toDeviceEnrollRefs(health.devices);
+  const ready = computeGroupReadyAt(health.members, deviceRefs);
+  if (ready.group_ready_at_ms === null || ready.not_joined_count > 0) {
+    return {
+      settled: false,
+      capUpdated: false,
+      trustStartChanged: false,
+      dropAlertChanged: false,
       calState,
-      cycleStartMs,
-      ready.group_ready_at_ms,
-      settleHorizonMs,
-    );
-    trustStart = resolved.trustStart;
-    trustStartChanged = resolved.changed;
+      d1Calls,
+    };
+  }
 
-    if (trustStart === null) {
-      // Waiting for the first valid anchor at/after max(cycleStart, groupReadyAt, manualReset) to mature (now - 2m).
-      if (!trustStartChanged && !priorChanged && calState.last_settled_obs_ms === null) {
-        return { settled: false, capUpdated: false, trustStartChanged: false, calState, d1Calls };
-      }
-      // Trust start just moved later (invalidated) and no new anchor settled yet: revert to prior, don't throttle.
-      reverted = trustStartChanged || calState.last_settled_obs_ms !== null;
-      nextLastSettledAtMs = null;
-      nextLastSettledObsMs = null;
-    } else {
-      const trustStartIso = toUtcIso(trustStart.observed_at_ms);
-      const settled = selectLatestSettledAnchor(calState.ring, settleHorizonMs, {
-        afterObservedAtMs: trustStart.observed_at_ms,
-      });
+  const latestUsageRes = await queryLatestPoolUsageTs(db, groupId, poolId, {
+    nowMs,
+    quietGapMs: QUIET_GAP_MS,
+  });
+  d1Calls += latestUsageRes.d1_calls;
+  const lastUsageMs = latestUsageRes.last_usage_iso
+    ? parseUtcMs(latestUsageRes.last_usage_iso)
+    : null;
 
-      const candidateDpPost = settled
-        ? Math.max(0, trustStart.remaining_pct - settled.remaining_pct)
-        : 0;
-      const prevSettledInvalidated =
-        calState.last_settled_obs_ms !== null &&
-        (settled === null || candidateDpPost < MIN_DP_POST_PCT);
+  const quiet = evaluateQuietWindow(calState.median_ring, lastUsageMs, nowMs);
+  if (quiet.status !== 'ready' || quiet.medianRemainingPct === null || quiet.settledAtMs === null) {
+    return {
+      settled: false,
+      capUpdated: false,
+      trustStartChanged: false,
+      dropAlertChanged: false,
+      calState,
+      d1Calls,
+    };
+  }
 
-      if (
-        !trustStartChanged &&
-        !prevSettledInvalidated &&
-        !priorChanged &&
-        (settled === null || candidateDpPost < MIN_DP_POST_PCT)
-      ) {
-        return { settled: false, capUpdated: false, trustStartChanged: false, calState, d1Calls };
-      }
+  if (!areOnlineDevicesFlushed(health.members, deviceRefs, lastUsageMs, nowMs)) {
+    return {
+      settled: false,
+      capUpdated: false,
+      trustStartChanged: false,
+      dropAlertChanged: false,
+      calState,
+      d1Calls,
+    };
+  }
 
-      if (prevSettledInvalidated) {
-        reverted = true;
-      }
+  const settledAtIso = toUtcIso(quiet.settledAtMs);
+  const firstRingPt = calState.median_ring[0]!;
+  const isFullCycle =
+    ready.group_ready_at_ms <= cycleStartMs + FULL_CYCLE_READY_GRACE_MS ||
+    (calState.trust_start_at === null &&
+      firstRingPt.observed_at_ms >= ready.group_ready_at_ms &&
+      100 - firstRingPt.remaining_pct <= FULL_CYCLE_INITIAL_USED_PCT);
 
-      const settledIso = settled ? toUtcIso(settled.observed_at_ms) : null;
-      const usage = await queryCalibrationWindowUsage(db, groupId, poolId, {
+  // Check if cycle is already finalized + resolve prior cap
+  const [existingCycleRes, prevFinalRes] = await Promise.all([
+    db
+      .prepare(SQL_CAP_CYCLES_SINGLE)
+      .bind(groupId, poolId, '7d', cycleStartIso)
+      .first<CapCycleDbRow>()
+      .then((r) => {
+        d1Calls += 1;
+        return r ?? undefined;
+      }),
+    resolveImmediatePrevFinalizedCap(db, groupId, poolId, cycleStartIso, opts?.ledgerEntries),
+  ]);
+  d1Calls += prevFinalRes.d1Calls;
+
+  if (existingCycleRes && existingCycleRes.finalized_at !== null) {
+    return {
+      settled: false,
+      capUpdated: false,
+      trustStartChanged: false,
+      dropAlertChanged: false,
+      calState,
+      d1Calls,
+    };
+  }
+
+  const priorCapUsd = prevFinalRes.capUsd ?? presetCapUsd;
+  const priorSource: CalibrationPriorSource =
+    prevFinalRes.capUsd !== null ? 'prev_cycle' : 'preset';
+  const manualLocked = win7.cap_source === 'admin_override';
+
+  let trustStartAt = calState.trust_start_at;
+  let pTrustPct = calState.p_trust_pct;
+  let trustByDevice = calState.trust_start_by_device;
+  let trustStartChanged = false;
+
+  // Mid-week partial cycle: establish per-device quiet baseline on first quiet-settled moment
+  const trustNeedsInit =
+    !isFullCycle &&
+    (trustStartAt === null ||
+      pTrustPct === null ||
+      parseUtcMs(trustStartAt) < ready.group_ready_at_ms);
+
+  if (trustNeedsInit) {
+    trustStartAt = settledAtIso;
+    pTrustPct = Math.max(0, Math.min(100, 100 - quiet.medianRemainingPct));
+    const agg = aggregateDeviceAnchors(calState.device_anchors, nowMs, cycleEndIso, '7d');
+    const nextMap: Record<string, number> = {};
+    for (const devId of agg.freshDeviceIds) {
+      const snap = calState.device_anchors[devId];
+      if (snap) nextMap[devId] = snap.remaining_pct;
+    }
+    trustByDevice = nextMap;
+    trustStartChanged = true;
+  }
+
+  // Compute usage totals
+  let uTotalUsd = 0;
+  let uMeasuredUsd = 0;
+  let pMeasuredPct = 0;
+  let preTrustGapPct: number | null = 0;
+
+  if (isFullCycle) {
+    const cumRes = await queryCumulativePoolUsage(db, groupId, poolId, cycleStartIso, settledAtIso);
+    d1Calls += cumRes.d1_calls;
+    uTotalUsd = cumRes.quota_usd;
+    uMeasuredUsd = cumRes.quota_usd;
+    pMeasuredPct = Math.max(0, Math.min(100, 100 - quiet.medianRemainingPct));
+    preTrustGapPct = 0;
+  } else if (trustStartAt !== null && pTrustPct !== null) {
+    if (trustStartChanged) {
+      const cumRes = await queryCumulativePoolUsage(
+        db,
+        groupId,
+        poolId,
         cycleStartIso,
-        trustStartIso,
-        settledIso,
-        receivedEndIso: nowIso,
-      });
-      d1Calls += usage.d1_calls;
-
-      uPostSettled = settled ? usage.u_post_settled_usd : 0;
-      dpPostPct = candidateDpPost;
-
-      if (settled && dpPostPct >= MIN_DP_POST_PCT && uPostSettled > 0) {
-        nextDelta = updateDelta(
-          calState.delta,
-          {
-            cycleId: `${cycleStartIso}@${trustStartIso}`,
-            usedPct: dpPostPct,
-            cumulativeUsd: uPostSettled,
-            observedAtMs: settled.observed_at_ms,
-          },
-          windowType,
-        );
-      }
-
-      est = estimateCycle(
-        prior,
-        settled
-          ? {
-              u_post_usd: uPostSettled,
-              dp_post_pct: dpPostPct,
-              delta_pp: nextDelta.est_pp,
-            }
-          : null,
+        settledAtIso,
       );
-      learnedFromPostTrust = settled !== null && dpPostPct >= MIN_DP_POST_PCT && uPostSettled > 0;
-
-      const devEval = evaluateDeviation(est, prevFinalCapUsd, dpPostPct);
-      alertActive = devEval.active;
-      deviationPct = devEval.deviation_pct;
-
-      const dpNowPct = Math.max(0, pNowPct - trustStart.p_trust_pct);
-      const gap = computeGapBreakdown({
-        p_trust_pct: trustStart.p_trust_pct,
-        u_pre_usd: usage.u_pre_usd,
-        dp_now_pct: dpNowPct,
-        u_post_received_usd: usage.u_post_received_usd,
-        cap_usd: est.cap_usd,
+      d1Calls += cumRes.d1_calls;
+      uTotalUsd = cumRes.quota_usd;
+      uMeasuredUsd = 0;
+      pMeasuredPct = 0;
+      preTrustGapPct = computeGapBreakdown({
+        p_trust_pct: pTrustPct,
+        u_pre_usd: uTotalUsd,
+        dp_now_pct: 0,
+        u_post_received_usd: 0,
+        cap_usd: win7.cap_usd,
+      }).pre_trust_gap_pct;
+    } else {
+      const splitRes = await queryCalibrationWindowUsage(db, groupId, poolId, {
+        cycleStartIso,
+        trustStartIso: trustStartAt,
+        settledIso: settledAtIso,
+        receivedEndIso: settledAtIso,
       });
-      preTrustGapPct = gap.pre_trust_gap_pct;
-      syncingPct = gap.syncing_pct;
-
-      if (learnedFromPostTrust && settled) {
-        nextLastSettledAtMs = nowMs;
-        nextLastSettledObsMs = settled.observed_at_ms;
-      } else {
-        // Observation not valid / reverted / trust start just established -> clear throttle so retry runs once horizon advances.
-        nextLastSettledAtMs = null;
-        nextLastSettledObsMs = null;
-      }
+      d1Calls += splitRes.d1_calls;
+      uTotalUsd = splitRes.u_pre_usd + splitRes.u_post_settled_usd;
+      uMeasuredUsd = splitRes.u_post_settled_usd;
+      const deltaRes = computeSameDeviceDeltaPct(
+        trustByDevice,
+        calState.device_anchors,
+        nowMs,
+        cycleEndIso,
+        pTrustPct,
+        quiet.medianRemainingPct,
+      );
+      pMeasuredPct = deltaRes.deltaPct;
+      preTrustGapPct = computeGapBreakdown({
+        p_trust_pct: pTrustPct,
+        u_pre_usd: splitRes.u_pre_usd,
+        dp_now_pct: pMeasuredPct,
+        u_post_received_usd: uMeasuredUsd,
+        cap_usd: win7.cap_usd,
+      }).pre_trust_gap_pct;
     }
   }
 
-  const prevRev = calState.rev;
-  const nextTrustStartIso = trustStart ? toUtcIso(trustStart.observed_at_ms) : null;
-  const nextPTrustPct = trustStart ? trustStart.p_trust_pct : null;
-  const nextCapSource: CapSource =
-    learnedFromPostTrust || priorSource === 'prev_cycle' ? 'auto_median' : 'preset';
+  const decision = evaluateMilestoneCapDecision({
+    currentCapUsd: win7.cap_usd,
+    currentCapSource: win7.cap_source,
+    manualLocked,
+    uTotalUsd,
+    uMeasuredUsd,
+    pMeasuredPct,
+    quietMedianRemainingPct: quiet.medianRemainingPct,
+    isFullCycle,
+    lastCalibratedStep: trustStartChanged ? 0 : calState.last_calibrated_step,
+    hasActiveDropAlert: calState.drop_alert !== null,
+    settledAtIso,
+  });
 
-  const nextCalState: CalV3State = {
+  const nextDropAlert = decision.sample !== null ? decision.dropAlert : calState.drop_alert;
+  const dropAlertChanged =
+    Boolean(nextDropAlert) !== Boolean(calState.drop_alert) ||
+    (nextDropAlert?.measured_cap_usd ?? null) !== (calState.drop_alert?.measured_cap_usd ?? null);
+
+  const anythingChanged =
+    trustStartChanged ||
+    decision.shouldUpdateCap ||
+    decision.recordPoint ||
+    decision.sample !== null ||
+    dropAlertChanged ||
+    isFullCycle !== calState.is_full_cycle;
+
+  if (!anythingChanged) {
+    return {
+      settled: false,
+      capUpdated: false,
+      trustStartChanged: false,
+      dropAlertChanged: false,
+      calState,
+      d1Calls,
+    };
+  }
+
+  const nextLastSample = decision.sample ?? calState.last_sample;
+  const prevRev = calState.rev;
+  const nextCalState: CalV4State = {
     ...calState,
     rev: prevRev + 1,
-    delta: nextDelta,
-    trust_start_at: nextTrustStartIso,
-    p_trust_pct: nextPTrustPct,
-    prev_final_cap_usd: prevFinalCapUsd,
-    last_settled_at_ms: nextLastSettledAtMs,
-    last_settled_obs_ms: nextLastSettledObsMs,
+    is_full_cycle: isFullCycle,
+    trust_start_at: isFullCycle ? null : trustStartAt,
+    p_trust_pct: isFullCycle ? null : pTrustPct,
+    trust_start_by_device: isFullCycle ? {} : trustByDevice,
+    last_calibrated_step: decision.nextCalibratedStep,
+    last_sample: nextLastSample,
+    drop_alert: nextDropAlert,
+    prev_final_cap_usd: prevFinalRes.capUsd,
+    last_eval_at_ms: nowMs,
     fin_token: null,
   };
 
@@ -1480,60 +1191,63 @@ export async function settleWindowCalibration(
       AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
   ) AND NOT EXISTS (
     SELECT 1 FROM cap_cycles
-    WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cycle_start_at = ?
+    WHERE group_id = ? AND pool_id = ? AND window_type = '7d' AND cycle_start_at = ?
       AND finalized_at IS NOT NULL
   )`;
-  const calCasBinds = [groupId, kvKey, prevRev, groupId, poolId, windowType, cycleStartIso];
-
-  const capNeedsWindowUpdate =
-    Math.abs(est.cap_usd - winRow.cap_usd) > 1e-6 ||
-    Math.abs(est.rel_sd - resolveWindowCapRelSd(winRow)) > 1e-4 ||
-    nextCapSource !== winRow.cap_source;
+  const calCasBinds = [groupId, kvKey, prevRev, groupId, poolId, cycleStartIso];
 
   const stmts: D1PreparedStatement[] = [];
-  let winUpdateIdx = -1;
-  if (capNeedsWindowUpdate) {
-    winUpdateIdx = stmts.length;
+  let win7UpdateIdx = -1;
+  if (decision.shouldUpdateCap) {
+    win7UpdateIdx = stmts.length;
     stmts.push(
       db
-        .prepare(
-          `UPDATE quota_windows
-           SET cap_usd = ?, cap_rel_sd = ?, cap_source = ?, updated_at = ?
-           WHERE group_id = ? AND pool_id = ? AND window_type = ?${calCasGuard}`,
-        )
+        .prepare(buildWindowCapUpdateSql(calCasGuard, false))
         .bind(
-          est.cap_usd,
-          est.rel_sd,
-          nextCapSource,
+          decision.nextCapUsd,
+          decision.nextCapSource,
           nowIso,
           groupId,
           poolId,
-          windowType,
+          '7d',
           ...calCasBinds,
         ),
     );
+    if (win5 && win5.cap_source !== 'admin_override') {
+      const derived5h = derive5hCapFrom7d(poolId, decision.nextCapUsd);
+      stmts.push(
+        db
+          .prepare(buildWindowCapUpdateSql(calCasGuard, true))
+          .bind(derived5h, 'auto_median', nowIso, groupId, poolId, '5h', ...calCasBinds),
+      );
+    }
   }
 
-  // Upsert live cap_cycles row (finalized_at = NULL; SQL also enforces WHERE finalized_at IS NULL)
+  const deviationVsPriorPct =
+    prevFinalRes.capUsd !== null && prevFinalRes.capUsd > 0
+      ? ((decision.nextCapUsd - prevFinalRes.capUsd) / prevFinalRes.capUsd) * 100
+      : null;
+
+  // Upsert live 7d cap_cycles row (finalized_at = NULL)
   stmts.push(
     db
       .prepare(buildCapCycleUpsertWithGuardSql(calCasGuard))
       .bind(
         poolId,
-        windowType,
+        '7d',
         cycleStartIso,
         cycleEndIso,
-        nextTrustStartIso,
-        nextPTrustPct,
-        prior.cap_usd,
-        prior.rel_sd,
+        isFullCycle ? null : trustStartAt,
+        isFullCycle ? null : pTrustPct,
+        priorCapUsd,
+        LEGACY_REL_SD_SENTINEL,
         priorSource,
-        est.cap_usd,
-        est.rel_sd,
-        uPostSettled,
-        dpPostPct,
+        decision.nextCapUsd,
+        LEGACY_REL_SD_SENTINEL,
+        nextLastSample?.u_usd ?? uMeasuredUsd,
+        nextLastSample?.p_used_pct ?? pMeasuredPct,
         preTrustGapPct,
-        deviationPct,
+        deviationVsPriorPct,
         null,
         nowIso,
         groupId,
@@ -1541,28 +1255,31 @@ export async function settleWindowCalibration(
       ),
   );
 
-  // Upsert bucketed cap_points row (latest value per bucket)
-  stmts.push(
-    db
-      .prepare(buildCapPointUpsertWithGuardSql(calCasGuard))
-      .bind(
-        poolId,
-        windowType,
-        cycleStartIso,
-        pointAt,
-        est.cap_usd,
-        est.rel_sd,
-        pNowPct,
-        dpPostPct,
-        uPostSettled,
-        syncingPct,
-        preTrustGapPct,
-        alertActive ? 1 : 0,
-        ready.not_joined_count,
-        groupId,
-        ...calCasBinds,
-      ),
-  );
+  if (decision.recordPoint) {
+    const pointAt = bucketCapPointAt(Math.max(cycleStartMs, quiet.settledAtMs));
+    const pTotalNow = Math.max(0, Math.min(100, 100 - quiet.medianRemainingPct));
+    stmts.push(
+      db
+        .prepare(buildCapPointUpsertWithGuardSql(calCasGuard))
+        .bind(
+          poolId,
+          '7d',
+          cycleStartIso,
+          pointAt,
+          decision.nextCapUsd,
+          LEGACY_REL_SD_SENTINEL,
+          pTotalNow,
+          nextLastSample?.p_used_pct ?? pMeasuredPct,
+          nextLastSample?.u_usd ?? uMeasuredUsd,
+          0,
+          preTrustGapPct,
+          nextDropAlert ? 1 : 0,
+          ready.not_joined_count,
+          groupId,
+          ...calCasBinds,
+        ),
+    );
+  }
 
   const kvUpdateIdx = stmts.length;
   stmts.push(
@@ -1574,19 +1291,18 @@ export async function settleWindowCalibration(
            AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
            AND NOT EXISTS (
              SELECT 1 FROM cap_cycles
-             WHERE group_id = ? AND pool_id = ? AND window_type = ? AND cycle_start_at = ?
+             WHERE group_id = ? AND pool_id = ? AND window_type = '7d' AND cycle_start_at = ?
                AND finalized_at IS NOT NULL
            )`,
       )
       .bind(
-        serializeCalV3State(nextCalState),
+        serializeCalV4State(nextCalState),
         nowIso,
         groupId,
         kvKey,
         prevRev,
         groupId,
         poolId,
-        windowType,
         cycleStartIso,
       ),
   );
@@ -1595,74 +1311,50 @@ export async function settleWindowCalibration(
   d1Calls += stmts.length;
   const kvChanged = (batchRes[kvUpdateIdx]?.meta?.changes ?? 0) > 0;
   if (!kvChanged) {
-    return { settled: false, capUpdated: false, trustStartChanged: false, calState, d1Calls };
+    return {
+      settled: false,
+      capUpdated: false,
+      trustStartChanged: false,
+      dropAlertChanged: false,
+      calState,
+      d1Calls,
+    };
   }
-  const winChanged = winUpdateIdx >= 0 && (batchRes[winUpdateIdx]?.meta?.changes ?? 0) > 0;
-
+  const winChanged = win7UpdateIdx >= 0 && (batchRes[win7UpdateIdx]?.meta?.changes ?? 0) > 0;
   return {
-    settled: learnedFromPostTrust,
+    settled: decision.sample !== null || decision.floorRescued,
     capUpdated: winChanged,
     trustStartChanged,
-    reverted,
+    dropAlertChanged,
     d1Calls,
     calState: nextCalState,
-    capUsd: est.cap_usd,
-    capRelSd: est.rel_sd,
+    capUsd: decision.nextCapUsd,
   };
 }
 
-interface PendingClosedCycleCandidate {
+interface PendingClosed7dCandidate {
   poolId: PoolId;
-  windowType: WindowType;
   entryIndex: number;
-  entry: Recorded7dCycle | Recorded5hCycle;
+  entry: Recorded7dCycle;
   isExpiredActive: boolean;
 }
 
-function isLegacyPreV3EndedEntry(entry: Recorded7dCycle | Recorded5hCycle): boolean {
-  return (
-    entry.ended_at !== null &&
-    entry.cal_finalized === undefined &&
-    !entry.cal_cycle_start_at &&
-    !entry.trust_start_at &&
-    !entry.first_observed_at &&
-    !entry.last_observed_at
-  );
-}
-
-function findEligibleCyclesInLedger(
-  windowType: WindowType,
-  pools: Record<PoolId, Array<Recorded7dCycle | Recorded5hCycle>>,
+function findEligible7dCycles(
+  pools: Record<PoolId, Recorded7dCycle[]>,
   nowMs: number,
-): PendingClosedCycleCandidate[] {
-  const out: PendingClosedCycleCandidate[] = [];
+): PendingClosed7dCandidate[] {
+  const out: PendingClosed7dCandidate[] = [];
   for (const poolId of POOLS) {
-    const entries = pools[poolId] ?? [];
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i]!;
+    const list = pools[poolId] ?? [];
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i]!;
       if (entry.cal_finalized === true) continue;
-      if (isLegacyPreV3EndedEntry(entry)) continue;
       if (entry.ended_at !== null) {
-        const endMs = parseUtcMs(entry.ended_at);
-        if (Number.isFinite(endMs) && endMs <= nowMs) {
-          out.push({
-            poolId,
-            windowType,
-            entryIndex: i,
-            entry,
-            isExpiredActive: false,
-          });
-        }
+        out.push({ poolId, entryIndex: i, entry, isExpiredActive: false });
       } else {
-        const schedMs = parseUtcMs(entry.scheduled_end_at);
-        if (Number.isFinite(schedMs) && schedMs <= nowMs) {
-          out.push({
-            poolId,
-            windowType,
-            entryIndex: i,
-            entry,
-            isExpiredActive: true,
-          });
+        const schedEndMs = parseUtcMs(entry.scheduled_end_at);
+        if (Number.isFinite(schedEndMs) && schedEndMs <= nowMs) {
+          out.push({ poolId, entryIndex: i, entry, isExpiredActive: true });
         }
       }
     }
@@ -1670,42 +1362,31 @@ function findEligibleCyclesInLedger(
   return out;
 }
 
-/**
- * Return true if the group's 5h or 7d cycle ledgers contain any ended/expired v3 cycle
- * still awaiting finalization.
- */
-export function hasPendingFinalizeCyclesInLedgers(
+export function hasPendingFinalizeCyclesInLedger(
   ledger7dJson: string | null | undefined,
-  ledger5hJson: string | null | undefined,
   nowMs: number,
 ): boolean {
   const l7 = parsePool7dCycleLedger(ledger7dJson);
-  if (findEligibleCyclesInLedger('7d', l7.pools, nowMs).length > 0) return true;
-  const l5 = parsePool5hCycleLedger(ledger5hJson);
-  return findEligibleCyclesInLedger('5h', l5.pools, nowMs).length > 0;
+  return findEligible7dCycles(l7.pools, nowMs).length > 0;
 }
 
 export interface FinalizeGroupCyclesResult {
   finalizedCount: number;
   closedCount?: number;
   d1Calls: number;
-  updatedCalStates?: Map<string, CalV3State>;
+  updatedCalStates?: Map<string, CalV4State>;
   updatedWindows?: Map<string, QuotaWindowRecord>;
-  updatedLedgers?: { ledger7d: Pool7dCycleLedger; ledger5h: Pool5hCycleLedger };
+  updatedLedger7d?: Pool7dCycleLedger;
   health?: GroupDeviceHealthSnapshot;
 }
 
 /**
- * Scheme B immediate finalization of closed (rolled-over) or expired v3 cycles:
- * - Zero waiting for device watermarks and zero 24h grace period.
- * - Primary path: when the closing cycle already has a live `cap_cycles` row (`finalized_at IS NULL`)
- *   that either learned from post-trust usage (`p_post_pct >= MIN_DP_POST_PCT && u_post_usd > 0`) or
- *   carried a `prev_cycle` prior, directly stamp `finalized_at = nowIso` with 0 extra usage queries.
- * - Fallback path: if a cycle rolled over/expired before any live settle wrote a learned row,
- *   perform a one-shot usage query up to its non-saturated closing anchor (`<= now - 2m`) when
- *   valid v3 trust data exists; leave legacy pre-v3 cycles untouched and never fabricate preset rows.
- * - Immediately propagates the finalized cap as `prev_final_cap_usd` and updates `quota_windows`
- *   (widened via `cyclePrior`) whenever the following active cycle has not yet learned.
+ * Immediate 7D rollover/expiry finalization (zero 24h grace period):
+ * - Primary path: if the closing cycle already reached >=1 clean quiet 15% milestone, stamp
+ *   `finalized_at` directly on the live `cap_cycles` row (0 extra usage queries) and carry its cap.
+ * - 24/7 non-stop fallback: if 0 quiet milestones ran during a full cycle yet official used >=15%
+ *   and remaining >1%, compute `U_total / P_last_30m_median` with the same >15% plunge guard.
+ * - Low-usage (<15%) or uncalibrated mid-week cycles carry the previous cap unchanged.
  */
 export async function finalizePendingClosedCyclesForGroup(
   db: D1Database,
@@ -1714,7 +1395,7 @@ export async function finalizePendingClosedCyclesForGroup(
   opts?: {
     maxCycles?: number;
     maxD1Calls?: number;
-    prefetchedLedgers?: { ledger7dJson?: string | null; ledger5hJson?: string | null };
+    prefetchedLedger7dJson?: string | null;
     health?: GroupDeviceHealthSnapshot;
     planTier?: PlanTier;
     skipStateVersionBump?: boolean;
@@ -1722,31 +1403,22 @@ export async function finalizePendingClosedCyclesForGroup(
 ): Promise<FinalizeGroupCyclesResult> {
   const nowIso = toUtcIso(nowMs);
   const maxCycles = opts?.maxCycles ?? 4;
-  const maxD1Calls = opts?.maxD1Calls ?? 30;
+  const maxD1Calls = opts?.maxD1Calls ?? 24;
   let d1Calls = 0;
 
-  let ledger7dJson = opts?.prefetchedLedgers?.ledger7dJson;
-  let ledger5hJson = opts?.prefetchedLedgers?.ledger5hJson;
-
-  if (ledger7dJson === undefined && ledger5hJson === undefined) {
-    if (d1Calls + 2 > maxD1Calls) return { finalizedCount: 0, d1Calls };
-    const [r7, r5] = await db.batch([
-      db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, CYCLE_HISTORY_7D_KEY),
-      db.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, CYCLE_HISTORY_5H_KEY),
-    ]);
-    d1Calls += 2;
-    ledger7dJson = (r7?.results?.[0] as { value_json?: string } | undefined)?.value_json ?? null;
-    ledger5hJson = (r5?.results?.[0] as { value_json?: string } | undefined)?.value_json ?? null;
+  let ledger7dJson = opts?.prefetchedLedger7dJson;
+  if (ledger7dJson === undefined) {
+    if (d1Calls + 1 > maxD1Calls) return { finalizedCount: 0, d1Calls };
+    const r7 = await db
+      .prepare(SQL_Q9_CONFIG_KV_GET)
+      .bind(groupId, CYCLE_HISTORY_7D_KEY)
+      .first<{ value_json?: string }>();
+    d1Calls += 1;
+    ledger7dJson = r7?.value_json ?? null;
   }
 
   let ledger7d = parsePool7dCycleLedger(ledger7dJson);
-  let ledger5h = parsePool5hCycleLedger(ledger5hJson);
-
-  const candidates = [
-    ...findEligibleCyclesInLedger('5h', ledger5h.pools, nowMs),
-    ...findEligibleCyclesInLedger('7d', ledger7d.pools, nowMs),
-  ].slice(0, maxCycles);
-
+  const candidates = findEligible7dCycles(ledger7d.pools, nowMs).slice(0, maxCycles);
   if (candidates.length === 0) {
     return { finalizedCount: 0, d1Calls };
   }
@@ -1766,7 +1438,7 @@ export async function finalizePendingClosedCyclesForGroup(
          WHERE group_id = ?`,
       )
       .bind(groupId),
-    db.prepare(SQL_CONFIG_KV_CAL3_RANGE).bind(groupId),
+    db.prepare(SQL_CONFIG_KV_CAL4_RANGE).bind(groupId),
   ];
   const membersIdx = needHealth ? setupStmts.length : -1;
   const devicesIdx = needHealth ? setupStmts.length + 1 : -1;
@@ -1811,88 +1483,65 @@ export async function finalizePendingClosedCyclesForGroup(
         (setupRes[tierIdx]?.results?.[0] as { plan_tier?: string } | undefined)?.plan_tier,
       );
 
-  const calMap = new Map<string, CalV3State>();
+  const calMap = new Map<string, CalV4State>();
   const hadCalRow = new Map<string, boolean>();
   for (const poolId of POOLS) {
     for (const winType of WINDOWS) {
-      const key = cal3KvKey(poolId, winType);
+      const key = calKvKey(poolId, winType);
       const raw = calRawMap.get(key);
       hadCalRow.set(key, raw !== undefined);
-      calMap.set(key, deserializeCalV3State(raw, winType));
+      calMap.set(key, deserializeCalV4State(raw));
     }
   }
 
   let finalizedCount = 0;
   let closedCount = 0;
-  const staleLedgerKeys = new Set<string>();
   const bumpReserve = opts?.skipStateVersionBump ? 0 : 2;
   const cycleBudgetLimit = maxD1Calls - bumpReserve;
-  const settleHorizonMs = computeSettleHorizonMs(nowMs);
 
   for (const cand of candidates) {
-    const { poolId, windowType, entryIndex, isExpiredActive } = cand;
-    const ledgerKey = windowType === '7d' ? CYCLE_HISTORY_7D_KEY : CYCLE_HISTORY_5H_KEY;
-    if (staleLedgerKeys.has(ledgerKey)) continue;
+    if (d1Calls + 6 > cycleBudgetLimit) break;
 
-    // Primary path per cycle needs: 1 (existing cap_cycles lookup) + up to 4 (atomic writes) = 5 calls.
-    if (d1Calls + 5 > cycleBudgetLimit) break;
+    const { poolId, entryIndex, entry, isExpiredActive } = cand;
+    const kvKey = calKvKey(poolId, '7d');
+    const win7 = winMap.get(`${poolId}:7d`);
+    const win5 = winMap.get(`${poolId}:5h`);
+    const calState = calMap.get(kvKey) ?? deserializeCalV4State(null);
+    if (!win7) continue;
 
-    const winKey = `${poolId}:${windowType}`;
-    const kvKey = cal3KvKey(poolId, windowType);
-    const winRow = winMap.get(winKey);
-    const calState = calMap.get(kvKey);
-    if (!winRow || !calState) continue;
-
-    const poolLedger = windowType === '7d' ? ledger7d.pools[poolId] : ledger5h.pools[poolId];
-    const entry = poolLedger[entryIndex];
-    if (!entry || entry.cal_finalized === true) continue;
-
-    const nextEntry: Recorded7dCycle = { ...entry };
-    const cycleStartIso =
-      nextEntry.cal_cycle_start_at ??
-      (isExpiredActive ? calState.cycle_start_at : null) ??
-      nextEntry.accounting_start_at ??
-      nextEntry.start_at;
-    const cycleEndIso = nextEntry.ended_at ?? nextEntry.scheduled_end_at;
+    const presetCapUsd = TIER_PRESETS[planTier][poolId]['7d'];
+    const cycleStartIso = getCycleEntryStartKey(entry);
     const cycleStartMs = parseUtcMs(cycleStartIso);
-    const cycleEndMs = parseUtcMs(cycleEndIso);
-    if (!Number.isFinite(cycleStartMs) || !Number.isFinite(cycleEndMs)) continue;
+    if (!Number.isFinite(cycleStartMs)) continue;
+    const cycleEndIso = entry.ended_at ?? entry.scheduled_end_at;
 
-    const presetCapUsd = TIER_PRESETS[planTier][poolId][windowType];
-
-    // Fetch existing cap_cycles row for this cycle (1 call)
     const existingCycleRow =
       (await db
         .prepare(SQL_CAP_CYCLES_SINGLE)
-        .bind(groupId, poolId, windowType, cycleStartIso)
+        .bind(groupId, poolId, '7d', cycleStartIso)
         .first<CapCycleDbRow>()) ?? undefined;
     d1Calls += 1;
 
+    const nextEntry: Recorded7dCycle = { ...entry };
+    let clearRingAndCycle = isExpiredActive;
+    let stampExisting = false;
+    let upsertFinal = false;
+    let finalCapUsd = win7.cap_usd;
+    let hasFinalizedCap = false;
+
+    let fallbackPriorCap = presetCapUsd;
+    let fallbackPriorSource: CalibrationPriorSource = 'preset';
+    let fallbackUMeasured = 0;
+    let fallbackPMeasured = 0;
+    let fallbackDevPct: number | null = null;
+
     const isAlreadyFinalized =
       existingCycleRow !== undefined && existingCycleRow.finalized_at !== null;
-    const isPrimaryPath =
+    const hasLearnedLiveRow =
       existingCycleRow !== undefined &&
       existingCycleRow.finalized_at === null &&
-      ((existingCycleRow.p_post_pct >= MIN_DP_POST_PCT && existingCycleRow.u_post_usd > 0) ||
-        existingCycleRow.prior_source === 'prev_cycle');
-
-    let clearRingAndCycle = false;
-    let stampExistingCapCycle = false;
-    let upsertFinalCapCycle = false;
-    let hasFinalizedCap = false;
-    let finalCapUsd = presetCapUsd;
-
-    // Fallback-only fields for full cap_cycles upsert
-    let fallbackTrustStartIso: string | null = null;
-    let fallbackPTrustPct: number | null = null;
-    let fallbackPriorCapUsd = presetCapUsd;
-    let fallbackPriorRelSd = PRIOR_PRESET_REL_SD;
-    let fallbackPriorSource: CalibrationPriorSource = 'preset';
-    let fallbackFinalRelSd = PRIOR_PRESET_REL_SD;
-    let fallbackUPostUsd = 0;
-    let fallbackDpPostPct = 0;
-    let fallbackPreTrustGapPct: number | null = null;
-    let fallbackDeviationPct: number | null = null;
+      existingCycleRow.p_post_pct >= MILESTONE_STEP_PCT &&
+      existingCycleRow.u_post_usd > 0;
 
     if (isAlreadyFinalized) {
       finalCapUsd = existingCycleRow.cap_usd;
@@ -1901,381 +1550,197 @@ export async function finalizePendingClosedCyclesForGroup(
         nextEntry.ended_at = nextEntry.scheduled_end_at;
         nextEntry.end_reason = 'expired';
         nextEntry.cal_cycle_start_at = cycleStartIso;
-        clearRingAndCycle = true;
       }
       nextEntry.cal_finalized = true;
-    } else if (isPrimaryPath) {
-      // Primary path (99.9% of rollovers): stamp finalized_at directly on the existing live row
-      // with 0 extra usage queries, freezing the exact last live estimate the admin saw.
+    } else if (hasLearnedLiveRow) {
       finalCapUsd = existingCycleRow.cap_usd;
-      stampExistingCapCycle = true;
+      stampExisting = true;
       hasFinalizedCap = true;
       if (isExpiredActive) {
         nextEntry.ended_at = nextEntry.scheduled_end_at;
         nextEntry.end_reason = 'expired';
         nextEntry.cal_cycle_start_at = cycleStartIso;
-        if (existingCycleRow.trust_start_at !== null && existingCycleRow.p_trust_pct !== null) {
-          nextEntry.trust_start_at = existingCycleRow.trust_start_at;
-          nextEntry.p_trust_pct = existingCycleRow.p_trust_pct;
-        }
-        clearRingAndCycle = true;
       }
       nextEntry.cal_finalized = true;
     } else {
-      // Fallback path: rolled over / expired before any live settle wrote a learned cap_cycles row.
-      // Needs at least 1 (prev cap lookup) + 4 (atomic writes) = 5 calls.
-      if (d1Calls + 5 > cycleBudgetLimit) break;
-
-      const prevLedgerEntry = findImmediatePrevLedgerEntry(poolLedger, cycleStartIso);
-      const prevLookupStmt = prevLedgerEntry
-        ? db
-            .prepare(SQL_CAP_CYCLES_SINGLE)
-            .bind(groupId, poolId, windowType, getCycleEntryStartKey(prevLedgerEntry))
-        : db.prepare(SQL_CAP_CYCLES_LATEST_BEFORE).bind(groupId, poolId, windowType, cycleStartIso);
-
-      const prevFinalRow =
-        (await prevLookupStmt.first<{ cap_usd?: number; finalized_at?: string | null }>()) ??
-        undefined;
-      d1Calls += 1;
-
-      const prevFinalCapUsd =
-        prevFinalRow &&
-        prevFinalRow.finalized_at !== null &&
-        prevFinalRow.finalized_at !== undefined &&
-        typeof prevFinalRow.cap_usd === 'number' &&
-        prevFinalRow.cap_usd > 0
-          ? prevFinalRow.cap_usd
-          : null;
-      const prior = cyclePrior(prevFinalCapUsd, presetCapUsd, windowType);
-      const priorSource: CalibrationPriorSource =
-        prevFinalCapUsd !== null ? 'prev_cycle' : 'preset';
-
-      let trustStartIso: string | null =
-        nextEntry.trust_start_at ??
-        existingCycleRow?.trust_start_at ??
-        (isExpiredActive ? calState.trust_start_at : null) ??
-        null;
-      let pTrustPct: number | null =
-        nextEntry.p_trust_pct ??
-        existingCycleRow?.p_trust_pct ??
-        (isExpiredActive ? calState.p_trust_pct : null) ??
-        null;
-      let lastObsIso: string | null = nextEntry.last_observed_at ?? null;
-      let lastRemPct: number | null = nextEntry.last_remaining_pct ?? null;
-
-      const membersAtCycleEnd = health.members.filter(
-        (m) => m.status === 'active' && (!m.joined_at || m.joined_at <= cycleEndIso),
+      // Fallback: 24/7 non-stop full cycle with >=15% usage and 0 quiet milestones
+      const prevFinal = await resolveImmediatePrevFinalizedCap(
+        db,
+        groupId,
+        poolId,
+        cycleStartIso,
+        ledger7d.pools[poolId],
       );
-      const devicesAtCycleEnd = toDeviceEnrollRefs(health.devices);
-      const readyAtEnd = computeGroupReadyAt(
-        membersAtCycleEnd.length > 0 ? membersAtCycleEnd : health.members,
-        devicesAtCycleEnd,
-      );
+      d1Calls += prevFinal.d1Calls;
+      fallbackPriorCap = prevFinal.capUsd ?? presetCapUsd;
+      fallbackPriorSource = prevFinal.capUsd !== null ? 'prev_cycle' : 'preset';
 
+      const ready = computeGroupReadyAt(health.members, toDeviceEnrollRefs(health.devices));
+      const wasFullCycle =
+        ready.group_ready_at_ms !== null &&
+        ready.group_ready_at_ms <= cycleStartMs + FULL_CYCLE_READY_GRACE_MS;
+
+      let lastRemPct: number | null = entry.last_remaining_pct ?? null;
+      let lastObsIso: string | null = entry.last_observed_at ?? null;
       if (isExpiredActive) {
-        if (trustStartIso === null || pTrustPct === null) {
-          const pickedTrust = selectTrustStart(
-            calState.ring,
-            cycleStartMs,
-            readyAtEnd.group_ready_at_ms,
-            settleHorizonMs,
-            { manualResetAtMs: calState.manual_reset_at_ms },
-          );
-          if (pickedTrust) {
-            trustStartIso = toUtcIso(pickedTrust.observed_at_ms);
-            pTrustPct = pickedTrust.p_trust_pct;
-          }
-        }
-        const trustMs = trustStartIso !== null ? parseUtcMs(trustStartIso) : undefined;
-        const fallbackWin =
-          trustMs === undefined &&
-          winRow.observed_at &&
-          winRow.observed_at >= nextEntry.start_at &&
-          winRow.observed_at <= nextEntry.scheduled_end_at &&
-          (!winRow.accounting_started_at || winRow.observed_at >= winRow.accounting_started_at)
-            ? winRow
-            : null;
-        const pickedFinal = selectFinalNonSaturatedAnchor(
-          calState.ring,
-          fallbackWin,
-          trustMs,
-          settleHorizonMs,
-        );
-        if (pickedFinal) {
-          lastObsIso = pickedFinal.observedAtIso;
-          lastRemPct = pickedFinal.remainingPct;
+        const ringFb = computeRolloverFallbackRemaining(calState.median_ring);
+        if (ringFb) {
+          lastRemPct = ringFb.medianRemainingPct;
+          lastObsIso = toUtcIso(ringFb.observedAtMs);
+        } else if (win7.remaining_pct !== null && win7.observed_at) {
+          lastRemPct = win7.remaining_pct;
+          lastObsIso = win7.observed_at;
         }
         nextEntry.ended_at = nextEntry.scheduled_end_at;
         nextEntry.end_reason = 'expired';
         nextEntry.cal_cycle_start_at = cycleStartIso;
-        if (trustStartIso !== null && pTrustPct !== null) {
-          nextEntry.trust_start_at = trustStartIso;
-          nextEntry.p_trust_pct = pTrustPct;
-        }
         if (lastObsIso !== null && lastRemPct !== null) {
           nextEntry.last_observed_at = lastObsIso;
           nextEntry.last_remaining_pct = lastRemPct;
         }
-        clearRingAndCycle = true;
-      } else if (
-        (trustStartIso === null || pTrustPct === null) &&
-        nextEntry.first_observed_at &&
-        typeof nextEntry.first_remaining_pct === 'number' &&
-        readyAtEnd.group_ready_at_ms !== null
-      ) {
-        const firstMs = parseUtcMs(nextEntry.first_observed_at);
-        let floorMs = Math.max(cycleStartMs, readyAtEnd.group_ready_at_ms);
-        if (
-          typeof nextEntry.manual_reset_at_ms === 'number' &&
-          Number.isFinite(nextEntry.manual_reset_at_ms)
-        ) {
-          floorMs = Math.max(floorMs, nextEntry.manual_reset_at_ms);
-        }
-        if (Number.isFinite(firstMs) && firstMs >= floorMs && firstMs <= settleHorizonMs) {
-          trustStartIso = nextEntry.first_observed_at;
-          pTrustPct = Math.max(0, Math.min(100, 100 - nextEntry.first_remaining_pct));
-        }
       }
 
-      // Only write cap_cycles for cycles that actually went through v3 calibration.
-      // Legacy pre-v3 cycles stay in the ledger untouched for usage history and never pollute cap_cycles.
-      const hasV3CalibrationData =
-        (existingCycleRow !== undefined &&
-          (existingCycleRow.trust_start_at !== null ||
-            existingCycleRow.prior_source === 'prev_cycle')) ||
-        (trustStartIso !== null && pTrustPct !== null);
-
-      if (!hasV3CalibrationData) {
-        if (
-          entry.cal_finalized === undefined &&
-          existingCycleRow === undefined &&
-          (!isExpiredActive || hadCalRow.get(kvKey) !== true)
-        ) {
-          continue;
-        }
-      }
-
-      let finalEst = prior;
-      let uPostUsd = 0;
-      let dpPostPct = 0;
-      let preTrustGapPct: number | null = null;
-      let learnedFromCycle = false;
-
-      const lastObsMsForEst = lastObsIso !== null ? parseUtcMs(lastObsIso) : Number.NaN;
-      const lastObsCoveredByHorizon =
-        Number.isFinite(lastObsMsForEst) && lastObsMsForEst <= settleHorizonMs;
+      const pUsed =
+        lastRemPct !== null && Number.isFinite(lastRemPct) && lastRemPct > SATURATED_REMAINING_PCT
+          ? Math.max(0, Math.min(100, 100 - lastRemPct))
+          : 0;
 
       if (
-        hasV3CalibrationData &&
-        trustStartIso !== null &&
-        pTrustPct !== null &&
+        wasFullCycle &&
+        pUsed >= MILESTONE_STEP_PCT &&
         lastObsIso !== null &&
-        lastObsCoveredByHorizon &&
-        typeof lastRemPct === 'number' &&
-        Number.isFinite(lastRemPct) &&
-        lastRemPct > SATURATED_REMAINING_PCT &&
-        lastObsIso > trustStartIso
+        d1Calls + 6 <= cycleBudgetLimit
       ) {
-        // Defer this candidate if the usage query + atomic writes won't fit in the remaining budget,
-        // rather than marking cal_finalized=true and permanently skipping the available usage data.
-        if (d1Calls + 6 > cycleBudgetLimit) {
-          continue;
-        }
-        dpPostPct = Math.max(0, 100 - lastRemPct - pTrustPct);
-        const usage = await queryCalibrationWindowUsage(db, groupId, poolId, {
+        const cumRes = await queryCumulativePoolUsage(
+          db,
+          groupId,
+          poolId,
           cycleStartIso,
-          trustStartIso,
-          settledIso: lastObsIso,
-          receivedEndIso: lastObsIso,
-        });
-        d1Calls += usage.d1_calls;
-        uPostUsd = usage.u_post_settled_usd;
-
-        finalEst = estimateCycle(prior, {
-          u_post_usd: uPostUsd,
-          dp_post_pct: dpPostPct,
-          delta_pp: calState.delta.est_pp,
-        });
-        learnedFromCycle = dpPostPct >= MIN_DP_POST_PCT && uPostUsd > 0;
-
-        const gap = computeGapBreakdown({
-          p_trust_pct: pTrustPct,
-          u_pre_usd: usage.u_pre_usd,
-          dp_now_pct: dpPostPct,
-          u_post_received_usd: uPostUsd,
-          cap_usd: finalEst.cap_usd,
-        });
-        preTrustGapPct = gap.pre_trust_gap_pct;
+          lastObsIso,
+        );
+        d1Calls += cumRes.d1_calls;
+        if (cumRes.quota_usd > 0) {
+          const implied = roundPositiveCapUsd((100 * cumRes.quota_usd) / pUsed);
+          const ratioDelta = (implied - fallbackPriorCap) / fallbackPriorCap;
+          // Apply the same >15% downward plunge guard: never poison next week on unverified drop
+          finalCapUsd = ratioDelta < -DROP_CONFIRM_THRESHOLD_RATIO ? fallbackPriorCap : implied;
+          fallbackUMeasured = cumRes.quota_usd;
+          fallbackPMeasured = pUsed;
+          fallbackDevPct = ((finalCapUsd - fallbackPriorCap) / fallbackPriorCap) * 100;
+          upsertFinal = true;
+          hasFinalizedCap = true;
+        }
       }
-
-      const devEval = evaluateDeviation(finalEst, prevFinalCapUsd, dpPostPct);
-      upsertFinalCapCycle =
-        hasV3CalibrationData && (learnedFromCycle || priorSource === 'prev_cycle');
-      hasFinalizedCap = upsertFinalCapCycle;
-      finalCapUsd = finalEst.cap_usd;
-
-      fallbackTrustStartIso = trustStartIso;
-      fallbackPTrustPct = pTrustPct;
-      fallbackPriorCapUsd = prior.cap_usd;
-      fallbackPriorRelSd = prior.rel_sd;
-      fallbackPriorSource = priorSource;
-      fallbackFinalRelSd = finalEst.rel_sd;
-      fallbackUPostUsd = uPostUsd;
-      fallbackDpPostPct = dpPostPct;
-      fallbackPreTrustGapPct = preTrustGapPct;
-      fallbackDeviationPct = devEval.deviation_pct;
-
       nextEntry.cal_finalized = true;
     }
 
-    let prevLedgerRev: number;
-    let nextLedger7d: Pool7dCycleLedger | null = null;
-    let nextLedger5h: Pool5hCycleLedger | null = null;
-    let nextLedgerJson: string;
-    let updatedPoolLedger: Recorded7dCycle[];
-    if (windowType === '7d') {
-      prevLedgerRev = ledger7d.rev ?? 0;
-      updatedPoolLedger = ledger7d.pools[poolId].map((item, idx) =>
-        idx === entryIndex ? nextEntry : item,
-      );
-      nextLedger7d = {
-        version: 1,
-        rev: prevLedgerRev + 1,
-        pools: {
-          ...ledger7d.pools,
-          [poolId]: updatedPoolLedger,
-        },
-      };
-      nextLedgerJson = JSON.stringify(nextLedger7d);
-    } else {
-      prevLedgerRev = ledger5h.rev ?? 0;
-      updatedPoolLedger = ledger5h.pools[poolId].map((item, idx) =>
-        idx === entryIndex ? nextEntry : item,
-      );
-      nextLedger5h = {
-        version: 1,
-        rev: prevLedgerRev + 1,
-        pools: {
-          ...ledger5h.pools,
-          [poolId]: updatedPoolLedger,
-        },
-      };
-      nextLedgerJson = JSON.stringify(nextLedger5h);
-    }
+    const prevLedgerRev = ledger7d.rev ?? 0;
+    const updatedPoolLedger = ledger7d.pools[poolId].map((item, idx) =>
+      idx === entryIndex ? nextEntry : item,
+    );
+    const nextLedger7d: Pool7dCycleLedger = {
+      version: 1,
+      rev: prevLedgerRev + 1,
+      pools: {
+        ...ledger7d.pools,
+        [poolId]: updatedPoolLedger,
+      },
+    };
+    const nextLedgerJson = JSON.stringify(nextLedger7d);
 
     const prevRev = calState.rev;
     const finToken = randomTokenHex(12);
-    const isImmediatePrevForCurrentActiveCycle =
-      clearRingAndCycle || calState.cycle_start_at === null
-        ? entryIndex === updatedPoolLedger.length - 1
-        : (() => {
-            const prevOfActive = findImmediatePrevLedgerEntry(
-              updatedPoolLedger,
-              calState.cycle_start_at,
-            );
-            return prevOfActive !== null && getCycleEntryStartKey(prevOfActive) === cycleStartIso;
-          })();
-
-    const nextCalState: CalV3State = {
+    const nextCalState: CalV4State = {
       ...calState,
       rev: prevRev + 1,
       cycle_start_at: clearRingAndCycle ? null : calState.cycle_start_at,
       cycle_end_at: clearRingAndCycle ? null : calState.cycle_end_at,
+      is_full_cycle: clearRingAndCycle ? false : calState.is_full_cycle,
       trust_start_at: clearRingAndCycle ? null : calState.trust_start_at,
       p_trust_pct: clearRingAndCycle ? null : calState.p_trust_pct,
-      manual_reset_at_ms: clearRingAndCycle ? null : calState.manual_reset_at_ms,
-      prev_final_cap_usd: isImmediatePrevForCurrentActiveCycle
-        ? hasFinalizedCap
-          ? finalCapUsd
-          : null
-        : calState.prev_final_cap_usd,
-      last_settled_at_ms: clearRingAndCycle ? null : calState.last_settled_at_ms,
-      last_settled_obs_ms: clearRingAndCycle ? null : calState.last_settled_obs_ms,
-      ring: clearRingAndCycle ? [] : calState.ring,
+      trust_start_by_device: clearRingAndCycle ? {} : calState.trust_start_by_device,
+      device_anchors: clearRingAndCycle ? {} : calState.device_anchors,
+      median_ring: clearRingAndCycle ? [] : calState.median_ring,
+      last_calibrated_step: clearRingAndCycle ? 0 : calState.last_calibrated_step,
+      last_sample: clearRingAndCycle ? null : calState.last_sample,
+      drop_alert: clearRingAndCycle ? null : calState.drop_alert,
+      prev_final_cap_usd: hasFinalizedCap ? finalCapUsd : calState.prev_final_cap_usd,
+      last_eval_at_ms: clearRingAndCycle ? null : calState.last_eval_at_ms,
       fin_token: finToken,
     };
 
-    // Update quota_windows immediately when this cycle just expired (no newer cycle yet) OR when
-    // it is the immediate predecessor of the active cycle and the active cycle has not learned yet,
-    // so the new cycle inherits the finalized cap on millisecond 1 with zero flash back to preset.
-    const activeCycleNotYetLearned =
-      !clearRingAndCycle &&
-      isImmediatePrevForCurrentActiveCycle &&
-      calState.last_settled_obs_ms === null;
-    const shouldUpdateWindow = hasFinalizedCap && (clearRingAndCycle || activeCycleNotYetLearned);
-    const nextPriorForFollowingCycle = hasFinalizedCap
-      ? cyclePrior(finalCapUsd, presetCapUsd, windowType)
-      : cyclePrior(null, presetCapUsd, windowType);
-    const nextCapSource: CapSource = hasFinalizedCap ? 'auto_median' : 'preset';
-    const nextWinCapUsd = nextPriorForFollowingCycle.cap_usd;
-    const nextWinRelSd = nextPriorForFollowingCycle.rel_sd;
-    const winNeedsUpdate =
-      shouldUpdateWindow &&
-      (Math.abs(nextWinCapUsd - winRow.cap_usd) > 1e-6 ||
-        Math.abs(nextWinRelSd - resolveWindowCapRelSd(winRow)) > 1e-4 ||
-        nextCapSource !== winRow.cap_source);
-
-    const writeStmts: D1PreparedStatement[] = [];
     const kvExists = hadCalRow.get(kvKey) === true;
-
     const ledgerCasGuard = ` AND EXISTS (
       SELECT 1 FROM config_kv
-      WHERE group_id = ? AND key = ?
+      WHERE group_id = ? AND key = 'cycle_history_7d'
         AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
     )`;
     const calCasGuard = kvExists
       ? ` AND EXISTS (
-      SELECT 1 FROM config_kv
-      WHERE group_id = ? AND key = ?
-        AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
-    )`
+          SELECT 1 FROM config_kv
+          WHERE group_id = ? AND key = ?
+            AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
+        )`
       : ` AND NOT EXISTS (
-      SELECT 1 FROM config_kv
-      WHERE group_id = ? AND key = ?
-    )`;
+          SELECT 1 FROM config_kv
+          WHERE group_id = ? AND key = ?
+        )`;
     const calCasBinds = kvExists ? [groupId, kvKey, prevRev] : [groupId, kvKey];
 
-    if (winNeedsUpdate) {
+    const shouldUpdateWin7 =
+      hasFinalizedCap &&
+      win7.cap_source !== 'admin_override' &&
+      (clearRingAndCycle || calState.last_calibrated_step === 0) &&
+      (Math.abs(finalCapUsd - win7.cap_usd) > 1e-6 || win7.cap_source !== 'auto_median');
+
+    const writeStmts: D1PreparedStatement[] = [];
+    if (shouldUpdateWin7) {
       writeStmts.push(
         db
-          .prepare(
-            `UPDATE quota_windows
-             SET cap_usd = ?, cap_rel_sd = ?, cap_source = ?, updated_at = ?
-             WHERE group_id = ? AND pool_id = ? AND window_type = ?${ledgerCasGuard}${calCasGuard}`,
-          )
+          .prepare(buildWindowCapUpdateSql(`${ledgerCasGuard}${calCasGuard}`, true))
           .bind(
-            nextWinCapUsd,
-            nextWinRelSd,
-            nextCapSource,
+            finalCapUsd,
+            'auto_median',
             nowIso,
             groupId,
             poolId,
-            windowType,
+            '7d',
             groupId,
-            ledgerKey,
             prevLedgerRev,
             ...calCasBinds,
           ),
       );
+      if (win5 && win5.cap_source !== 'admin_override') {
+        const derived5h = derive5hCapFrom7d(poolId, finalCapUsd);
+        writeStmts.push(
+          db
+            .prepare(buildWindowCapUpdateSql(`${ledgerCasGuard}${calCasGuard}`, true))
+            .bind(
+              derived5h,
+              'auto_median',
+              nowIso,
+              groupId,
+              poolId,
+              '5h',
+              groupId,
+              prevLedgerRev,
+              ...calCasBinds,
+            ),
+        );
+      }
     }
 
     if (kvExists) {
       writeStmts.push(
         db
-          .prepare(
-            `UPDATE config_kv
-             SET value_json = ?, updated_at = ?
-             WHERE group_id = ? AND key = ?
-               AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?${ledgerCasGuard}`,
-          )
+          .prepare(buildCalKvCasUpdateSql(ledgerCasGuard))
           .bind(
-            serializeCalV3State(nextCalState),
+            serializeCalV4State(nextCalState),
             nowIso,
             groupId,
             kvKey,
             prevRev,
             groupId,
-            ledgerKey,
             prevLedgerRev,
           ),
       );
@@ -2288,24 +1753,15 @@ export async function finalizePendingClosedCyclesForGroup(
              FROM (SELECT 1)
              WHERE EXISTS (
                SELECT 1 FROM config_kv
-               WHERE group_id = ? AND key = ?
+               WHERE group_id = ? AND key = 'cycle_history_7d'
                  AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?
              )
              ON CONFLICT(group_id, key) DO NOTHING`,
           )
-          .bind(
-            groupId,
-            kvKey,
-            serializeCalV3State(nextCalState),
-            nowIso,
-            groupId,
-            ledgerKey,
-            prevLedgerRev,
-          ),
+          .bind(groupId, kvKey, serializeCalV4State(nextCalState), nowIso, groupId, prevLedgerRev),
       );
     }
 
-    // Guard cap_cycles & ledger updates on THIS exact finalization's cal3 write (rev + unique fin_token)
     const calUpdatedGuard = ` AND EXISTS (
       SELECT 1 FROM config_kv
       WHERE group_id = ? AND key = ?
@@ -2313,7 +1769,7 @@ export async function finalizePendingClosedCyclesForGroup(
         AND json_extract(value_json, '$.fin_token') = ?
     )`;
 
-    if (stampExistingCapCycle) {
+    if (stampExisting) {
       writeStmts.push(
         db
           .prepare(buildCapCycleStampFinalizedWithGuardSql(`${ledgerCasGuard}${calUpdatedGuard}`))
@@ -2323,10 +1779,9 @@ export async function finalizePendingClosedCyclesForGroup(
             nowIso,
             groupId,
             poolId,
-            windowType,
+            '7d',
             cycleStartIso,
             groupId,
-            ledgerKey,
             prevLedgerRev,
             groupId,
             kvKey,
@@ -2334,31 +1789,30 @@ export async function finalizePendingClosedCyclesForGroup(
             finToken,
           ),
       );
-    } else if (upsertFinalCapCycle) {
+    } else if (upsertFinal) {
       writeStmts.push(
         db
           .prepare(buildCapCycleUpsertWithGuardSql(`${ledgerCasGuard}${calUpdatedGuard}`))
           .bind(
             poolId,
-            windowType,
+            '7d',
             cycleStartIso,
             cycleEndIso,
-            fallbackTrustStartIso,
-            fallbackPTrustPct,
-            fallbackPriorCapUsd,
-            fallbackPriorRelSd,
+            null,
+            null,
+            fallbackPriorCap,
+            LEGACY_REL_SD_SENTINEL,
             fallbackPriorSource,
             finalCapUsd,
-            fallbackFinalRelSd,
-            fallbackUPostUsd,
-            fallbackDpPostPct,
-            fallbackPreTrustGapPct,
-            fallbackDeviationPct,
+            LEGACY_REL_SD_SENTINEL,
+            fallbackUMeasured,
+            fallbackPMeasured,
+            0,
+            fallbackDevPct,
             nowIso,
             nowIso,
             groupId,
             groupId,
-            ledgerKey,
             prevLedgerRev,
             groupId,
             kvKey,
@@ -2371,17 +1825,12 @@ export async function finalizePendingClosedCyclesForGroup(
     const ledgerUpdateIdx = writeStmts.length;
     writeStmts.push(
       db
-        .prepare(
-          `UPDATE config_kv
-           SET value_json = ?, updated_at = ?
-           WHERE group_id = ? AND key = ?
-             AND COALESCE(CAST(json_extract(value_json, '$.rev') AS INTEGER), 0) = ?${calUpdatedGuard}`,
-        )
+        .prepare(buildCalKvCasUpdateSql(calUpdatedGuard))
         .bind(
           nextLedgerJson,
           nowIso,
           groupId,
-          ledgerKey,
+          CYCLE_HISTORY_7D_KEY,
           prevLedgerRev,
           groupId,
           kvKey,
@@ -2392,26 +1841,24 @@ export async function finalizePendingClosedCyclesForGroup(
 
     const writeRes = await db.batch(writeStmts);
     d1Calls += writeStmts.length;
-
     if ((writeRes[ledgerUpdateIdx]?.meta?.changes ?? 0) > 0) {
-      if (nextLedger7d) ledger7d = nextLedger7d;
-      if (nextLedger5h) ledger5h = nextLedger5h;
+      ledger7d = nextLedger7d;
       hadCalRow.set(kvKey, true);
       calMap.set(kvKey, nextCalState);
-      if (winNeedsUpdate) {
-        winMap.set(winKey, {
-          ...winRow,
-          cap_usd: nextWinCapUsd,
-          cap_rel_sd: nextWinRelSd,
-          cap_source: nextCapSource,
-        });
+      if (shouldUpdateWin7) {
+        winMap.set(`${poolId}:7d`, { ...win7, cap_usd: finalCapUsd, cap_source: 'auto_median' });
+        if (win5 && win5.cap_source !== 'admin_override') {
+          winMap.set(`${poolId}:5h`, {
+            ...win5,
+            cap_usd: derive5hCapFrom7d(poolId, finalCapUsd),
+            cap_source: 'auto_median',
+          });
+        }
       }
       closedCount += 1;
-      if (stampExistingCapCycle || upsertFinalCapCycle) {
+      if (stampExisting || upsertFinal) {
         finalizedCount += 1;
       }
-    } else {
-      staleLedgerKeys.add(ledgerKey);
     }
   }
 
@@ -2431,15 +1878,13 @@ export async function finalizePendingClosedCyclesForGroup(
     d1Calls,
     updatedCalStates: calMap,
     updatedWindows: winMap,
-    updatedLedgers: { ledger7d, ledger5h },
+    updatedLedger7d: ledger7d,
     health,
   };
 }
 
 /**
- * Cron-level closed/expired-cycle finalization across all active groups within a strict D1 call
- * budget. Uses indexed `idx_config_kv_key` queries and rotates across groups via a persisted
- * `global_kv` cursor so no group is ever starved.
+ * Cron-level closed/expired 7D cycle finalization across all active groups within a strict D1 call budget.
  */
 export async function finalizePendingClosedCyclesCron(
   db: D1Database,
@@ -2448,97 +1893,84 @@ export async function finalizePendingClosedCyclesCron(
   maxD1Calls: number,
   planTierByGroup?: ReadonlyMap<string, PlanTier>,
 ): Promise<{ finalizedCount: number; d1Calls: number }> {
-  if (activeGroupIds.size === 0 || maxD1Calls < 2) {
-    return { finalizedCount: 0, d1Calls: 0 };
-  }
-
   const nowIso = toUtcIso(nowMs);
-  const ledgerRowsRes = await db.prepare(SQL_CRON_CYCLE_HISTORIES).all<{
-    group_id: string;
-    key: string;
-    value_json: string;
-  }>();
-  let d1Calls = 1;
-
-  const byGroup = new Map<string, { ledger7dJson: string | null; ledger5hJson: string | null }>();
-  for (const row of ledgerRowsRes.results ?? []) {
-    if (!activeGroupIds.has(row.group_id)) continue;
-    const entry = byGroup.get(row.group_id) ?? { ledger7dJson: null, ledger5hJson: null };
-    if (row.key === CYCLE_HISTORY_7D_KEY) entry.ledger7dJson = row.value_json;
-    else if (row.key === CYCLE_HISTORY_5H_KEY) entry.ledger5hJson = row.value_json;
-    byGroup.set(row.group_id, entry);
-  }
-
-  const pendingGroups: Array<{
-    groupId: string;
-    ledgers: { ledger7dJson: string | null; ledger5hJson: string | null };
-  }> = [];
-  for (const [groupId, ledgers] of byGroup.entries()) {
-    const l7 = parsePool7dCycleLedger(ledgers.ledger7dJson);
-    const l5 = parsePool5hCycleLedger(ledgers.ledger5hJson);
-    if (
-      findEligibleCyclesInLedger('5h', l5.pools, nowMs).length > 0 ||
-      findEligibleCyclesInLedger('7d', l7.pools, nowMs).length > 0
-    ) {
-      pendingGroups.push({ groupId, ledgers });
-    }
-  }
-
-  if (pendingGroups.length === 0) {
+  let d1Calls = 0;
+  if (activeGroupIds.size === 0 || maxD1Calls < 2) {
     return { finalizedCount: 0, d1Calls };
   }
 
-  pendingGroups.sort((a, b) => (a.groupId < b.groupId ? -1 : a.groupId > b.groupId ? 1 : 0));
+  const [ledgersRes, cursorRes] = await db.batch([
+    db.prepare(SQL_CRON_CYCLE_HISTORIES),
+    db.prepare(SQL_GLOBAL_KV_GET).bind(CRON_CAL_FINALIZE_CURSOR_KEY),
+  ]);
+  d1Calls += 2;
 
-  let queue = pendingGroups;
-  if (pendingGroups.length > 1 && d1Calls + 1 < maxD1Calls) {
-    const cursorRow = await db
-      .prepare(SQL_GLOBAL_KV_GET)
-      .bind(CRON_CAL_FINALIZE_CURSOR_KEY)
-      .first<{ value_json: string }>();
-    d1Calls += 1;
-    let lastGroupId: string | null = null;
-    if (cursorRow?.value_json) {
-      try {
-        const parsed = JSON.parse(cursorRow.value_json) as { last_group_id?: unknown };
-        if (typeof parsed.last_group_id === 'string' && parsed.last_group_id.length > 0) {
-          lastGroupId = parsed.last_group_id;
-        }
-      } catch {
-        lastGroupId = null;
-      }
-    }
-    if (lastGroupId !== null) {
-      const startIdx = pendingGroups.findIndex((g) => g.groupId > lastGroupId!);
-      if (startIdx > 0) {
-        queue = [...pendingGroups.slice(startIdx), ...pendingGroups.slice(0, startIdx)];
-      }
+  const ledgerByGroup = new Map<string, string>();
+  for (const row of (ledgersRes?.results ?? []) as Array<{
+    group_id: string;
+    key: string;
+    value_json: string;
+  }>) {
+    if (!activeGroupIds.has(row.group_id)) continue;
+    if (row.key === CYCLE_HISTORY_7D_KEY) {
+      ledgerByGroup.set(row.group_id, row.value_json);
     }
   }
 
-  const reserveForCursor = pendingGroups.length > 1 ? 1 : 0;
-  const effectiveBudget = maxD1Calls - reserveForCursor;
+  const eligibleGroupIds: string[] = [];
+  for (const [gid, json] of ledgerByGroup.entries()) {
+    if (hasPendingFinalizeCyclesInLedger(json, nowMs)) {
+      eligibleGroupIds.push(gid);
+    }
+  }
+  eligibleGroupIds.sort();
+
+  if (eligibleGroupIds.length === 0) {
+    return { finalizedCount: 0, d1Calls };
+  }
+
+  let lastGroupId: string | null = null;
+  const cursorRaw = (cursorRes?.results?.[0] as { value_json?: string } | undefined)?.value_json;
+  if (cursorRaw) {
+    try {
+      const parsed = JSON.parse(cursorRaw) as { last_group_id?: unknown };
+      if (typeof parsed.last_group_id === 'string' && parsed.last_group_id.length > 0) {
+        lastGroupId = parsed.last_group_id;
+      }
+    } catch {
+      lastGroupId = null;
+    }
+  }
+
+  let queue = eligibleGroupIds;
+  if (lastGroupId !== null && eligibleGroupIds.length > 1) {
+    const startIdx = eligibleGroupIds.findIndex((gid) => gid > lastGroupId!);
+    if (startIdx > 0) {
+      queue = [...eligibleGroupIds.slice(startIdx), ...eligibleGroupIds.slice(0, startIdx)];
+    }
+  }
 
   let finalizedCount = 0;
   let lastProcessedGroupId: string | null = null;
-  for (const { groupId, ledgers } of queue) {
-    const remaining = effectiveBudget - d1Calls;
-    // Minimum for 1 primary-path cycle: setup(4 or 5) + lookup(1) + writes(4) + state_bump(2) = 11-12
-    const minNeeded = planTierByGroup?.has(groupId) ? 11 : 12;
-    if (remaining < minNeeded) break;
+  const workBudget = Math.max(d1Calls, maxD1Calls - 1);
 
-    const res = await finalizePendingClosedCyclesForGroup(db, groupId, nowMs, {
-      maxCycles: 4,
+  for (const gid of queue) {
+    const remaining = workBudget - d1Calls;
+    if (remaining < 8) break;
+    const res = await finalizePendingClosedCyclesForGroup(db, gid, nowMs, {
+      maxCycles: 2,
       maxD1Calls: remaining,
-      prefetchedLedgers: ledgers,
-      planTier: planTierByGroup?.get(groupId),
+      prefetchedLedger7dJson: ledgerByGroup.get(gid) ?? null,
+      planTier: planTierByGroup?.get(gid),
     });
     d1Calls += res.d1Calls;
     finalizedCount += res.finalizedCount;
-    lastProcessedGroupId = groupId;
+    if (res.d1Calls > 0) {
+      lastProcessedGroupId = gid;
+    }
   }
 
-  if (reserveForCursor > 0 && lastProcessedGroupId !== null && d1Calls < maxD1Calls) {
+  if (lastProcessedGroupId !== null && d1Calls < maxD1Calls) {
     await db
       .prepare(SQL_GLOBAL_KV_UPSERT)
       .bind(
@@ -2554,9 +1986,8 @@ export async function finalizePendingClosedCyclesCron(
 }
 
 /**
- * Build the D10 admin calibration payload from formal tables (`quota_windows`, `cap_cycles`,
- * `cap_points`, `members`, `devices`) + internal `cal3:*` estimator metadata (`delta`, `ring`
- * granularity check). All queries are 0-SCAN PK lookups/ranges.
+ * Build the admin calibration payload from formal tables (`quota_windows`, `cap_cycles`, `cap_points`,
+ * `members`, `devices`) + `cal4:{pool}:{window}` internal metadata.
  */
 export async function getAdminCalibrationResponse(
   db: D1Database,
@@ -2565,7 +1996,7 @@ export async function getAdminCalibrationResponse(
 ): Promise<AdminCalibrationResponse | null> {
   const nowIso = toUtcIso(nowMs);
 
-  const [groupRow, windowsRes, membersRes, devicesRes, cal3Res, ledgersRes, cyclesBatchRes] =
+  const [groupRow, windowsRes, membersRes, devicesRes, cal4Res, ledger7dRow, cyclesBatchRes] =
     await Promise.all([
       db
         .prepare(`SELECT group_id, plan_tier FROM groups WHERE group_id = ? AND status = 'active'`)
@@ -2574,22 +2005,20 @@ export async function getAdminCalibrationResponse(
       db
         .prepare(
           `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
-         FROM quota_windows
-         WHERE group_id = ?`,
+           FROM quota_windows
+           WHERE group_id = ?`,
         )
         .bind(groupId)
         .all<QuotaWindowRecord>(),
       db.prepare(SQL_GROUP_MEMBERS_COVERAGE).bind(groupId).all<GroupMemberCoverageRow>(),
       db.prepare(SQL_GROUP_DEVICES_COVERAGE).bind(groupId).all<GroupDeviceHealthRow>(),
-      db.prepare(SQL_CONFIG_KV_CAL3_RANGE).bind(groupId).all<{ key: string; value_json: string }>(),
+      db.prepare(SQL_CONFIG_KV_CAL4_RANGE).bind(groupId).all<{ key: string; value_json: string }>(),
       db
-        .prepare(SQL_CONFIG_KV_CYCLE_HISTORIES)
+        .prepare(SQL_CONFIG_KV_CYCLE_HISTORY_7D)
         .bind(groupId)
-        .all<{ key: string; value_json: string }>(),
+        .first<{ key: string; value_json: string }>(),
       db.batch([
-        db.prepare(SQL_CAP_CYCLES_RECENT).bind(groupId, 'gemini', '5h'),
         db.prepare(SQL_CAP_CYCLES_RECENT).bind(groupId, 'gemini', '7d'),
-        db.prepare(SQL_CAP_CYCLES_RECENT).bind(groupId, '3p', '5h'),
         db.prepare(SQL_CAP_CYCLES_RECENT).bind(groupId, '3p', '7d'),
       ]),
     ]);
@@ -2603,215 +2032,159 @@ export async function getAdminCalibrationResponse(
     winMap.set(`${w.pool_id}:${w.window_type}`, w);
   }
   const calRawMap = new Map<string, string>();
-  for (const r of cal3Res.results ?? []) {
+  for (const r of cal4Res.results ?? []) {
     calRawMap.set(r.key, r.value_json);
   }
-  let ledger7dRaw: string | null = null;
-  let ledger5hRaw: string | null = null;
-  for (const r of ledgersRes.results ?? []) {
-    if (r.key === CYCLE_HISTORY_7D_KEY) ledger7dRaw = r.value_json;
-    else if (r.key === CYCLE_HISTORY_5H_KEY) ledger5hRaw = r.value_json;
-  }
-  const ledger7d = parsePool7dCycleLedger(ledger7dRaw);
-  const ledger5h = parsePool5hCycleLedger(ledger5hRaw);
+  const ledger7d = parsePool7dCycleLedger(ledger7dRow?.value_json);
+  const members = membersRes.results ?? [];
+  const devices = devicesRes.results ?? [];
+  const deviceRefs = toDeviceEnrollRefs(devices);
+  const ready = computeGroupReadyAt(members, deviceRefs);
 
-  const ready = computeGroupReadyAt(
-    membersRes.results ?? [],
-    toDeviceEnrollRefs(devicesRes.results ?? []),
-  );
+  const buildPoolDetails = async (
+    poolId: PoolId,
+    cycleRows: CapCycleDbRow[],
+  ): Promise<{ w5h: Calibration5hDetail; w7d: Calibration7dDetail }> => {
+    const w7 = winMap.get(`${poolId}:7d`);
+    const w5 = winMap.get(`${poolId}:5h`);
+    const cal7 = deserializeCalV4State(calRawMap.get(calKvKey(poolId, '7d')));
+    const cal5 = deserializeCalV4State(calRawMap.get(calKvKey(poolId, '5h')));
 
-  const slots: Array<{ poolId: PoolId; windowType: WindowType; batchIdx: number }> = [
-    { poolId: 'gemini', windowType: '5h', batchIdx: 0 },
-    { poolId: 'gemini', windowType: '7d', batchIdx: 1 },
-    { poolId: '3p', windowType: '5h', batchIdx: 2 },
-    { poolId: '3p', windowType: '7d', batchIdx: 3 },
-  ];
-
-  // Extract live row + finalized cycles per (pool, window) and batch-load cap_points for active cycles
-  const slotMeta = slots.map(({ poolId, windowType, batchIdx }) => {
-    const win = winMap.get(`${poolId}:${windowType}`);
-    const calState = deserializeCalV3State(
-      calRawMap.get(cal3KvKey(poolId, windowType)),
-      windowType,
-    );
-    const allCycleRows = (cyclesBatchRes[batchIdx]?.results ?? []) as CapCycleDbRow[];
-    const finalizedRows = allCycleRows.filter((r) => r.finalized_at !== null).slice(0, 12);
-
-    const activeWindow =
-      win?.reset_at !== null && win?.reset_at !== undefined && parseUtcMs(win.reset_at) > nowMs;
-    const activeCycleStartAt = activeWindow
-      ? (calState.cycle_start_at ?? win?.accounting_started_at ?? null)
+    const finalizedRows = cycleRows.filter((r) => r.finalized_at !== null).slice(0, 12);
+    const active7d =
+      w7?.reset_at !== null && w7?.reset_at !== undefined && parseUtcMs(w7.reset_at) > nowMs;
+    const activeCycleStartAt = active7d
+      ? (cal7.cycle_start_at ?? w7?.accounting_started_at ?? null)
       : null;
-    const activeCycleEndAt = activeWindow ? (win?.reset_at ?? calState.cycle_end_at ?? null) : null;
-    const liveRow =
-      activeWindow && activeCycleStartAt !== null
-        ? (allCycleRows.find(
-            (r) => r.finalized_at === null && r.cycle_start_at === activeCycleStartAt,
-          ) ?? null)
-        : null;
+    const activeCycleEndAt = active7d ? (w7?.reset_at ?? cal7.cycle_end_at ?? null) : null;
 
-    return {
-      poolId,
-      windowType,
-      win,
-      calState,
-      allCycleRows,
-      liveRow,
-      finalizedRows,
-      activeWindow,
-      activeCycleStartAt,
-      activeCycleEndAt,
-    };
-  });
-
-  const pointStmts: D1PreparedStatement[] = [];
-  const pointSlotIndices: number[] = [];
-  for (let i = 0; i < slotMeta.length; i++) {
-    const s = slotMeta[i]!;
-    if (s.activeCycleStartAt) {
-      pointSlotIndices.push(i);
-      pointStmts.push(
-        db
-          .prepare(SQL_CAP_POINTS_FOR_CYCLE)
-          .bind(groupId, s.poolId, s.windowType, s.activeCycleStartAt),
-      );
-    }
-  }
-  const pointResults = pointStmts.length > 0 ? await db.batch(pointStmts) : [];
-  const pointsBySlot = new Map<number, CapPointDbRow[]>();
-  for (let j = 0; j < pointSlotIndices.length; j++) {
-    pointsBySlot.set(pointSlotIndices[j]!, (pointResults[j]?.results ?? []) as CapPointDbRow[]);
-  }
-
-  const detailsByKey = new Map<string, CalibrationWindowDetail>();
-
-  for (let i = 0; i < slotMeta.length; i++) {
-    const s = slotMeta[i]!;
-    const {
-      poolId,
-      windowType,
-      win,
-      calState,
-      allCycleRows,
-      liveRow,
-      finalizedRows,
-      activeWindow,
-    } = s;
-    const presetCapUsd = preset[poolId][windowType];
-
-    // Resolve immediately previous finalized cycle strictly via ledger (never skip an unfinalized cycle).
-    const poolLedgerEntries = windowType === '7d' ? ledger7d.pools[poolId] : ledger5h.pools[poolId];
+    // Resolve prior cap
+    const poolLedger = ledger7d.pools[poolId];
     let prevFinalRow: CapCycleDbRow | undefined;
-    if (s.activeCycleStartAt !== null) {
-      const prevLedgerEntry = findImmediatePrevLedgerEntry(poolLedgerEntries, s.activeCycleStartAt);
-      if (prevLedgerEntry) {
-        const prevStartKey = getCycleEntryStartKey(prevLedgerEntry);
-        prevFinalRow = finalizedRows.find((r) => r.cycle_start_at === prevStartKey);
-      } else {
-        const latestBefore = allCycleRows.find((r) => r.cycle_start_at < s.activeCycleStartAt!);
-        prevFinalRow = latestBefore?.finalized_at !== null ? latestBefore : undefined;
+    if (activeCycleStartAt !== null) {
+      const prevEntry = findImmediatePrevLedgerEntry(poolLedger, activeCycleStartAt);
+      if (prevEntry) {
+        const key = getCycleEntryStartKey(prevEntry);
+        prevFinalRow = finalizedRows.find((r) => r.cycle_start_at === key);
       }
-    } else if (poolLedgerEntries.length > 0) {
-      const lastEntry = poolLedgerEntries[poolLedgerEntries.length - 1]!;
-      const lastStartKey = getCycleEntryStartKey(lastEntry);
-      prevFinalRow = finalizedRows.find((r) => r.cycle_start_at === lastStartKey);
       if (!prevFinalRow) {
-        const isLastExpired =
-          lastEntry.ended_at !== null ||
-          (Number.isFinite(parseUtcMs(lastEntry.scheduled_end_at)) &&
-            parseUtcMs(lastEntry.scheduled_end_at) <= nowMs);
-        if (isLastExpired) {
-          const liveExpiredRow = allCycleRows.find(
-            (r) =>
-              r.cycle_start_at === lastStartKey &&
-              r.finalized_at === null &&
-              ((r.p_post_pct >= MIN_DP_POST_PCT && r.u_post_usd > 0) ||
-                r.prior_source === 'prev_cycle'),
-          );
-          if (liveExpiredRow) {
-            prevFinalRow = liveExpiredRow;
-          }
-        }
+        prevFinalRow = finalizedRows.find((r) => r.cycle_start_at < activeCycleStartAt);
       }
     } else {
-      const latest = allCycleRows[0];
-      prevFinalRow = latest?.finalized_at !== null ? latest : undefined;
+      prevFinalRow = finalizedRows[0];
     }
 
-    const prevFinalCapUsd = prevFinalRow ? prevFinalRow.cap_usd : null;
-    const defaultPrior = cyclePrior(prevFinalCapUsd, presetCapUsd, windowType);
-    const defaultPriorSource: CalibrationPriorSource =
-      prevFinalCapUsd !== null ? 'prev_cycle' : 'preset';
+    const preset7d = preset[poolId]['7d'];
+    const priorCapUsd = prevFinalRow?.cap_usd ?? preset7d;
+    const priorSource: CalibrationPriorSource = prevFinalRow ? 'prev_cycle' : 'preset';
 
-    const capUsd = liveRow?.cap_usd ?? win?.cap_usd ?? defaultPrior.cap_usd;
-    const relSd =
-      liveRow?.rel_sd ??
-      (win ? resolveWindowCapRelSd({ ...win, window_type: windowType }) : defaultPrior.rel_sd);
-    const priorCapUsd = liveRow?.prior_cap_usd ?? defaultPrior.cap_usd;
-    const priorRelSd = liveRow?.prior_rel_sd ?? defaultPrior.rel_sd;
-    const priorSource: CalibrationPriorSource = liveRow?.prior_source ?? defaultPriorSource;
+    const cap7dUsd = roundPositiveCapUsd(w7?.cap_usd ?? priorCapUsd);
+    const cap7dSource: CapSource =
+      w7?.cap_source ?? (priorSource === 'prev_cycle' ? 'auto_median' : 'preset');
+    const manualLocked7d = (w7?.cap_source ?? 'preset') === 'admin_override';
 
-    const trustStartAt = liveRow?.trust_start_at ?? null;
-    const pTrustPct = liveRow?.p_trust_pct ?? null;
-    const pNowPct =
-      activeWindow && win && win.remaining_pct !== null
-        ? Math.max(0, Math.min(100, 100 - win.remaining_pct))
-        : null;
-    const uPostUsd = liveRow?.u_post_usd ?? 0;
-    const pPostPct = liveRow?.p_post_pct ?? 0;
-    const observationValid =
-      ready.not_joined_count === 0 &&
-      trustStartAt !== null &&
-      pTrustPct !== null &&
-      pPostPct >= MIN_DP_POST_PCT &&
-      uPostUsd > 0;
+    const agg7 = aggregateDeviceAnchors(cal7.device_anchors, nowMs, activeCycleEndAt, '7d');
+    const rem7Pct = agg7.medianRemainingPct ?? (active7d ? (w7?.remaining_pct ?? null) : null);
+    const pNow7Pct = rem7Pct !== null ? Math.max(0, Math.min(100, 100 - rem7Pct)) : null;
 
-    let uPreUsd = 0;
-    let uPostReceivedUsd = uPostUsd;
-    let preTrustGapPct: number | null = liveRow?.pre_trust_gap_pct ?? null;
+    // Usage, points, and quiet status
+    let uTotalUsd = 0;
+    let uPostUsd = 0;
+    let pDeltaPct: number | null = pNow7Pct;
+    let preTrustGapPct: number | null = null;
     let syncingPct: number | null = null;
+    let quietStatus: CalibrationQuietStatus = 'idle_window';
+    let pointsRaw: CapPointDbRow[] = [];
 
-    if (
-      ready.not_joined_count === 0 &&
-      trustStartAt !== null &&
-      pTrustPct !== null &&
-      s.activeCycleStartAt !== null
-    ) {
-      const liveUsage = await queryCalibrationWindowUsage(db, groupId, poolId, {
-        cycleStartIso: s.activeCycleStartAt,
-        trustStartIso: trustStartAt,
-        settledIso: null,
-        receivedEndIso: nowIso,
-      });
-      uPreUsd = liveUsage.u_pre_usd;
-      uPostReceivedUsd = liveUsage.u_post_received_usd;
-      const dpNowPct = pNowPct !== null ? Math.max(0, pNowPct - pTrustPct) : pPostPct;
-      const gap = computeGapBreakdown({
-        p_trust_pct: pTrustPct,
-        u_pre_usd: uPreUsd,
-        dp_now_pct: dpNowPct,
-        u_post_received_usd: uPostReceivedUsd,
-        cap_usd: capUsd,
-      });
-      preTrustGapPct = round2(gap.pre_trust_gap_pct);
-      syncingPct = round2(gap.syncing_pct);
-    } else if (ready.not_joined_count > 0 || trustStartAt === null) {
-      preTrustGapPct = null;
-      syncingPct = null;
+    if (activeCycleStartAt !== null) {
+      const [ptsRes, latestUsageRes] = await Promise.all([
+        db
+          .prepare(SQL_CAP_POINTS_FOR_CYCLE)
+          .bind(groupId, poolId, '7d', activeCycleStartAt)
+          .all<CapPointDbRow>(),
+        queryLatestPoolUsageTs(db, groupId, poolId, { nowMs, quietGapMs: QUIET_GAP_MS }),
+      ]);
+      pointsRaw = ptsRes.results ?? [];
+
+      const cycleStartMs = parseUtcMs(activeCycleStartAt);
+      const isFull =
+        cal7.is_full_cycle ||
+        (ready.group_ready_at_ms !== null &&
+          Number.isFinite(cycleStartMs) &&
+          ready.group_ready_at_ms <= cycleStartMs + FULL_CYCLE_READY_GRACE_MS);
+
+      if (isFull || cal7.trust_start_at === null) {
+        const cum = await queryCumulativePoolUsage(db, groupId, poolId, activeCycleStartAt, nowIso);
+        uTotalUsd = cum.quota_usd;
+        uPostUsd = isFull ? cum.quota_usd : 0;
+        pDeltaPct = isFull ? pNow7Pct : 0;
+        if (ready.not_joined_count === 0 && pNow7Pct !== null) {
+          if (isFull) {
+            preTrustGapPct = 0;
+            syncingPct = round2(Math.max(0, pNow7Pct - (100 * uTotalUsd) / cap7dUsd));
+          } else {
+            preTrustGapPct = null;
+            syncingPct = null;
+          }
+        }
+      } else {
+        const split = await queryCalibrationWindowUsage(db, groupId, poolId, {
+          cycleStartIso: activeCycleStartAt,
+          trustStartIso: cal7.trust_start_at,
+          settledIso: null,
+          receivedEndIso: nowIso,
+        });
+        uTotalUsd = split.u_pre_usd + split.u_post_received_usd;
+        uPostUsd = split.u_post_received_usd;
+        const deltaRes = computeSameDeviceDeltaPct(
+          cal7.trust_start_by_device,
+          cal7.device_anchors,
+          nowMs,
+          activeCycleEndAt,
+          cal7.p_trust_pct,
+          rem7Pct ?? 100,
+        );
+        pDeltaPct = deltaRes.deltaPct;
+        if (ready.not_joined_count === 0 && cal7.p_trust_pct !== null) {
+          const gap = computeGapBreakdown({
+            p_trust_pct: cal7.p_trust_pct,
+            u_pre_usd: split.u_pre_usd,
+            dp_now_pct: deltaRes.deltaPct,
+            u_post_received_usd: split.u_post_received_usd,
+            cap_usd: cap7dUsd,
+          });
+          preTrustGapPct = round2(gap.pre_trust_gap_pct);
+          syncingPct = round2(gap.syncing_pct);
+        }
+      }
+
+      if (ready.not_joined_count > 0) {
+        quietStatus = 'not_joined';
+      } else {
+        const lastUsageMs = latestUsageRes.last_usage_iso
+          ? parseUtcMs(latestUsageRes.last_usage_iso)
+          : null;
+        const qEval = evaluateQuietWindow(cal7.median_ring, lastUsageMs, nowMs);
+        if (qEval.status !== 'ready') {
+          quietStatus = qEval.status;
+        } else if (!areOnlineDevicesFlushed(members, deviceRefs, lastUsageMs, nowMs)) {
+          quietStatus = 'waiting_flush';
+        } else if ((pDeltaPct ?? 0) < MILESTONE_STEP_PCT) {
+          quietStatus = 'below_threshold';
+        } else {
+          quietStatus = 'ready';
+        }
+      }
+    } else if (ready.not_joined_count > 0) {
+      quietStatus = 'not_joined';
     }
 
-    const alertEval = evaluateDeviation(capUsd, prevFinalCapUsd, pPostPct);
-    const gran = checkGranularity(calState.ring.map((pt) => pt.remaining_pct));
-
-    const points: CalibrationPoint[] = (pointsBySlot.get(i) ?? []).map((pt) => ({
+    const points: CalibrationPoint[] = pointsRaw.map((pt) => ({
       point_at: pt.point_at,
       cap_usd: roundPositiveCapUsd(pt.cap_usd),
-      rel_sd: round4(pt.rel_sd),
       p_used_pct: round2(pt.p_used_pct),
-      p_post_pct: round2(pt.p_post_pct),
-      u_post_usd: round2(pt.u_post_usd),
-      syncing_pct: pt.syncing_pct !== null ? round2(pt.syncing_pct) : null,
-      pre_trust_gap_pct: pt.pre_trust_gap_pct !== null ? round2(pt.pre_trust_gap_pct) : null,
+      p_measured_pct: round2(pt.p_post_pct),
+      u_measured_usd: round2(pt.u_post_usd),
       alert: pt.alert === 1,
       not_joined_count: pt.not_joined_count,
     }));
@@ -2819,70 +2192,122 @@ export async function getAdminCalibrationResponse(
     const cycles: CalibrationCycleRecord[] = finalizedRows.map((c) => ({
       cycle_start_at: c.cycle_start_at,
       cycle_end_at: c.cycle_end_at,
-      trust_start_at: c.trust_start_at,
-      p_trust_pct: c.p_trust_pct !== null ? round2(c.p_trust_pct) : null,
       prior_cap_usd: roundPositiveCapUsd(c.prior_cap_usd),
-      prior_rel_sd: round4(c.prior_rel_sd),
       prior_source: c.prior_source,
       cap_usd: roundPositiveCapUsd(c.cap_usd),
-      rel_sd: round4(c.rel_sd),
-      u_post_usd: round2(c.u_post_usd),
-      p_post_pct: round2(c.p_post_pct),
-      pre_trust_gap_pct: c.pre_trust_gap_pct !== null ? round2(c.pre_trust_gap_pct) : null,
+      u_measured_usd: round2(c.u_post_usd),
+      p_measured_pct: round2(c.p_post_pct),
       deviation_pct: c.deviation_pct !== null ? round2(c.deviation_pct) : null,
       finalized_at: c.finalized_at!,
     }));
 
-    detailsByKey.set(`${poolId}:${windowType}`, {
+    const isFullDisplay =
+      cal7.is_full_cycle ||
+      (activeCycleStartAt !== null &&
+        ready.group_ready_at_ms !== null &&
+        ready.group_ready_at_ms <= parseUtcMs(activeCycleStartAt) + FULL_CYCLE_READY_GRACE_MS);
+
+    const w7d: Calibration7dDetail = {
       pool_id: poolId,
-      window_type: windowType,
-      current: {
-        cap_usd: roundPositiveCapUsd(capUsd),
-        rel_sd: round4(relSd),
-        prior_cap_usd: roundPositiveCapUsd(priorCapUsd),
-        prior_rel_sd: round4(priorRelSd),
-        prior_source: priorSource,
-        trust_start_at: trustStartAt,
-        p_trust_pct: pTrustPct !== null ? round2(pTrustPct) : null,
-        p_now_pct: pNowPct !== null ? round2(pNowPct) : null,
-        u_pre_usd: round2(uPreUsd),
-        u_post_usd: round2(uPostUsd),
-        u_post_received_usd: round2(uPostReceivedUsd),
-        p_post_pct: round2(pPostPct),
-        observation_valid: observationValid,
-        delta_pp: round4(calState.delta.est_pp),
-        cycle_start_at: s.activeCycleStartAt,
-        cycle_end_at: s.activeCycleEndAt,
-        coarse_granularity_warning: gran.coarse_warning,
-        inferred_step_pp: gran.inferred_step_pp,
-      },
+      cap_usd: cap7dUsd,
+      cap_source: w7?.cap_source ?? cap7dSource,
+      manual_locked: manualLocked7d,
+      preset_cap_usd: preset7d,
+      prior_cap_usd: roundPositiveCapUsd(priorCapUsd),
+      prior_source: priorSource,
+      cycle_start_at: activeCycleStartAt,
+      cycle_end_at: activeCycleEndAt,
+      is_full_cycle: isFullDisplay,
+      trust_start_at: isFullDisplay ? null : cal7.trust_start_at,
+      p_now_pct: pNow7Pct !== null ? round2(pNow7Pct) : null,
+      u_total_usd: round2(uTotalUsd),
+      u_post_usd: round2(uPostUsd),
+      p_delta_pct: pDeltaPct !== null ? round2(pDeltaPct) : null,
+      last_calibrated_step: cal7.last_calibrated_step,
+      next_milestone_pct: nextMilestonePct(cal7.last_calibrated_step),
+      quiet_status: quietStatus,
+      not_joined_count: ready.not_joined_count,
+      device_readings_count: agg7.count,
+      device_spread_pp: agg7.spreadPp !== null ? round2(agg7.spreadPp) : null,
+      device_spread_warning: agg7.spreadPp !== null && agg7.spreadPp >= DEVICE_SPREAD_WARN_PP,
+      last_sample: cal7.last_sample
+        ? {
+            measured_at: cal7.last_sample.measured_at,
+            p_used_pct: round2(cal7.last_sample.p_used_pct),
+            u_usd: round2(cal7.last_sample.u_usd),
+            implied_cap_usd: roundPositiveCapUsd(cal7.last_sample.implied_cap_usd),
+            milestone_pct: cal7.last_sample.milestone_pct,
+            is_diff_mode: cal7.last_sample.is_diff_mode,
+          }
+        : null,
+      drop_alert: cal7.drop_alert
+        ? {
+            active: true,
+            measured_cap_usd: roundPositiveCapUsd(cal7.drop_alert.measured_cap_usd),
+            deviation_pct: round2(cal7.drop_alert.deviation_pct),
+            measured_at: cal7.drop_alert.measured_at,
+            p_used_pct: round2(cal7.drop_alert.p_used_pct),
+            u_usd: round2(cal7.drop_alert.u_usd),
+          }
+        : {
+            active: false,
+            measured_cap_usd: null,
+            deviation_pct: null,
+            measured_at: null,
+            p_used_pct: null,
+            u_usd: null,
+          },
       gaps: {
         pre_trust_gap_pct: preTrustGapPct,
         syncing_pct: syncingPct,
         not_joined_count: ready.not_joined_count,
       },
-      alert: {
-        active: alertEval.active,
-        deviation_pct: alertEval.deviation_pct !== null ? round2(alertEval.deviation_pct) : null,
-        prev_cap_usd: prevFinalCapUsd !== null ? roundPositiveCapUsd(prevFinalCapUsd) : null,
-      },
       points,
       cycles,
-    });
-  }
+    };
+
+    const ratio5h = WINDOW_5H_TO_7D_RATIO[poolId];
+    const derived5h = derive5hCapFrom7d(poolId, cap7dUsd);
+    const manualLocked5h = (w5?.cap_source ?? 'preset') === 'admin_override';
+    const active5h =
+      w5?.reset_at !== null && w5?.reset_at !== undefined && parseUtcMs(w5.reset_at) > nowMs;
+    const agg5 = aggregateDeviceAnchors(
+      cal5.device_anchors,
+      nowMs,
+      active5h ? (w5?.reset_at ?? null) : null,
+      '5h',
+    );
+    const rem5Pct = agg5.medianRemainingPct ?? (active5h ? (w5?.remaining_pct ?? null) : null);
+
+    const w5h: Calibration5hDetail = {
+      pool_id: poolId,
+      cap_usd: roundPositiveCapUsd(w5?.cap_usd ?? derived5h),
+      cap_source: w5?.cap_source ?? 'preset',
+      manual_locked: manualLocked5h,
+      linked_to_7d: !manualLocked5h,
+      ratio_of_7d: ratio5h,
+      derived_cap_usd: derived5h,
+      p_now_pct: rem5Pct !== null ? round2(Math.max(0, Math.min(100, 100 - rem5Pct))) : null,
+      reset_at: active5h ? (w5?.reset_at ?? null) : null,
+      idle: !active5h,
+      device_readings_count: agg5.count,
+      device_spread_pp: agg5.spreadPp !== null ? round2(agg5.spreadPp) : null,
+    };
+
+    return { w5h, w7d };
+  };
+
+  const [geminiDetails, thirdPDetails] = await Promise.all([
+    buildPoolDetails('gemini', (cyclesBatchRes[0]?.results ?? []) as CapCycleDbRow[]),
+    buildPoolDetails('3p', (cyclesBatchRes[1]?.results ?? []) as CapCycleDbRow[]),
+  ]);
 
   return {
     group_id: groupId,
     server_time_utc: nowIso,
     pools: {
-      gemini: {
-        w5h: detailsByKey.get('gemini:5h')!,
-        w7d: detailsByKey.get('gemini:7d')!,
-      },
-      '3p': {
-        w5h: detailsByKey.get('3p:5h')!,
-        w7d: detailsByKey.get('3p:7d')!,
-      },
+      gemini: geminiDetails,
+      '3p': thirdPDetails,
     },
   };
 }

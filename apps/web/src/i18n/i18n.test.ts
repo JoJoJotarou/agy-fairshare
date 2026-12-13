@@ -128,12 +128,12 @@ describe('i18n foundation', () => {
     expect(translate('en', 'overview.hero.gapNotJoined', { count: 2 })).toBe(
       '2 members not joined',
     );
-    expect(translate('zh-CN', 'settings.caps.recalibrate')).toBe('重新学习');
-    expect(translate('en', 'settings.caps.recalibrate')).toBe('Relearn');
+    expect(translate('zh-CN', 'settings.caps.recalibrate')).toBe('重新标定');
+    expect(translate('en', 'settings.caps.recalibrate')).toBe('Recalibrate');
     expect(translate('zh-CN', 'settings.caps.howItWorksToggle')).toBe('这个数怎么来的？');
-    expect(translate('en', 'settings.caps.howItWorksToggle')).toBe('How this estimate works');
+    expect(translate('en', 'settings.caps.howItWorksToggle')).toBe('How calibration works');
 
-    // Removed Calibration v1/v2 / manual-override / legacy keys must stay absent
+    // Removed legacy v1/v2/v3 Bayesian calibration keys must stay absent
     const allKeys = new Set(Object.keys(zhMessages));
     for (const removed of [
       'overview.capSource.preset',
@@ -143,19 +143,17 @@ describe('i18n foundation', () => {
       'overview.hero.unexplainedLegend',
       'overview.hero.unexplainedDelta',
       'settings.caps.colSource',
-      'settings.caps.sourcePreset',
       'settings.caps.sourceAutoMedian',
-      'settings.caps.sourceManual',
       'settings.caps.estimateValue',
       'settings.caps.diagRhoLabel',
       'settings.caps.diagRhoEnabled',
       'settings.caps.diagRhoInsufficient',
       'settings.caps.diagRhoUnstable',
       'settings.caps.save',
-      'settings.caps.capInvalid',
       'settings.caps.capAria',
       'settings.caps.capUpdatedToast',
-      'settings.caps.capUpdateFailed',
+      'settings.caps.historyColRange',
+      'settings.caps.coarseWarningWithStep',
     ]) {
       expect(allKeys.has(removed)).toBe(false);
     }

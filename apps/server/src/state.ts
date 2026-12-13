@@ -1,4 +1,4 @@
-import { computeGapBreakdown, computeGroupReadyAt, PRIOR_PRESET_REL_SD } from './calEstimator.js';
+import { computeGapBreakdown, computeGroupReadyAt } from './calEstimator.js';
 import type { CapCycleDbRow } from './calibration.js';
 import {
   buildPool7dCycleTimeline,
@@ -296,11 +296,11 @@ export function buildInitGroupStatements(
                group_id, pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct,
                reset_at, accounting_started_at, source, observed_at, updated_at
              )
-             SELECT ?, ?, ?, ?, 'preset', ?, NULL, NULL, NULL, NULL, NULL, ?
+             SELECT ?, ?, ?, ?, 'preset', NULL, NULL, NULL, NULL, NULL, NULL, ?
              FROM (SELECT 1)
              WHERE 1 = 1${guardSql}`,
           )
-          .bind(groupId, pool, win, preset[pool][win], PRIOR_PRESET_REL_SD, nowIso, ...guardBinds),
+          .bind(groupId, pool, win, preset[pool][win], nowIso, ...guardBinds),
       );
     }
   }
@@ -504,7 +504,7 @@ export async function getOrComputeGroupState(
         window_type: '7d',
         cap_usd: preset[poolId]['7d'],
         cap_source: 'preset',
-        cap_rel_sd: PRIOR_PRESET_REL_SD,
+        cap_rel_sd: null,
         remaining_pct: null,
         reset_at: null,
         accounting_started_at: null,
@@ -516,7 +516,7 @@ export async function getOrComputeGroupState(
         window_type: '5h',
         cap_usd: preset[poolId]['5h'],
         cap_source: 'preset',
-        cap_rel_sd: PRIOR_PRESET_REL_SD,
+        cap_rel_sd: null,
         remaining_pct: null,
         reset_at: null,
         accounting_started_at: null,

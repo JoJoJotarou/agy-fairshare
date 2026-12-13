@@ -408,11 +408,11 @@ describe('Auth, Sessions, Single-Admin Identity & Notifier Security', () => {
     });
     expect(recalRes.status).toBe(200);
     const recalBody = (await recalRes.json()) as {
-      window: { cap_usd: number; cap_source: string; cap_rel_sd: number };
+      window: { cap_usd: number; cap_source: string; cap_rel_sd: number | null };
     };
     expect(recalBody.window.cap_usd).toBe(600);
     expect(recalBody.window.cap_source).toBe('preset');
-    expect(recalBody.window.cap_rel_sd).toBe(0.5);
+    expect(recalBody.window.cap_rel_sd).toBeNull();
     expect(getCap()).toBe(600);
 
     expect(

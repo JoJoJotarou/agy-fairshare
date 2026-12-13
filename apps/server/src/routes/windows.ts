@@ -2,6 +2,7 @@ import {
   BreakdownCycleSchema,
   MAX_BREAKDOWN_HISTORY_CYCLES,
   PoolIdSchema,
+  UpdateWindowCapInputSchema,
   UtcIsoSchema,
   WindowTypeSchema,
 } from '@agy-fairshare/shared';
@@ -9,40 +10,49 @@ import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { authenticateAny } from '../auth.js';
 import {
-  cal3KvKey,
-  cyclePrior,
-  deserializeCalV3State,
-  serializeCalV3State,
+  calKvKey,
+  derive5hCapFrom7d,
+  deserializeCalV4State,
+  LEGACY_REL_SD_SENTINEL,
+  milestoneStepForPct,
+  serializeCalV4State,
 } from '../calEstimator.js';
 import {
   buildClosingMetaFromCalState,
   getAdminCalibrationResponse,
   resolveImmediatePrevFinalizedCap,
-  resolveWindowCapRelSd,
 } from '../calibration.js';
 import {
-  CYCLE_HISTORY_5H_KEY,
   CYCLE_HISTORY_7D_KEY,
-  parsePool5hCycleLedger,
   parsePool7dCycleLedger,
   pickPrimaryPoolTimeline,
-  reconcileManualReset5hCycleLedger,
   reconcileManualReset7dCycleLedger,
-  type Pool5hCycleLedger,
   type Pool7dCycleLedger,
 } from '../cycleHistory.js';
 import {
+  buildApplyMeasuredCapCycleSql,
   buildConfigKvUpsertWithGuardSql,
+  buildDeleteLegacyCalKeysSql,
+  buildResetLiveCapCycleSql,
+  buildWindowCapUpdateSql,
   SQL_GROUP_MEMBER_DISPLAY_NAMES,
   SQL_Q8_QUOTA_WINDOW_SINGLE,
   SQL_Q9_CONFIG_KV_GET,
 } from '../db/queries.js';
-import { normalizePlanTier, parseUtcMs, POOLS, TIER_PRESETS, toUtcIso } from '../defaults.js';
+import {
+  normalizePlanTier,
+  parseUtcMs,
+  POOLS,
+  roundPositiveCapUsd,
+  TIER_PRESETS,
+  toUtcIso,
+} from '../defaults.js';
 import {
   buildAdminSessionGuardClause,
   buildAdminSessionVerifyStmt,
   isWorkerOperator,
   jsonError,
+  parseJsonBody,
   rejectRevokedAdminSession,
   requireAdmin,
   resolveMemberBinding,
@@ -196,72 +206,91 @@ async function applyWindowAction(
   nowIso: string,
 ) {
   const nowMs = parseUtcMs(nowIso);
-  const cal3Key = cal3KvKey(poolId, windowType);
-  const ledgerKey = windowType === '7d' ? CYCLE_HISTORY_7D_KEY : CYCLE_HISTORY_5H_KEY;
+  const calKey = calKvKey(poolId, windowType);
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const [gRes, winRes, cal3Res, ledgerRes] = await c.env.DB.batch([
+    const readStmts: D1PreparedStatement[] = [
       c.env.DB.prepare(`SELECT plan_tier FROM groups WHERE group_id = ?`).bind(groupId),
       c.env.DB.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, windowType),
-      c.env.DB.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, cal3Key),
-      c.env.DB.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, ledgerKey),
-    ]);
+      c.env.DB.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, calKey),
+    ];
+    if (windowType === '7d') {
+      readStmts.push(
+        c.env.DB.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, CYCLE_HISTORY_7D_KEY),
+        c.env.DB.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, '5h'),
+      );
+    } else {
+      readStmts.push(c.env.DB.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, '7d'));
+    }
 
-    const gRow = (gRes?.results?.[0] as { plan_tier?: string } | undefined) ?? null;
-    const winRow = (winRes?.results?.[0] as QuotaWindowRecord | undefined) ?? null;
-    const cal3Row = (cal3Res?.results?.[0] as { value_json?: string } | undefined) ?? null;
-    const ledgerRow = (ledgerRes?.results?.[0] as { value_json?: string } | undefined) ?? null;
+    const readRes = await c.env.DB.batch(readStmts);
+    const gRow = (readRes[0]?.results?.[0] as { plan_tier?: string } | undefined) ?? null;
+    const winRow = (readRes[1]?.results?.[0] as QuotaWindowRecord | undefined) ?? null;
+    const calRow = (readRes[2]?.results?.[0] as { value_json?: string } | undefined) ?? null;
+    const ledgerRow =
+      windowType === '7d'
+        ? ((readRes[3]?.results?.[0] as { value_json?: string } | undefined) ?? null)
+        : null;
+    const siblingWin =
+      windowType === '7d'
+        ? ((readRes[4]?.results?.[0] as QuotaWindowRecord | undefined) ?? null)
+        : ((readRes[3]?.results?.[0] as QuotaWindowRecord | undefined) ?? null);
 
-    const currentCal = deserializeCalV3State(cal3Row?.value_json, windowType);
+    const currentCal = deserializeCalV4State(calRow?.value_json);
     const setClauses: string[] = [];
     const setBinds: unknown[] = [];
 
-    let nextCal3Json: string | null = null;
-    let resetLiveCyclePrior: { capUsd: number; relSd: number; cycleStartAt: string | null } | null =
-      null;
+    let nextCalJson: string | null = null;
+    let resetLiveCyclePrior: { capUsd: number; cycleStartAt: string | null } | null = null;
+    let syncLinked5hCapUsd: number | null = null;
 
     if (opts.triggerAutoRecalibrate) {
-      // D8 semantics: restart THIS cycle's trust start at the next settled reading.
-      // Prior remains the immediately previous finalized cycle (or plan preset); delta is preserved.
-      const presetCap = TIER_PRESETS[normalizePlanTier(gRow?.plan_tier)][poolId][windowType];
-      const currentCycleStart =
-        currentCal.cycle_start_at ?? winRow?.accounting_started_at ?? '9999-12-31T23:59:59Z';
-      const poolLedgerEntries =
-        windowType === '7d'
-          ? parsePool7dCycleLedger(ledgerRow?.value_json).pools[poolId]
-          : parsePool5hCycleLedger(ledgerRow?.value_json).pools[poolId];
-      const prevFinalRes = await resolveImmediatePrevFinalizedCap(
-        c.env.DB,
-        groupId,
-        poolId,
-        windowType,
-        currentCycleStart,
-        poolLedgerEntries,
-      );
-      const prevFinalCapUsd = prevFinalRes.capUsd;
-      const prior = cyclePrior(prevFinalCapUsd, presetCap, windowType);
-      const nextCapSource = prevFinalCapUsd !== null ? 'auto_median' : 'preset';
-
-      setClauses.push(`cap_usd = ?`, `cap_source = ?`, `cap_rel_sd = ?`);
-      setBinds.push(prior.cap_usd, nextCapSource, prior.rel_sd);
-
-      nextCal3Json = serializeCalV3State({
-        ...currentCal,
-        rev: currentCal.rev + 1,
-        trust_start_at: null,
-        p_trust_pct: null,
-        manual_reset_at_ms: nowMs,
-        prev_final_cap_usd: prevFinalCapUsd,
-        last_settled_at_ms: null,
-        last_settled_obs_ms: null,
-        ring: [],
-        fin_token: null,
-      });
-      resetLiveCyclePrior = {
-        capUsd: prior.cap_usd,
-        relSd: prior.rel_sd,
-        cycleStartAt: currentCal.cycle_start_at ?? winRow?.accounting_started_at ?? null,
-      };
+      const planTier = normalizePlanTier(gRow?.plan_tier);
+      const presetCap = TIER_PRESETS[planTier][poolId][windowType];
+      if (windowType === '7d') {
+        const currentCycleStart =
+          currentCal.cycle_start_at ?? winRow?.accounting_started_at ?? '9999-12-31T23:59:59Z';
+        const poolLedgerEntries = parsePool7dCycleLedger(ledgerRow?.value_json).pools[poolId];
+        const prevFinalRes = await resolveImmediatePrevFinalizedCap(
+          c.env.DB,
+          groupId,
+          poolId,
+          currentCycleStart,
+          poolLedgerEntries,
+        );
+        const targetCap = prevFinalRes.capUsd ?? presetCap;
+        const nextCapSource = prevFinalRes.capUsd !== null ? 'auto_median' : 'preset';
+        setClauses.push(`cap_usd = ?`, `cap_source = ?`, `cap_rel_sd = NULL`);
+        setBinds.push(targetCap, nextCapSource);
+        if (siblingWin && siblingWin.cap_source !== 'admin_override') {
+          syncLinked5hCapUsd = derive5hCapFrom7d(poolId, targetCap);
+        }
+        nextCalJson = serializeCalV4State({
+          ...currentCal,
+          rev: currentCal.rev + 1,
+          is_full_cycle: false,
+          trust_start_at: null,
+          p_trust_pct: null,
+          trust_start_by_device: {},
+          median_ring: [],
+          last_calibrated_step: 0,
+          last_sample: null,
+          drop_alert: null,
+          prev_final_cap_usd: prevFinalRes.capUsd,
+          last_eval_at_ms: null,
+          fin_token: null,
+        });
+        resetLiveCyclePrior = {
+          capUsd: targetCap,
+          cycleStartAt: currentCal.cycle_start_at ?? winRow?.accounting_started_at ?? null,
+        };
+      } else {
+        const base7dCap = siblingWin?.cap_usd ?? TIER_PRESETS[planTier][poolId]['7d'];
+        const linked5h = derive5hCapFrom7d(poolId, base7dCap);
+        const next5hSource = siblingWin?.cap_source === 'preset' ? 'preset' : 'auto_median';
+        setClauses.push(`cap_usd = ?`, `cap_source = ?`, `cap_rel_sd = NULL`);
+        setBinds.push(linked5h, next5hSource);
+      }
     }
 
     if (opts.resetAccountingNow) {
@@ -277,23 +306,21 @@ async function applyWindowAction(
     const winExistsSql = ` AND EXISTS (SELECT 1 FROM quota_windows WHERE group_id = ? AND pool_id = ? AND window_type = ?)`;
     const winExistsBinds = [groupId, poolId, windowType];
 
-    // Guard against a concurrent cycle switch between read and write by verifying cal3.cycle_start_at
-    // still matches what we computed from (on mismatch, re-read and reapply once).
-    const willWriteCal3 = Boolean(
-      opts.triggerAutoRecalibrate || (opts.resetAccountingNow && winRow),
+    const willWriteCal = Boolean(
+      (opts.triggerAutoRecalibrate && windowType === '7d') || (opts.resetAccountingNow && winRow),
     );
-    let cal3CycleGuardSql = '';
-    let cal3CycleGuardBinds: unknown[] = [];
-    if (willWriteCal3) {
-      if (cal3Row === null) {
-        cal3CycleGuardSql = ` AND NOT EXISTS (SELECT 1 FROM config_kv WHERE group_id = ? AND key = ?)`;
-        cal3CycleGuardBinds = [groupId, cal3Key];
+    let calCycleGuardSql = '';
+    let calCycleGuardBinds: unknown[] = [];
+    if (willWriteCal) {
+      if (calRow === null) {
+        calCycleGuardSql = ` AND NOT EXISTS (SELECT 1 FROM config_kv WHERE group_id = ? AND key = ?)`;
+        calCycleGuardBinds = [groupId, calKey];
       } else if (currentCal.cycle_start_at !== null) {
-        cal3CycleGuardSql = ` AND EXISTS (SELECT 1 FROM config_kv WHERE group_id = ? AND key = ? AND json_extract(value_json, '$.cycle_start_at') = ?)`;
-        cal3CycleGuardBinds = [groupId, cal3Key, currentCal.cycle_start_at];
+        calCycleGuardSql = ` AND EXISTS (SELECT 1 FROM config_kv WHERE group_id = ? AND key = ? AND json_extract(value_json, '$.cycle_start_at') = ?)`;
+        calCycleGuardBinds = [groupId, calKey, currentCal.cycle_start_at];
       } else {
-        cal3CycleGuardSql = ` AND EXISTS (SELECT 1 FROM config_kv WHERE group_id = ? AND key = ? AND json_extract(value_json, '$.cycle_start_at') IS NULL)`;
-        cal3CycleGuardBinds = [groupId, cal3Key];
+        calCycleGuardSql = ` AND EXISTS (SELECT 1 FROM config_kv WHERE group_id = ? AND key = ? AND json_extract(value_json, '$.cycle_start_at') IS NULL)`;
+        calCycleGuardBinds = [groupId, calKey];
       }
     }
 
@@ -305,23 +332,38 @@ async function applyWindowAction(
       c.env.DB.prepare(
         `UPDATE quota_windows
          SET ${setClauses.join(', ')}
-         WHERE group_id = ? AND pool_id = ? AND window_type = ?${sessionGuard.sql}${cal3CycleGuardSql}`,
+         WHERE group_id = ? AND pool_id = ? AND window_type = ?${sessionGuard.sql}${calCycleGuardSql}`,
       ).bind(
         ...setBinds,
         groupId,
         poolId,
         windowType,
         ...sessionGuard.binds,
-        ...cal3CycleGuardBinds,
+        ...calCycleGuardBinds,
       ),
     );
 
-    let nextCycleHistoryKey: string | null = null;
-    let nextCycleHistoryJson: string | null = null;
+    if (syncLinked5hCapUsd !== null) {
+      stmts.push(
+        c.env.DB.prepare(
+          buildWindowCapUpdateSql(`${sessionGuard.sql}${calCycleGuardSql}`, true),
+        ).bind(
+          syncLinked5hCapUsd,
+          'auto_median',
+          nowIso,
+          groupId,
+          poolId,
+          '5h',
+          ...sessionGuard.binds,
+          ...calCycleGuardBinds,
+        ),
+      );
+    }
 
+    let nextCycleHistoryJson: string | null = null;
     if (opts.resetAccountingNow && winRow) {
-      const closingMeta = buildClosingMetaFromCalState(currentCal, winRow);
       if (windowType === '7d') {
+        const closingMeta = buildClosingMetaFromCalState(currentCal, winRow);
         const ledger = parsePool7dCycleLedger(ledgerRow?.value_json);
         const reconciled = reconcileManualReset7dCycleLedger(
           ledger.pools[poolId],
@@ -339,99 +381,74 @@ async function applyWindowAction(
               [poolId]: reconciled.next,
             },
           };
-          nextCycleHistoryKey = CYCLE_HISTORY_7D_KEY;
-          nextCycleHistoryJson = JSON.stringify(nextLedger);
-        }
-      } else {
-        const ledger = parsePool5hCycleLedger(ledgerRow?.value_json);
-        const reconciled = reconcileManualReset5hCycleLedger(
-          ledger.pools[poolId],
-          winRow.reset_at,
-          nowIso,
-          nowMs,
-          closingMeta,
-        );
-        if (reconciled.changed) {
-          const nextLedger: Pool5hCycleLedger = {
-            version: 1,
-            rev: (ledger.rev ?? 0) + 1,
-            pools: {
-              ...ledger.pools,
-              [poolId]: reconciled.next,
-            },
-          };
-          nextCycleHistoryKey = CYCLE_HISTORY_5H_KEY;
           nextCycleHistoryJson = JSON.stringify(nextLedger);
         }
       }
 
       if (!opts.triggerAutoRecalibrate) {
-        nextCal3Json = serializeCalV3State({
+        nextCalJson = serializeCalV4State({
           ...currentCal,
           rev: currentCal.rev + 1,
           cycle_start_at: nowIso,
           cycle_end_at: winRow.reset_at,
+          is_full_cycle: false,
           trust_start_at: null,
           p_trust_pct: null,
-          manual_reset_at_ms: nowMs,
-          last_settled_at_ms: null,
-          last_settled_obs_ms: null,
-          ring: [],
+          trust_start_by_device: {},
+          median_ring: [],
+          last_calibrated_step: 0,
+          last_sample: null,
+          drop_alert: null,
+          last_eval_at_ms: null,
           fin_token: null,
         });
       }
     }
 
     if (opts.triggerAutoRecalibrate) {
-      // Also clean any legacy v1/v2 KV keys for this window
       stmts.push(
         c.env.DB.prepare(
-          `DELETE FROM config_kv WHERE group_id = ? AND key IN (?, ?)${sessionGuard.sql}${winExistsSql}${cal3CycleGuardSql}`,
+          buildDeleteLegacyCalKeysSql(`${sessionGuard.sql}${winExistsSql}${calCycleGuardSql}`),
         ).bind(
           groupId,
+          `cal3:${poolId}:${windowType}`,
           `cal2:${poolId}:${windowType}`,
           `cal:${poolId}:${windowType}`,
           ...sessionGuard.binds,
           ...winExistsBinds,
-          ...cal3CycleGuardBinds,
+          ...calCycleGuardBinds,
         ),
       );
       if (resetLiveCyclePrior?.cycleStartAt) {
         stmts.push(
           c.env.DB.prepare(
-            `UPDATE cap_cycles
-             SET trust_start_at = NULL, p_trust_pct = NULL,
-                 cap_usd = ?, rel_sd = ?, u_post_usd = 0, p_post_pct = 0,
-                 pre_trust_gap_pct = NULL, deviation_pct = NULL, updated_at = ?
-             WHERE group_id = ? AND pool_id = ? AND window_type = ?
-               AND cycle_start_at = ? AND finalized_at IS NULL${sessionGuard.sql}${cal3CycleGuardSql}`,
+            buildResetLiveCapCycleSql(`${sessionGuard.sql}${calCycleGuardSql}`),
           ).bind(
             resetLiveCyclePrior.capUsd,
-            resetLiveCyclePrior.relSd,
+            LEGACY_REL_SD_SENTINEL,
             nowIso,
             groupId,
             poolId,
-            windowType,
             resetLiveCyclePrior.cycleStartAt,
             ...sessionGuard.binds,
-            ...cal3CycleGuardBinds,
+            ...calCycleGuardBinds,
           ),
         );
       }
     }
 
-    if (nextCycleHistoryKey !== null && nextCycleHistoryJson !== null) {
+    if (nextCycleHistoryJson !== null) {
       stmts.push(
         c.env.DB.prepare(
-          buildConfigKvUpsertWithGuardSql(`${sessionGuard.sql}${winExistsSql}${cal3CycleGuardSql}`),
+          buildConfigKvUpsertWithGuardSql(`${sessionGuard.sql}${winExistsSql}${calCycleGuardSql}`),
         ).bind(
-          nextCycleHistoryKey,
+          CYCLE_HISTORY_7D_KEY,
           nextCycleHistoryJson,
           nowIso,
           groupId,
           ...sessionGuard.binds,
           ...winExistsBinds,
-          ...cal3CycleGuardBinds,
+          ...calCycleGuardBinds,
         ),
       );
     }
@@ -442,24 +459,23 @@ async function applyWindowAction(
         groupId,
         nowIso,
         true,
-        `${sessionGuard.sql}${winExistsSql}${cal3CycleGuardSql}`,
-        [...sessionGuard.binds, ...winExistsBinds, ...cal3CycleGuardBinds],
+        `${sessionGuard.sql}${winExistsSql}${calCycleGuardSql}`,
+        [...sessionGuard.binds, ...winExistsBinds, ...calCycleGuardBinds],
       ),
     );
 
-    // Update cal3 LAST so every preceding statement in the batch evaluates cal3CycleGuardSql consistently.
-    if (nextCal3Json !== null) {
+    if (nextCalJson !== null) {
       stmts.push(
         c.env.DB.prepare(
-          buildConfigKvUpsertWithGuardSql(`${sessionGuard.sql}${winExistsSql}${cal3CycleGuardSql}`),
+          buildConfigKvUpsertWithGuardSql(`${sessionGuard.sql}${winExistsSql}${calCycleGuardSql}`),
         ).bind(
-          cal3Key,
-          nextCal3Json,
+          calKey,
+          nextCalJson,
           nowIso,
           groupId,
           ...sessionGuard.binds,
           ...winExistsBinds,
-          ...cal3CycleGuardBinds,
+          ...calCycleGuardBinds,
         ),
       );
     }
@@ -479,10 +495,7 @@ async function applyWindowAction(
       if (!winRow) {
         return jsonError(c, 404, 'not_found', `Window ${poolId}/${windowType} not found`);
       }
-      if (attempt === 0) {
-        // Concurrent cycle switch invalidated cal3.cycle_start_at; re-read fresh state and reapply once.
-        continue;
-      }
+      if (attempt === 0) continue;
       return jsonError(
         c,
         409,
@@ -496,7 +509,7 @@ async function applyWindowAction(
     const updated = batchRes[batchRes.length - 1]?.results?.[0] as QuotaWindowRecord | undefined;
 
     return c.json({
-      window: updated ? { ...updated, cap_rel_sd: resolveWindowCapRelSd(updated) } : updated!,
+      window: updated!,
       state_version: Number(verRow?.v ?? 1),
     });
   }
@@ -1027,6 +1040,313 @@ export function createWindowRoutes(deps: RouteDeps) {
       return jsonError(c, 404, 'not_found', `Active group '${groupRes.groupId}' not found`);
     }
     return c.json(payload);
+  });
+
+  // PUT /v1/admin/windows/:pool/:win/cap — manual lock/set fixed cap or unlock back to auto
+  router.put('/v1/admin/windows/:pool/:win/cap', async (c) => {
+    const nowIso = toUtcIso(deps.getNow());
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const poolParsed = PoolIdSchema.safeParse(c.req.param('pool'));
+    const winParsed = WindowTypeSchema.safeParse(c.req.param('win'));
+    if (!poolParsed.success || !winParsed.success) {
+      return jsonError(c, 400, 'bad_request', 'Invalid pool or window');
+    }
+    const poolId = poolParsed.data;
+    const windowType = winParsed.data;
+
+    const bodyParsed = await parseJsonBody(c, UpdateWindowCapInputSchema);
+    if (!bodyParsed.ok) return bodyParsed.response;
+
+    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+    const groupId = groupRes.groupId;
+
+    const calKey = calKvKey(poolId, '7d');
+    const [gRes, win7Res, win5Res, calRes, ledgerRes] = await c.env.DB.batch([
+      c.env.DB.prepare(`SELECT plan_tier FROM groups WHERE group_id = ?`).bind(groupId),
+      c.env.DB.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, '7d'),
+      c.env.DB.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, '5h'),
+      c.env.DB.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, calKey),
+      c.env.DB.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, CYCLE_HISTORY_7D_KEY),
+    ]);
+    const gRow = (gRes?.results?.[0] as { plan_tier?: string } | undefined) ?? null;
+    const win7 = (win7Res?.results?.[0] as QuotaWindowRecord | undefined) ?? null;
+    const win5 = (win5Res?.results?.[0] as QuotaWindowRecord | undefined) ?? null;
+    const targetWin = windowType === '7d' ? win7 : win5;
+    if (!targetWin) {
+      return jsonError(c, 404, 'not_found', `Window ${poolId}/${windowType} not found`);
+    }
+
+    const calRow = (calRes?.results?.[0] as { value_json?: string } | undefined) ?? null;
+    const cal7 = deserializeCalV4State(calRow?.value_json);
+    const planTier = normalizePlanTier(gRow?.plan_tier);
+    const preset7d = TIER_PRESETS[planTier][poolId]['7d'];
+
+    let nextCapUsd: number;
+    let nextCapSource: 'admin_override' | 'auto_median' | 'preset';
+    let sync5hUsd: number | null = null;
+    let nextCal7Json: string | null = null;
+
+    if (bodyParsed.data.mode === 'manual') {
+      nextCapUsd = roundPositiveCapUsd(bodyParsed.data.cap_usd);
+      nextCapSource = 'admin_override';
+      if (windowType === '7d') {
+        if (win5 && win5.cap_source !== 'admin_override') {
+          sync5hUsd = derive5hCapFrom7d(poolId, nextCapUsd);
+        }
+        if (cal7.drop_alert !== null) {
+          nextCal7Json = serializeCalV4State({
+            ...cal7,
+            rev: cal7.rev + 1,
+            drop_alert: null,
+          });
+        }
+      }
+    } else if (windowType === '5h') {
+      const cap7d = win7?.cap_usd ?? preset7d;
+      nextCapUsd = derive5hCapFrom7d(poolId, cap7d);
+      nextCapSource = win7?.cap_source === 'preset' ? 'preset' : 'auto_median';
+    } else {
+      const ledgerEntries = parsePool7dCycleLedger(
+        (ledgerRes?.results?.[0] as { value_json?: string } | undefined)?.value_json,
+      ).pools[poolId];
+      const currentCycleStart =
+        cal7.cycle_start_at ?? win7?.accounting_started_at ?? '9999-12-31T23:59:59Z';
+      const prevFinal = await resolveImmediatePrevFinalizedCap(
+        c.env.DB,
+        groupId,
+        poolId,
+        currentCycleStart,
+        ledgerEntries,
+      );
+      if (cal7.last_sample && cal7.drop_alert === null) {
+        nextCapUsd = roundPositiveCapUsd(cal7.last_sample.implied_cap_usd);
+        nextCapSource = 'auto_median';
+      } else if (prevFinal.capUsd !== null) {
+        nextCapUsd = roundPositiveCapUsd(prevFinal.capUsd);
+        nextCapSource = 'auto_median';
+      } else {
+        nextCapUsd = preset7d;
+        nextCapSource = 'preset';
+      }
+      if (win5 && win5.cap_source !== 'admin_override') {
+        sync5hUsd = derive5hCapFrom7d(poolId, nextCapUsd);
+      }
+    }
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+
+    const winIdx = stmts.length;
+    stmts.push(
+      c.env.DB.prepare(buildWindowCapUpdateSql(sessionGuard.sql, false)).bind(
+        nextCapUsd,
+        nextCapSource,
+        nowIso,
+        groupId,
+        poolId,
+        windowType,
+        ...sessionGuard.binds,
+      ),
+    );
+
+    if (sync5hUsd !== null) {
+      stmts.push(
+        c.env.DB.prepare(buildWindowCapUpdateSql(sessionGuard.sql, true)).bind(
+          sync5hUsd,
+          nextCapSource === 'preset' ? 'preset' : 'auto_median',
+          nowIso,
+          groupId,
+          poolId,
+          '5h',
+          ...sessionGuard.binds,
+        ),
+      );
+    }
+
+    if (nextCal7Json !== null) {
+      stmts.push(
+        c.env.DB.prepare(buildConfigKvUpsertWithGuardSql(sessionGuard.sql)).bind(
+          calKey,
+          nextCal7Json,
+          nowIso,
+          groupId,
+          ...sessionGuard.binds,
+        ),
+      );
+    }
+
+    stmts.push(
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
+        groupId,
+        nowIso,
+        true,
+        sessionGuard.sql,
+        sessionGuard.binds,
+      ),
+      c.env.DB.prepare(
+        `SELECT CAST(value_json AS INTEGER) AS v FROM config_kv WHERE group_id = ? AND key = 'state_version'`,
+      ).bind(groupId),
+      c.env.DB.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, windowType),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    if ((batchRes[winIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 404, 'not_found', `Window ${poolId}/${windowType} not found`);
+    }
+
+    const verRow =
+      (batchRes[batchRes.length - 2]?.results?.[0] as { v?: number } | undefined) ?? undefined;
+    const updated = batchRes[batchRes.length - 1]?.results?.[0] as QuotaWindowRecord | undefined;
+    return c.json({
+      window: updated!,
+      state_version: Number(verRow?.v ?? 1),
+    });
+  });
+
+  // POST /v1/admin/windows/:pool/7d/apply-measured — one-click apply pending measured 7D cap
+  router.post('/v1/admin/windows/:pool/7d/apply-measured', async (c) => {
+    const nowIso = toUtcIso(deps.getNow());
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const poolParsed = PoolIdSchema.safeParse(c.req.param('pool'));
+    if (!poolParsed.success) {
+      return jsonError(c, 400, 'bad_request', 'Invalid pool');
+    }
+    const poolId = poolParsed.data;
+
+    const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, c.req.query('group_id'));
+    if (!groupRes.ok) {
+      return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+    }
+    const groupId = groupRes.groupId;
+
+    const calKey = calKvKey(poolId, '7d');
+    const [win7Res, win5Res, calRes] = await c.env.DB.batch([
+      c.env.DB.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, '7d'),
+      c.env.DB.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, '5h'),
+      c.env.DB.prepare(SQL_Q9_CONFIG_KV_GET).bind(groupId, calKey),
+    ]);
+    const win7 = (win7Res?.results?.[0] as QuotaWindowRecord | undefined) ?? null;
+    const win5 = (win5Res?.results?.[0] as QuotaWindowRecord | undefined) ?? null;
+    if (!win7) {
+      return jsonError(c, 404, 'not_found', `Window ${poolId}/7d not found`);
+    }
+    const cal7 = deserializeCalV4State(
+      (calRes?.results?.[0] as { value_json?: string } | undefined)?.value_json,
+    );
+    const measuredCap = cal7.drop_alert?.measured_cap_usd ?? cal7.last_sample?.implied_cap_usd;
+    const measuredPct = cal7.drop_alert?.p_used_pct ?? cal7.last_sample?.p_used_pct ?? 0;
+    const measuredUsd = cal7.drop_alert?.u_usd ?? cal7.last_sample?.u_usd ?? 0;
+    if (!measuredCap || !Number.isFinite(measuredCap) || measuredCap <= 0) {
+      return jsonError(c, 400, 'bad_request', 'No measured calibration sample available to apply');
+    }
+
+    const appliedCap = roundPositiveCapUsd(measuredCap);
+    const nextStep = Math.max(cal7.last_calibrated_step, milestoneStepForPct(measuredPct));
+    const nextCal7Json = serializeCalV4State({
+      ...cal7,
+      rev: cal7.rev + 1,
+      last_calibrated_step: nextStep,
+      drop_alert: null,
+    });
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const stmts: D1PreparedStatement[] = [];
+    if (sessionVerify) stmts.push(sessionVerify);
+
+    const winIdx = stmts.length;
+    stmts.push(
+      c.env.DB.prepare(buildWindowCapUpdateSql(sessionGuard.sql, false)).bind(
+        appliedCap,
+        'auto_median',
+        nowIso,
+        groupId,
+        poolId,
+        '7d',
+        ...sessionGuard.binds,
+      ),
+    );
+
+    if (win5 && win5.cap_source !== 'admin_override') {
+      stmts.push(
+        c.env.DB.prepare(buildWindowCapUpdateSql(sessionGuard.sql, true)).bind(
+          derive5hCapFrom7d(poolId, appliedCap),
+          'auto_median',
+          nowIso,
+          groupId,
+          poolId,
+          '5h',
+          ...sessionGuard.binds,
+        ),
+      );
+    }
+
+    const cycleStart = cal7.cycle_start_at ?? win7.accounting_started_at;
+    if (cycleStart) {
+      stmts.push(
+        c.env.DB.prepare(buildApplyMeasuredCapCycleSql(sessionGuard.sql)).bind(
+          appliedCap,
+          measuredUsd,
+          measuredPct,
+          nowIso,
+          groupId,
+          poolId,
+          cycleStart,
+          ...sessionGuard.binds,
+        ),
+      );
+    }
+
+    stmts.push(
+      c.env.DB.prepare(buildConfigKvUpsertWithGuardSql(sessionGuard.sql)).bind(
+        calKey,
+        nextCal7Json,
+        nowIso,
+        groupId,
+        ...sessionGuard.binds,
+      ),
+      ...buildBumpStateVersionStatements(
+        c.env.DB,
+        groupId,
+        nowIso,
+        true,
+        sessionGuard.sql,
+        sessionGuard.binds,
+      ),
+      c.env.DB.prepare(
+        `SELECT CAST(value_json AS INTEGER) AS v FROM config_kv WHERE group_id = ? AND key = 'state_version'`,
+      ).bind(groupId),
+      c.env.DB.prepare(SQL_Q8_QUOTA_WINDOW_SINGLE).bind(groupId, poolId, '7d'),
+    );
+
+    const batchRes = await c.env.DB.batch(stmts);
+    if (sessionVerify && (batchRes[0]?.meta?.changes ?? 0) === 0) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    if ((batchRes[winIdx]?.meta?.changes ?? 0) === 0) {
+      return jsonError(c, 404, 'not_found', `Window ${poolId}/7d not found`);
+    }
+
+    const verRow =
+      (batchRes[batchRes.length - 2]?.results?.[0] as { v?: number } | undefined) ?? undefined;
+    const updated = batchRes[batchRes.length - 1]?.results?.[0] as QuotaWindowRecord | undefined;
+    return c.json({
+      window: updated!,
+      state_version: Number(verRow?.v ?? 1),
+    });
   });
 
   const windowActions = {
