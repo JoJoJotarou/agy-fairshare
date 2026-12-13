@@ -4,6 +4,23 @@ All notable changes to `agy-fairshare` will be documented in this file.
 
 ## [Unreleased]
 
+## [v0.1.0-beta.3] - 2026-12-13
+
+### Calibration v4 (Quiet-Median Milestones & Linked 5H Caps)
+
+- **7D Quiet-Median 15%-Milestone Calibration (`cal4:*`)**: Replaced v3's 10-minute Bayesian micro-slice fusion, online `rel_sd` variance, and independent 5H learner (`apps/server/src/calEstimator.ts`, `apps/server/src/calibration.ts`) with a transparent direct-division model:
+  - Per-device anchor snapshots are aggregated via cross-device median (immune to single-device offset/ping-pong, with `≥ 2.0pp` spread diagnostics and zero dependence on the family manager's machine).
+  - Evaluates clean `(P, U)` at `15% → 30% → 45% → 60% → 75% → 90%` milestones (and same-device `ΔP` differentials during mid-week initial cycles) only after `≥ 30m` group quiet time, `≥ 2` quiet-window samples (median-smoothed against `0.4–0.8pp` replica jitter, waiting out `> 1.0pp` reservation-refund rebounds), and online collector flush alignment (`>= 0.1.0-beta.2`).
+  - Protects against missed-collector cap collapse via a `> 15%` downward plunge confirmation gate (`POST /v1/admin/windows/:pool/7d/apply-measured`) and an emergency physical floor rescue preventing `cap_usd < u_total_usd` member lockout; immediately finalizes closing cycles into `cap_cycles` on rollover.
+- **Linked 5H Caps & Manual Override**: 5H caps now derive automatically from 7D (`Gemini 1/4`, `3P 1/2`) unless manually locked via `PUT /v1/admin/windows/:pool/:win/cap`; fixed spurious 5H rollovers caused by idle `100%` sliding `reset_at` windows (`apps/server/src/cycleHistory.ts`) and added lazy cron cleanup for legacy `cal3:*` and `cycle_history_5h` keys.
+- **Simplified Admin Calibration UI (`apps/web`)**: Updated `WindowCapsCard`, `CalibrationWindowPanel`, and `CalibrationChart` with plain-language `U ÷ P` formulas, `15%–90%` milestone progress, multi-device spread warnings, `> 15%` plunge confirmation banners, manual lock/auto controls, and compact linked 5H controls; removed superseded v3 calibration diagram assets under `docs/assets/` and synced [`docs/CALIBRATION.md`](./docs/CALIBRATION.md) and [`docs/DESIGN.md`](./docs/DESIGN.md).
+
+### Collector: Full T3 Code Deployment Mode Support
+
+- **Multi-Home & `T3CODE_HOME` Discovery**: Added `T3CODE_HOME` auto-discovery, `extra_homes` config support (`collector/internal/config/config.go`), collision-free `t3:<hash8>:<instance>` root IDs for extra homes, and repeatable `enroll --t3-home <path>` flags.
+- **Custom T3 Home Hook Attribution Fix**: Reordered `collector/internal/cli/hook.go` matching so custom `T3CODE_HOME` paths containing `/providers/antigravity/.../antigravity-acp/` are never misclassified as `antigravity-app`.
+- **WSL / Remote Client / Linked Environments Diagnostics**: `doctor` and `enroll` now inspect T3 `desktop-settings.json` / `settings.json` (`wslBackendEnabled`, `wslMode`, `wslOnly`, `wslDistro`, `localEnvironmentEnabled`, `linkedEnvironmentsEnabled`) and emit actionable guidance when the backend runs inside WSL or on remote servers, while redacting custom `extra_homes` paths in `doctor --redact`; documented all 5 T3 modes in [`docs/ACCOUNT_ATTRIBUTION.md`](./docs/ACCOUNT_ATTRIBUTION.md).
+
 ## [v0.1.0-beta.2] - 2026-12-12
 
 ### Calibration v3
