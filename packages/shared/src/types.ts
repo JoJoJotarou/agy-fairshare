@@ -282,12 +282,18 @@ export interface TokenStats {
   output_tokens: number;
 }
 
+export interface RemainingSeriesPoint {
+  at: string;
+  pct: number;
+}
+
 export interface WindowSnapshot {
   idle: boolean;
   awaiting_new_cycle?: boolean;
   cap_usd: number;
   cap_source: CapSource;
   official_remaining_pct: number | null;
+  recent_remaining_series?: RemainingSeriesPoint[];
   logged_group_used_pct: number;
   unexplained_pct: number | null;
   pre_trust_gap_pct?: number | null;

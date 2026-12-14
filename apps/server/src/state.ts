@@ -1,4 +1,9 @@
-import { computeGapBreakdown, computeGroupReadyAt } from './calEstimator.js';
+import {
+  computeGapBreakdown,
+  computeGroupReadyAt,
+  deserializeCalV4State,
+  type CalV4State,
+} from './calEstimator.js';
 import type { CapCycleDbRow } from './calibration.js';
 import {
   buildCalendar7dTimeline,
@@ -15,6 +20,7 @@ import {
 } from './cycleHistory.js';
 import {
   SQL_CAP_CYCLES_LATEST_ONE,
+  SQL_CONFIG_KV_CAL4_ALL,
   SQL_CONFIG_KV_INVALIDATE_ALL_CACHES,
   SQL_CONFIG_KV_INVALIDATE_STATE_AND_7D,
   SQL_CONFIG_KV_KEY_AND_STATE_VERSION,
@@ -67,11 +73,49 @@ import type {
   PoolId,
   PoolSnapshot,
   QuotaWindowRecord,
+  RemainingSeriesPoint,
   TokenStats,
   WindowSnapshot,
 } from './types.js';
 
-export const STATE_CACHE_ADMIN_LOOKUP_VERSION = 5;
+export const STATE_CACHE_ADMIN_LOOKUP_VERSION = 6;
+
+function extractRecentRemainingSeries(
+  calState: CalV4State | undefined,
+  timing: ReturnType<typeof computeWindowEffectiveTiming>,
+): RemainingSeriesPoint[] | undefined {
+  if (!calState || !timing.activeWindow || !timing.resetAtIso) return undefined;
+  const ring = calState.median_ring;
+  if (!Array.isArray(ring) || ring.length < 2) return undefined;
+  if (calState.cycle_end_at) {
+    const calEndMs = parseUtcMs(calState.cycle_end_at);
+    const resetMs = parseUtcMs(timing.resetAtIso);
+    if (
+      Number.isFinite(calEndMs) &&
+      Number.isFinite(resetMs) &&
+      Math.abs(calEndMs - resetMs) > 60_000
+    ) {
+      return undefined;
+    }
+  }
+  const cycleStartMs = calState.cycle_start_at ? parseUtcMs(calState.cycle_start_at) : null;
+  const pts = ring
+    .filter(
+      (p) =>
+        Number.isFinite(p.observed_at_ms) &&
+        Number.isFinite(p.remaining_pct) &&
+        (cycleStartMs === null ||
+          !Number.isFinite(cycleStartMs) ||
+          p.observed_at_ms >= cycleStartMs - 60_000),
+    )
+    .slice()
+    .sort((a, b) => a.observed_at_ms - b.observed_at_ms)
+    .map((p) => ({
+      at: toUtcIso(p.observed_at_ms),
+      pct: round2(Math.max(0, Math.min(100, p.remaining_pct))),
+    }));
+  return pts.length >= 2 ? pts : undefined;
+}
 
 export interface CachedGroupState {
   schema_version: string;
@@ -431,6 +475,7 @@ export async function getOrComputeGroupState(
         db.prepare(SQL_CAP_CYCLES_LATEST_ONE).bind(groupId, 'gemini', '7d'),
         db.prepare(SQL_CAP_CYCLES_LATEST_ONE).bind(groupId, '3p', '5h'),
         db.prepare(SQL_CAP_CYCLES_LATEST_ONE).bind(groupId, '3p', '7d'),
+        db.prepare(SQL_CONFIG_KV_CAL4_ALL).bind(groupId),
       ]),
     ]);
 
@@ -442,11 +487,19 @@ export async function getOrComputeGroupState(
     }
 
     const latestCycleMap = new Map<string, CapCycleDbRow>();
-    for (const res of liveCyclesBatch) {
-      const row = res?.results?.[0] as CapCycleDbRow | undefined;
+    for (let i = 0; i < 4; i += 1) {
+      const row = liveCyclesBatch[i]?.results?.[0] as CapCycleDbRow | undefined;
       if (row) {
         latestCycleMap.set(`${row.pool_id}:${row.window_type}`, row);
       }
+    }
+    const calStateMap = new Map<string, CalV4State>();
+    const calKvRows = (liveCyclesBatch[4]?.results ?? []) as Array<{
+      key: string;
+      value_json: string;
+    }>;
+    for (const row of calKvRows) {
+      calStateMap.set(row.key, deserializeCalV4State(row.value_json));
     }
 
     const ready = computeGroupReadyAt(
@@ -700,6 +753,8 @@ export async function getOrComputeGroupState(
         computeWindowGaps('7d', w7, t7, alloc.unexp7),
         computeWindowGaps('5h', w5, t5, alloc.unexp5),
       ]);
+      const recentSeries7d = extractRecentRemainingSeries(calStateMap.get(`cal4:${poolId}:7d`), t7);
+      const recentSeries5h = extractRecentRemainingSeries(calStateMap.get(`cal4:${poolId}:5h`), t5);
 
       for (const m of members) {
         const uid = m.user_id;
@@ -712,6 +767,7 @@ export async function getOrComputeGroupState(
           cap_source: w7.cap_source,
           official_remaining_pct:
             t7.officialRemainingPct !== null ? round2(t7.officialRemainingPct) : null,
+          ...(recentSeries7d ? { recent_remaining_series: recentSeries7d } : {}),
           logged_group_used_pct: round2(loggedGroupUsed7dPct),
           unexplained_pct: gaps7d.unexplained_pct,
           pre_trust_gap_pct: gaps7d.pre_trust_gap_pct,
@@ -740,6 +796,7 @@ export async function getOrComputeGroupState(
           cap_source: w5.cap_source,
           official_remaining_pct:
             t5.officialRemainingPct !== null ? round2(t5.officialRemainingPct) : null,
+          ...(recentSeries5h ? { recent_remaining_series: recentSeries5h } : {}),
           logged_group_used_pct: round2(loggedGroupUsed5hPct),
           unexplained_pct: gaps5h.unexplained_pct,
           pre_trust_gap_pct: gaps5h.pre_trust_gap_pct,

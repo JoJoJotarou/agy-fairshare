@@ -62,6 +62,7 @@
 - **文档与设计**：
   - 协作规范与 PR 自检：[CONTRIBUTING.md](./CONTRIBUTING.md)
   - 完整系统与算法设计：[docs/DESIGN.md](./docs/DESIGN.md)
+  - 外部平台线上实测行为基线（配额预扣退还、滚动周期、日志覆盖等）：[docs/OBSERVED_PLATFORM_BEHAVIORS.md](./docs/OBSERVED_PLATFORM_BEHAVIORS.md)
   - 4 端零日志账号归属原理：[docs/ACCOUNT_ATTRIBUTION.md](./docs/ACCOUNT_ATTRIBUTION.md)
   - 部署与运维手册：[docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md)
 - **单一契约源**：

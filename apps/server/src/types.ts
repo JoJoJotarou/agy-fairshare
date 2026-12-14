@@ -79,6 +79,7 @@ export type {
   RecentEventItem,
   RecentEventsResponse,
   RemainingReason,
+  RemainingSeriesPoint,
   ShareEntryInput,
   ShareMode,
   TelegramNotifierConfig,

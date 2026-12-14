@@ -932,6 +932,30 @@ describe('7D Cycle Ledger, Zero-Overlap Breakdown, and Self-Service Profile/Pref
       '2026-12-21T02:07:13Z',
       '2026-12-14T02:10:58Z',
     );
+    // Second sample in new cycle -> dashboard exposes recent_remaining_series from cal4 median_ring
+    h.setNowMs(Date.parse('2026-12-14T02:20:00Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      96.5,
+      '2026-12-21T02:07:13Z',
+      '2026-12-14T02:19:50Z',
+    );
+    const rolledDash = (await (
+      await h.req('/v1/dashboard?group_id=home-ultra', { bearer: ADMIN_TOKEN })
+    ).json()) as {
+      state: {
+        pools: {
+          gemini: {
+            w7d: { recent_remaining_series?: Array<{ at: string; pct: number }> };
+          };
+        };
+      };
+    };
+    expect(rolledDash.state.pools.gemini.w7d.recent_remaining_series).toEqual([
+      { at: '2026-12-14T02:10:58Z', pct: 99 },
+      { at: '2026-12-14T02:19:50Z', pct: 96.5 },
+    ]);
 
     const remainingOrphan = h.db.sqlite
       .prepare(

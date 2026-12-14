@@ -714,9 +714,10 @@ describe('Web Pure Logic Helpers', () => {
       tone: 'danger',
     });
 
-    // Pool squeezed: fair share = $120 (20% of $600), remaining = $30 -> 25.0% left, barFillPct = 75
+    // Material pool constraint (>= 10pp cut, even if pool >= 30%): fair share = $120 (20% of $600), remaining = $30 -> 25.0% left
     const squeezed = makeSnapshot({
       cap_usd: 600,
+      official_remaining_pct: 40,
       user_fair_share_pct: 20,
       user_share_progress_pct: 10,
       user_remaining_quota_usd: 30,
@@ -732,14 +733,45 @@ describe('Web Pure Logic Helpers', () => {
       usedPct: 10,
       barFillPct: 75,
     });
-    expect(rowStatusLabel(tZh, squeezed.status, squeezed.remaining_reason)).toEqual({
-      text: '受全池收紧',
-      tone: 'warn',
+    // Row status no longer introduces a separate "受全池收紧" warning badge when non-zero,
+    // but switches to danger "全池耗尽" when remaining is clamped to $0.
+    expect(rowStatusLabel(tZh, squeezed.status, squeezed.remaining_reason, false)).toEqual({
+      text: '正常',
+      tone: 'muted',
+    });
+    expect(rowStatusLabel(tZh, squeezed.status, squeezed.remaining_reason, true)).toEqual({
+      text: '全池耗尽',
+      tone: 'danger',
+    });
+    expect(rowStatusLabel(tEn, squeezed.status, squeezed.remaining_reason, true)).toEqual({
+      text: 'Pool empty',
+      tone: 'danger',
     });
 
-    // Partial pool squeezed with tiny positive remaining ($0.35): stays non-zero (amber), not red $0
+    // High-headroom pool (> 90%) with small gap: stays normal headline without false squeeze
+    const earlyGap = makeSnapshot({
+      cap_usd: 2400,
+      official_remaining_pct: 95.8,
+      user_fair_share_pct: 33.33,
+      user_share_progress_pct: 1.5,
+      user_remaining_quota_usd: 775,
+      remaining_reason: 'pool_squeezed',
+      status: 'OK',
+    });
+    expect(formatShareHeadline(tZh, earlyGap)).toEqual({
+      text: '还剩 98.5%',
+      compactUsedText: '个人已用 1.5%',
+      isOver: false,
+      isPaused: false,
+      isConstrainedZero: false,
+      usedPct: 1.5,
+      barFillPct: 1.5,
+    });
+
+    // Partial pool squeezed with tiny positive remaining ($0.35) when pool is low -> stays non-zero, not red $0
     const squeezedTiny1 = makeSnapshot({
       cap_usd: 2400,
+      official_remaining_pct: 5,
       user_fair_share_pct: 33.33,
       user_share_progress_pct: 40,
       user_remaining_quota_usd: 0.35,
@@ -752,6 +784,7 @@ describe('Web Pure Logic Helpers', () => {
 
     const squeezedTiny2 = makeSnapshot({
       cap_usd: 1000,
+      official_remaining_pct: 5,
       user_fair_share_pct: 20,
       user_share_progress_pct: 40,
       user_remaining_quota_usd: 0.35,

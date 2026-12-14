@@ -3,6 +3,8 @@ import {
   CAL_DROP_CONFIRM_THRESHOLD_PCT,
   CAL_MILESTONE_STEP_PCT,
   CAL_QUIET_GAP_MINUTES,
+  compareCliVersions,
+  MIN_SUPPORTED_CLI_VERSION,
   WINDOW_5H_TO_7D_RATIO,
 } from '@agy-fairshare/shared';
 import { parseUtcMs, roundPositiveCapUsd, toUtcIso } from './defaults.js';
@@ -244,26 +246,8 @@ export function bucketCapPointAt(ms: number): string {
  * Legacy v0.1.0-beta.1 devices only advance `logs_flushed_until` on usage uploads.
  */
 export function hasIdleHeartbeatSupport(agentVersion: string | null | undefined): boolean {
-  if (!agentVersion) return false;
-  const trimmed = agentVersion.trim().replace(/^v/i, '');
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(trimmed);
-  if (!match) return false;
-  const major = Number(match[1]);
-  const minor = Number(match[2]);
-  const patch = Number(match[3]);
-  const pre = match[4] ?? null;
-
-  if (major > 0) return true;
-  if (minor > 1) return true;
-  if (minor < 1) return false;
-  if (patch > 0) return true;
-  if (pre === null) return true;
-  const betaMatch = /^beta\.(\d+)$/i.exec(pre);
-  if (betaMatch) {
-    return Number(betaMatch[1]) >= 2;
-  }
-  if (/^rc\./i.test(pre)) return true;
-  return false;
+  const cmp = compareCliVersions(agentVersion, MIN_SUPPORTED_CLI_VERSION);
+  return cmp !== null && cmp >= 0;
 }
 
 /**

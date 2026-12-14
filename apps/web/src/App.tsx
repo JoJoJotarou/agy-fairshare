@@ -527,12 +527,13 @@ function AppShellContent({
           }
         : ws.me;
   const currentUserId = adminMember?.user_id ?? (!ws.isOperator ? (ws.me?.user_id ?? null) : null);
-  const operatorMyActiveDeviceCount =
+  const operatorMyActiveDevices =
     ws.isOperator && adminMember && adminOverview && adminMember.status === 'active'
       ? adminOverview.devices.filter(
           (d) => d.user_id === adminMember.user_id && d.status === 'active',
-        ).length
+        )
       : null;
+  const operatorMyActiveDeviceCount = operatorMyActiveDevices?.length ?? null;
 
   const routeViewKey =
     ws.tab === 'settings'
@@ -672,6 +673,11 @@ function AppShellContent({
                             : ws.myDevicesQ.data !== undefined
                               ? activeMyDeviceCount
                               : null
+                        }
+                        myActiveDevices={
+                          ws.isOperator
+                            ? (operatorMyActiveDevices ?? [])
+                            : myDevices.filter((d) => d.status === 'active')
                         }
                         myGoogleEmail={
                           ws.isOperator

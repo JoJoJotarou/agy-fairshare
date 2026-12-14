@@ -45,6 +45,7 @@ import {
   SQL_CAP_CYCLES_RECENT,
   SQL_CAP_CYCLES_SINGLE,
   SQL_CAP_POINTS_FOR_CYCLE,
+  SQL_CONFIG_KV_CAL4_ALL,
   SQL_CONFIG_KV_CAL4_RANGE,
   SQL_CONFIG_KV_CYCLE_HISTORY_7D,
   SQL_CONFIG_KV_INVALIDATE_ALL_CACHES,
@@ -1228,6 +1229,11 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           name: 'DELETE_UNFINALIZED_CAP_CYCLE',
           sql: buildCapCycleDeleteUnfinalizedWithGuardSql(''),
           binds: ['grp-alpha', 'gemini', '2026-12-07T00:00:00Z'],
+        },
+        {
+          name: 'CONFIG_KV_CAL4_ALL',
+          sql: SQL_CONFIG_KV_CAL4_ALL,
+          binds: ['grp-alpha'],
         },
         {
           name: 'GLOBAL_KV_DELETE',

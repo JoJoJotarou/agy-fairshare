@@ -7,13 +7,17 @@ import {
   formatOverviewWindowSpan,
   isOverviewWindowSyncing,
   resolveOverviewWindowForPool,
+  summarizeOutdatedCliDevices,
 } from '@/components/overview/overviewHelpers';
 import {
   AdminOnboardingCard,
+  CliUpgradeBanner,
   MemberOnboardingBanner,
   OverviewSkeleton,
   readDismissed,
+  readDismissedCliUpgradeVersion,
   writeDismissed,
+  writeDismissedCliUpgradeVersion,
 } from '@/components/overview/OverviewOnboarding';
 import { PoolWindowSwitcher } from '@/components/overview/PoolWindowSwitcher';
 import { EmptyStateCard } from '@/components/shared/AppPrimitives';
@@ -23,7 +27,7 @@ import { useNowTick } from '@/hooks/useHubData';
 import { useOptionalUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
-import type { DashboardResponse, PoolId, WindowType } from '@/types';
+import type { DashboardResponse, DeviceRecord, PoolId, WindowType } from '@/types';
 import { formatCountdown } from '@/utils';
 
 export interface OverviewViewProps {
@@ -33,6 +37,7 @@ export interface OverviewViewProps {
   currentUserId?: string | null;
   activeDeviceCount?: number;
   myActiveDeviceCount?: number | null;
+  myActiveDevices?: DeviceRecord[];
   myGoogleEmail?: string | null;
   onNavigateManageMembers?: () => void;
   onNavigateManageDevices?: () => void;
@@ -47,6 +52,7 @@ export function OverviewView({
   currentUserId,
   activeDeviceCount,
   myActiveDeviceCount,
+  myActiveDevices = [],
   myGoogleEmail,
   onNavigateManageMembers,
   onNavigateManageDevices,
@@ -60,6 +66,9 @@ export function OverviewView({
   });
   const [dismissedAdminKey, setDismissedAdminKey] = useState<string | null>(null);
   const [dismissedMemberKey, setDismissedMemberKey] = useState<string | null>(null);
+  const [dismissedCliVersion, setDismissedCliVersion] = useState<string | null>(() =>
+    readDismissedCliUpgradeVersion(),
+  );
   const nowMs = useNowTick();
   const { locale, t } = useI18n();
   const effectiveTimezone = useOptionalUserPreferences()?.effectiveTimezone;
@@ -126,6 +135,12 @@ export function OverviewView({
     !isAdminDismissed;
   const showMemberZeroState =
     !showAdminZeroState && myActiveDeviceCount === 0 && !isMemberDismissed;
+  const outdatedCliSummary = summarizeOutdatedCliDevices(myActiveDevices);
+  const showCliUpgradeBanner =
+    !showAdminZeroState &&
+    !showMemberZeroState &&
+    outdatedCliSummary !== null &&
+    dismissedCliVersion !== outdatedCliSummary.targetVersion;
 
   const activeWindowSpan = formatOverviewWindowSpan(activeSnap, win, effectiveTimezone);
   const windowGroups = [
@@ -272,6 +287,16 @@ export function OverviewView({
           onDismiss={() => {
             writeDismissed(memberDismissKey);
             setDismissedMemberKey(memberDismissKey);
+          }}
+        />
+      )}
+
+      {showCliUpgradeBanner && outdatedCliSummary && (
+        <CliUpgradeBanner
+          summary={outdatedCliSummary}
+          onDismiss={() => {
+            writeDismissedCliUpgradeVersion(outdatedCliSummary.targetVersion);
+            setDismissedCliVersion(outdatedCliSummary.targetVersion);
           }}
         />
       )}

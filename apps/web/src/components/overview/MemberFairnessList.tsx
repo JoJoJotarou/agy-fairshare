@@ -67,20 +67,21 @@ export function MemberFairnessList({
           const scale = Math.max(55, snap.user_fair_share_pct * 1.65, snap.user_pool_pct * 1.12);
           const fillW = Math.min(100, (snap.user_pool_pct / scale) * 100);
           const fairX = Math.min(96, (snap.user_fair_share_pct / scale) * 100);
+          const isPoolExhausted =
+            snap.remaining_reason === 'pool_squeezed' && snap.user_remaining_quota_usd <= 1e-6;
           const fillColor =
             snap.status === 'OVER_100' ||
             snap.status === 'OVER_REPEAT' ||
-            snap.remaining_reason === 'personal_7d_exhausted'
+            snap.remaining_reason === 'personal_7d_exhausted' ||
+            isPoolExhausted
               ? 'var(--destructive)'
               : snap.remaining_reason === 'tail_borrow'
                 ? 'var(--tail)'
-                : snap.status === 'WARN_80' ||
-                    snap.status === 'WARN_95' ||
-                    snap.remaining_reason === 'pool_squeezed'
+                : snap.status === 'WARN_80' || snap.status === 'WARN_95'
                   ? 'var(--warning)'
                   : 'var(--foreground)';
 
-          const st = rowStatusLabel(t, snap.status, snap.remaining_reason);
+          const st = rowStatusLabel(t, snap.status, snap.remaining_reason, isPoolExhausted);
           const isRowPaused =
             snap.remaining_reason === 'paused_or_zero_weight' || snap.status === 'N_A';
           const tok = snap.tokens ?? ZERO_TOKENS;

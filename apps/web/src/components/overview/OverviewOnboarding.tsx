@@ -1,6 +1,35 @@
-import { X } from 'lucide-react';
+import { Check, Copy, X } from 'lucide-react';
+import { useState } from 'react';
+import {
+  CLI_INSTALL_CMD_POSIX,
+  CLI_INSTALL_CMD_WINDOWS,
+  type OutdatedCliSummary,
+} from '@/components/overview/overviewHelpers';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/i18n';
+import { copyText } from '@/utils';
+
+const CLI_UPGRADE_DISMISS_STORAGE_KEY = 'fs_cli_upgrade_dismissed_v';
+
+export function readDismissedCliUpgradeVersion(): string | null {
+  try {
+    return typeof localStorage !== 'undefined'
+      ? localStorage.getItem(CLI_UPGRADE_DISMISS_STORAGE_KEY)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeDismissedCliUpgradeVersion(version: string) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CLI_UPGRADE_DISMISS_STORAGE_KEY, version);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function readDismissed(key: string): boolean {
   try {
@@ -195,6 +224,114 @@ export function MemberOnboardingBanner({
           variant="ghost"
           size="icon-xs"
           aria-label={t('overview.memberBanner.dismissAria')}
+          onClick={onDismiss}
+        >
+          <X className="size-3.5" />
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export function CliUpgradeBanner({
+  summary,
+  onDismiss,
+}: {
+  summary: OutdatedCliSummary;
+  onDismiss: () => void;
+}) {
+  const { t } = useI18n();
+  const [copiedOs, setCopiedOs] = useState<'posix' | 'windows' | null>(null);
+
+  async function handleCopy(kind: 'posix' | 'windows') {
+    const cmd = kind === 'windows' ? CLI_INSTALL_CMD_WINDOWS : CLI_INSTALL_CMD_POSIX;
+    const ok = await copyText(cmd);
+    if (!ok) return;
+    setCopiedOs(kind);
+    window.setTimeout(() => {
+      setCopiedOs((cur) => (cur === kind ? null : cur));
+    }, 2000);
+  }
+
+  const title = t(
+    summary.worstStatus === 'legacy'
+      ? 'overview.cliUpgrade.legacyTitle'
+      : 'overview.cliUpgrade.outdatedTitle',
+    {
+      current: summary.lowestVersion,
+      target: summary.targetVersion,
+    },
+  );
+  const body = t(
+    summary.worstStatus === 'legacy'
+      ? 'overview.cliUpgrade.legacyBody'
+      : 'overview.cliUpgrade.outdatedBody',
+  );
+
+  return (
+    <div
+      className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-card px-4 py-3"
+      role="region"
+      aria-label={t('overview.cliUpgrade.aria')}
+    >
+      <div className="flex min-w-0 flex-col gap-0.5 text-sm">
+        <div className="flex items-center gap-2 font-medium text-foreground">
+          <span
+            className={
+              summary.worstStatus === 'legacy'
+                ? 'size-2 shrink-0 rounded-full bg-warning'
+                : 'size-2 shrink-0 rounded-full bg-info'
+            }
+            aria-hidden="true"
+          />
+          <span>{title}</span>
+        </div>
+        <p className="text-xs text-muted-foreground">{body}</p>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {(summary.hasPosix || !summary.hasWindows) && (
+          <Button
+            type="button"
+            variant="secondary"
+            size="xs"
+            onClick={() => void handleCopy('posix')}
+          >
+            {copiedOs === 'posix' ? (
+              <Check className="size-3.5 text-success" aria-hidden="true" />
+            ) : (
+              <Copy className="size-3.5" aria-hidden="true" />
+            )}
+            <span>
+              {copiedOs === 'posix'
+                ? t('overview.cliUpgrade.copied')
+                : t('overview.cliUpgrade.copyMac')}
+            </span>
+          </Button>
+        )}
+        {summary.hasWindows && (
+          <Button
+            type="button"
+            variant="secondary"
+            size="xs"
+            onClick={() => void handleCopy('windows')}
+          >
+            {copiedOs === 'windows' ? (
+              <Check className="size-3.5 text-success" aria-hidden="true" />
+            ) : (
+              <Copy className="size-3.5" aria-hidden="true" />
+            )}
+            <span>
+              {copiedOs === 'windows'
+                ? t('overview.cliUpgrade.copied')
+                : t('overview.cliUpgrade.copyWin')}
+            </span>
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={t('overview.cliUpgrade.dismissAria')}
           onClick={onDismiss}
         >
           <X className="size-3.5" />

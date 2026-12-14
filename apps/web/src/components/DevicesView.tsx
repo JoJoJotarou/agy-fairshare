@@ -1,7 +1,9 @@
+import { getCliVersionStatus, RECOMMENDED_CLI_VERSION } from '@agy-fairshare/shared';
 import { Laptop, Pencil, Unlink } from 'lucide-react';
 import { type FormEvent, useId, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
 import { EnrollCommandModal } from '@/components/GuideAndEnrollModals';
+import { getCliUpgradeCommand } from '@/components/overview/overviewHelpers';
 import {
   ActionIconButton,
   ConfirmDialog,
@@ -22,12 +24,13 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useNowTick } from '@/hooks/useHubData';
 import { useOptionalUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n } from '@/i18n';
 import { formatMonthDayTimeInTimeZone } from '@/lib/timezone';
 import type { DeviceRecord, MemberRecord } from '@/types';
-import { formatRelativeTime } from '@/utils';
+import { copyText, formatRelativeTime } from '@/utils';
 
 interface DevicesViewProps {
   mode: 'admin' | 'member';
@@ -283,9 +286,79 @@ export function DevicesView({
                         </td>
                       )}
                       <td className="px-3 py-2.5">
-                        <span className="mono text-xs text-muted-foreground">
-                          {d.os} · v{d.agent_version}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="mono text-xs text-muted-foreground">
+                            {d.os} · v{d.agent_version}
+                          </span>
+                          {d.status === 'active' &&
+                            (() => {
+                              const cliStatus = getCliVersionStatus(d.agent_version);
+                              if (cliStatus === 'current') return null;
+                              const badgeLabel = t(
+                                cliStatus === 'legacy'
+                                  ? 'devices.cliLegacyBadge'
+                                  : 'devices.cliOutdatedBadge',
+                              );
+                              const badgeVariant = cliStatus === 'legacy' ? 'warning' : 'muted';
+                              if (mode === 'member') {
+                                return (
+                                  <Tooltip>
+                                    <TooltipTrigger
+                                      render={
+                                        <Button
+                                          type="button"
+                                          variant={
+                                            cliStatus === 'legacy' ? 'warning-pill' : 'secondary'
+                                          }
+                                          size="badge-xs"
+                                          onClick={async () => {
+                                            const ok = await copyText(getCliUpgradeCommand(d.os));
+                                            if (ok) {
+                                              notify(
+                                                t('devices.cliUpgradeCopied', {
+                                                  target: RECOMMENDED_CLI_VERSION,
+                                                }),
+                                              );
+                                            }
+                                          }}
+                                        />
+                                      }
+                                    >
+                                      {badgeLabel}
+                                    </TooltipTrigger>
+                                    <TooltipContent>
+                                      {t('devices.cliUpgradeTip', {
+                                        current: d.agent_version.replace(/^v/i, ''),
+                                        target: RECOMMENDED_CLI_VERSION,
+                                      })}
+                                    </TooltipContent>
+                                  </Tooltip>
+                                );
+                              }
+                              return (
+                                <Tooltip>
+                                  <TooltipTrigger
+                                    render={
+                                      <span
+                                        tabIndex={0}
+                                        className="inline-flex rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                                      />
+                                    }
+                                  >
+                                    <Badge variant={badgeVariant} size="xs">
+                                      {badgeLabel}
+                                    </Badge>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    {t('devices.cliUpgradeTipReadonly', {
+                                      current: d.agent_version.replace(/^v/i, ''),
+                                      target: RECOMMENDED_CLI_VERSION,
+                                    })}
+                                  </TooltipContent>
+                                </Tooltip>
+                              );
+                            })()}
+                        </div>
                       </td>
                       <td className="tnum px-3 py-2.5 whitespace-nowrap">
                         <div className="text-sm font-medium text-foreground">

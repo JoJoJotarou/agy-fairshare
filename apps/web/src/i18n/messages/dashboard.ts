@@ -77,6 +77,25 @@ export const dashboardZh = {
   'overview.hero.notePoolSqueezed5h': '受 7D 可用余量限制，当前 5H 额度同步收紧。',
   'overview.hero.notePoolSqueezed5hUncertain':
     '受 7D 余量限制（含尚未同步或接入前差额），5H 同步收紧。',
+  'overview.hero.notePoolConstrained': '全池剩余不足，当前最多可用约 {usd}。',
+
+  // Overview — 7D weekly pace advisory
+  'overview.pace.dailyBudget': '剩余 {days} 天 · 日均可用约 {pct}%（{usd}/天）',
+  'overview.pace.finalDay': '最后 {hours} 小时 · 剩余约 {pct}%（{usd}）',
+  'overview.pace.finalMinutes': '即将重置 · 剩余约 {pct}%（{usd}）',
+  'overview.pace.fast': '偏快',
+  'overview.pace.steady': '稳健',
+  'overview.pace.surplus': '充裕',
+
+  // Overview — waterline sparkline
+  'overview.sparkline.aria': '查看近期全池水位走势（{min}% – {max}%）',
+  'overview.sparkline.title': '近期官方水位走势 · {win}',
+  'overview.sparkline.range': '区间 {min}% – {max}%',
+  'overview.sparkline.samples': '{count} 次采样',
+  'overview.sparkline.reboundNote': '较近期低点回升 +{pp}%，属官方预扣分批退还。',
+  'overview.sparkline.start': '起',
+  'overview.sparkline.low': '低',
+  'overview.sparkline.now': '现',
 
   // Overview — official pool card
   'overview.hero.groupPoolTitle': '全池水位 · {win}',
@@ -92,11 +111,15 @@ export const dashboardZh = {
   'overview.hero.gapPreTrustSeg': '起点前缺口 {pct}%',
   'overview.hero.gapSyncingLabel': '同步中',
   'overview.hero.gapSyncingSeg': '同步中 {pct}%',
+  'overview.hero.gapEstimatedLabel': '差额',
+  'overview.hero.gapEstimatedSeg': '差额 {pct}%',
   'overview.hero.remainingLegend': '剩余可用',
   'overview.hero.groupLogged': '全组已上报',
   'overview.hero.gapStatLabel': '差额',
   'overview.hero.gapStatTip':
-    '全员接入前会显示未接入人数；接入后拆分为「起点前缺口」（全员就绪前未补传的历史消耗，下周期归零）与「同步中」（设备日志上报途中的短暂延迟）。差额绝不会摊派到任何成员名下。',
+    '全员接入前会显示未接入人数；接入后反映官方已扣 % 与全组已上报日志的差值（可能包含官方并发预扣及后续退还、设备同步延迟或接入前历史消耗）。差额绝不会摊派到任何成员名下。',
+  'overview.hero.gapStatTipPreset':
+    '当前满池上限为预设估算值，待本周期消耗达 15% 里程碑后将自动校准；差额也可能包含官方并发预扣（约 1 小时内分批退还）与设备同步延迟，绝不会摊派到任何成员名下。',
   'overview.hero.gapStatTipLabel': '差额说明',
   'overview.hero.tailBorrow': '末期余量共享',
   'overview.hero.tailOpen': '已开放',
@@ -127,6 +150,7 @@ export const dashboardZh = {
   'overview.status.warn95': '临近上限',
   'overview.status.warn80': '接近个人份额',
   'overview.status.poolSqueezed': '全池偏紧',
+  'overview.status.poolExhausted': '全池已耗尽',
   'overview.status.weekExhausted': '7D 份额已用尽',
   'overview.status.ample': '余量充裕',
   'overview.rowStatus.paused': '已暂停',
@@ -135,6 +159,7 @@ export const dashboardZh = {
   'overview.rowStatus.warn95': '临近上限',
   'overview.rowStatus.warn80': '接近上限',
   'overview.rowStatus.weekExhausted': '7D 用尽',
+  'overview.rowStatus.poolExhausted': '全池耗尽',
   'overview.rowStatus.squeezed': '受全池收紧',
   'overview.rowStatus.normal': '正常',
   'overview.headline.paused': '已暂停',
@@ -190,6 +215,18 @@ export const dashboardZh = {
   'overview.memberBanner.withEmail': '（{email}）',
   'overview.memberBanner.cta': '去连接设备',
   'overview.memberBanner.dismissAria': '忽略提示',
+
+  // Overview — CLI upgrade banner
+  'overview.cliUpgrade.aria': '采集器版本升级提示',
+  'overview.cliUpgrade.legacyTitle': '你的采集器版本较旧（v{current}），建议升级至 v{target}',
+  'overview.cliUpgrade.outdatedTitle': '有新版采集器可用（v{current} → v{target}）',
+  'overview.cliUpgrade.legacyBody':
+    '升级后将启用空闲同步心跳与最新周期刷新修复，重跑安装命令会自动重启后台服务。',
+  'overview.cliUpgrade.outdatedBody': '包含周期到期快速刷新与采集优化，重跑安装命令即可原地升级。',
+  'overview.cliUpgrade.copyMac': '复制升级命令',
+  'overview.cliUpgrade.copyWin': '复制升级命令（Windows）',
+  'overview.cliUpgrade.copied': '已复制',
+  'overview.cliUpgrade.dismissAria': '忽略此版本升级提示',
 
   // Breakdown
   'breakdown.title': '消费明细',
@@ -502,6 +539,26 @@ export const dashboardEn: Record<keyof typeof dashboardZh, string> = {
   'overview.hero.notePoolSqueezed5h': 'Capped by 7D remaining; 5H headroom narrowed accordingly.',
   'overview.hero.notePoolSqueezed5hUncertain':
     'Capped by 7D remaining (including pre-trust or syncing gap).',
+  'overview.hero.notePoolConstrained': 'Limited by shared pool remaining (up to ~{usd} available).',
+
+  // Overview — 7D weekly pace advisory
+  'overview.pace.dailyBudget': '{days}d left · ~{pct}%/day ({usd}/day)',
+  'overview.pace.finalDay': 'Final {hours}h · ~{pct}% ({usd}) left',
+  'overview.pace.finalMinutes': 'Resetting soon · ~{pct}% ({usd}) left',
+  'overview.pace.fast': 'Fast',
+  'overview.pace.steady': 'Steady',
+  'overview.pace.surplus': 'Ahead',
+
+  // Overview — waterline sparkline
+  'overview.sparkline.aria': 'View recent pool waterline trend ({min}% – {max}%)',
+  'overview.sparkline.title': 'Recent official waterline · {win}',
+  'overview.sparkline.range': 'Range {min}% – {max}%',
+  'overview.sparkline.samples': '{count} samples',
+  'overview.sparkline.reboundNote':
+    'Rebounded +{pp}% from recent low (delayed official reservation refund).',
+  'overview.sparkline.start': 'Start',
+  'overview.sparkline.low': 'Low',
+  'overview.sparkline.now': 'Now',
 
   // Overview — official pool card
   'overview.hero.groupPoolTitle': 'Shared Pool · {win}',
@@ -517,11 +574,15 @@ export const dashboardEn: Record<keyof typeof dashboardZh, string> = {
   'overview.hero.gapPreTrustSeg': 'Pre-trust gap {pct}%',
   'overview.hero.gapSyncingLabel': 'Syncing',
   'overview.hero.gapSyncingSeg': 'Syncing {pct}%',
+  'overview.hero.gapEstimatedLabel': 'Gap',
+  'overview.hero.gapEstimatedSeg': 'Gap {pct}%',
   'overview.hero.remainingLegend': 'Remaining',
   'overview.hero.groupLogged': 'Group reported',
   'overview.hero.gapStatLabel': 'Gap',
   'overview.hero.gapStatTip':
-    'Before everyone links a device, this shows how many members have not joined yet. Afterward it splits into "Pre-trust gap" (unbackfilled usage before everyone joined; resets next cycle) and "Syncing" (brief upload lag). Gaps are never charged to any member.',
+    'Before everyone links a device, this shows how many members have not joined yet. Afterward it reflects the difference between official pool consumption and reported logs (which can include temporary official reservations, brief upload lag, or pre-trust usage). Gaps are never charged to any member.',
+  'overview.hero.gapStatTipPreset':
+    'The full-pool baseline is currently a preset estimate and will auto-calibrate at the 15% milestone. Gaps can also reflect delayed official reservation refunds (~1h) or upload lag, and are never charged to any member.',
   'overview.hero.gapStatTipLabel': 'About the gap',
   'overview.hero.tailBorrow': 'End-of-window sharing',
   'overview.hero.tailOpen': 'Open',
@@ -552,6 +613,7 @@ export const dashboardEn: Record<keyof typeof dashboardZh, string> = {
   'overview.status.warn95': 'Near limit',
   'overview.status.warn80': 'Close to share',
   'overview.status.poolSqueezed': 'Pool tight',
+  'overview.status.poolExhausted': 'Pool exhausted',
   'overview.status.weekExhausted': '7D share exhausted',
   'overview.status.ample': 'Ample headroom',
   'overview.rowStatus.paused': 'Paused',
@@ -560,6 +622,7 @@ export const dashboardEn: Record<keyof typeof dashboardZh, string> = {
   'overview.rowStatus.warn95': 'Near limit',
   'overview.rowStatus.warn80': 'Close to limit',
   'overview.rowStatus.weekExhausted': '7D exhausted',
+  'overview.rowStatus.poolExhausted': 'Pool empty',
   'overview.rowStatus.squeezed': 'Pool-limited',
   'overview.rowStatus.normal': 'Normal',
   'overview.headline.paused': 'Paused',
@@ -615,6 +678,19 @@ export const dashboardEn: Record<keyof typeof dashboardZh, string> = {
   'overview.memberBanner.withEmail': ' ({email})',
   'overview.memberBanner.cta': 'Link a device',
   'overview.memberBanner.dismissAria': 'Dismiss',
+
+  // Overview — CLI upgrade banner
+  'overview.cliUpgrade.aria': 'Collector upgrade reminder',
+  'overview.cliUpgrade.legacyTitle': 'Collector v{current} is outdated — upgrade to v{target}',
+  'overview.cliUpgrade.outdatedTitle': 'Collector update available (v{current} → v{target})',
+  'overview.cliUpgrade.legacyBody':
+    'Enables idle sync heartbeats and cycle refresh fixes; re-running the installer restarts the daemon automatically.',
+  'overview.cliUpgrade.outdatedBody':
+    'Includes faster post-expiry cycle refresh; re-run the installer to upgrade in place.',
+  'overview.cliUpgrade.copyMac': 'Copy upgrade command',
+  'overview.cliUpgrade.copyWin': 'Copy upgrade command (Windows)',
+  'overview.cliUpgrade.copied': 'Copied',
+  'overview.cliUpgrade.dismissAria': 'Dismiss this update reminder',
 
   // Breakdown
   'breakdown.title': 'Breakdown',

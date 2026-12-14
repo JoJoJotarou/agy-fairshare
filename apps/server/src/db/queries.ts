@@ -223,6 +223,10 @@ export const SQL_CAP_CYCLES_LATEST_BEFORE = `SELECT cap_usd, cycle_start_at, fin
  ORDER BY cycle_start_at DESC
  LIMIT 1`;
 
+export const SQL_CONFIG_KV_CAL4_ALL = `SELECT key, value_json
+ FROM config_kv
+ WHERE group_id = ? AND key IN ('cal4:gemini:5h', 'cal4:gemini:7d', 'cal4:3p:5h', 'cal4:3p:7d')`;
+
 export const SQL_CAP_CYCLES_SINGLE = `SELECT pool_id, window_type, cycle_start_at, cycle_end_at, trust_start_at, p_trust_pct,
         prior_cap_usd, prior_rel_sd, prior_source, cap_usd, rel_sd,
         u_post_usd, p_post_pct, pre_trust_gap_pct, deviation_pct, finalized_at, updated_at

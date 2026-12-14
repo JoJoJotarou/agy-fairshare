@@ -39,6 +39,90 @@ export function normalizePlanTier(raw: unknown): PlanTier {
 export const SCHEMA_VERSION = '2.1.0';
 export const CONFIG_SCHEMA_VERSION = '2.0.0';
 
+/** Minimum collector CLI version supporting idle flush-watermark heartbeats & accurate calibration. */
+export const MIN_SUPPORTED_CLI_VERSION = '0.1.0-beta.2';
+/** Latest recommended collector CLI release advertised gently in the Web UI. */
+export const RECOMMENDED_CLI_VERSION = '0.1.0-beta.4';
+
+export type CliVersionStatus = 'current' | 'outdated' | 'legacy';
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[] | null;
+}
+
+function parseSemver(raw: string | null | undefined): ParsedSemver | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/^v/i, '').split('+')[0] ?? '';
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(trimmed);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split('.') : null,
+  };
+}
+
+/**
+ * SemVer 2.0 comparison for collector CLI `agent_version` strings (`v`-prefix tolerant).
+ * Returns -1 if `a < b`, 0 if `a == b`, 1 if `a > b`, or `null` if either string is unparseable.
+ */
+export function compareCliVersions(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): -1 | 0 | 1 | null {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+
+  if (pa.prerelease === null && pb.prerelease === null) return 0;
+  if (pa.prerelease === null) return 1;
+  if (pb.prerelease === null) return -1;
+
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i += 1) {
+    const ia = pa.prerelease[i];
+    const ib = pb.prerelease[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const na = /^\d+$/.test(ia) ? Number(ia) : null;
+    const nb = /^\d+$/.test(ib) ? Number(ib) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na < nb ? -1 : 1;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else {
+      const la = ia.toLowerCase();
+      const lb = ib.toLowerCase();
+      if (la !== lb) return la < lb ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Classifies a device's `agent_version` against `MIN_SUPPORTED_CLI_VERSION` and `RECOMMENDED_CLI_VERSION`.
+ * - `legacy`: below `MIN_SUPPORTED_CLI_VERSION` (or unparseable) — missing idle watermark heartbeat.
+ * - `outdated`: meets minimum support, but behind `RECOMMENDED_CLI_VERSION`.
+ * - `current`: at or above `RECOMMENDED_CLI_VERSION`.
+ */
+export function getCliVersionStatus(agentVersion: string | null | undefined): CliVersionStatus {
+  const cmpMin = compareCliVersions(agentVersion, MIN_SUPPORTED_CLI_VERSION);
+  if (cmpMin === null || cmpMin < 0) return 'legacy';
+  const cmpRec = compareCliVersions(agentVersion, RECOMMENDED_CLI_VERSION);
+  if (cmpRec !== null && cmpRec < 0) return 'outdated';
+  return 'current';
+}
+
 export const POOLS: readonly PoolId[] = ['gemini', '3p'] as const;
 export const WINDOWS: readonly WindowType[] = ['5h', '7d'] as const;
 

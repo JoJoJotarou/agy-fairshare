@@ -1,6 +1,8 @@
 import {
   computeGroupLoggedSpendUsd,
+  computeWeeklyPaceAdvisory,
   formatShareHeadline,
+  isMaterialPoolConstraint,
   resolveMemberGapDisplay,
   stateBadge,
   type Tone,
@@ -8,6 +10,7 @@ import {
   toneDotClass,
   toneTextClass,
 } from '@/components/overview/overviewHelpers';
+import { WaterlineSparkline } from '@/components/overview/WaterlineSparkline';
 import { InfoTip } from '@/components/shared/AppPrimitives';
 import { SEG_COLORS } from '@/components/shared/TokenStats';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -46,7 +49,12 @@ export function HeroQuotaCard({
 }) {
   const { locale, t } = useI18n();
   const winLabel = t(win === '5h' ? 'overview.pool.window5h' : 'overview.pool.window7d');
-  const heroState = stateBadge(t, activeSnap.status, activeSnap.remaining_reason);
+  const heroState = stateBadge(
+    t,
+    activeSnap.status,
+    activeSnap.remaining_reason,
+    activeSnap.user_remaining_quota_usd <= 1e-6,
+  );
   const heroHeadline = formatShareHeadline(t, activeSnap);
   const myFairUsd = (activeSnap.cap_usd * activeSnap.user_fair_share_pct) / 100;
   const personalUsedColorClass = heroHeadline.isOver
@@ -61,26 +69,48 @@ export function HeroQuotaCard({
       ? '—'
       : `${heroHeadline.usedPct.toFixed(1)}%`;
 
-  const is5hCappedBy7d =
+  const is5hMateriallyCappedBy7d =
     win === '5h' &&
-    w7dSnap.remaining_reason === 'pool_squeezed' &&
+    isMaterialPoolConstraint(w7dSnap) &&
     activeSnap.user_remaining_quota_usd <= w7dSnap.user_remaining_quota_usd + 0.02;
+  const isMateriallyConstrained = isMaterialPoolConstraint(activeSnap) || is5hMateriallyCappedBy7d;
   const activeGap = resolveMemberGapDisplay(activeSnap);
-  const basisGap = is5hCappedBy7d ? resolveMemberGapDisplay(w7dSnap) : activeGap;
-  const hasUncertainBasis = basisGap.isMaterialGap;
   const notJoinedText =
     activeGap.mode === 'not_joined'
       ? activeGap.notJoinedCount === 1
         ? t('overview.hero.gapNotJoinedOne')
         : t('overview.hero.gapNotJoined', { count: activeGap.notJoinedCount })
       : null;
-  const poolSqueezedNoteKey = is5hCappedBy7d
-    ? hasUncertainBasis
-      ? 'overview.hero.notePoolSqueezed5hUncertain'
-      : 'overview.hero.notePoolSqueezed5h'
-    : hasUncertainBasis
-      ? 'overview.hero.notePoolSqueezedUncertain'
-      : 'overview.hero.notePoolSqueezed';
+
+  const weeklyPace = computeWeeklyPaceAdvisory(activeSnap, win, nowMs);
+  const paceSummaryText = weeklyPace
+    ? weeklyPace.dailySharePct !== null && weeklyPace.dailyUsd !== null
+      ? t('overview.pace.dailyBudget', {
+          days: weeklyPace.remainingDays.toFixed(1),
+          pct: weeklyPace.dailySharePct.toFixed(1),
+          usd: formatUsd(weeklyPace.dailyUsd),
+        })
+      : weeklyPace.remainingHours >= 1
+        ? t('overview.pace.finalDay', {
+            hours: weeklyPace.remainingHours,
+            pct: weeklyPace.remainingSharePct.toFixed(1),
+            usd: formatUsd(weeklyPace.remainingUsd),
+          })
+        : t('overview.pace.finalMinutes', {
+            pct: weeklyPace.remainingSharePct.toFixed(1),
+            usd: formatUsd(weeklyPace.remainingUsd),
+          })
+    : '';
+  const paceStatusLabel =
+    weeklyPace && weeklyPace.status !== 'early'
+      ? t(
+          weeklyPace.status === 'fast'
+            ? 'overview.pace.fast'
+            : weeklyPace.status === 'surplus'
+              ? 'overview.pace.surplus'
+              : 'overview.pace.steady',
+        )
+      : '';
 
   const heroNote =
     activeSnap.remaining_reason === 'paused_or_zero_weight' || activeSnap.status === 'N_A'
@@ -96,9 +126,15 @@ export function HeroQuotaCard({
                 ? 'overview.hero.noteWeekExhausted5h'
                 : 'overview.hero.noteWeekExhausted7d',
             )
-          : activeSnap.remaining_reason === 'pool_squeezed'
-            ? t(poolSqueezedNoteKey)
-            : '';
+          : isMateriallyConstrained
+            ? t('overview.hero.notePoolConstrained', {
+                usd: formatUsd(activeSnap.user_remaining_quota_usd),
+              })
+            : paceSummaryText
+              ? paceStatusLabel
+                ? `${paceSummaryText} · ${paceStatusLabel}`
+                : paceSummaryText
+              : '';
 
   const progressFillWidth = heroHeadline.barFillPct;
 
@@ -132,11 +168,9 @@ export function HeroQuotaCard({
                 'tnum text-4xl font-semibold tracking-tight sm:text-5xl',
                 heroHeadline.isOver || heroHeadline.isConstrainedZero
                   ? 'text-destructive'
-                  : activeSnap.remaining_reason === 'pool_squeezed'
-                    ? 'text-warning'
-                    : heroHeadline.isPaused || heroHeadline.usedPct === null
-                      ? 'text-muted-foreground'
-                      : 'text-foreground',
+                  : heroHeadline.isPaused || heroHeadline.usedPct === null
+                    ? 'text-muted-foreground'
+                    : 'text-foreground',
               )}
             >
               {heroHeadline.text}
@@ -209,29 +243,32 @@ export function HeroQuotaCard({
             </span>
           </div>
 
-          <div className="mt-4 flex flex-wrap items-baseline gap-x-3 gap-y-1.5">
-            <span className="tnum text-4xl font-semibold tracking-tight text-foreground sm:text-5xl">
-              {activeSnap.official_remaining_pct === null
-                ? t('overview.hero.pendingRefresh')
-                : `${activeSnap.official_remaining_pct.toFixed(1)}%`}
-            </span>
-            <span className="tnum inline-flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground">
-              <span>
-                {activeSnap.official_remaining_pct !== null
-                  ? t('overview.hero.poolLeftEstimate', {
-                      left: formatUsd(
-                        (activeSnap.cap_usd * activeSnap.official_remaining_pct) / 100,
-                      ),
-                      cap: formatUsd(activeSnap.cap_usd),
-                    })
-                  : t('overview.hero.poolCapEstimate', { cap: formatUsd(activeSnap.cap_usd) })}
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1.5">
+              <span className="tnum text-4xl font-semibold tracking-tight text-foreground sm:text-5xl">
+                {activeSnap.official_remaining_pct === null
+                  ? t('overview.hero.pendingRefresh')
+                  : `${activeSnap.official_remaining_pct.toFixed(1)}%`}
               </span>
-              <InfoTip
-                content={t('overview.pool.capTip')}
-                label={t('overview.pool.capTipLabel')}
-                align="right"
-              />
-            </span>
+              <span className="tnum inline-flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground">
+                <span>
+                  {activeSnap.official_remaining_pct !== null
+                    ? t('overview.hero.poolLeftEstimate', {
+                        left: formatUsd(
+                          (activeSnap.cap_usd * activeSnap.official_remaining_pct) / 100,
+                        ),
+                        cap: formatUsd(activeSnap.cap_usd),
+                      })
+                    : t('overview.hero.poolCapEstimate', { cap: formatUsd(activeSnap.cap_usd) })}
+                </span>
+                <InfoTip
+                  content={t('overview.pool.capTip')}
+                  label={t('overview.pool.capTipLabel')}
+                  align="right"
+                />
+              </span>
+            </div>
+            <WaterlineSparkline series={activeSnap.recent_remaining_series} win={win} />
           </div>
 
           <div
@@ -327,6 +364,30 @@ export function HeroQuotaCard({
                 </TooltipContent>
               </Tooltip>
             )}
+            {activeGap.mode === 'unexplained' && activeGap.gapPct > 0 && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <div
+                      tabIndex={0}
+                      aria-label={t('overview.hero.gapEstimatedSeg', {
+                        pct: activeGap.gapPct.toFixed(1),
+                      })}
+                      className="bg-syncing-stripe h-full transition-[width] duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-1 motion-reduce:transition-none"
+                      style={{
+                        width: `${Math.min(100, activeGap.gapPct)}%`,
+                        minWidth: '3px',
+                      }}
+                    />
+                  }
+                />
+                <TooltipContent>
+                  {t('overview.hero.gapEstimatedSeg', {
+                    pct: activeGap.gapPct.toFixed(1),
+                  })}
+                </TooltipContent>
+              </Tooltip>
+            )}
           </div>
 
           <div className="tnum mt-3 flex min-h-10 flex-wrap content-start gap-x-3.5 gap-y-1.5 text-xs text-muted-foreground">
@@ -363,6 +424,13 @@ export function HeroQuotaCard({
                 <span className="text-info">{activeGap.syncingPct.toFixed(1)}%</span>
               </span>
             )}
+            {activeGap.mode === 'unexplained' && activeGap.gapPct > 0 && (
+              <span className="inline-flex items-center gap-1.5">
+                <span className="bg-syncing-stripe size-2 shrink-0 rounded-full" />
+                <span>{t('overview.hero.gapEstimatedLabel')}</span>
+                <span className="text-muted-foreground">{activeGap.gapPct.toFixed(1)}%</span>
+              </span>
+            )}
             <span className="inline-flex items-center gap-1.5">
               <span className="size-2 shrink-0 rounded-full bg-foreground/15" />
               <span>{t('overview.hero.remainingLegend')}</span>
@@ -381,7 +449,11 @@ export function HeroQuotaCard({
             <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
               <span>{t('overview.hero.gapStatLabel')}</span>
               <InfoTip
-                content={t('overview.hero.gapStatTip')}
+                content={t(
+                  activeSnap.cap_source === 'preset'
+                    ? 'overview.hero.gapStatTipPreset'
+                    : 'overview.hero.gapStatTip',
+                )}
                 label={t('overview.hero.gapStatTipLabel')}
               />
             </span>
@@ -389,7 +461,8 @@ export function HeroQuotaCard({
               className={cn(
                 'text-sm font-semibold',
                 activeGap.mode === 'not_joined' ||
-                  (activeGap.mode === 'split' && activeGap.totalGapPct > 15)
+                  (activeGap.mode === 'split' && activeGap.totalGapPct > 15) ||
+                  (activeGap.mode === 'unexplained' && activeGap.gapPct > 15)
                   ? 'text-warning'
                   : 'text-foreground',
               )}
@@ -398,7 +471,9 @@ export function HeroQuotaCard({
                 ? notJoinedText
                 : activeGap.mode === 'split'
                   ? `${activeGap.totalGapPct.toFixed(1)}%`
-                  : '—'}
+                  : activeGap.mode === 'unexplained'
+                    ? `${activeGap.gapPct.toFixed(1)}%`
+                    : '—'}
             </span>
           </div>
           {win === '7d' ? (
