@@ -884,3 +884,9 @@ export function buildApplyMeasuredCapCycleSql(guardSql = ''): string {
  WHERE group_id = ? AND pool_id = ? AND window_type = '7d'
    AND cycle_start_at = ? AND finalized_at IS NULL${guardSql}`;
 }
+
+export function buildCapCycleDeleteUnfinalizedWithGuardSql(guardSql = ''): string {
+  return `DELETE FROM cap_cycles
+ WHERE group_id = ? AND pool_id = ? AND window_type = '7d'
+   AND cycle_start_at = ? AND finalized_at IS NULL${guardSql}`;
+}

@@ -65,6 +65,8 @@ type groupRuntime struct {
 	lastStatePoll             time.Time
 	lastAnchorSent            time.Time
 	lastSentAnchors           map[string]sentAnchorSnapshot
+	windowResetAt             map[string]time.Time
+	windowAwaitingSince       map[string]time.Time
 	lastCLIProbe              time.Time
 	cliProbeFails             int
 	nextCLIProbeAfter         time.Time
@@ -437,6 +439,8 @@ func NewDaemon(cfg *config.DeviceConfig, tokens *config.TokenStore, dataDir stri
 			token:                     tok,
 			revoked:                   isRevoked,
 			lastSentAnchors:           make(map[string]sentAnchorSnapshot),
+			windowResetAt:             make(map[string]time.Time),
+			windowAwaitingSince:       make(map[string]time.Time),
 			lastConfirmedFlushedUntil: confirmedWM,
 			futureRetries:             make(map[string]futureRetryState),
 		}
@@ -1217,7 +1221,7 @@ func (d *Daemon) pollGroupState(ctx context.Context, groupID string) bool {
 		gr.consecutiveFails = 0
 		gr.nextRetryAfter = time.Time{}
 		if res.State != nil {
-			updateStateObservationsLocked(gr, res.State)
+			updateStateObservationsLocked(gr, res.State, now)
 		}
 		normMemberEmail := strings.ToLower(strings.TrimSpace(res.MemberEmail))
 		if normMemberEmail != "" && !containsFold(gr.binding.AccountFilter.FamilyEmails, normMemberEmail) {

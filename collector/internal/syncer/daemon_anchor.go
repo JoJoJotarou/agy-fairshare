@@ -14,10 +14,13 @@ import (
 )
 
 const (
-	cliProbeTimeout         = 15 * time.Second
-	anchorRemainingEpsilon  = 0.01
-	anchorResetTolerance    = 60 * time.Second
-	anchorHeartbeatInterval = 15 * time.Minute
+	cliProbeTimeout            = 15 * time.Second
+	anchorRemainingEpsilon     = 0.01
+	anchorResetTolerance       = 60 * time.Second
+	anchorHeartbeatInterval    = 15 * time.Minute
+	postExpiryRefreshWindow    = 15 * time.Minute
+	postExpiryT3MinInterval    = 15 * time.Second
+	postExpiryCLIProbeInterval = 60 * time.Second
 )
 
 // ScanAndSubmitT3Anchors reads cache JSONs belonging strictly to eligible T3 instances returned
@@ -121,7 +124,11 @@ func (d *Daemon) ScanAndSubmitT3Anchors(ctx context.Context, force bool) error {
 			d.mu.Unlock()
 			continue
 		}
-		if !force && !gr.lastAnchorSent.IsZero() && now.Sub(gr.lastAnchorSent) < minInterval {
+		effectiveMinInterval := minInterval
+		if hasPostExpiryPendingWindowLocked(gr, now) && postExpiryT3MinInterval < effectiveMinInterval {
+			effectiveMinInterval = postExpiryT3MinInterval
+		}
+		if !force && !gr.lastAnchorSent.IsZero() && now.Sub(gr.lastAnchorSent) < effectiveMinInterval {
 			d.mu.Unlock()
 			continue
 		}
@@ -239,22 +246,30 @@ func (d *Daemon) ProbeCLIQuotaAnchors(ctx context.Context, force bool) error {
 		return nil
 	}
 
-	// Respect group_skip_minutes: skip if a fresh T3 cache anchor or recent group observation arrived.
+	postExpiryPending := hasPostExpiryPendingWindowLocked(gr, now)
+
+	// Respect group_skip_minutes unless a tracked window just expired and still awaits a new anchor.
 	mostRecentObs := gr.lastAnchorSent
 	if gr.lastObservedAt.After(mostRecentObs) {
 		mostRecentObs = gr.lastObservedAt
 	}
-	if !force && !mostRecentObs.IsZero() && now.Sub(mostRecentObs) < groupSkip {
+	if !force && !postExpiryPending && !mostRecentObs.IsZero() && now.Sub(mostRecentObs) < groupSkip {
 		d.mu.Unlock()
 		return nil
 	}
 
 	// Respect low_pool_poll_minutes when latest known remaining % <= 20%, else normal_poll_minutes.
+	// During the bounded post-expiry refresh window, allow a faster 60s probe cooldown while
+	// keeping normal pollInterval as the failure exponential backoff base.
 	pollInterval := normalPoll
 	if gr.latestMinRemainingPct != nil && *gr.latestMinRemainingPct <= 20.0 {
 		pollInterval = lowPoolPoll
 	}
-	if !force && !gr.lastCLIProbe.IsZero() && now.Sub(gr.lastCLIProbe) < pollInterval {
+	effectivePollInterval := pollInterval
+	if postExpiryPending && postExpiryCLIProbeInterval < effectivePollInterval {
+		effectivePollInterval = postExpiryCLIProbeInterval
+	}
+	if !force && !gr.lastCLIProbe.IsZero() && now.Sub(gr.lastCLIProbe) < effectivePollInterval {
 		d.mu.Unlock()
 		return nil
 	}
@@ -415,18 +430,28 @@ func updateMinRemainingPctLocked(gr *groupRuntime, anchors []model.QuotaAnchorIt
 	gr.latestMinRemainingPct = &minVal
 }
 
-func updateStateObservationsLocked(gr *groupRuntime, st *model.LocalStateCache) {
+func updateStateObservationsLocked(gr *groupRuntime, st *model.LocalStateCache, now time.Time) {
 	if gr == nil || st == nil {
 		return
 	}
-	windows := []model.WindowSnapshot{
-		st.Pools.Gemini.W5h,
-		st.Pools.Gemini.W7d,
-		st.Pools.ThirdP.W5h,
-		st.Pools.ThirdP.W7d,
+	if gr.windowResetAt == nil {
+		gr.windowResetAt = make(map[string]time.Time)
+	}
+	if gr.windowAwaitingSince == nil {
+		gr.windowAwaitingSince = make(map[string]time.Time)
+	}
+	windows := []struct {
+		key string
+		w   model.WindowSnapshot
+	}{
+		{key: "gemini:5h", w: st.Pools.Gemini.W5h},
+		{key: "gemini:7d", w: st.Pools.Gemini.W7d},
+		{key: "3p:5h", w: st.Pools.ThirdP.W5h},
+		{key: "3p:7d", w: st.Pools.ThirdP.W7d},
 	}
 	var minPct *float64
-	for _, w := range windows {
+	for _, entry := range windows {
+		w := entry.w
 		if w.OfficialRemainingPct != nil {
 			v := *w.OfficialRemainingPct
 			if minPct == nil || v < *minPct {
@@ -434,10 +459,31 @@ func updateStateObservationsLocked(gr *groupRuntime, st *model.LocalStateCache) 
 				minPct = &copyV
 			}
 		}
+		var obsAt time.Time
 		if w.ObservedAt != nil && *w.ObservedAt != "" {
 			if ts, err := time.Parse(time.RFC3339Nano, *w.ObservedAt); err == nil {
-				if ts.UTC().After(gr.lastObservedAt) {
-					gr.lastObservedAt = ts.UTC()
+				obsAt = ts.UTC()
+				if obsAt.After(gr.lastObservedAt) {
+					gr.lastObservedAt = obsAt
+				}
+			}
+		}
+		if w.ResetAt != nil && strings.TrimSpace(*w.ResetAt) != "" {
+			if rt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*w.ResetAt)); err == nil {
+				gr.windowResetAt[entry.key] = rt.UTC()
+				if rt.UTC().After(now) {
+					delete(gr.windowAwaitingSince, entry.key)
+				}
+			}
+		} else if w.AwaitingNewCycle {
+			if _, exists := gr.windowAwaitingSince[entry.key]; !exists {
+				gr.windowAwaitingSince[entry.key] = now
+			}
+		} else {
+			delete(gr.windowAwaitingSince, entry.key)
+			if w.Idle && !obsAt.IsZero() {
+				if prevReset, hasPrev := gr.windowResetAt[entry.key]; hasPrev && !obsAt.Before(prevReset) {
+					delete(gr.windowResetAt, entry.key)
 				}
 			}
 		}
@@ -445,6 +491,23 @@ func updateStateObservationsLocked(gr *groupRuntime, st *model.LocalStateCache) 
 	if minPct != nil {
 		gr.latestMinRemainingPct = minPct
 	}
+}
+
+func hasPostExpiryPendingWindowLocked(gr *groupRuntime, now time.Time) bool {
+	if gr == nil {
+		return false
+	}
+	for _, resetAt := range gr.windowResetAt {
+		if !resetAt.IsZero() && !now.Before(resetAt) && now.Sub(resetAt) <= postExpiryRefreshWindow {
+			return true
+		}
+	}
+	for _, since := range gr.windowAwaitingSince {
+		if !since.IsZero() && !now.Before(since) && now.Sub(since) <= postExpiryRefreshWindow {
+			return true
+		}
+	}
+	return false
 }
 
 func shouldSendAnchorBatchLocked(gr *groupRuntime, anchors []model.QuotaAnchorItem, now time.Time) bool {
@@ -483,6 +546,12 @@ func recordSentAnchorsLocked(gr *groupRuntime, anchors []model.QuotaAnchorItem, 
 	if gr.lastSentAnchors == nil {
 		gr.lastSentAnchors = make(map[string]sentAnchorSnapshot, len(anchors))
 	}
+	if gr.windowResetAt == nil {
+		gr.windowResetAt = make(map[string]time.Time, len(anchors))
+	}
+	if gr.windowAwaitingSince == nil {
+		gr.windowAwaitingSince = make(map[string]time.Time)
+	}
 	for _, a := range anchors {
 		var resetCopy *string
 		if a.ResetAt != nil {
@@ -495,6 +564,20 @@ func recordSentAnchorsLocked(gr *groupRuntime, anchors []model.QuotaAnchorItem, 
 			resetAt:      resetCopy,
 			source:       a.Source,
 			sentAt:       now,
+		}
+		obsAt, obsErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(a.ObservedAt))
+		if a.ResetAt != nil && strings.TrimSpace(*a.ResetAt) != "" {
+			if rt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*a.ResetAt)); err == nil {
+				gr.windowResetAt[key] = rt.UTC()
+				if rt.UTC().After(now) {
+					delete(gr.windowAwaitingSince, key)
+				}
+			}
+		} else if prevReset, hasPrev := gr.windowResetAt[key]; hasPrev {
+			if obsErr == nil && !obsAt.UTC().Before(prevReset) {
+				delete(gr.windowResetAt, key)
+				delete(gr.windowAwaitingSince, key)
+			}
 		}
 	}
 }

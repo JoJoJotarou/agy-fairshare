@@ -15,24 +15,28 @@ import { clearRecentEventsCache } from '@/lib/recentEventsCache';
 import type {
   AdminCalibrationResponse,
   AdminOverview,
+  BreakdownMode,
   BreakdownResponse,
   DashboardResponse,
   DeviceRecord,
   GroupsListResponse,
   MeProfile,
   PersonsListResponse,
+  PoolId,
 } from '@/types';
 
 export type AuthState = 'booting' | 'authed' | 'guest';
 export type TopTab = 'overview' | 'breakdown' | 'my-devices' | 'profile' | 'people' | 'settings';
 export type SettingsSubTab = 'members' | 'devices' | 'rules' | 'general' | 'rates';
 export type BreakdownSubTab = 'usage' | 'events' | 'rates';
+export type BreakdownPoolFilter = 'all' | PoolId;
 
 export interface NavState {
   groupId: string | null;
   tab: TopTab;
   settingsSub: SettingsSubTab;
   breakdownSub: BreakdownSubTab;
+  breakdownPool: BreakdownPoolFilter;
   breakdownCycle: number;
 }
 
@@ -52,12 +56,14 @@ const VALID_SETTINGS_SUBS = new Set<SettingsSubTab>([
   'rates',
 ]);
 const VALID_BREAKDOWN_SUBS = new Set<BreakdownSubTab>(['usage', 'events', 'rates']);
+const VALID_BREAKDOWN_POOLS = new Set<BreakdownPoolFilter>(['all', 'gemini', '3p']);
 
 const DEFAULT_NAV: NavState = {
   groupId: null,
   tab: 'overview',
   settingsSub: 'general',
   breakdownSub: 'usage',
+  breakdownPool: 'all',
   breakdownCycle: 0,
 };
 
@@ -89,9 +95,14 @@ export function parseNavSearch(search: string): NavState {
     tab === 'breakdown' && rawSub && VALID_BREAKDOWN_SUBS.has(rawSub as BreakdownSubTab)
       ? (rawSub as BreakdownSubTab)
       : 'usage';
+  const rawPool = params.get('pool')?.trim() || null;
+  const breakdownPool: BreakdownPoolFilter =
+    tab === 'breakdown' && rawPool && VALID_BREAKDOWN_POOLS.has(rawPool as BreakdownPoolFilter)
+      ? (rawPool as BreakdownPoolFilter)
+      : 'all';
   const breakdownCycle = tab === 'breakdown' ? parseCycleQueryParam(params.get('cycle')) : 0;
 
-  return { groupId: rawGroup, tab, settingsSub, breakdownSub, breakdownCycle };
+  return { groupId: rawGroup, tab, settingsSub, breakdownSub, breakdownPool, breakdownCycle };
 }
 
 export function serializeNavUrl(nav: NavState, pathname = '/'): string {
@@ -103,6 +114,9 @@ export function serializeNavUrl(nav: NavState, pathname = '/'): string {
   } else if (nav.tab === 'breakdown') {
     if (nav.breakdownSub !== 'usage') {
       params.set('sub', nav.breakdownSub);
+    }
+    if (nav.breakdownPool !== 'all') {
+      params.set('pool', nav.breakdownPool);
     }
     const cleanCycle = clampBreakdownCycle(nav.breakdownCycle);
     if (cleanCycle < 0) {
@@ -211,7 +225,10 @@ export function useGroups(
 }
 
 export const DASHBOARD_POLL_MS = 120_000;
+export const DASHBOARD_POST_EXPIRY_POLL_MS = 15_000;
 export const BREAKDOWN_POLL_MS = 120_000;
+const BOUNDARY_REFRESH_HORIZON_MS = 15 * 60_000;
+const BOUNDARY_REFRESH_GRACE_MS = 3_000;
 
 export function resolveHubPollingIntervals(opts: {
   tab: TopTab;
@@ -241,11 +258,15 @@ export function useDashboard(groupId: string | null, config?: SWRConfiguration<D
 export function useBreakdown(
   groupId: string | null,
   cycle = 0,
+  mode: BreakdownMode = 'cycle',
+  poolId: PoolId | null = null,
   config?: SWRConfiguration<BreakdownResponse>,
 ) {
+  const poolKey = poolId ?? 'all';
   return useSWR<BreakdownResponse>(
-    groupId ? (['breakdown', groupId, cycle] as const) : null,
-    ([, gid, c]: readonly ['breakdown', string, number]) => hubApi.getBreakdown(gid, c),
+    groupId ? (['breakdown', groupId, mode, poolKey, cycle] as const) : null,
+    ([, gid, m, p, c]: readonly ['breakdown', string, BreakdownMode, 'all' | PoolId, number]) =>
+      hubApi.getBreakdown(gid, c, { mode: m, poolId: p === 'all' ? null : p }),
     { ...config, refreshWhenHidden: false },
   );
 }
@@ -361,6 +382,12 @@ export function useHubWorkspace({
   const [visitedProfileScope, setVisitedProfileScope] = useState<string | null>(null);
   const navRef = useRef<NavState>(nav);
   navRef.current = nav;
+  const cyclesByPoolRef = useRef<Record<BreakdownPoolFilter, number>>({
+    all: 0,
+    gemini: 0,
+    '3p': 0,
+    [nav.breakdownPool]: nav.breakdownCycle,
+  });
 
   const navigate = useCallback((patch: Partial<NavState>, options?: { replace?: boolean }) => {
     const next: NavState = { ...navRef.current, ...patch };
@@ -374,16 +401,27 @@ export function useHubWorkspace({
     const onPopState = () => {
       const next = readNavFromLocation();
       navRef.current = next;
+      cyclesByPoolRef.current[next.breakdownPool] = next.breakdownCycle;
       setNav(next);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const { groupId: selectedGroupId, tab, settingsSub, breakdownSub, breakdownCycle } = nav;
+  const {
+    groupId: selectedGroupId,
+    tab,
+    settingsSub,
+    breakdownSub,
+    breakdownPool,
+    breakdownCycle,
+  } = nav;
 
   const setSelectedGroupId = useCallback(
-    (groupId: string | null) => navigate({ groupId, breakdownCycle: 0 }),
+    (groupId: string | null) => {
+      cyclesByPoolRef.current = { all: 0, gemini: 0, '3p': 0 };
+      navigate({ groupId, breakdownCycle: 0 });
+    },
     [navigate],
   );
   const setTab = useCallback((nextTab: TopTab) => navigate({ tab: nextTab }), [navigate]);
@@ -395,9 +433,20 @@ export function useHubWorkspace({
     (nextSub: BreakdownSubTab) => navigate({ breakdownSub: nextSub }),
     [navigate],
   );
+  const setBreakdownPool = useCallback(
+    (nextPool: BreakdownPoolFilter) => {
+      cyclesByPoolRef.current[navRef.current.breakdownPool] = navRef.current.breakdownCycle;
+      const restoredCycle = cyclesByPoolRef.current[nextPool] ?? 0;
+      navigate({ breakdownPool: nextPool, breakdownCycle: restoredCycle });
+    },
+    [navigate],
+  );
   const setBreakdownCycle = useCallback(
-    (nextCycle: number, opts?: { replace?: boolean }) =>
-      navigate({ breakdownCycle: clampBreakdownCycle(nextCycle) }, opts),
+    (nextCycle: number, opts?: { replace?: boolean }) => {
+      const clamped = clampBreakdownCycle(nextCycle);
+      cyclesByPoolRef.current[navRef.current.breakdownPool] = clamped;
+      navigate({ breakdownCycle: clamped }, opts);
+    },
     [navigate],
   );
 
@@ -418,6 +467,7 @@ export function useHubWorkspace({
       setPrefetchedBreakdownGroupId(null);
       setVisitedBreakdownGid(null);
       setVisitedProfileScope(null);
+      cyclesByPoolRef.current = { all: 0, gemini: 0, '3p': 0 };
       setNav(DEFAULT_NAV);
       writeNavHistory(DEFAULT_NAV, true);
     }
@@ -468,10 +518,12 @@ export function useHubWorkspace({
       );
       if (cancelled) return;
       handledHashNonceRef.current = targetNonce;
+      cyclesByPoolRef.current = { all: 0, gemini: 0, '3p': 0 };
       navigate(
         {
           groupId: targetGroupId,
           tab: 'overview',
+          breakdownPool: 'all',
           breakdownCycle: 0,
         },
         { replace: true },
@@ -554,6 +606,8 @@ export function useHubWorkspace({
   const needPersons = Boolean(authed && isOperator);
 
   const activeBreakdownCycle = breakdownCycle;
+  const breakdownMode: BreakdownMode = breakdownPool === 'all' ? 'calendar' : 'cycle';
+  const breakdownPoolId: PoolId | null = breakdownPool === 'all' ? null : breakdownPool;
   const isHistoricalBreakdown = activeBreakdownCycle < 0;
   const { pollMs, breakdownPollMs } = resolveHubPollingIntervals({
     tab,
@@ -561,21 +615,75 @@ export function useHubWorkspace({
     breakdownCycle: activeBreakdownCycle,
   });
 
-  const dashboardQ = useDashboard(needDashboard ? gid : null, { refreshInterval: pollMs });
-  const breakdownQ = useBreakdown(needBreakdown ? gid : null, activeBreakdownCycle, {
-    refreshInterval: breakdownPollMs,
-    ...(isHistoricalBreakdown
-      ? {
-          dedupingInterval: 300_000,
-          revalidateOnFocus: false,
-          revalidateIfStale: false,
+  const dashboardRefreshInterval = useCallback(
+    (latest?: DashboardResponse): number => {
+      const pools = latest?.state?.pools;
+      if (pools) {
+        const windows = [pools.gemini.w5h, pools.gemini.w7d, pools['3p'].w5h, pools['3p'].w7d];
+        if (windows.some((w) => w.awaiting_new_cycle || (!w.idle && !w.reset_at))) {
+          return DASHBOARD_POST_EXPIRY_POLL_MS;
         }
-      : {}),
-    shouldRetryOnError: (err) =>
-      tab === 'breakdown' && !(err instanceof ApiError && err.status === 401),
-    errorRetryCount: 2,
-    errorRetryInterval: 2000,
+      }
+      return pollMs;
+    },
+    [pollMs],
+  );
+
+  const dashboardQ = useDashboard(needDashboard ? gid : null, {
+    refreshInterval: dashboardRefreshInterval,
   });
+  const dashboardMutateRef = useRef(dashboardQ.mutate);
+  dashboardMutateRef.current = dashboardQ.mutate;
+
+  // Trigger a one-shot refresh shortly after an upcoming 5H/7D reset boundary so users
+  // do not have to wait for the regular 120s poll interval after a cycle rolls over.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !needDashboard) return;
+    const pools = dashboardQ.data?.state?.pools;
+    if (!pools) return;
+    const now = Date.now();
+    let soonestMs: number | null = null;
+    for (const w of [pools.gemini.w5h, pools.gemini.w7d, pools['3p'].w5h, pools['3p'].w7d]) {
+      if (w.idle || !w.reset_at) continue;
+      const resetMs = Date.parse(w.reset_at);
+      if (!Number.isFinite(resetMs)) continue;
+      const diff = resetMs - now;
+      if (diff > 0 && diff <= BOUNDARY_REFRESH_HORIZON_MS) {
+        if (soonestMs === null || resetMs < soonestMs) {
+          soonestMs = resetMs;
+        }
+      }
+    }
+    if (soonestMs === null) return;
+    const delayMs = Math.max(1_000, soonestMs - now + BOUNDARY_REFRESH_GRACE_MS);
+    const id = window.setTimeout(() => {
+      if (document.visibilityState === 'visible') {
+        void dashboardMutateRef.current();
+      }
+    }, delayMs);
+    return () => window.clearTimeout(id);
+  }, [needDashboard, dashboardQ.data]);
+
+  const breakdownQ = useBreakdown(
+    needBreakdown ? gid : null,
+    activeBreakdownCycle,
+    breakdownMode,
+    breakdownPoolId,
+    {
+      refreshInterval: breakdownPollMs,
+      ...(isHistoricalBreakdown
+        ? {
+            dedupingInterval: 300_000,
+            revalidateOnFocus: false,
+            revalidateIfStale: false,
+          }
+        : {}),
+      shouldRetryOnError: (err) =>
+        tab === 'breakdown' && !(err instanceof ApiError && err.status === 401),
+      errorRetryCount: 2,
+      errorRetryInterval: 2000,
+    },
+  );
   const adminQ = useAdminOverview(needAdmin ? gid : null, { refreshInterval: pollMs });
   const adminCalibrationQ = useAdminCalibration(needAdminCalibration ? gid : null, {
     refreshInterval: pollMs,
@@ -654,7 +762,9 @@ export function useHubWorkspace({
                     Array.isArray(key) &&
                     key[0] === 'breakdown' &&
                     key[1] === gid &&
-                    key[2] !== activeBreakdownCycle,
+                    (key[2] !== breakdownMode ||
+                      key[3] !== (breakdownPoolId ?? 'all') ||
+                      key[4] !== activeBreakdownCycle),
                   undefined,
                   { revalidate: false },
                 )
@@ -711,6 +821,7 @@ export function useHubWorkspace({
     setPrefetchedBreakdownGroupId(null);
     setVisitedBreakdownGid(null);
     setVisitedProfileScope(null);
+    cyclesByPoolRef.current = { all: 0, gemini: 0, '3p': 0 };
     clearRecentEventsCache();
     void clearCache();
     navigate(DEFAULT_NAV, { replace: true });
@@ -732,6 +843,9 @@ export function useHubWorkspace({
     setSettingsSub,
     breakdownSub,
     setBreakdownSub,
+    breakdownPool,
+    setBreakdownPool,
+    breakdownMode,
     breakdownCycle,
     setBreakdownCycle,
     selectedGroupId,

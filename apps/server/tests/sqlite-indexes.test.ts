@@ -8,6 +8,7 @@ import {
   buildCalKvAnchorInsertSql,
   buildCalKvAnchorUpdateSql,
   buildCalKvCasUpdateSql,
+  buildCapCycleDeleteUnfinalizedWithGuardSql,
   buildCapCycleStampFinalizedWithGuardSql,
   buildCapCycleUpsertWithGuardSql,
   buildCapPointUpsertWithGuardSql,
@@ -1222,6 +1223,11 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           name: 'APPLY_MEASURED_CAP_CYCLE',
           sql: buildApplyMeasuredCapCycleSql(''),
           binds: [1800, 540, 30, nowIso, 'grp-alpha', 'gemini', '2026-12-07T00:00:00Z'],
+        },
+        {
+          name: 'DELETE_UNFINALIZED_CAP_CYCLE',
+          sql: buildCapCycleDeleteUnfinalizedWithGuardSql(''),
+          binds: ['grp-alpha', 'gemini', '2026-12-07T00:00:00Z'],
         },
         {
           name: 'GLOBAL_KV_DELETE',

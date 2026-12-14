@@ -696,6 +696,8 @@ function AppShellContent({
                         breakdown={breakdown}
                         breakdownCycle={ws.breakdownCycle}
                         onCycleChange={ws.setBreakdownCycle}
+                        poolFilter={ws.breakdownPool}
+                        onPoolFilterChange={ws.setBreakdownPool}
                         breakdownError={ws.breakdownError}
                         breakdownLoading={ws.breakdownQ.isValidating}
                         onRetryBreakdown={ws.retryBreakdown}

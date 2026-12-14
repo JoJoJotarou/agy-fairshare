@@ -847,4 +847,310 @@ describe('7D Cycle Ledger, Zero-Overlap Breakdown, and Self-Service Profile/Pref
     ).json()) as MeProfile;
     expect(opGetBound.display_name).toBe('Alice Admin');
   });
+
+  it('absorbs <=60s first-event anchor jitter without phantom synthetic cycles, cleans unlearned expired cap_cycles orphans, and sets awaiting_new_cycle on expired windows', async () => {
+    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // Anchor Gemini cycle 1: 2026-12-07T02:07:13Z -> 2026-12-14T02:07:13Z
+    h.setNowMs(Date.parse('2026-12-07T03:00:00Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      99,
+      '2026-12-14T02:07:13Z',
+      '2026-12-07T02:10:00Z',
+    );
+
+    // Earliest event occurred 2 seconds BEFORE Google anchor start (02:07:11Z vs 02:07:13Z)
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-07T02:15:00Z',
+      events: [
+        {
+          eventId: makeEventId(701),
+          eventTs: '2026-12-07T02:07:11Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 1000,
+          outputTokens: 200,
+          apiUsd: 1.5,
+          quotaUsd: 1.5,
+        },
+      ],
+    });
+
+    // Insert an unlearned (p_post_pct = 0, finalized_at = NULL) live cap_cycles row for cycle 1
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO cap_cycles (
+           group_id, pool_id, window_type, cycle_start_at, cycle_end_at,
+           trust_start_at, p_trust_pct, prior_cap_usd, prior_rel_sd, prior_source,
+           cap_usd, rel_sd, u_post_usd, p_post_pct, pre_trust_gap_pct,
+           deviation_pct, finalized_at, updated_at
+         ) VALUES (
+           'home-ultra', 'gemini', '7d', '2026-12-07T02:07:13Z', '2026-12-14T02:07:13Z',
+           '2026-12-13T12:00:00Z', 80, 2400, 0.01, 'preset',
+           2400, 0.01, 0, 0, 0, NULL, NULL, '2026-12-13T12:00:00Z'
+         )`,
+      )
+      .run();
+
+    // Advance just past expiry (before new anchor arrives): awaiting_new_cycle must be true for expired gemini 7d,
+    // and false for never-anchored 3p 7d!
+    h.setNowMs(Date.parse('2026-12-14T02:10:00Z'));
+    const expiredDash = (await (
+      await h.req('/v1/dashboard?group_id=home-ultra', { bearer: ADMIN_TOKEN })
+    ).json()) as {
+      state: {
+        pools: Record<
+          'gemini' | '3p',
+          { w7d: { idle: boolean; reset_at: string | null; awaiting_new_cycle?: boolean } }
+        >;
+      };
+    };
+    expect(expiredDash.state.pools.gemini.w7d.reset_at).toBeNull();
+    expect(expiredDash.state.pools.gemini.w7d.awaiting_new_cycle).toBe(true);
+    expect(expiredDash.state.pools['3p'].w7d.reset_at).toBeNull();
+    expect(expiredDash.state.pools['3p'].w7d.awaiting_new_cycle).toBe(false);
+
+    // Once > 15m elapses after expiry without a new anchor or new usage, awaiting_new_cycle MUST
+    // clear back to false so idle pools do not stay in fast-poll / syncing state forever.
+    h.setNowMs(Date.parse('2026-12-14T02:23:00Z'));
+    const staleExpiredDash = (await (
+      await h.req('/v1/dashboard?group_id=home-ultra', { bearer: ADMIN_TOKEN })
+    ).json()) as typeof expiredDash;
+    expect(staleExpiredDash.state.pools.gemini.w7d.idle).toBe(true);
+    expect(staleExpiredDash.state.pools.gemini.w7d.awaiting_new_cycle).toBe(false);
+
+    // New Gemini 7D anchor arrives -> rollover finalizes cycle 1 and MUST remove the unlearned cap_cycles orphan row
+    h.setNowMs(Date.parse('2026-12-14T02:13:04Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      99,
+      '2026-12-21T02:07:13Z',
+      '2026-12-14T02:10:58Z',
+    );
+
+    const remainingOrphan = h.db.sqlite
+      .prepare(
+        `SELECT cycle_start_at, finalized_at FROM cap_cycles
+         WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND window_type = '7d'`,
+      )
+      .all();
+    expect(remainingOrphan).toHaveLength(0);
+
+    // Gemini single-pool breakdown MUST have min_cycle === -1 (NO phantom -2 synthetic cycle from 2s drift!)
+    const geminiBd = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&pool_id=gemini&cycle=0', {
+        bearer: ADMIN_TOKEN,
+      })
+    ).json()) as BreakdownResponse;
+    expect(geminiBd.min_cycle).toBe(-1);
+    expect(geminiBd.pools.gemini.min_cycle).toBe(-1);
+    expect(geminiBd.pools.gemini.cycle_start).toBe('2026-12-14T02:07:13Z');
+
+    // Genuine earlier usage > 60s before start (02:05:00Z) DOES synthesize cycle -2
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-14T02:14:00Z',
+      events: [
+        {
+          eventId: makeEventId(702),
+          eventTs: '2026-12-07T02:05:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 1000,
+          outputTokens: 200,
+          apiUsd: 2.0,
+          quotaUsd: 2.0,
+        },
+      ],
+    });
+    h.db.sqlite
+      .prepare(
+        `DELETE FROM config_kv WHERE group_id = 'home-ultra' AND key LIKE 'breakdown_cache%'`,
+      )
+      .run();
+
+    const withRealHistoryBd = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&pool_id=gemini&cycle=0', {
+        bearer: ADMIN_TOKEN,
+      })
+    ).json()) as BreakdownResponse;
+    expect(withRealHistoryBd.min_cycle).toBe(-2);
+  });
+
+  it('decouples single-pool breakdown (?pool_id=gemini|3p) and all-pools rolling calendar breakdown (?mode=calendar) plus mode-guarded recent events cursors', async () => {
+    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // Staggered dual-pool schedules:
+    // Gemini rolled over at 12/14 02:07:13Z -> cycle 0 is [12/14 02:07:13Z, 12/21 02:07:13Z), cycle -1 is [12/07 02:07:13Z, 12/14 02:07:13Z)
+    // 3P is still on its first cycle: cycle 0 is [12/07 11:20:20Z, 12/14 11:20:20Z), min_cycle === 0
+    h.setNowMs(Date.parse('2026-12-07T12:00:00Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      90,
+      '2026-12-14T02:07:13Z',
+      '2026-12-07T12:00:00Z',
+    );
+    await post7dAnchor(aliceDeviceToken, '3p', 95, '2026-12-14T11:20:20Z', '2026-12-07T12:00:00Z');
+
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-10T10:00:00Z',
+      events: [
+        {
+          eventId: makeEventId(801),
+          eventTs: '2026-12-10T09:00:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 1000,
+          outputTokens: 200,
+          apiUsd: 100.0,
+          quotaUsd: 100.0,
+        },
+        {
+          eventId: makeEventId(802),
+          eventTs: '2026-12-10T09:05:00Z',
+          model: 'claude-4.5-sonnet',
+          poolId: '3p',
+          inputTokens: 1000,
+          outputTokens: 200,
+          apiUsd: 25.0,
+          quotaUsd: 25.0,
+        },
+      ],
+    });
+
+    h.setNowMs(Date.parse('2026-12-14T02:30:00Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      99,
+      '2026-12-21T02:07:13Z',
+      '2026-12-14T02:20:00Z',
+    );
+    insertTestSegment(h.db, {
+      userId: 'alice',
+      deviceId: aliceDeviceId,
+      ingestedAt: '2026-12-14T02:25:00Z',
+      events: [
+        {
+          eventId: makeEventId(803),
+          eventTs: '2026-12-14T02:15:00Z',
+          model: 'gemini-4-neon',
+          poolId: 'gemini',
+          inputTokens: 500,
+          outputTokens: 100,
+          apiUsd: 4.0,
+          quotaUsd: 4.0,
+        },
+      ],
+    });
+
+    // 1. Single-pool Gemini: cycle=-1 returns $100 Gemini ONLY, min_cycle=-1, both pools metadata present
+    const gPrev = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&pool_id=gemini&cycle=-1', {
+        bearer: ADMIN_TOKEN,
+      })
+    ).json()) as BreakdownResponse;
+    expect(gPrev.mode).toBe('cycle');
+    expect(gPrev.pool_id).toBe('gemini');
+    expect(gPrev.cycle).toBe(-1);
+    expect(gPrev.min_cycle).toBe(-1);
+    expect(gPrev.pools.gemini.cycle_start).toBe('2026-12-07T02:07:13Z');
+    expect(gPrev.pools['3p'].end_reason).toBe('active');
+    expect(gPrev.items).toHaveLength(1);
+    expect(gPrev.items[0]?.pool_id).toBe('gemini');
+    expect(gPrev.items[0]?.quota_usd).toBeCloseTo(100.0, 2);
+
+    // 2. Single-pool 3P: min_cycle=0, cycle=0 returns $25 3P ONLY with comparison=null (NOT Gemini's comparison!)
+    const pCurr = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&pool_id=3p&cycle=0', {
+        bearer: ADMIN_TOKEN,
+      })
+    ).json()) as BreakdownResponse;
+    expect(pCurr.mode).toBe('cycle');
+    expect(pCurr.pool_id).toBe('3p');
+    expect(pCurr.cycle).toBe(0);
+    expect(pCurr.min_cycle).toBe(0);
+    expect(pCurr.comparison).toBeNull();
+    expect(pCurr.items).toHaveLength(1);
+    expect(pCurr.items[0]?.pool_id).toBe('3p');
+    expect(pCurr.items[0]?.quota_usd).toBeCloseTo(25.0, 2);
+
+    // 3. All-pools calendar mode: aligned rolling 7D [12/07 03:00Z, 12/14 03:00Z), includes BOTH $104 Gemini + $25 3P
+    const calRes = await h.req('/v1/breakdown?group_id=home-ultra&mode=calendar&cycle=0', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(calRes.status).toBe(200);
+    const calBd = (await calRes.json()) as BreakdownResponse;
+    expect(calBd.mode).toBe('calendar');
+    expect(calBd.pool_id).toBeNull();
+    expect(calBd.window_start).toBe('2026-12-07T03:00:00Z');
+    expect(calBd.cycle_end).toBe('2026-12-14T03:00:00Z');
+    expect(calBd.pools.gemini.cycle_start).toBe('2026-12-07T03:00:00Z');
+    expect(calBd.pools['3p'].cycle_start).toBe('2026-12-07T03:00:00Z');
+    expect(calBd.valid_until <= '2026-12-14T03:00:00Z').toBe(true);
+    expect(calBd.items.reduce((s, i) => s + i.quota_usd, 0)).toBeCloseTo(129.0, 2);
+
+    // Second request hits cache cleanly
+    const calCached = (await (
+      await h.req('/v1/breakdown?group_id=home-ultra&mode=calendar&cycle=0', {
+        bearer: ADMIN_TOKEN,
+      })
+    ).json()) as BreakdownResponse;
+    expect(calCached.computed_at).toBe(calBd.computed_at);
+
+    // Invalid combination on /v1/breakdown: mode=calendar + pool_id -> 400
+    const badCombo = await h.req('/v1/breakdown?group_id=home-ultra&mode=calendar&pool_id=gemini', {
+      bearer: ADMIN_TOKEN,
+    });
+    expect(badCombo.status).toBe(400);
+
+    // 4. Recent events calendar mode supports pool_id filter + mode-guarded cursor validation
+    const evPage1 = (await (
+      await h.req('/v1/events/recent?group_id=home-ultra&mode=calendar&cycle=0&limit=1', {
+        bearer: ADMIN_TOKEN,
+      })
+    ).json()) as RecentEventsResponse;
+    expect(evPage1.mode).toBe('calendar');
+    expect(evPage1.window_start).toBe('2026-12-07T03:00:00Z');
+    expect(evPage1.events).toHaveLength(1);
+    expect(evPage1.has_more).toBe(true);
+    expect(evPage1.next_cursor).toBeTruthy();
+
+    // Passing calendar cursor to cycle mode MUST return 400
+    const crossMode = await h.req(
+      `/v1/events/recent?group_id=home-ultra&mode=cycle&cycle=0&limit=1&cursor=${encodeURIComponent(evPage1.next_cursor!)}`,
+      { bearer: ADMIN_TOKEN },
+    );
+    expect(crossMode.status).toBe(400);
+
+    // Passing calendar cursor to calendar mode succeeds
+    const evPage2 = (await (
+      await h.req(
+        `/v1/events/recent?group_id=home-ultra&mode=calendar&cycle=0&limit=1&cursor=${encodeURIComponent(evPage1.next_cursor!)}`,
+        { bearer: ADMIN_TOKEN },
+      )
+    ).json()) as RecentEventsResponse;
+    expect(evPage2.mode).toBe('calendar');
+    expect(evPage2.events).toHaveLength(1);
+    expect(evPage2.events[0]?.event_id).not.toBe(evPage1.events[0]?.event_id);
+
+    // pool_id filter works in calendar mode on /v1/events/recent
+    const cal3pEv = (await (
+      await h.req('/v1/events/recent?group_id=home-ultra&mode=calendar&pool_id=3p&cycle=0', {
+        bearer: ADMIN_TOKEN,
+      })
+    ).json()) as RecentEventsResponse;
+    expect(cal3pEv.mode).toBe('calendar');
+    expect(cal3pEv.events).toHaveLength(1);
+    expect(cal3pEv.events[0]?.pool_id).toBe('3p');
+  });
 });

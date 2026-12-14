@@ -44,6 +44,7 @@ import {
   buildCalKvAnchorInsertSql,
   buildCalKvAnchorUpdateSql,
   buildCalKvCasUpdateSql,
+  buildCapCycleDeleteUnfinalizedWithGuardSql,
   buildCapCycleStampFinalizedWithGuardSql,
   buildCapCycleUpsertWithGuardSql,
   buildCapPointUpsertWithGuardSql,
@@ -1812,6 +1813,25 @@ export async function finalizePendingClosedCyclesForGroup(
             nowIso,
             nowIso,
             groupId,
+            groupId,
+            prevLedgerRev,
+            groupId,
+            kvKey,
+            nextCalState.rev,
+            finToken,
+          ),
+      );
+    } else if (!isAlreadyFinalized && existingCycleRow !== undefined) {
+      // Closed cycle had insufficient quiet/full-cycle signal to finalize: remove stale unfinalized orphan row
+      writeStmts.push(
+        db
+          .prepare(
+            buildCapCycleDeleteUnfinalizedWithGuardSql(`${ledgerCasGuard}${calUpdatedGuard}`),
+          )
+          .bind(
+            groupId,
+            poolId,
+            cycleStartIso,
             groupId,
             prevLedgerRev,
             groupId,

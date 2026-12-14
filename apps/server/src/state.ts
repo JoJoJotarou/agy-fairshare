@@ -1,12 +1,15 @@
 import { computeGapBreakdown, computeGroupReadyAt } from './calEstimator.js';
 import type { CapCycleDbRow } from './calibration.js';
 import {
+  buildCalendar7dTimeline,
   buildPool7dCycleTimeline,
+  computePool7dSynthesisThreshold,
   CYCLE_DURATION_MS,
   CYCLE_DURATION_SECONDS,
   CYCLE_HISTORY_7D_KEY,
   parsePool7dCycleLedger,
   pickPrimaryPoolTimeline,
+  SYNTHETIC_USAGE_TOLERANCE_MS,
   type Pool7dCycleTimeline,
   type ResolvedPoolCycleSlot,
 } from './cycleHistory.js';
@@ -51,6 +54,7 @@ import {
 } from './storage/usageStore.js';
 import type {
   BreakdownComparison,
+  BreakdownMode,
   BreakdownPoolCycleMeta,
   BreakdownResponse,
   GroupConfig,
@@ -67,7 +71,7 @@ import type {
   WindowSnapshot,
 } from './types.js';
 
-export const STATE_CACHE_ADMIN_LOOKUP_VERSION = 4;
+export const STATE_CACHE_ADMIN_LOOKUP_VERSION = 5;
 
 export interface CachedGroupState {
   schema_version: string;
@@ -703,6 +707,7 @@ export async function getOrComputeGroupState(
 
         const snap7d: WindowSnapshot = {
           idle: idle7d,
+          awaiting_new_cycle: t7.expiredAwaitingRefresh,
           cap_usd: cap7dRounded,
           cap_source: w7.cap_source,
           official_remaining_pct:
@@ -730,6 +735,7 @@ export async function getOrComputeGroupState(
 
         const snap5h: WindowSnapshot = {
           idle: idle5h,
+          awaiting_new_cycle: t5.expiredAwaitingRefresh,
           cap_usd: cap5hRounded,
           cap_source: w5.cap_source,
           official_remaining_pct:
@@ -903,47 +909,36 @@ export async function loadPool7dTimelines(
       : ((batchRes[2]?.results?.[0] as { value_json?: string } | undefined)?.value_json ?? null);
   const ledger = parsePool7dCycleLedger(ledgerJson);
 
-  // Compute each pool's earliest cycle start and the group-wide earliest anchor start across all anchored pools
-  const earliestStartByPool = {} as Record<PoolId, number>;
+  // Pass 1: Compute group-wide earliest anchor start using the same retention-aware helper as buildPool7dCycleTimeline
   let groupEarliestAnchorStartMs: number | null = null;
   for (const poolId of POOLS) {
-    const entries = ledger.pools[poolId];
-    const w7 = win7dMap.get(poolId);
-    let earliestStartMs = nowMs - CYCLE_DURATION_MS;
-    let hasAnchor = false;
-    if (entries.length > 0) {
-      const parsedStart = parseUtcMs(entries[0]!.start_at);
-      if (Number.isFinite(parsedStart)) {
-        earliestStartMs = parsedStart;
-        hasAnchor = true;
-      }
-    } else if (w7?.reset_at) {
-      const resetMs = parseUtcMs(w7.reset_at);
-      if (Number.isFinite(resetMs)) {
-        earliestStartMs = resetMs - CYCLE_DURATION_MS;
-        hasAnchor = true;
-      }
-    }
-    earliestStartByPool[poolId] = earliestStartMs;
-    if (hasAnchor) {
+    const base = computePool7dSynthesisThreshold({
+      ledgerEntries: ledger.pools[poolId],
+      w7: win7dMap.get(poolId),
+      retentionDays,
+      nowMs,
+    });
+    if (base.hasAnchor) {
       groupEarliestAnchorStartMs =
         groupEarliestAnchorStartMs === null
-          ? earliestStartMs
-          : Math.min(groupEarliestAnchorStartMs, earliestStartMs);
+          ? base.earliestStartMs
+          : Math.min(groupEarliestAnchorStartMs, base.earliestStartMs);
     }
   }
 
-  // Determine synthesis threshold per pool to avoid false-positive boundary-hour synthetic cycles
+  // Pass 2: Inspect boundary-hour segments whenever `minHour` overlaps `[thresholdMs - 60s, thresholdMs)`
+  // or contains `thresholdMs - 60s`. Skip guarantee: skipped buckets sit either entirely >= thresholdMs
+  // or strictly >= 60s before thresholdMs (`minHourMs + 3600_000 <= thresholdMs - SYNTHETIC_USAGE_TOLERANCE_MS`).
   const boundaryHoursToInspect = new Map<string, Set<PoolId>>();
   for (const poolId of POOLS) {
-    const entries = ledger.pools[poolId];
-    const earliestStartMs = earliestStartByPool[poolId];
-    const hasClosedLedger =
-      entries.some((e) => e.ended_at !== null) ||
-      (entries.length > 0 && parseUtcMs(entries[entries.length - 1]!.scheduled_end_at) <= nowMs);
-    const thresholdMs = hasClosedLedger
-      ? earliestStartMs
-      : Math.min(earliestStartMs, groupEarliestAnchorStartMs ?? earliestStartMs);
+    const { thresholdMs } = computePool7dSynthesisThreshold({
+      ledgerEntries: ledger.pools[poolId],
+      w7: win7dMap.get(poolId),
+      syntheticFloorMs: groupEarliestAnchorStartMs,
+      retentionDays,
+      nowMs,
+    });
+    const effectiveThresholdMs = thresholdMs - SYNTHETIC_USAGE_TOLERANCE_MS;
 
     const minHour = minHourByPool[poolId];
     if (minHour !== null) {
@@ -951,7 +946,7 @@ export async function loadPool7dTimelines(
       if (
         Number.isFinite(minHourMs) &&
         minHourMs < thresholdMs &&
-        thresholdMs < minHourMs + 3600_000
+        effectiveThresholdMs < minHourMs + 3600_000
       ) {
         const set = boundaryHoursToInspect.get(minHour) ?? new Set<PoolId>();
         set.add(poolId);
@@ -1011,14 +1006,93 @@ export async function loadPool7dTimelines(
   return timelines;
 }
 
-function breakdownCacheKey(cycle: number): string {
+export async function loadCalendar7dTimelines(
+  db: D1Database,
+  groupId: string,
+  retentionDays: number,
+  nowMs: number,
+): Promise<Record<PoolId, Pool7dCycleTimeline>> {
+  const batchRes = await db.batch([
+    db.prepare(SQL_EARLIEST_POOL_USAGE_HOUR).bind(groupId, 'gemini'),
+    db.prepare(SQL_EARLIEST_POOL_USAGE_HOUR).bind(groupId, '3p'),
+  ]);
+  const hours = [
+    ((batchRes[0]?.results?.[0] as { min_hour?: string | null } | undefined)?.min_hour as
+      | string
+      | null) ?? null,
+    ((batchRes[1]?.results?.[0] as { min_hour?: string | null } | undefined)?.min_hour as
+      | string
+      | null) ?? null,
+  ].filter((h): h is string => Boolean(h));
+
+  let earliestMinHour: string | null = null;
+  for (const h of hours) {
+    if (earliestMinHour === null || h < earliestMinHour) earliestMinHour = h;
+  }
+
+  const anchorEndMs = (Math.floor(nowMs / 3_600_000) + 1) * 3_600_000;
+  const currentStartMs = anchorEndMs - CYCLE_DURATION_MS;
+  let confirmedEarliestUsageMs: number | null = null;
+
+  if (earliestMinHour !== null) {
+    const minHourMs = parseUtcMs(earliestMinHour);
+    if (Number.isFinite(minHourMs)) {
+      if (minHourMs === currentStartMs - 3_600_000) {
+        const segRes = await db
+          .prepare(SQL_HAS_USAGE_AFTER_SEGMENTS)
+          .bind(groupId, earliestMinHour)
+          .all<{ events_json: string }>();
+        let minTsMs: number | null = null;
+        for (const row of segRes.results ?? []) {
+          for (const ev of parseSegmentEvents(row.events_json)) {
+            const tsMs = parseUtcMs(ev.ts);
+            if (Number.isFinite(tsMs) && (minTsMs === null || tsMs < minTsMs)) {
+              minTsMs = tsMs;
+            }
+          }
+        }
+        confirmedEarliestUsageMs = minTsMs ?? minHourMs;
+      } else {
+        confirmedEarliestUsageMs = minHourMs;
+      }
+    }
+  }
+
+  return {
+    gemini: buildCalendar7dTimeline({
+      poolId: 'gemini',
+      confirmedEarliestUsageMs,
+      retentionDays,
+      nowMs,
+    }),
+    '3p': buildCalendar7dTimeline({
+      poolId: '3p',
+      confirmedEarliestUsageMs,
+      retentionDays,
+      nowMs,
+    }),
+  };
+}
+
+export interface BreakdownQueryOptions {
+  mode?: BreakdownMode;
+  poolId?: PoolId | null;
+}
+
+function breakdownCacheKey(cycle: number, mode: BreakdownMode, poolId: PoolId | null): string {
+  if (mode === 'calendar') {
+    return `breakdown_cache:cal:c${cycle}`;
+  }
+  if (poolId !== null) {
+    return `breakdown_cache:p:${poolId}:c${cycle}`;
+  }
   return `breakdown_cache:c${cycle}`;
 }
 
 /**
- * Cached 7D-cycle breakdown + Day 1..7 trend + period-over-period comparison + public model_rates.
- * cycle === 0: 300s TTL (clamped to soonest 7D rollover boundary) + state_version check (live mutations immediately invalidate).
- * cycle < 0: 3600s TTL (clamped to soonest 7D rollover boundary), invalidated on full-cache invalidations (backfill/rollback/7D anchor rollover/config/rates).
+ * Cached 7D-cycle (or rolling 7D calendar) breakdown + Day 1..7 trend + period-over-period comparison + public model_rates.
+ * cycle === 0: 300s TTL (clamped to soonest 7D rollover / UTC-hour boundary) + state_version check (live mutations immediately invalidate).
+ * cycle < 0: 3600s TTL (clamped to soonest 7D rollover / UTC-hour boundary), invalidated on full-cache invalidations.
  * If CAS publish loses twice under heavy contention, returns the freshly computed response directly
  * without caching so /v1/breakdown NEVER falsely reports 404.
  */
@@ -1028,10 +1102,13 @@ export async function getOrComputeBreakdown(
   nowMs: number,
   forceRecompute = false,
   cycle = 0,
+  opts: BreakdownQueryOptions = {},
 ): Promise<BreakdownResponse | null> {
+  const mode: BreakdownMode = opts.mode === 'calendar' ? 'calendar' : 'cycle';
+  const scopedPoolId: PoolId | null = mode === 'calendar' ? null : (opts.poolId ?? null);
   const nowIso = toUtcIso(nowMs);
   const requestedCycle = Math.max(-MAX_BREAKDOWN_HISTORY_CYCLES, Math.min(0, Math.trunc(cycle)));
-  const requestedCacheKey = breakdownCacheKey(requestedCycle);
+  const requestedCacheKey = breakdownCacheKey(requestedCycle, mode, scopedPoolId);
 
   if (!forceRecompute) {
     let val: BreakdownResponse | null = null;
@@ -1057,6 +1134,8 @@ export async function getOrComputeBreakdown(
     if (
       val &&
       typeof val === 'object' &&
+      (val.mode ?? 'cycle') === mode &&
+      (val.pool_id ?? null) === scopedPoolId &&
       typeof val.valid_until === 'string' &&
       nowIso < val.valid_until &&
       typeof val.cycle === 'number' &&
@@ -1094,41 +1173,60 @@ export async function getOrComputeBreakdown(
 
     const normalizedTier = normalizePlanTier(groupRow.plan_tier);
 
-    const [groupConfig, modelRates, windowsRes, ledgerKv] = await Promise.all([
-      getGroupConfig(db, groupId, { name: groupRow.name, plan_tier: normalizedTier }),
-      getModelRates(db, groupId),
-      db
-        .prepare(
-          `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
-           FROM quota_windows
-           WHERE group_id = ? AND window_type = '7d'`,
-        )
-        .bind(groupId)
-        .all<QuotaWindowRecord>(),
-      getConfigKv<unknown>(db, groupId, CYCLE_HISTORY_7D_KEY),
-    ]);
+    let groupConfig: GroupConfig;
+    let modelRates: ModelRates;
+    let timelines: Record<PoolId, Pool7dCycleTimeline>;
 
-    const win7dMap = new Map<PoolId, QuotaWindowRecord>();
-    for (const w of windowsRes.results ?? []) {
-      win7dMap.set(w.pool_id, w);
+    if (mode === 'calendar') {
+      [groupConfig, modelRates] = await Promise.all([
+        getGroupConfig(db, groupId, { name: groupRow.name, plan_tier: normalizedTier }),
+        getModelRates(db, groupId),
+      ]);
+      timelines = await loadCalendar7dTimelines(db, groupId, groupConfig.retention_days, nowMs);
+    } else {
+      const [cfg, rates, windowsRes, ledgerKv] = await Promise.all([
+        getGroupConfig(db, groupId, { name: groupRow.name, plan_tier: normalizedTier }),
+        getModelRates(db, groupId),
+        db
+          .prepare(
+            `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
+             FROM quota_windows
+             WHERE group_id = ? AND window_type = '7d'`,
+          )
+          .bind(groupId)
+          .all<QuotaWindowRecord>(),
+        getConfigKv<unknown>(db, groupId, CYCLE_HISTORY_7D_KEY),
+      ]);
+      groupConfig = cfg;
+      modelRates = rates;
+      const win7dMap = new Map<PoolId, QuotaWindowRecord>();
+      for (const w of windowsRes.results ?? []) {
+        win7dMap.set(w.pool_id, w);
+      }
+      timelines = await loadPool7dTimelines(
+        db,
+        groupId,
+        win7dMap,
+        groupConfig.retention_days,
+        nowMs,
+        ledgerKv ? JSON.stringify(ledgerKv.value) : null,
+      );
     }
 
-    const timelines = await loadPool7dTimelines(
-      db,
-      groupId,
-      win7dMap,
-      groupConfig.retention_days,
-      nowMs,
-      ledgerKv ? JSON.stringify(ledgerKv.value) : null,
-    );
-
-    const minCycle = Math.min(timelines.gemini.minCycle, timelines['3p'].minCycle);
+    const queryPools: readonly PoolId[] = scopedPoolId !== null ? [scopedPoolId] : POOLS;
+    const minCycle =
+      scopedPoolId !== null
+        ? timelines[scopedPoolId].minCycle
+        : Math.min(timelines.gemini.minCycle, timelines['3p'].minCycle);
     const effectiveCycle = Math.max(requestedCycle, minCycle);
     const effectiveIdx = Math.abs(effectiveCycle);
-    const effectiveCacheKey = breakdownCacheKey(effectiveCycle);
+    const effectiveCacheKey = breakdownCacheKey(effectiveCycle, mode, scopedPoolId);
 
-    const timelineList = [timelines.gemini, timelines['3p']];
-    const primaryTimeline = pickPrimaryPoolTimeline(timelineList, effectiveCycle);
+    const activeTimelineList = queryPools.map((p) => timelines[p]);
+    const primaryTimeline =
+      scopedPoolId !== null
+        ? timelines[scopedPoolId]
+        : pickPrimaryPoolTimeline(activeTimelineList, effectiveCycle);
     const primarySlot =
       primaryTimeline.cyclesNewestFirst[effectiveIdx] ?? primaryTimeline.cyclesNewestFirst[0]!;
 
@@ -1137,7 +1235,7 @@ export async function getOrComputeBreakdown(
         ? BREAKDOWN_CURRENT_CYCLE_TTL_SECONDS
         : BREAKDOWN_HISTORICAL_CYCLE_TTL_SECONDS;
     let validUntilMs = nowMs + ttlSeconds * 1000;
-    for (const t of timelineList) {
+    for (const t of [timelines.gemini, timelines['3p']]) {
       if (
         t.nextBoundaryMs !== null &&
         t.nextBoundaryMs > nowMs &&
@@ -1147,26 +1245,32 @@ export async function getOrComputeBreakdown(
       }
     }
 
+    // Always populate BOTH pools in `poolsMeta` so cache validation & UI consumers never see missing pool keys.
     const poolsMeta = {} as Record<PoolId, BreakdownPoolCycleMeta>;
     const currentPlans: BreakdownPoolQueryPlan[] = [];
     const currentSlotsByPool = new Map<PoolId, ResolvedPoolCycleSlot>();
 
     for (const poolId of POOLS) {
       const t = timelines[poolId];
-      const slot = t.cyclesNewestFirst[effectiveIdx] ?? null;
+      const includeInQuery = scopedPoolId === null || scopedPoolId === poolId;
+      const slot = includeInQuery
+        ? (t.cyclesNewestFirst[effectiveIdx] ?? null)
+        : (t.cyclesNewestFirst[0] ?? null);
       if (slot) {
-        currentSlotsByPool.set(poolId, slot);
         poolsMeta[poolId] = {
           ...slot.meta,
           min_cycle: t.minCycle,
         };
-        currentPlans.push({
-          poolId,
-          cycleAnchorStartMs: slot.cycleStartMs,
-          startIso: slot.queryStartIso,
-          endIso: slot.queryEndIso,
-          endInclusive: slot.endInclusive,
-        });
+        if (includeInQuery) {
+          currentSlotsByPool.set(poolId, slot);
+          currentPlans.push({
+            poolId,
+            cycleAnchorStartMs: slot.cycleStartMs,
+            startIso: slot.queryStartIso,
+            endIso: slot.queryEndIso,
+            endInclusive: slot.endInclusive,
+          });
+        }
       } else {
         const earliest = t.cyclesNewestFirst[t.cyclesNewestFirst.length - 1]!;
         poolsMeta[poolId] = {
@@ -1197,7 +1301,7 @@ export async function getOrComputeBreakdown(
     const eligiblePrevPools: PoolId[] = [];
     const prevSlotsByPool = new Map<PoolId, ResolvedPoolCycleSlot>();
     if (effectiveCycle > minCycle) {
-      for (const poolId of POOLS) {
+      for (const poolId of queryPools) {
         const t = timelines[poolId];
         const prevSlot = t.cyclesNewestFirst[prevIdx];
         if (prevSlot && prevSlot.cycleStartMs >= retentionCutoffMs) {
@@ -1297,13 +1401,13 @@ export async function getOrComputeBreakdown(
           daily: prevFullRes.daily,
         };
       } else {
-        const mode =
+        const comparisonMode =
           curPrimaryForComp.meta.is_truncated || prevPrimarySlot.meta.is_truncated
             ? 'truncated_overlap'
             : 'full_cycle';
         comparison = {
           cycle: prevCycle,
-          mode,
+          mode: comparisonMode,
           window_start: prevPrimarySlot.meta.cycle_start,
           window_end: prevPrimarySlot.meta.cycle_end,
           compared_seconds: prevPrimarySlot.meta.duration_seconds,
@@ -1320,6 +1424,8 @@ export async function getOrComputeBreakdown(
     }
     const response: BreakdownResponse = {
       group_id: groupId,
+      mode,
+      pool_id: scopedPoolId,
       cycle: effectiveCycle,
       min_cycle: minCycle,
       retention_days: groupConfig.retention_days,

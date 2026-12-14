@@ -10,6 +10,7 @@ import {
   formatCycleDurationCompact,
   formatCycleLabel,
   getDualPoolCycleDivergence,
+  getDualPoolOfficialDivergence,
   resolveActivePoolCycleMeta,
   resolveEffectiveMinCycle,
 } from '@/components/breakdown/rangeUtils';
@@ -21,16 +22,18 @@ import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import type { BreakdownSubTab } from '@/hooks/useHubData';
+import type { BreakdownPoolFilter, BreakdownSubTab } from '@/hooks/useHubData';
 import { useOptionalUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n } from '@/i18n';
-import type { BreakdownResponse, ModelRates, PoolId, PoolSnapshot } from '@/types';
+import type { BreakdownMode, BreakdownResponse, ModelRates, PoolId, PoolSnapshot } from '@/types';
 
 export interface BreakdownViewProps {
   groupId: string;
   breakdown: BreakdownResponse | null;
   breakdownCycle: number;
   onCycleChange: (cycle: number, opts?: { replace?: boolean }) => void;
+  poolFilter?: BreakdownPoolFilter;
+  onPoolFilterChange?: (pool: BreakdownPoolFilter) => void;
   breakdownError?: unknown;
   breakdownLoading?: boolean;
   onRetryBreakdown?: () => void | Promise<void>;
@@ -53,6 +56,8 @@ export function BreakdownView({
   breakdown,
   breakdownCycle,
   onCycleChange,
+  poolFilter: controlledPoolFilter,
+  onPoolFilterChange,
   breakdownError,
   breakdownLoading = false,
   onRetryBreakdown,
@@ -68,7 +73,11 @@ export function BreakdownView({
   onRefreshAdmin,
   notify,
 }: BreakdownViewProps) {
-  const [poolFilter, setPoolFilter] = useState<'all' | PoolId>('all');
+  const [uncontrolledPoolFilter, setUncontrolledPoolFilter] = useState<BreakdownPoolFilter>('all');
+  const poolFilter = controlledPoolFilter ?? uncontrolledPoolFilter;
+  const setPoolFilter = onPoolFilterChange ?? setUncontrolledPoolFilter;
+  const breakdownMode: BreakdownMode = poolFilter === 'all' ? 'calendar' : 'cycle';
+  const expectedPoolId: PoolId | null = poolFilter === 'all' ? null : poolFilter;
   const userTouchedMembersRef = useRef(false);
   const prevGroupIdRef = useRef(groupId);
   const [selectedMembers, setSelectedMembers] = useState<string[]>(() =>
@@ -91,7 +100,7 @@ export function BreakdownView({
       userTouchedMembersRef.current = false;
       setSelectedMembers(currentUserId ? [currentUserId] : []);
     }
-  }, [groupId, breakdownCycle, currentUserId]);
+  }, [groupId, breakdownCycle, poolFilter, breakdownMode, currentUserId]);
 
   useEffect(() => {
     if (currentSubTab !== 'events') {
@@ -146,25 +155,44 @@ export function BreakdownView({
     return Array.from(map.entries()).map(([value, label]) => ({ value, label }));
   }, [resolvedMembers, breakdown, memberNames, selectedMembers]);
 
-  const minCycle = resolveEffectiveMinCycle(breakdown, poolFilter);
+  const isModeMatchedBreakdown = Boolean(
+    breakdown &&
+    (breakdown.mode ?? 'cycle') === breakdownMode &&
+    (breakdown.pool_id ?? null) === expectedPoolId,
+  );
+  const minCycle = resolveEffectiveMinCycle(isModeMatchedBreakdown ? breakdown : null, poolFilter);
   const effectiveCycle = Math.max(breakdownCycle, minCycle);
-  const matchingBreakdown = breakdown?.cycle === effectiveCycle ? breakdown : null;
+  const matchingBreakdown =
+    isModeMatchedBreakdown && breakdown?.cycle === effectiveCycle ? breakdown : null;
 
-  // Clamp breakdownCycle safely when switching to a pool with fewer historical cycles
+  // Clamp breakdownCycle safely only after the active (mode, pool) response has loaded
   useEffect(() => {
-    if (!breakdown) return;
+    if (!isModeMatchedBreakdown) return;
     if (breakdownCycle < minCycle) {
       onCycleChange(minCycle, { replace: true });
     }
-  }, [breakdown, breakdownCycle, minCycle, onCycleChange]);
+  }, [isModeMatchedBreakdown, breakdownCycle, minCycle, onCycleChange]);
 
-  const activePoolMeta = resolveActivePoolCycleMeta(matchingBreakdown, poolFilter);
-  const dualPoolDivergence = useMemo(
-    () => getDualPoolCycleDivergence(matchingBreakdown, poolFilter, effectiveTimezone),
-    [matchingBreakdown, poolFilter, effectiveTimezone],
-  );
+  const activePoolMeta =
+    breakdownMode === 'calendar' ? null : resolveActivePoolCycleMeta(matchingBreakdown, poolFilter);
+  const dualPoolDivergence = useMemo(() => {
+    if (breakdownMode === 'calendar') {
+      return effectiveCycle === 0
+        ? getDualPoolOfficialDivergence(dashboardPools, effectiveTimezone)
+        : null;
+    }
+    return getDualPoolCycleDivergence(matchingBreakdown, poolFilter, effectiveTimezone);
+  }, [
+    breakdownMode,
+    effectiveCycle,
+    dashboardPools,
+    matchingBreakdown,
+    poolFilter,
+    effectiveTimezone,
+  ]);
 
   const isTruncatedCycle = Boolean(
+    breakdownMode === 'cycle' &&
     activePoolMeta?.is_truncated &&
     (activePoolMeta.end_reason === 'early_reset' || activePoolMeta.end_reason === 'manual_reset'),
   );
@@ -173,7 +201,7 @@ export function BreakdownView({
   const canGoNext = effectiveCycle < 0;
 
   const activeCycleSpan = useMemo(() => {
-    if (activePoolMeta && activePoolMeta.duration_seconds > 0) {
+    if (breakdownMode === 'cycle' && activePoolMeta && activePoolMeta.duration_seconds > 0) {
       return formatCycleDateRange(
         activePoolMeta.cycle_start,
         activePoolMeta.cycle_end,
@@ -195,14 +223,21 @@ export function BreakdownView({
       );
     }
     return '';
-  }, [activePoolMeta, currentSubTab, eventsWindowSpan, matchingBreakdown, effectiveTimezone]);
+  }, [
+    breakdownMode,
+    activePoolMeta,
+    currentSubTab,
+    eventsWindowSpan,
+    matchingBreakdown,
+    effectiveTimezone,
+  ]);
 
   const renderCycleControls = () => (
     <div className="flex flex-wrap items-center gap-1.5">
       {minCycle === 0 ? (
         <div className="tnum inline-flex h-7 items-center gap-1.5 rounded-full bg-secondary px-3 text-xs">
           <span className="font-medium whitespace-nowrap text-foreground">
-            {formatCycleLabel(t, 0)}
+            {formatCycleLabel(t, 0, breakdownMode)}
           </span>
           {activeCycleSpan && (
             <span className="whitespace-nowrap text-muted-foreground">{activeCycleSpan}</span>
@@ -210,7 +245,11 @@ export function BreakdownView({
         </div>
       ) : (
         <nav
-          aria-label={t('breakdown.cycle.navAria')}
+          aria-label={
+            breakdownMode === 'calendar'
+              ? t('breakdown.cycle.calendarNavAria')
+              : t('breakdown.cycle.navAria')
+          }
           className="flex flex-wrap items-center gap-1.5"
         >
           <div className="inline-flex h-7 items-center gap-0.5 rounded-full bg-secondary p-0.5">
@@ -227,7 +266,7 @@ export function BreakdownView({
             </Button>
             <div className="tnum flex items-center gap-1.5 px-1.5 text-xs">
               <span className="font-medium whitespace-nowrap text-foreground">
-                {formatCycleLabel(t, effectiveCycle)}
+                {formatCycleLabel(t, effectiveCycle, breakdownMode)}
               </span>
               {activeCycleSpan && (
                 <span className="whitespace-nowrap text-muted-foreground">{activeCycleSpan}</span>
@@ -253,7 +292,9 @@ export function BreakdownView({
               size="pill-sm"
               onClick={() => onCycleChange(0)}
             >
-              {t('breakdown.cycle.backToCurrent')}
+              {breakdownMode === 'calendar'
+                ? t('breakdown.cycle.calendarBackToCurrent')
+                : t('breakdown.cycle.backToCurrent')}
             </Button>
           )}
         </nav>
@@ -364,8 +405,9 @@ export function BreakdownView({
         hidden={currentSubTab !== 'usage'}
       >
         <BreakdownSummaryTab
-          breakdown={breakdown}
+          breakdown={matchingBreakdown}
           cycle={effectiveCycle}
+          mode={breakdownMode}
           breakdownError={breakdownError}
           breakdownLoading={breakdownLoading}
           onRetryBreakdown={onRetryBreakdown}
@@ -403,6 +445,7 @@ export function BreakdownView({
               error={breakdownError}
               loading={breakdownLoading}
               cycle={effectiveCycle}
+              mode={breakdownMode}
               onRetry={onRetryBreakdown}
             />
           ) : (
@@ -416,6 +459,7 @@ export function BreakdownView({
           <RecentEventsTab
             groupId={groupId}
             cycle={effectiveCycle}
+            mode={breakdownMode}
             poolFilter={poolFilter}
             onPoolFilterChange={setPoolFilter}
             memberOptions={memberFilterOptions}

@@ -1,6 +1,7 @@
 import type {
   AdminCalibrationResponse,
   AdminOverview,
+  BreakdownMode,
   BreakdownResponse,
   Calibration5hDetail,
   Calibration7dDetail,
@@ -160,13 +161,25 @@ export const hubApi = {
   getDashboard: (groupId: string) =>
     requestJson<DashboardResponse>(`/v1/dashboard?group_id=${encodeURIComponent(groupId)}`),
 
-  getBreakdown: (groupId: string, cycle = 0) =>
-    requestJson<BreakdownResponse>(
-      `/v1/breakdown?group_id=${encodeURIComponent(groupId)}&cycle=${encodeURIComponent(String(cycle))}`,
-    ),
+  getBreakdown: (
+    groupId: string,
+    cycle = 0,
+    opts?: { mode?: BreakdownMode; poolId?: PoolId | null },
+  ) => {
+    const qs = new URLSearchParams();
+    qs.set('group_id', groupId);
+    qs.set('cycle', String(cycle));
+    if (opts?.mode === 'calendar') {
+      qs.set('mode', 'calendar');
+    } else if (opts?.poolId) {
+      qs.set('pool_id', opts.poolId);
+    }
+    return requestJson<BreakdownResponse>(`/v1/breakdown?${qs.toString()}`);
+  },
 
   getRecentEvents: (params: {
     groupId?: string;
+    mode?: BreakdownMode;
     cycle?: number;
     limit?: number;
     cursor?: string;
@@ -175,6 +188,7 @@ export const hubApi = {
   }) => {
     const qs = new URLSearchParams();
     if (params.groupId) qs.set('group_id', params.groupId);
+    if (params.mode === 'calendar') qs.set('mode', 'calendar');
     if (params.cycle !== undefined) qs.set('cycle', String(params.cycle));
     if (params.limit !== undefined) qs.set('limit', String(params.limit));
     if (params.cursor) qs.set('cursor', params.cursor);

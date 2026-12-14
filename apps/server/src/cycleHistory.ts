@@ -14,6 +14,7 @@ export const CYCLE_5H_DURATION_SECONDS = 5 * 3600;
 export const CYCLE_5H_DURATION_MS = CYCLE_5H_DURATION_SECONDS * 1000;
 export const BREAKDOWN_CLOCK_SKEW_MS = 120_000;
 export const CYCLE_TRUNCATION_TOLERANCE_SECONDS = 60;
+export const SYNTHETIC_USAGE_TOLERANCE_MS = 60_000;
 
 const LEDGER_MAX_ENTRIES_PER_POOL = MAX_BREAKDOWN_HISTORY_CYCLES + 2;
 const LEDGER_PRUNE_AGE_MS = 95 * 86400_000;
@@ -635,24 +636,18 @@ interface InternalCycleCandidate {
   hasAnchor: boolean;
 }
 
-export function buildPool7dCycleTimeline(opts: {
-  poolId: PoolId;
+function selectAnchored7dCandidates(opts: {
   ledgerEntries: Recorded7dCycle[];
   w7: QuotaWindowRecord | undefined;
-  confirmedEarliestUsageMs: number | null;
-  syntheticFloorMs?: number | null;
   retentionDays: number;
   nowMs: number;
-}): Pool7dCycleTimeline {
-  const {
-    poolId,
-    ledgerEntries,
-    w7,
-    confirmedEarliestUsageMs,
-    syntheticFloorMs,
-    retentionDays,
-    nowMs,
-  } = opts;
+}): {
+  retentionCutoffMs: number;
+  currentHasAnchor: boolean;
+  nextBoundaryMs: number | null;
+  selectedNewestFirst: InternalCycleCandidate[];
+} {
+  const { ledgerEntries, w7, retentionDays, nowMs } = opts;
   const safeRetention = Number.isFinite(retentionDays)
     ? Math.max(7, Math.floor(retentionDays))
     : 30;
@@ -776,14 +771,63 @@ export function buildPool7dCycleTimeline(opts: {
     selectedNewestFirst.push(closed);
   }
 
+  return {
+    retentionCutoffMs,
+    currentHasAnchor,
+    nextBoundaryMs,
+    selectedNewestFirst,
+  };
+}
+
+/**
+ * Shared synthesis-threshold calculation used by both `loadPool7dTimelines` (boundary-hour
+ * segment inspection) and `buildPool7dCycleTimeline` so retention-pruned closed cycles never
+ * cause predicate drift between the two layers.
+ */
+export function computePool7dSynthesisThreshold(opts: {
+  ledgerEntries: Recorded7dCycle[];
+  w7: QuotaWindowRecord | undefined;
+  syntheticFloorMs?: number | null;
+  retentionDays: number;
+  nowMs: number;
+}): { earliestStartMs: number; hasAnchor: boolean; thresholdMs: number } {
+  const { selectedNewestFirst } = selectAnchored7dCandidates(opts);
+  const earliestKnown = selectedNewestFirst[selectedNewestFirst.length - 1]!;
+  const hasClosedLedgerCycles = selectedNewestFirst.length > 1;
+  const thresholdMs = hasClosedLedgerCycles
+    ? earliestKnown.startMs
+    : Math.min(earliestKnown.startMs, opts.syntheticFloorMs ?? earliestKnown.startMs);
+  return {
+    earliestStartMs: earliestKnown.startMs,
+    hasAnchor: earliestKnown.hasAnchor,
+    thresholdMs,
+  };
+}
+
+export function buildPool7dCycleTimeline(opts: {
+  poolId: PoolId;
+  ledgerEntries: Recorded7dCycle[];
+  w7: QuotaWindowRecord | undefined;
+  confirmedEarliestUsageMs: number | null;
+  syntheticFloorMs?: number | null;
+  retentionDays: number;
+  nowMs: number;
+}): Pool7dCycleTimeline {
+  const { poolId, w7, confirmedEarliestUsageMs, syntheticFloorMs, nowMs } = opts;
+  const { retentionCutoffMs, currentHasAnchor, nextBoundaryMs, selectedNewestFirst } =
+    selectAnchored7dCandidates(opts);
+
   // Only synthesize earlier 7D cycles if confirmed usage exists strictly before the earliest known cycle
-  // (when a pool has no closed cycles yet, also guard against dual-pool launch-gap usage after another pool anchored)
+  // minus SYNTHETIC_USAGE_TOLERANCE_MS (60s absorbs minor clock/anchor jitter at first request).
   let earliestKnown = selectedNewestFirst[selectedNewestFirst.length - 1]!;
   const hasClosedLedgerCycles = selectedNewestFirst.length > 1;
   const synthesisThresholdMs = hasClosedLedgerCycles
     ? earliestKnown.startMs
     : Math.min(earliestKnown.startMs, syntheticFloorMs ?? earliestKnown.startMs);
-  if (confirmedEarliestUsageMs !== null && confirmedEarliestUsageMs < synthesisThresholdMs) {
+  if (
+    confirmedEarliestUsageMs !== null &&
+    confirmedEarliestUsageMs < synthesisThresholdMs - SYNTHETIC_USAGE_TOLERANCE_MS
+  ) {
     const floorMs = Math.max(confirmedEarliestUsageMs, retentionCutoffMs);
     while (
       earliestKnown.startMs > floorMs &&
@@ -918,4 +962,137 @@ export function pickPrimaryPoolTimeline(
     }
   }
   return earliest;
+}
+
+/**
+ * Hour-aligned rolling 7-day calendar timeline shared by both pools in `mode=calendar`.
+ * Anchors cycle 0 to `[nextUtcHour - 7d, nextUtcHour)` so all historical slots are exact
+ * UTC-hour boundaries (0 edge-hour segment reads) and cache `valid_until` clamps cleanly at `nextUtcHour`.
+ */
+export function buildCalendar7dTimeline(opts: {
+  poolId: PoolId;
+  confirmedEarliestUsageMs: number | null;
+  retentionDays: number;
+  nowMs: number;
+}): Pool7dCycleTimeline {
+  const { poolId, confirmedEarliestUsageMs, retentionDays, nowMs } = opts;
+  const safeRetention = Number.isFinite(retentionDays)
+    ? Math.max(7, Math.floor(retentionDays))
+    : 30;
+  const retentionCutoffMs = nowMs - safeRetention * 86_400_000;
+
+  const anchorEndMs = (Math.floor(nowMs / 3_600_000) + 1) * 3_600_000;
+  const currentStartMs = anchorEndMs - CYCLE_DURATION_MS;
+
+  const candidates: InternalCycleCandidate[] = [
+    {
+      startMs: currentStartMs,
+      endMs: anchorEndMs,
+      scheduledEndMs: anchorEndMs,
+      endReason: 'active',
+      hasAnchor: false,
+    },
+  ];
+
+  let earliestKnown = candidates[0]!;
+  if (
+    confirmedEarliestUsageMs !== null &&
+    confirmedEarliestUsageMs < earliestKnown.startMs - SYNTHETIC_USAGE_TOLERANCE_MS
+  ) {
+    const floorMs = Math.max(confirmedEarliestUsageMs, retentionCutoffMs);
+    while (
+      earliestKnown.startMs > floorMs &&
+      candidates.length < MAX_BREAKDOWN_HISTORY_CYCLES + 1
+    ) {
+      const prevEndMs = earliestKnown.startMs;
+      if (prevEndMs <= retentionCutoffMs) break;
+      const prevStartMs = prevEndMs - CYCLE_DURATION_MS;
+      const prevCand: InternalCycleCandidate = {
+        startMs: prevStartMs,
+        endMs: prevEndMs,
+        scheduledEndMs: prevEndMs,
+        endReason: 'expired',
+        hasAnchor: false,
+      };
+      candidates.push(prevCand);
+      earliestKnown = prevCand;
+    }
+  }
+
+  const cyclesNewestFirst: ResolvedPoolCycleSlot[] = candidates.map((cand, idx) => {
+    const cycleIndex = -idx;
+    const durationMs = CYCLE_DURATION_MS;
+    const durationSeconds = CYCLE_DURATION_SECONDS;
+    const startIso = toUtcIso(cand.startMs);
+    const endIso = toUtcIso(cand.endMs);
+
+    if (cycleIndex === 0) {
+      const elapsedMs = Math.max(0, Math.min(durationMs, nowMs - cand.startMs));
+      const elapsedSeconds = Math.floor(elapsedMs / 1000);
+      const skewEndMs = nowMs + BREAKDOWN_CLOCK_SKEW_MS;
+      const clampAtCycleEnd = skewEndMs >= cand.endMs;
+      const queryEndMs = clampAtCycleEnd ? cand.endMs : skewEndMs;
+      const endInclusive = !clampAtCycleEnd;
+
+      return {
+        poolId,
+        cycleIndex,
+        hasAnchor: false,
+        cycleStartMs: cand.startMs,
+        cycleEndMs: cand.endMs,
+        scheduledEndMs: cand.scheduledEndMs,
+        effectiveStartMs: cand.startMs,
+        elapsedMs,
+        durationMs,
+        queryStartIso: startIso,
+        queryEndIso: toUtcIso(queryEndMs),
+        endInclusive,
+        meta: {
+          cycle_start: startIso,
+          cycle_end: endIso,
+          scheduled_end: endIso,
+          effective_start: startIso,
+          elapsed_seconds: elapsedSeconds,
+          duration_seconds: durationSeconds,
+          end_reason: 'active',
+          is_truncated: false,
+          has_anchor: false,
+        },
+      };
+    }
+
+    return {
+      poolId,
+      cycleIndex,
+      hasAnchor: false,
+      cycleStartMs: cand.startMs,
+      cycleEndMs: cand.endMs,
+      scheduledEndMs: cand.scheduledEndMs,
+      effectiveStartMs: cand.startMs,
+      elapsedMs: durationMs,
+      durationMs,
+      queryStartIso: startIso,
+      queryEndIso: endIso,
+      endInclusive: false,
+      meta: {
+        cycle_start: startIso,
+        cycle_end: endIso,
+        scheduled_end: endIso,
+        effective_start: startIso,
+        elapsed_seconds: durationSeconds,
+        duration_seconds: durationSeconds,
+        end_reason: 'expired',
+        is_truncated: false,
+        has_anchor: false,
+      },
+    };
+  });
+
+  return {
+    poolId,
+    minCycle: -(cyclesNewestFirst.length - 1),
+    hasAnchor: false,
+    nextBoundaryMs: anchorEndMs,
+    cyclesNewestFirst,
+  };
 }

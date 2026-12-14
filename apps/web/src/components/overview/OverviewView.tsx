@@ -3,7 +3,11 @@ import { useState } from 'react';
 import { InsetHeaderActions, InsetHeaderLeading } from '@/components/InsetHeader';
 import { HeroQuotaCard } from '@/components/overview/HeroQuotaCard';
 import { MemberFairnessList } from '@/components/overview/MemberFairnessList';
-import { formatOverviewWindowSpan } from '@/components/overview/overviewHelpers';
+import {
+  formatOverviewWindowSpan,
+  isOverviewWindowSyncing,
+  resolveOverviewWindowForPool,
+} from '@/components/overview/overviewHelpers';
 import {
   AdminOnboardingCard,
   MemberOnboardingBanner,
@@ -50,7 +54,10 @@ export function OverviewView({
   onOpenHelp,
 }: OverviewViewProps) {
   const [pool, setPool] = useState<PoolId>('gemini');
-  const [win, setWin] = useState<WindowType>('5h');
+  const [winByPool, setWinByPool] = useState<Record<PoolId, WindowType | null>>({
+    gemini: null,
+    '3p': null,
+  });
   const [dismissedAdminKey, setDismissedAdminKey] = useState<string | null>(null);
   const [dismissedMemberKey, setDismissedMemberKey] = useState<string | null>(null);
   const nowMs = useNowTick();
@@ -84,6 +91,10 @@ export function OverviewView({
 
   const state = dashboard.state;
   const activePoolState = state.pools[pool];
+  const win = resolveOverviewWindowForPool(activePoolState, winByPool[pool]);
+  const handleWinChange = (nextWin: WindowType) => {
+    setWinByPool((prev) => ({ ...prev, [pool]: nextWin }));
+  };
   const activeSnap = win === '5h' ? activePoolState.w5h : activePoolState.w7d;
   const activeRows = dashboard.member_rows[pool] ?? [];
   const onlineMap = new Map(
@@ -163,7 +174,10 @@ export function OverviewView({
           {win === '7d' ? t('breakdown.cycle.current') : t('overview.cycle.currentWindow')}
         </span>
         <span className="whitespace-nowrap text-muted-foreground">
-          {activeWindowSpan ?? t('overview.cycle.idle')}
+          {activeWindowSpan ??
+            (isOverviewWindowSyncing(activeSnap)
+              ? t('overview.cycle.syncing')
+              : t('overview.cycle.idle'))}
         </span>
       </div>
 
@@ -213,7 +227,9 @@ export function OverviewView({
                           </div>
                         ) : (
                           <span className="tnum text-right whitespace-nowrap text-muted-foreground">
-                            {t('overview.cycle.idle')}
+                            {isOverviewWindowSyncing(row.snap)
+                              ? t('overview.cycle.syncing')
+                              : t('overview.cycle.idle')}
                           </span>
                         )}
                       </div>
@@ -270,7 +286,7 @@ export function OverviewView({
             pool={pool}
             onPoolChange={setPool}
             win={win}
-            onWinChange={setWin}
+            onWinChange={handleWinChange}
             compact
           />
         </div>
@@ -278,7 +294,12 @@ export function OverviewView({
 
       <div className="flex flex-col gap-2.5 sm:hidden">
         {renderCycleControls()}
-        <PoolWindowSwitcher pool={pool} onPoolChange={setPool} win={win} onWinChange={setWin} />
+        <PoolWindowSwitcher
+          pool={pool}
+          onPoolChange={setPool}
+          win={win}
+          onWinChange={handleWinChange}
+        />
       </div>
 
       <div className="flex flex-col gap-5">

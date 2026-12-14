@@ -3,10 +3,12 @@ import type { I18nContextValue } from '@/i18n';
 import { extractTimeZoneDateParts } from '@/lib/timezone';
 import type {
   BreakdownComparison,
+  BreakdownMode,
   BreakdownPoolCycleMeta,
   BreakdownResponse,
   CycleDayTrendItem,
   PoolId,
+  PoolSnapshot,
 } from '@/types';
 
 type TranslateFn = I18nContextValue['t'];
@@ -76,11 +78,17 @@ export function formatCycleDurationCompact(t: TranslateFn, durationSeconds: numb
 }
 
 export function resolveEffectiveMinCycle(
-  breakdown: Pick<BreakdownResponse, 'min_cycle' | 'pools'> | null | undefined,
+  breakdown: Pick<BreakdownResponse, 'min_cycle' | 'pools' | 'mode' | 'pool_id'> | null | undefined,
   poolFilter: 'all' | PoolId,
 ): number {
   if (!breakdown) return -MAX_BREAKDOWN_HISTORY_CYCLES;
-  if (poolFilter === 'all') return breakdown.min_cycle;
+  if (
+    (breakdown.mode ?? 'cycle') === 'calendar' ||
+    poolFilter === 'all' ||
+    breakdown.pool_id === poolFilter
+  ) {
+    return breakdown.min_cycle;
+  }
   return breakdown.pools[poolFilter]?.min_cycle ?? breakdown.min_cycle;
 }
 
@@ -120,6 +128,26 @@ export function getDualPoolCycleDivergence(
   if (Math.abs(gStartMs - pStartMs) <= DUAL_POOL_DIVERGE_MS) return null;
   const geminiSpan = formatPoolCycleShort(g.cycle_start, g.cycle_end, timeZone);
   const threePSpan = formatPoolCycleShort(p.cycle_start, p.cycle_end, timeZone);
+  if (!geminiSpan || !threePSpan) return null;
+  return { geminiSpan, threePSpan };
+}
+
+export function getDualPoolOfficialDivergence(
+  dashboardPools: Record<PoolId, PoolSnapshot> | null | undefined,
+  timeZone?: string | null,
+): { geminiSpan: string; threePSpan: string } | null {
+  if (!dashboardPools) return null;
+  const g = dashboardPools.gemini?.w7d;
+  const p = dashboardPools['3p']?.w7d;
+  if (!g || !p || g.idle || p.idle || !g.reset_at || !p.reset_at) return null;
+  const gEndMs = Date.parse(g.reset_at);
+  const pEndMs = Date.parse(p.reset_at);
+  if (!Number.isFinite(gEndMs) || !Number.isFinite(pEndMs)) return null;
+  const gStartMs = gEndMs - 7 * DAY_MS;
+  const pStartMs = pEndMs - 7 * DAY_MS;
+  if (Math.abs(gStartMs - pStartMs) <= DUAL_POOL_DIVERGE_MS) return null;
+  const geminiSpan = formatPoolCycleShort(new Date(gStartMs).toISOString(), g.reset_at, timeZone);
+  const threePSpan = formatPoolCycleShort(new Date(pStartMs).toISOString(), p.reset_at, timeZone);
   if (!geminiSpan || !threePSpan) return null;
   return { geminiSpan, threePSpan };
 }
@@ -187,7 +215,16 @@ export function formatEventTimestamp(iso: string, timeZone?: string | null): str
   return `${p.month}/${p.day} ${p.hour}:${p.minute}`;
 }
 
-export function formatCycleLabel(t: TranslateFn, cycle: number): string {
+export function formatCycleLabel(
+  t: TranslateFn,
+  cycle: number,
+  mode: BreakdownMode = 'cycle',
+): string {
+  if (mode === 'calendar') {
+    if (cycle === 0) return t('breakdown.cycle.calendarCurrent');
+    if (cycle === -1) return t('breakdown.cycle.calendarPrevious');
+    return t('breakdown.cycle.calendarAgo', { count: Math.abs(cycle) });
+  }
   if (cycle === 0) return t('breakdown.cycle.current');
   if (cycle === -1) return t('breakdown.cycle.previous');
   return t('breakdown.cycle.ago', { count: Math.abs(cycle) });

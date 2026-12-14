@@ -31,6 +31,7 @@ import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
 import type {
   BreakdownItem,
+  BreakdownMode,
   BreakdownResponse,
   ClientApp,
   PoolId,
@@ -176,18 +177,20 @@ export function BreakdownErrorState({
   error,
   loading,
   cycle,
+  mode = 'cycle',
   onRetry,
 }: {
   error: unknown;
   loading: boolean;
   cycle: number;
+  mode?: BreakdownMode;
   onRetry?: () => void | Promise<void>;
 }) {
   const { t } = useI18n();
   const errDesc =
     error instanceof Error && error.message
       ? error.message
-      : t('breakdown.error.description', { cycle: formatCycleLabel(t, cycle) });
+      : t('breakdown.error.description', { cycle: formatCycleLabel(t, cycle, mode) });
   return (
     <div className="mx-auto max-w-130 py-4">
       <EmptyStateCard
@@ -216,6 +219,7 @@ export function BreakdownErrorState({
 export function BreakdownSummaryTab({
   breakdown,
   cycle,
+  mode,
   breakdownError,
   breakdownLoading = false,
   onRetryBreakdown,
@@ -230,6 +234,7 @@ export function BreakdownSummaryTab({
 }: {
   breakdown: BreakdownResponse | null;
   cycle: number;
+  mode?: BreakdownMode;
   breakdownError?: unknown;
   breakdownLoading?: boolean;
   onRetryBreakdown?: () => void | Promise<void>;
@@ -242,6 +247,8 @@ export function BreakdownSummaryTab({
   selectedMembers: string[];
   onSelectedMembersChange: (next: string[]) => void;
 }) {
+  const effectiveMode: BreakdownMode = breakdown?.mode ?? mode ?? 'cycle';
+  const isCalendarMode = effectiveMode === 'calendar';
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [selectedClients, setSelectedClients] = useState<ClientApp[]>([]);
   const [shareDim, setShareDim] = useState<'model' | 'client' | 'member'>('model');
@@ -345,8 +352,9 @@ export function BreakdownSummaryTab({
     }));
   }, [scopeFilteredItems, shareDim, memberNames, modelRatesMap, t]);
 
-  const cycleStartIso =
-    poolFilter !== 'all' && activePoolMeta
+  const cycleStartIso = isCalendarMode
+    ? (breakdown?.window_start ?? null)
+    : poolFilter !== 'all' && activePoolMeta
       ? activePoolMeta.cycle_start
       : (breakdown?.pools?.gemini?.cycle_start ?? breakdown?.window_start ?? null);
 
@@ -355,6 +363,7 @@ export function BreakdownSummaryTab({
   const dailyElapsedSeconds = useMemo(() => {
     if (!breakdown) return 0;
     if (cycle < 0) return durationSeconds;
+    if (isCalendarMode) return breakdown.elapsed_seconds;
     const endMs = Date.parse(breakdown.window_end);
     const calcOfficialElapsed = (cycleStart: string, durationSec: number, fallbackSec: number) => {
       const startMs = Date.parse(cycleStart);
@@ -380,7 +389,7 @@ export function BreakdownSummaryTab({
         breakdown.pools['3p'].elapsed_seconds,
       ),
     );
-  }, [breakdown, cycle, poolFilter, activePoolMeta, durationSeconds]);
+  }, [breakdown, cycle, isCalendarMode, poolFilter, activePoolMeta, durationSeconds]);
 
   const dailySlots = useMemo(
     () =>
@@ -408,7 +417,7 @@ export function BreakdownSummaryTab({
     ],
   );
 
-  const cycleTitle = formatCycleLabel(t, cycle);
+  const cycleTitle = formatCycleLabel(t, cycle, effectiveMode);
 
   if (!breakdown) {
     if (breakdownError) {
@@ -417,6 +426,7 @@ export function BreakdownSummaryTab({
           error={breakdownError}
           loading={breakdownLoading}
           cycle={cycle}
+          mode={effectiveMode}
           onRetry={onRetryBreakdown}
         />
       );
@@ -527,7 +537,11 @@ export function BreakdownSummaryTab({
   const selfW7dTone = selfW7dSnap ? resolveShareProgressTone(selfW7dSnap) : 'ok';
 
   const trendNotes: string[] = [];
-  if (poolsHaveDifferentStart) trendNotes.push(t('breakdown.daily.poolAlignNote'));
+  if (isCalendarMode) {
+    trendNotes.push(t('breakdown.daily.calendarAlignNote'));
+  } else if (poolsHaveDifferentStart) {
+    trendNotes.push(t('breakdown.daily.poolAlignNote'));
+  }
 
   const memberNameById = new Map(memberOptions.map((m) => [m.value, m.label]));
 
@@ -703,7 +717,7 @@ export function BreakdownSummaryTab({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <h2 className="text-sm font-semibold text-foreground">
-                {t('breakdown.daily.title')}
+                {isCalendarMode ? t('breakdown.daily.calendarTitle') : t('breakdown.daily.title')}
               </h2>
               {trendNotes.length > 0 && (
                 <InfoTip

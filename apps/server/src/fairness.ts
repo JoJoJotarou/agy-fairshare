@@ -468,6 +468,7 @@ export function dualWindowAllocate(input: DualWindowInput): DualWindowResult {
 
 export interface WindowEffectiveTiming {
   activeWindow: boolean;
+  expiredAwaitingRefresh: boolean;
   effectiveStartIso: string;
   effectiveStartMs: number;
   hasValidOfficialSnapshot: boolean;
@@ -477,6 +478,8 @@ export interface WindowEffectiveTiming {
   tailBorrowOpen: boolean;
   nextBoundaryMs: number | null;
 }
+
+export const POST_EXPIRY_REFRESH_WINDOW_MS = 15 * 60_000;
 
 /**
  * ADR-0007 §1: Window boundary, expiration handling (never carry over previous window 0%),
@@ -508,6 +511,7 @@ export function computeWindowEffectiveTiming(
 
     return {
       activeWindow: true,
+      expiredAwaitingRefresh: false,
       effectiveStartIso: toUtcIso(effectiveStartMs),
       effectiveStartMs,
       hasValidOfficialSnapshot,
@@ -527,8 +531,12 @@ export function computeWindowEffectiveTiming(
     effectiveStartMs = acctMs !== null ? acctMs : nowMs - durationMs;
   }
 
+  const postExpiryDeadlineMs = resetMs !== null ? resetMs + POST_EXPIRY_REFRESH_WINDOW_MS : null;
+  const expiredAwaitingRefresh = postExpiryDeadlineMs !== null && nowMs < postExpiryDeadlineMs;
+
   return {
     activeWindow: false,
+    expiredAwaitingRefresh,
     effectiveStartIso: toUtcIso(effectiveStartMs),
     effectiveStartMs,
     hasValidOfficialSnapshot: false,
@@ -536,7 +544,7 @@ export function computeWindowEffectiveTiming(
     observedAtIso: null,
     resetAtIso: null,
     tailBorrowOpen: false,
-    nextBoundaryMs: null,
+    nextBoundaryMs: expiredAwaitingRefresh ? postExpiryDeadlineMs : null,
   };
 }
 

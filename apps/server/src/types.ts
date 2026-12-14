@@ -10,6 +10,7 @@ export type {
   BackfillRollbackResponse,
   BreakdownComparison,
   BreakdownItem,
+  BreakdownMode,
   BreakdownPoolCycleMeta,
   BreakdownResponse,
   Calibration5hDetail,

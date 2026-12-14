@@ -2,6 +2,7 @@ import type { z } from 'zod';
 import type {
   AdminCalibrationResponseSchema,
   AlertStatusSchema,
+  BreakdownModeSchema,
   Calibration5hDetailSchema,
   Calibration7dDetailSchema,
   CalibrationCycleRecordSchema,
@@ -78,6 +79,7 @@ export type ClientApp = z.infer<typeof ClientAppSchema>;
 export type CapSource = z.infer<typeof CapSourceSchema>;
 export type WindowSource = z.infer<typeof WindowSourceSchema>;
 export type AlertStatus = z.infer<typeof AlertStatusSchema>;
+export type BreakdownMode = z.infer<typeof BreakdownModeSchema>;
 export type RemainingReason = z.infer<typeof RemainingReasonSchema>;
 export type NotificationSeverity = z.infer<typeof NotificationSeveritySchema>;
 export type NotificationCategory = z.infer<typeof NotificationCategorySchema>;
@@ -282,6 +284,7 @@ export interface TokenStats {
 
 export interface WindowSnapshot {
   idle: boolean;
+  awaiting_new_cycle?: boolean;
   cap_usd: number;
   cap_source: CapSource;
   official_remaining_pct: number | null;
@@ -398,6 +401,8 @@ export interface BreakdownComparison {
 
 export interface BreakdownResponse {
   group_id: string;
+  mode?: BreakdownMode;
+  pool_id?: PoolId | null;
   cycle: number;
   min_cycle: number;
   retention_days: number;

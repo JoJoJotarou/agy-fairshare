@@ -620,3 +620,327 @@ func TestDaemon_SyncClientProxyDynamicReload(t *testing.T) {
 		t.Fatalf("expected WithClient to inherit cfg.ProxyURL 'direct', got %q", got)
 	}
 }
+
+func TestDaemon_T3AnchorPostExpiryFastRefresh(t *testing.T) {
+	var anchorCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/anchor" {
+			http.NotFound(w, r)
+			return
+		}
+		var batch model.QuotaAnchorBatch
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		anchorCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(model.AnchorResponse{
+			UpdatedWindows: len(batch.Anchors),
+			ServerTimeUTC:  "2026-12-14T02:07:20Z",
+		})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	userdataDir := filepath.Join(dir, "userdata")
+	cachesDir := filepath.Join(dir, "caches")
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(userdataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cachesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userdataDir, "settings.json"), []byte(`{"providerInstances":{"inst-1":{"driver":"antigravity","enabled":true}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	curTime := time.Date(2026, 12, 14, 2, 6, 30, 0, time.UTC)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curTime
+	}
+	advance := func(dt time.Duration) {
+		nowMu.Lock()
+		curTime = curTime.Add(dt)
+		nowMu.Unlock()
+	}
+
+	cachePath := filepath.Join(cachesDir, "inst-1.json")
+	writeT3 := func(usedPct float64, resetAt string, mtime time.Time) {
+		t.Helper()
+		body := `{"instanceId":"inst-1","email":"alice@gmail.com","fetchedAt":"` + mtime.Format(time.RFC3339) + `","pools":{"gemini":{"7d":{"usedPercent":` +
+			strconvFormatFloat(usedPct) + `,"resetAt":"` + resetAt + `"}}}}`
+		if err := os.WriteFile(cachePath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(cachePath, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		QuotaProbe: config.QuotaProbeConfig{
+			T3CacheMinIntervalSeconds: 120,
+		},
+		T3AutoDiscovery: config.T3AutoDiscoveryConfig{
+			Enabled:                     true,
+			UserdataDir:                 userdataDir,
+			CachesDir:                   cachesDir,
+			SkipProxyAndAPIKeyInstances: true,
+			ReadT3LimitsCache:           true,
+		},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T02:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+			AccountFilter: config.AccountFilter{
+				Enabled:              true,
+				FamilyEmails:         []string{"alice@gmail.com"},
+				T3Instances:          []string{"inst-1"},
+				IgnoreGcpTosAccounts: true,
+			},
+		}},
+	}
+
+	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
+		WithClient(newTestClient("0.1.0")),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithNowFunc(getNow),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// 1. Pre-expiry upload at 02:06:30Z with Gemini 7D expiring at 02:07:13Z.
+	writeT3(40.0, "2026-12-14T02:07:13Z", getNow())
+	if err := d.ScanAndSubmitT3Anchors(ctx, false); err != nil {
+		t.Fatalf("initial ScanAndSubmitT3Anchors failed: %v", err)
+	}
+	if got := anchorCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 initial upload, got %d", got)
+	}
+
+	// 2. 50s later (02:07:20Z): past 02:07:13Z expiry, still < 120s normal min_interval (>= 15s floor).
+	// Fresh T3 cache carrying new 12/21 cycle MUST upload immediately!
+	advance(50 * time.Second)
+	writeT3(0.0, "2026-12-21T02:07:13Z", getNow())
+	if err := d.ScanAndSubmitT3Anchors(ctx, false); err != nil {
+		t.Fatalf("post-expiry ScanAndSubmitT3Anchors failed: %v", err)
+	}
+	if got := anchorCalls.Load(); got != 2 {
+		t.Fatalf("expected post-expiry upload to bypass 120s throttle, got %d", got)
+	}
+
+	// 3. 40s later (02:08:00Z): future reset_at is now active, so normal 120s throttle MUST resume.
+	advance(40 * time.Second)
+	writeT3(5.0, "2026-12-21T02:07:13Z", getNow())
+	if err := d.ScanAndSubmitT3Anchors(ctx, false); err != nil {
+		t.Fatalf("normal-throttle ScanAndSubmitT3Anchors failed: %v", err)
+	}
+	if got := anchorCalls.Load(); got != 2 {
+		t.Fatalf("expected normal 120s throttle to block update after rollover, got %d", got)
+	}
+
+	// 4. After remaining 85s elapse (>= 120s since 02:07:20Z), normal update uploads.
+	advance(85 * time.Second)
+	if err := d.ScanAndSubmitT3Anchors(ctx, false); err != nil {
+		t.Fatalf("post-throttle ScanAndSubmitT3Anchors failed: %v", err)
+	}
+	if got := anchorCalls.Load(); got != 3 {
+		t.Fatalf("expected 3rd upload after 120s cooldown, got %d", got)
+	}
+}
+
+func strconvFormatFloat(v float64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func TestDaemon_CLIProbePostExpiryBypassesGroupSkipAndKeepsBackoff(t *testing.T) {
+	var anchorCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/anchor" {
+			http.NotFound(w, r)
+			return
+		}
+		var batch model.QuotaAnchorBatch
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		anchorCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(model.AnchorResponse{
+			UpdatedWindows: len(batch.Anchors),
+			ServerTimeUTC:  "2026-12-14T02:08:25Z",
+		})
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	agyBin := "/usr/local/bin/agy"
+
+	curTime := time.Date(2026, 12, 14, 2, 6, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curTime
+	}
+	advance := func(dt time.Duration) {
+		nowMu.Lock()
+		curTime = curTime.Add(dt)
+		nowMu.Unlock()
+	}
+
+	var cliCalls atomic.Int32
+	var cliResponseMu sync.Mutex
+	cliResponse := `{"email":"alice@gmail.com","windows":[{"pool_id":"gemini","window_type":"7d","remaining_pct":60.0,"reset_at":"2026-12-14T02:07:13Z"}]}`
+	var cliErr error
+
+	cfg := &config.DeviceConfig{
+		SchemaVersion: model.SchemaVersion,
+		OS:            "macos",
+		QuotaProbe: config.QuotaProbeConfig{
+			NormalPollMinutes:  15,
+			LowPoolPollMinutes: 5,
+			GroupSkipMinutes:   10,
+		},
+		T3AutoDiscovery: config.T3AutoDiscoveryConfig{Enabled: false},
+		WatchRoots: []config.WatchRoot{{
+			SourceRootID:  "agy_cli",
+			ClientApp:     "antigravity-cli",
+			Path:          filepath.Join(dir, "cli-brain"),
+			Enabled:       true,
+			AgyBinaryPath: &agyBin,
+		}},
+		Groups: []config.GroupBinding{{
+			GroupID:        "home-ultra",
+			HubURL:         srv.URL,
+			UserID:         "alice",
+			DeviceID:       "mbp",
+			EnrolledAt:     "2026-12-07T02:00:00Z",
+			StateCachePath: filepath.Join(dataDir, "state", "quota-home-ultra.json"),
+			AccountFilter: config.AccountFilter{
+				Enabled:              true,
+				FamilyEmails:         []string{"alice@gmail.com"},
+				IgnoreGcpTosAccounts: true,
+			},
+		}},
+	}
+
+	d, err := NewDaemon(cfg, &config.TokenStore{Tokens: map[string]string{"home-ultra": "tok"}}, dataDir,
+		WithClient(newTestClient("0.1.0")),
+		WithLogger(log.New(io.Discard, "", 0)),
+		WithNowFunc(getNow),
+		WithIdentityResolver(func(clientApp, rootPath, t3InstanceID string) IdentityHint {
+			return IdentityHint{AccountEmail: "alice@gmail.com"}
+		}),
+		WithCommandRunner(func(ctx context.Context, binaryPath string, args ...string) ([]byte, error) {
+			cliCalls.Add(1)
+			cliResponseMu.Lock()
+			defer cliResponseMu.Unlock()
+			if cliErr != nil {
+				return nil, cliErr
+			}
+			return []byte(cliResponse), nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Seed pre-expiry observation at 02:06:00Z with the same source so an unchanged post-expiry snapshot is skipped.
+	oldReset := "2026-12-14T02:07:13Z"
+	d.mu.Lock()
+	gr := d.groups["home-ultra"]
+	gr.lastAnchorSent = getNow()
+	gr.lastObservedAt = getNow()
+	recordSentAnchorsLocked(gr, []model.QuotaAnchorItem{{
+		PoolID:          "gemini",
+		WindowType:      "7d",
+		RemainingPct:    60.0,
+		ResetAt:         &oldReset,
+		ObservedAt:      getNow().Format(time.RFC3339),
+		Source:          "agy_cli",
+		AccountVerified: true,
+	}}, getNow())
+	d.mu.Unlock()
+
+	// 1. Before expiry (02:07:00Z): group_skip_minutes (10m) blocks CLI probe.
+	advance(1 * time.Minute)
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatalf("pre-expiry probe error: %v", err)
+	}
+	if cliCalls.Load() != 0 {
+		t.Fatalf("expected 0 CLI calls before expiry, got %d", cliCalls.Load())
+	}
+
+	// 2. Just after expiry (02:07:20Z): bypasses group_skip_minutes; still-stale snapshot does not upload.
+	advance(20 * time.Second)
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatalf("post-expiry probe 1 error: %v", err)
+	}
+	if cliCalls.Load() != 1 || anchorCalls.Load() != 0 {
+		t.Fatalf("expected 1 CLI call & 0 uploads on unchanged post-expiry snapshot, got cli=%d anchor=%d", cliCalls.Load(), anchorCalls.Load())
+	}
+
+	// 3. 30s later (< 60s postExpiryCLIProbeInterval): cooldown prevents rapid re-probing.
+	advance(30 * time.Second)
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatalf("post-expiry cooldown probe error: %v", err)
+	}
+	if cliCalls.Load() != 1 {
+		t.Fatalf("expected 60s post-expiry cooldown to block 2nd call at +30s, got %d", cliCalls.Load())
+	}
+
+	// 4. 35s later (total +65s >= 60s): Google has rolled over -> CLI probe runs & uploads new cycle!
+	advance(35 * time.Second)
+	cliResponseMu.Lock()
+	cliResponse = `{"email":"alice@gmail.com","windows":[{"pool_id":"gemini","window_type":"7d","remaining_pct":100.0,"reset_at":"2026-12-21T02:07:13Z"}]}`
+	cliResponseMu.Unlock()
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatalf("post-expiry probe 2 error: %v", err)
+	}
+	if cliCalls.Load() != 2 || anchorCalls.Load() != 1 {
+		t.Fatalf("expected 2nd CLI call & 1 upload after rollover, got cli=%d anchor=%d", cliCalls.Load(), anchorCalls.Load())
+	}
+
+	// 5. After rollover succeeds, post-expiry fast mode ends and group_skip_minutes resumes.
+	advance(2 * time.Minute)
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatalf("post-rollover probe error: %v", err)
+	}
+	if cliCalls.Load() != 2 {
+		t.Fatalf("expected group_skip_minutes to resume after rollover, got cli=%d", cliCalls.Load())
+	}
+
+	// 6. Failure during post-expiry window MUST still honor normalPoll (15m) backoff (no fork storm).
+	advance(7*24*time.Hour - 2*time.Minute) // now past 2026-12-21T02:07:13Z
+	cliResponseMu.Lock()
+	cliErr = errors.New("exit status 1")
+	cliResponseMu.Unlock()
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err == nil {
+		t.Fatalf("expected error from failing CLI probe")
+	}
+	if cliCalls.Load() != 3 {
+		t.Fatalf("expected 3rd CLI call at next expiry, got %d", cliCalls.Load())
+	}
+	advance(2 * time.Minute)
+	if err := d.ProbeCLIQuotaAnchors(ctx, false); err != nil {
+		t.Fatalf("expected backed-off call to skip cleanly, got %v", err)
+	}
+	if cliCalls.Load() != 3 {
+		t.Fatalf("expected exponential failure backoff to prevent retry at +2m, got %d", cliCalls.Load())
+	}
+}

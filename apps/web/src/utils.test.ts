@@ -12,6 +12,7 @@ import {
   formatPoolCycleShort,
   formatSlotWindow,
   getDualPoolCycleDivergence,
+  getDualPoolOfficialDivergence,
   resolveActivePoolCycleMeta,
   resolveEffectiveMinCycle,
 } from '@/components/breakdown/rangeUtils';
@@ -158,12 +159,13 @@ describe('Web Pure Logic Helpers', () => {
     expect(formatTokens(1_779_160_000)).toBe('1.78B');
   });
 
-  it('parseNavSearch and serializeNavUrl round-trip tab, sub, group, and breakdown cycle state safely', () => {
+  it('parseNavSearch and serializeNavUrl round-trip tab, sub, group, breakdown pool, and cycle state safely', () => {
     expect(parseNavSearch('')).toEqual({
       groupId: null,
       tab: 'overview',
       settingsSub: 'general',
       breakdownSub: 'usage',
+      breakdownPool: 'all',
       breakdownCycle: 0,
     });
 
@@ -172,6 +174,7 @@ describe('Web Pure Logic Helpers', () => {
       tab: 'settings',
       settingsSub: 'members',
       breakdownSub: 'usage',
+      breakdownPool: 'all',
       breakdownCycle: 0,
     });
 
@@ -180,18 +183,31 @@ describe('Web Pure Logic Helpers', () => {
       tab: 'breakdown',
       settingsSub: 'general',
       breakdownSub: 'rates',
+      breakdownPool: 'all',
       breakdownCycle: 0,
     });
 
-    expect(parseNavSearch('?group=grp_1&tab=breakdown&sub=events&cycle=-2')).toEqual({
+    expect(parseNavSearch('?group=grp_1&tab=breakdown&sub=events&pool=gemini&cycle=-2')).toEqual({
       groupId: 'grp_1',
       tab: 'breakdown',
       settingsSub: 'general',
       breakdownSub: 'events',
+      breakdownPool: 'gemini',
       breakdownCycle: -2,
     });
 
-    // Legacy / invalid / out-of-range cycle params normalize safely
+    expect(parseNavSearch('?group=grp_1&tab=breakdown&pool=3p&cycle=-1')).toEqual({
+      groupId: 'grp_1',
+      tab: 'breakdown',
+      settingsSub: 'general',
+      breakdownSub: 'usage',
+      breakdownPool: '3p',
+      breakdownCycle: -1,
+    });
+
+    // Legacy / invalid / out-of-range cycle & pool params normalize safely
+    expect(parseNavSearch('?tab=breakdown&pool=bogus').breakdownPool).toBe('all');
+    expect(parseNavSearch('?tab=overview&pool=gemini').breakdownPool).toBe('all');
     expect(parseNavSearch('?tab=breakdown&cycle=7d').breakdownCycle).toBe(0);
     expect(parseNavSearch('?tab=breakdown&cycle=3').breakdownCycle).toBe(0);
     expect(parseNavSearch('?tab=breakdown&cycle=0').breakdownCycle).toBe(0);
@@ -204,6 +220,7 @@ describe('Web Pure Logic Helpers', () => {
       tab: 'overview',
       settingsSub: 'general',
       breakdownSub: 'usage',
+      breakdownPool: 'all',
       breakdownCycle: 0,
     });
 
@@ -214,6 +231,7 @@ describe('Web Pure Logic Helpers', () => {
         tab: 'overview',
         settingsSub: 'general',
         breakdownSub: 'usage',
+        breakdownPool: 'all',
         breakdownCycle: 0,
       }),
     ).toBe('/');
@@ -224,6 +242,7 @@ describe('Web Pure Logic Helpers', () => {
         tab: 'settings',
         settingsSub: 'general',
         breakdownSub: 'usage',
+        breakdownPool: 'all',
         breakdownCycle: 0,
       }),
     ).toBe('/?group=home-ultra&tab=settings');
@@ -234,6 +253,7 @@ describe('Web Pure Logic Helpers', () => {
         tab: 'settings',
         settingsSub: 'rules',
         breakdownSub: 'usage',
+        breakdownPool: 'all',
         breakdownCycle: 0,
       }),
     ).toBe('/?group=home-ultra&tab=settings&sub=rules');
@@ -245,6 +265,7 @@ describe('Web Pure Logic Helpers', () => {
           tab: 'breakdown',
           settingsSub: 'general',
           breakdownSub: 'rates',
+          breakdownPool: 'all',
           breakdownCycle: 0,
         },
         '/app',
@@ -257,9 +278,10 @@ describe('Web Pure Logic Helpers', () => {
         tab: 'breakdown',
         settingsSub: 'general',
         breakdownSub: 'events',
+        breakdownPool: 'gemini',
         breakdownCycle: -1,
       }),
-    ).toBe('/?group=home-ultra&tab=breakdown&sub=events&cycle=-1');
+    ).toBe('/?group=home-ultra&tab=breakdown&sub=events&pool=gemini&cycle=-1');
 
     expect(
       serializeNavUrl({
@@ -267,6 +289,7 @@ describe('Web Pure Logic Helpers', () => {
         tab: 'breakdown',
         settingsSub: 'general',
         breakdownSub: 'usage',
+        breakdownPool: 'all',
         breakdownCycle: -3,
       }),
     ).toBe('/?group=home-ultra&tab=breakdown&cycle=-3');
@@ -277,6 +300,7 @@ describe('Web Pure Logic Helpers', () => {
       tab: 'profile',
       settingsSub: 'general',
       breakdownSub: 'usage',
+      breakdownPool: 'all',
       breakdownCycle: 0,
     });
 
@@ -285,6 +309,7 @@ describe('Web Pure Logic Helpers', () => {
       tab: 'profile',
       settingsSub: 'general',
       breakdownSub: 'usage',
+      breakdownPool: 'all',
       breakdownCycle: 0,
     });
 
@@ -294,6 +319,7 @@ describe('Web Pure Logic Helpers', () => {
         tab: 'profile',
         settingsSub: 'general',
         breakdownSub: 'usage',
+        breakdownPool: 'all',
         breakdownCycle: 0,
       }),
     ).toBe('/?group=home-ultra&tab=profile');
@@ -304,6 +330,7 @@ describe('Web Pure Logic Helpers', () => {
         tab: 'profile',
         settingsSub: 'general',
         breakdownSub: 'usage',
+        breakdownPool: 'all',
         breakdownCycle: 0,
       }),
     ).toBe('/?tab=profile');
@@ -313,6 +340,7 @@ describe('Web Pure Logic Helpers', () => {
       tab: 'settings',
       settingsSub: 'rates',
       breakdownSub: 'usage',
+      breakdownPool: 'all',
       breakdownCycle: 0,
     });
 
@@ -321,6 +349,7 @@ describe('Web Pure Logic Helpers', () => {
       tab: 'my-devices',
       settingsSub: 'general',
       breakdownSub: 'usage',
+      breakdownPool: 'all',
       breakdownCycle: 0,
     });
 
@@ -330,6 +359,7 @@ describe('Web Pure Logic Helpers', () => {
         tab: 'my-devices',
         settingsSub: 'general',
         breakdownSub: 'usage',
+        breakdownPool: 'all',
         breakdownCycle: 0,
       }),
     ).toBe('/?group=home-ultra&tab=my-devices');
@@ -340,6 +370,7 @@ describe('Web Pure Logic Helpers', () => {
       tab: 'people',
       settingsSub: 'general',
       breakdownSub: 'usage',
+      breakdownPool: 'all',
       breakdownCycle: 0,
     });
 
@@ -348,6 +379,7 @@ describe('Web Pure Logic Helpers', () => {
       tab: 'people',
       settingsSub: 'general',
       breakdownSub: 'usage',
+      breakdownPool: 'all',
       breakdownCycle: 0,
     });
 
@@ -357,6 +389,7 @@ describe('Web Pure Logic Helpers', () => {
         tab: 'people',
         settingsSub: 'general',
         breakdownSub: 'usage',
+        breakdownPool: 'all',
         breakdownCycle: 0,
       }),
     ).toBe('/?tab=people');
@@ -367,6 +400,7 @@ describe('Web Pure Logic Helpers', () => {
         tab: 'people',
         settingsSub: 'general',
         breakdownSub: 'usage',
+        breakdownPool: 'all',
         breakdownCycle: 0,
       }),
     ).toBe('/?group=home-ultra&tab=people');
@@ -450,6 +484,62 @@ describe('Web Pure Logic Helpers', () => {
     expect(formatCycleLabel(tEn, 0)).toBe('Current cycle');
     expect(formatCycleLabel(tEn, -1)).toBe('Previous cycle');
     expect(formatCycleLabel(tEn, -3)).toBe('3 cycles ago');
+    expect(formatCycleLabel(tZh, 0, 'calendar')).toBe('近 7 天');
+    expect(formatCycleLabel(tZh, -1, 'calendar')).toBe('前 7 天');
+    expect(formatCycleLabel(tZh, -3, 'calendar')).toBe('前 3 周');
+    expect(formatCycleLabel(tEn, 0, 'calendar')).toBe('Last 7 days');
+    expect(formatCycleLabel(tEn, -1, 'calendar')).toBe('Prior 7 days');
+    expect(formatCycleLabel(tEn, -3, 'calendar')).toBe('3w ago');
+
+    // Calendar & pool-scoped min_cycle resolution and dual-pool official 7D divergence
+    expect(
+      resolveEffectiveMinCycle(
+        {
+          mode: 'calendar',
+          pool_id: null,
+          min_cycle: -3,
+          pools: {
+            gemini: makePoolMeta({ min_cycle: -1 }),
+            '3p': makePoolMeta({ min_cycle: -2 }),
+          },
+        },
+        'all',
+      ),
+    ).toBe(-3);
+    expect(
+      resolveEffectiveMinCycle(
+        {
+          mode: 'cycle',
+          pool_id: 'gemini',
+          min_cycle: -4,
+          pools: {
+            gemini: makePoolMeta({ min_cycle: -4 }),
+            '3p': makePoolMeta({ min_cycle: -1 }),
+          },
+        },
+        'gemini',
+      ),
+    ).toBe(-4);
+
+    const officialDiv = getDualPoolOfficialDivergence(
+      {
+        gemini: {
+          w5h: makeSnapshot({ idle: true, reset_at: null }),
+          w7d: makeSnapshot({ idle: false, reset_at: '2026-12-21T02:07:13Z' }),
+          member_7d_exhausted: false,
+        },
+        '3p': {
+          w5h: makeSnapshot({ idle: true, reset_at: null }),
+          w7d: makeSnapshot({ idle: false, reset_at: '2026-12-14T11:20:20Z' }),
+          member_7d_exhausted: false,
+        },
+      },
+      'UTC',
+    );
+    expect(officialDiv).toEqual({
+      geminiSpan: '12/14 02:07–12/21',
+      threePSpan: '12/07 11:20–12/14',
+    });
   });
 
   it('computePctDelta and computePpDelta handle positive, negative, flat, new, and missing baselines', () => {

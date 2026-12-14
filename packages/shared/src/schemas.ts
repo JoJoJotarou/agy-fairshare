@@ -145,6 +145,7 @@ export const SchemaVersionSchema = z.string().regex(SCHEMA_VER_RE, 'Must match 2
 
 export const MAX_BREAKDOWN_HISTORY_CYCLES = 12;
 export const BreakdownCycleSchema = z.number().int().min(-MAX_BREAKDOWN_HISTORY_CYCLES).max(0);
+export const BreakdownModeSchema = z.enum(['cycle', 'calendar']);
 
 export const ThemePreferenceSchema = z.enum(['system', 'light', 'dark']);
 export const LocalePreferenceSchema = z.enum(['zh-CN', 'en']);
@@ -610,6 +611,7 @@ export const RecentEventItemSchema = z.object({
 
 export const RecentEventsResponseSchema = z.object({
   group_id: z.string(),
+  mode: BreakdownModeSchema.optional(),
   cycle: BreakdownCycleSchema,
   window_start: UtcIsoSchema,
   window_end: UtcIsoSchema,

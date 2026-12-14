@@ -1,5 +1,6 @@
 import {
   BreakdownCycleSchema,
+  BreakdownModeSchema,
   MAX_BREAKDOWN_HISTORY_CYCLES,
   PoolIdSchema,
   UpdateWindowCapInputSchema,
@@ -66,6 +67,7 @@ import {
   getGroupConfig,
   getOrComputeBreakdown,
   getOrComputeGroupState,
+  loadCalendar7dTimelines,
   loadPool7dTimelines,
   projectUserState,
 } from '../state.js';
@@ -78,6 +80,7 @@ import {
 } from '../storage/usageStore.js';
 import type {
   AuthContext,
+  BreakdownMode,
   Env,
   FamilyMemberPoolRow,
   PoolId,
@@ -95,6 +98,7 @@ const PoolBoundCursorSchema = z.strictObject({
 
 const EventsCursorSchema = z.strictObject({
   group_id: z.string().min(1).max(64),
+  mode: BreakdownModeSchema.optional(),
   cycle: BreakdownCycleSchema,
   user_id: z.string().nullable(),
   pool_id: PoolIdSchema.nullable(),
@@ -708,6 +712,35 @@ export function createWindowRoutes(deps: RouteDeps) {
       return jsonError(c, 400, 'bad_request', cycleCheck.message);
     }
 
+    const rawMode = c.req.query('mode');
+    let mode: BreakdownMode = 'cycle';
+    if (rawMode !== undefined) {
+      const parsedMode = BreakdownModeSchema.safeParse(rawMode);
+      if (!parsedMode.success) {
+        return jsonError(c, 400, 'bad_request', "Invalid mode (must be 'cycle' or 'calendar')");
+      }
+      mode = parsedMode.data;
+    }
+
+    const rawPoolId = c.req.query('pool_id');
+    let poolId: PoolId | null = null;
+    if (rawPoolId !== undefined) {
+      const parsedPool = PoolIdSchema.safeParse(rawPoolId);
+      if (!parsedPool.success) {
+        return jsonError(c, 400, 'bad_request', "Invalid pool_id (must be 'gemini' or '3p')");
+      }
+      poolId = parsedPool.data;
+    }
+
+    if (mode === 'calendar' && poolId !== null) {
+      return jsonError(
+        c,
+        400,
+        'bad_request',
+        'pool_id cannot be combined with mode=calendar on /v1/breakdown',
+      );
+    }
+
     const groupRes = await resolveTargetGroupId(c.env.DB, auth, c.req.query('group_id'));
     if (!groupRes.ok) {
       return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
@@ -719,6 +752,7 @@ export function createWindowRoutes(deps: RouteDeps) {
       nowMs,
       false,
       cycleCheck.value,
+      { mode, poolId },
     );
     if (!breakdown) {
       return jsonError(c, 404, 'not_found', `Active group '${groupRes.groupId}' not found`);
@@ -761,6 +795,16 @@ export function createWindowRoutes(deps: RouteDeps) {
       limit = parsedLimit;
     }
 
+    const rawMode = c.req.query('mode');
+    let mode: BreakdownMode = 'cycle';
+    if (rawMode !== undefined) {
+      const parsedMode = BreakdownModeSchema.safeParse(rawMode);
+      if (!parsedMode.success) {
+        return jsonError(c, 400, 'bad_request', "Invalid mode (must be 'cycle' or 'calendar')");
+      }
+      mode = parsedMode.data;
+    }
+
     const rawPoolId = c.req.query('pool_id');
     let poolId: PoolId | null = null;
     if (rawPoolId !== undefined) {
@@ -790,6 +834,7 @@ export function createWindowRoutes(deps: RouteDeps) {
       }
       if (
         cursor.group_id !== groupId ||
+        (cursor.mode ?? 'cycle') !== mode ||
         cursor.user_id !== filterUserId ||
         cursor.pool_id !== poolId
       ) {
@@ -808,28 +853,41 @@ export function createWindowRoutes(deps: RouteDeps) {
 
     const groupConfig = await getGroupConfig(c.env.DB, groupId, groupRow);
 
-    const windowsRes = await c.env.DB.prepare(
-      `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
-       FROM quota_windows
-       WHERE group_id = ? AND window_type = '7d'`,
-    )
-      .bind(groupId)
-      .all<QuotaWindowRecord>();
-    const win7dMap = new Map<PoolId, QuotaWindowRecord>();
-    for (const w of windowsRes.results ?? []) {
-      win7dMap.set(w.pool_id, w);
-    }
+    let timelines: Awaited<ReturnType<typeof loadPool7dTimelines>>;
+    if (mode === 'calendar') {
+      timelines = await loadCalendar7dTimelines(
+        c.env.DB,
+        groupId,
+        groupConfig.retention_days,
+        nowMs,
+      );
+    } else {
+      const windowsRes = await c.env.DB.prepare(
+        `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
+         FROM quota_windows
+         WHERE group_id = ? AND window_type = '7d'`,
+      )
+        .bind(groupId)
+        .all<QuotaWindowRecord>();
+      const win7dMap = new Map<PoolId, QuotaWindowRecord>();
+      for (const w of windowsRes.results ?? []) {
+        win7dMap.set(w.pool_id, w);
+      }
 
-    const timelines = await loadPool7dTimelines(
-      c.env.DB,
-      groupId,
-      win7dMap,
-      groupConfig.retention_days,
-      nowMs,
-    );
-    const minCycle = poolId
-      ? timelines[poolId].minCycle
-      : Math.min(timelines.gemini.minCycle, timelines['3p'].minCycle);
+      timelines = await loadPool7dTimelines(
+        c.env.DB,
+        groupId,
+        win7dMap,
+        groupConfig.retention_days,
+        nowMs,
+      );
+    }
+    const minCycle =
+      mode === 'calendar'
+        ? timelines.gemini.minCycle
+        : poolId
+          ? timelines[poolId].minCycle
+          : Math.min(timelines.gemini.minCycle, timelines['3p'].minCycle);
     const effectiveCycle = Math.max(requestedCycle, minCycle);
 
     if (cursor && cursor.cycle !== effectiveCycle) {
@@ -962,6 +1020,7 @@ export function createWindowRoutes(deps: RouteDeps) {
       hasMore && recentRes.nextCursor
         ? encodeEventsCursor({
             group_id: groupId,
+            ...(mode === 'calendar' ? { mode } : {}),
             cycle: effectiveCycle,
             user_id: filterUserId,
             pool_id: poolId,
@@ -1012,6 +1071,7 @@ export function createWindowRoutes(deps: RouteDeps) {
 
     const resp: RecentEventsResponse = {
       group_id: groupId,
+      mode,
       cycle: effectiveCycle,
       window_start: windowStartIso,
       window_end: windowEndIso,

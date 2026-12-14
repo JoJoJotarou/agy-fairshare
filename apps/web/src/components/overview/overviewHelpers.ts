@@ -42,6 +42,30 @@ export function formatOverviewWindowSpan(
   return `${startDate} ${startTime} – ${endDate} ${endTime}`;
 }
 
+/**
+ * Picks the active window (`5h` or `7d`) for a specific pool independently of the other pool.
+ * Honors an explicit per-pool selection; otherwise prefers `7d` when `5h` is idle and `7d` is active.
+ */
+export function resolveOverviewWindowForPool(
+  poolState: { w5h: Pick<WindowSnapshot, 'idle'>; w7d: Pick<WindowSnapshot, 'idle'> },
+  preferred: WindowType | null,
+): WindowType {
+  if (preferred !== null) return preferred;
+  if (poolState.w5h.idle && !poolState.w7d.idle) return '7d';
+  return '5h';
+}
+
+/**
+ * True when an unanchored window snapshot represents a just-expired cycle awaiting Google's
+ * next official snapshot (or already has reported usage without a new `reset_at`).
+ */
+export function isOverviewWindowSyncing(
+  snap: Pick<WindowSnapshot, 'idle' | 'reset_at' | 'awaiting_new_cycle'>,
+): boolean {
+  if (snap.reset_at) return false;
+  return Boolean(snap.awaiting_new_cycle) || !snap.idle;
+}
+
 type TranslateFn = I18nContextValue['t'];
 
 export function computeGroupLoggedSpendUsd(

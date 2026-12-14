@@ -24,7 +24,7 @@ import {
   setRecentEventsCacheEntry,
 } from '@/lib/recentEventsCache';
 import { cn } from '@/lib/utils';
-import type { PoolId, RecentEventItem } from '@/types';
+import type { BreakdownMode, PoolId, RecentEventItem } from '@/types';
 import { formatRelativeTime, formatTokens, formatUsd } from '@/utils';
 
 const PAGE_LIMIT = 30;
@@ -77,6 +77,7 @@ function mergeUniqueEvents(
 export function RecentEventsTab({
   groupId,
   cycle,
+  mode = 'cycle',
   poolFilter,
   onPoolFilterChange,
   memberOptions,
@@ -86,6 +87,7 @@ export function RecentEventsTab({
 }: {
   groupId: string;
   cycle: number;
+  mode?: BreakdownMode;
   poolFilter: 'all' | PoolId;
   onPoolFilterChange: (pool: 'all' | PoolId) => void;
   memberOptions: Array<{ value: string; label: string }>;
@@ -95,7 +97,7 @@ export function RecentEventsTab({
 }) {
   const singleUserId = selectedMembers.length === 1 ? selectedMembers[0] : undefined;
   const selectedMembersKey = selectedMembers.join(',');
-  const cacheKey = `${groupId}|${cycle}|${poolFilter}|${selectedMembersKey}`;
+  const cacheKey = `${groupId}|${mode}|${cycle}|${poolFilter}|${selectedMembersKey}`;
   const multiMemberSet = useMemo(
     () => (selectedMembers.length > 1 ? new Set(selectedMembers) : null),
     [selectedMembersKey],
@@ -200,6 +202,7 @@ export function RecentEventsTab({
           const res = await hubApi.getRecentEvents({
             groupId,
             cycle,
+            mode,
             limit: PAGE_LIMIT,
             cursor: cursor ?? undefined,
             poolId: poolFilter === 'all' ? undefined : poolFilter,
@@ -260,7 +263,7 @@ export function RecentEventsTab({
     return () => {
       cancelled = true;
     };
-  }, [cacheKey, groupId, cycle, poolFilter, singleUserId, multiMemberSet, reloadSeq]);
+  }, [cacheKey, groupId, cycle, mode, poolFilter, singleUserId, multiMemberSet, reloadSeq]);
 
   async function handleLoadMore() {
     if (!hasMore || !nextCursor || loadingMore || loading) return;
@@ -277,6 +280,7 @@ export function RecentEventsTab({
         const res = await hubApi.getRecentEvents({
           groupId,
           cycle,
+          mode,
           limit: PAGE_LIMIT,
           cursor: cursor ?? undefined,
           poolId: poolFilter === 'all' ? undefined : poolFilter,

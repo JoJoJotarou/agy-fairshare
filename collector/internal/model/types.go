@@ -158,6 +158,7 @@ type TokenCounts struct {
 // WindowSnapshot is the cached state of one quota window.
 type WindowSnapshot struct {
 	Idle                  bool         `json:"idle"`
+	AwaitingNewCycle      bool         `json:"awaiting_new_cycle,omitempty"`
 	CapUSD                float64      `json:"cap_usd"`
 	CapSource             string       `json:"cap_source"`
 	OfficialRemainingPct  *float64     `json:"official_remaining_pct"`
