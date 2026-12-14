@@ -345,6 +345,21 @@ export function buildClosingMetaFromCalState(
   };
 }
 
+function maxClosedCycleStartMs(entries: readonly Recorded7dCycle[]): number | null {
+  let maxMs: number | null = null;
+  for (const entry of entries) {
+    if (entry.ended_at === null) continue;
+    for (const iso of [entry.start_at, getCycleEntryStartKey(entry), entry.accounting_start_at]) {
+      if (!iso) continue;
+      const ms = parseUtcMs(iso);
+      if (Number.isFinite(ms) && (maxMs === null || ms > maxMs)) {
+        maxMs = ms;
+      }
+    }
+  }
+  return maxMs;
+}
+
 /**
  * Hot-path official quota anchor ingestion:
  * - Updates per-device anchor snapshots in `cal4:{pool}:{window}` (strictly monotonic per device).
@@ -556,32 +571,132 @@ export async function processAnchorForWindow(
         : currentCal.median_ring;
     }
 
-    // Refuse late anchors belonging to an already-finalized 7d cycle
+    // Reconcile 7d cycle ledger BEFORE finalizing nextAccountingStartedAt / nextCycleStartAt
+    // and BEFORE running the finalized-cycle / cap_cycles guards so same-second rollovers
+    // never collide with a closed cycle's start key.
     let parsedLedger7d: Pool7dCycleLedger | null = null;
+    let nextLedgerJson: string | null = null;
+    const hadLedgerRow = ledgerKvRow !== null;
+    let prevLedgerRev = 0;
+
     if (item.window_type === '7d') {
       parsedLedger7d = parsePool7dCycleLedger(ledgerKvRow?.value_json);
-      const poolEntries = parsedLedger7d.pools[item.pool_id];
-      const ledgerTail = poolEntries.length > 0 ? poolEntries[poolEntries.length - 1]! : null;
-      const ledgerSaysFinalized =
-        poolEntries.some(
+      prevLedgerRev = parsedLedger7d.rev ?? 0;
+      const prevPoolEntries = parsedLedger7d.pools[item.pool_id];
+      const prevLedgerTail =
+        prevPoolEntries.length > 0 ? prevPoolEntries[prevPoolEntries.length - 1]! : null;
+
+      const reconciled = reconcilePool7dCycleLedger(prevPoolEntries, {
+        prevResetAt: winRow.reset_at,
+        prevRemainingPct: winRow.remaining_pct,
+        nextResetAt: item.reset_at,
+        nextRemainingPct: effectiveRemainingPct,
+        observedAtIso: obsIso,
+        nowMs,
+        ...closingMeta,
+      });
+
+      const reconciledTail =
+        reconciled.next.length > 0 ? reconciled.next[reconciled.next.length - 1]! : null;
+
+      // On 7d rollover that opens an active ledger entry, align nextAccountingStartedAt &
+      // nextCycleStartAt >= reconciledActive.start_at and strictly > any closed entry's start key.
+      if (
+        rolledOver &&
+        item.reset_at !== null &&
+        reconciledTail !== null &&
+        reconciledTail.ended_at === null
+      ) {
+        let alignedMs = nextAccountingStartedAt ? parseUtcMs(nextAccountingStartedAt) : NaN;
+        const activeStartMs = parseUtcMs(reconciledTail.start_at);
+        if (Number.isFinite(activeStartMs)) {
+          alignedMs = Number.isFinite(alignedMs)
+            ? Math.max(alignedMs, activeStartMs)
+            : activeStartMs;
+        }
+        const maxClosedMs = maxClosedCycleStartMs(reconciled.next);
+        if (maxClosedMs !== null) {
+          alignedMs = Number.isFinite(alignedMs)
+            ? Math.max(alignedMs, maxClosedMs + 1000)
+            : maxClosedMs + 1000;
+        }
+        if (Number.isFinite(alignedMs)) {
+          const alignedIso = toUtcIso(alignedMs);
+          nextAccountingStartedAt = alignedIso;
+          nextCycleStartAt = alignedIso;
+        }
+      }
+
+      // When staying in the same cycle and the current ledger tail is active & unfinalized
+      // matching item.reset_at, the incoming anchor unambiguously belongs to the active cycle.
+      const matchesActiveUnfinalizedTail =
+        !rolledOver &&
+        item.reset_at !== null &&
+        prevLedgerTail !== null &&
+        prevLedgerTail.ended_at === null &&
+        prevLedgerTail.cal_finalized !== true &&
+        classifyCycleBoundary({
+          windowType: '7d',
+          prevResetAt: prevLedgerTail.scheduled_end_at,
+          nextResetAt: item.reset_at,
+          observedAtMs: obsMs,
+        }) !== 'new_cycle';
+
+      if (matchesActiveUnfinalizedTail && prevLedgerTail !== null && nextCycleStartAt !== null) {
+        const collidesWithClosedEntry = prevPoolEntries.some(
           (entry) =>
-            entry.cal_finalized === true &&
-            nextCycleStartAt !== null &&
+            entry.ended_at !== null &&
             (getCycleEntryStartKey(entry) === nextCycleStartAt ||
               entry.start_at === nextCycleStartAt),
-        ) ||
-        (!rolledOver &&
-          item.reset_at !== null &&
-          ledgerTail !== null &&
-          ledgerTail.ended_at !== null &&
-          ledgerTail.cal_finalized === true &&
-          classifyCycleBoundary({
-            windowType: '7d',
-            prevResetAt: ledgerTail.scheduled_end_at,
-            nextResetAt: item.reset_at,
-            observedAtMs: obsMs,
-          }) !== 'new_cycle');
-      if (ledgerSaysFinalized) {
+        );
+        if (collidesWithClosedEntry) {
+          let healedMs = parseUtcMs(nextCycleStartAt);
+          const curAcctMs = nextAccountingStartedAt ? parseUtcMs(nextAccountingStartedAt) : NaN;
+          if (Number.isFinite(curAcctMs)) {
+            healedMs = Number.isFinite(healedMs) ? Math.max(healedMs, curAcctMs) : curAcctMs;
+          }
+          const tailStartMs = parseUtcMs(prevLedgerTail.start_at);
+          if (Number.isFinite(tailStartMs)) {
+            healedMs = Number.isFinite(healedMs) ? Math.max(healedMs, tailStartMs) : tailStartMs;
+          }
+          const maxClosedMs = maxClosedCycleStartMs(prevPoolEntries);
+          if (maxClosedMs !== null) {
+            healedMs = Number.isFinite(healedMs)
+              ? Math.max(healedMs, maxClosedMs + 1000)
+              : maxClosedMs + 1000;
+          }
+          if (Number.isFinite(healedMs)) {
+            const healedIso = toUtcIso(healedMs);
+            nextCycleStartAt = healedIso;
+            nextAccountingStartedAt = healedIso;
+          }
+        }
+      }
+
+      // Refuse late anchors belonging to an already-finalized 7d cycle
+      const finalizedEntriesMatchStart =
+        nextCycleStartAt !== null &&
+        prevPoolEntries.some(
+          (entry) =>
+            entry.cal_finalized === true &&
+            (!matchesActiveUnfinalizedTail || entry.ended_at === null) &&
+            (getCycleEntryStartKey(entry) === nextCycleStartAt ||
+              entry.start_at === nextCycleStartAt),
+        );
+      const ledgerTailClosedAndFinalized =
+        item.reset_at !== null &&
+        prevLedgerTail !== null &&
+        prevLedgerTail.ended_at !== null &&
+        prevLedgerTail.cal_finalized === true &&
+        (!rolledOver || (reconciledTail !== null && reconciledTail.ended_at !== null)) &&
+        classifyCycleBoundary({
+          windowType: '7d',
+          prevResetAt: prevLedgerTail.scheduled_end_at,
+          nextResetAt: item.reset_at,
+          observedAtMs: obsMs,
+        }) !== 'new_cycle';
+
+      if (finalizedEntriesMatchStart || ledgerTailClosedAndFinalized) {
         return {
           updated: false,
           ignoredOutOfOrder: true,
@@ -603,6 +718,18 @@ export async function processAnchorForWindow(
           };
         }
       }
+
+      if (reconciled.changed) {
+        const nextLedger: Pool7dCycleLedger = {
+          version: 1,
+          rev: prevLedgerRev + 1,
+          pools: {
+            ...parsedLedger7d.pools,
+            [item.pool_id]: reconciled.next,
+          },
+        };
+        nextLedgerJson = JSON.stringify(nextLedger);
+      }
     }
 
     const nextCalState: CalV4State = {
@@ -623,33 +750,6 @@ export async function processAnchorForWindow(
       fin_token: null,
     };
     const calJson = serializeCalV4State(nextCalState);
-
-    let nextLedgerJson: string | null = null;
-    const hadLedgerRow = ledgerKvRow !== null;
-    let prevLedgerRev = 0;
-    if (item.window_type === '7d' && parsedLedger7d) {
-      prevLedgerRev = parsedLedger7d.rev ?? 0;
-      const reconciled = reconcilePool7dCycleLedger(parsedLedger7d.pools[item.pool_id], {
-        prevResetAt: winRow.reset_at,
-        prevRemainingPct: winRow.remaining_pct,
-        nextResetAt: item.reset_at,
-        nextRemainingPct: effectiveRemainingPct,
-        observedAtIso: obsIso,
-        nowMs,
-        ...closingMeta,
-      });
-      if (reconciled.changed) {
-        const nextLedger: Pool7dCycleLedger = {
-          version: 1,
-          rev: prevLedgerRev + 1,
-          pools: {
-            ...parsedLedger7d.pools,
-            [item.pool_id]: reconciled.next,
-          },
-        };
-        nextLedgerJson = JSON.stringify(nextLedger);
-      }
-    }
 
     const nextObsIso =
       winRow.observed_at !== null && winRow.observed_at > obsIso ? winRow.observed_at : obsIso;

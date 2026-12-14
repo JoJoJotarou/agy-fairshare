@@ -1177,4 +1177,334 @@ describe('7D Cycle Ledger, Zero-Overlap Breakdown, and Self-Service Profile/Pref
     expect(cal3pEv.events).toHaveLength(1);
     expect(cal3pEv.events[0]?.pool_id).toBe('3p');
   });
+
+  it('prevents 7D same-second early_reset cycle_start_at collision deadlock after transient +8.5h spike', async () => {
+    const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra');
+
+    // 1. Active Gemini 7D cycle: [2026-12-14T02:07:13Z, 2026-12-21T02:07:13Z)
+    h.setNowMs(Date.parse('2026-12-14T02:10:00Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      99,
+      '2026-12-21T02:07:13Z',
+      '2026-12-14T02:10:00Z',
+    );
+
+    // 2. Transient 100% / +8.5h spike at 10:39:57Z opens a fake early_reset cycle starting at 10:40:01Z
+    h.setNowMs(Date.parse('2026-12-14T10:39:57Z'));
+    await post7dAnchor(
+      aliceDeviceToken,
+      'gemini',
+      100,
+      '2026-12-21T10:40:01Z',
+      '2026-12-14T10:39:57Z',
+    );
+
+    // 3. Four seconds later (obsMs === fakeStartMs = 10:40:01Z), real anchor returns -> early_reset rollback
+    h.setNowMs(Date.parse('2026-12-14T10:40:01Z'));
+    const rollbackRes = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: '2026-12-14T10:40:01Z',
+        anchors: [
+          {
+            pool_id: 'gemini',
+            window_type: '7d',
+            remaining_pct: 93.76,
+            reset_at: '2026-12-21T02:07:13Z',
+            observed_at: '2026-12-14T10:40:01Z',
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(rollbackRes.status).toBe(200);
+    const rollbackBody = (await rollbackRes.json()) as {
+      updated_windows: number;
+      ignored_out_of_order: number;
+    };
+    expect(rollbackBody.updated_windows).toBe(1);
+    expect(rollbackBody.ignored_out_of_order).toBe(0);
+
+    // Verify ledger, quota_windows, and cal4 all align on 10:40:02Z (strictly > closed fake cycle 10:40:01Z)
+    const ledgerRow = h.db.sqlite
+      .prepare(`SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = ?`)
+      .get(CYCLE_HISTORY_7D_KEY) as { value_json: string };
+    const ledger = JSON.parse(ledgerRow.value_json) as Pool7dCycleLedger;
+    const geminiEntries = ledger.pools.gemini;
+    expect(geminiEntries).toHaveLength(3);
+    expect(geminiEntries[1]?.start_at).toBe('2026-12-14T10:40:01Z');
+    expect(geminiEntries[1]?.ended_at).toBe('2026-12-14T10:40:02Z');
+    expect(geminiEntries[1]?.cal_finalized).toBe(true);
+    expect(geminiEntries[2]?.start_at).toBe('2026-12-14T10:40:02Z');
+    expect(geminiEntries[2]?.ended_at).toBeNull();
+
+    const winAfterRollback = h.db.sqlite
+      .prepare(
+        `SELECT remaining_pct, accounting_started_at FROM quota_windows
+         WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND window_type = '7d'`,
+      )
+      .get() as { remaining_pct: number; accounting_started_at: string };
+    expect(winAfterRollback.remaining_pct).toBeCloseTo(93.76, 2);
+    expect(winAfterRollback.accounting_started_at).toBe('2026-12-14T10:40:02Z');
+
+    const calAfterRollback = JSON.parse(
+      (
+        h.db.sqlite
+          .prepare(
+            `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal4:gemini:7d'`,
+          )
+          .get() as { value_json: string }
+      ).value_json,
+    ) as { cycle_start_at: string | null };
+    expect(calAfterRollback.cycle_start_at).toBe('2026-12-14T10:40:02Z');
+
+    // 4. Subsequent 7D anchor in the active cycle MUST be accepted and update remaining_pct!
+    h.setNowMs(Date.parse('2026-12-14T10:45:00Z'));
+    const nextRes = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: '2026-12-14T10:45:00Z',
+        anchors: [
+          {
+            pool_id: 'gemini',
+            window_type: '7d',
+            remaining_pct: 91.2,
+            reset_at: '2026-12-21T02:07:13Z',
+            observed_at: '2026-12-14T10:45:00Z',
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(nextRes.status).toBe(200);
+    const nextBody = (await nextRes.json()) as {
+      updated_windows: number;
+      ignored_out_of_order: number;
+    };
+    expect(nextBody.updated_windows).toBe(1);
+    expect(nextBody.ignored_out_of_order).toBe(0);
+
+    const winAfterNext = h.db.sqlite
+      .prepare(
+        `SELECT remaining_pct, accounting_started_at FROM quota_windows
+         WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND window_type = '7d'`,
+      )
+      .get() as { remaining_pct: number; accounting_started_at: string };
+    expect(winAfterNext.remaining_pct).toBeCloseTo(91.2, 2);
+    expect(winAfterNext.accounting_started_at).toBe('2026-12-14T10:40:02Z');
+  });
+
+  it('self-heals pre-existing cal4/quota_windows cycle_start_at collision against active unfinalized 7D tail while still rejecting late finalized anchors', async () => {
+    const { aliceDeviceToken, aliceDeviceId } = await h.seedGroupWithMembers('home-ultra');
+
+    // Seed the exact pre-fix corrupted state where cal4.cycle_start_at and quota_windows.accounting_started_at
+    // collided at 10:40:01Z with a closed & finalized fake cycle while the active tail starts at 10:40:02Z.
+    const corruptedLedger: Pool7dCycleLedger = {
+      version: 1,
+      rev: 5,
+      pools: {
+        gemini: [
+          {
+            start_at: '2026-12-14T02:07:13Z',
+            scheduled_end_at: '2026-12-21T02:07:13Z',
+            ended_at: '2026-12-14T10:40:01Z',
+            end_reason: 'early_reset',
+            accounting_start_at: '2026-12-14T02:07:13Z',
+            cal_cycle_start_at: '2026-12-14T02:07:13Z',
+            cal_finalized: true,
+          },
+          {
+            start_at: '2026-12-14T10:40:01Z',
+            scheduled_end_at: '2026-12-21T10:40:01Z',
+            ended_at: '2026-12-14T10:40:02Z',
+            end_reason: 'early_reset',
+            accounting_start_at: '2026-12-14T10:40:01Z',
+            cal_cycle_start_at: '2026-12-14T10:40:01Z',
+            cal_finalized: true,
+          },
+          {
+            start_at: '2026-12-14T10:40:02Z',
+            scheduled_end_at: '2026-12-21T02:07:13Z',
+            ended_at: null,
+            end_reason: 'active',
+          },
+        ],
+        '3p': [
+          {
+            start_at: '2026-12-07T11:20:20Z',
+            scheduled_end_at: '2026-12-14T11:20:20Z',
+            ended_at: '2026-12-14T11:20:20Z',
+            end_reason: 'expired',
+            accounting_start_at: '2026-12-07T11:20:20Z',
+            cal_cycle_start_at: '2026-12-07T11:20:20Z',
+            cal_finalized: true,
+          },
+        ],
+      },
+    };
+
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         VALUES ('home-ultra', ?, ?, '2026-12-14T10:40:02Z')
+         ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run(CYCLE_HISTORY_7D_KEY, JSON.stringify(corruptedLedger));
+
+    h.db.sqlite
+      .prepare(
+        `UPDATE quota_windows
+         SET remaining_pct = 93.76, reset_at = '2026-12-21T02:07:13Z',
+             accounting_started_at = '2026-12-14T10:40:01Z', source = 't3_cache',
+             observed_at = '2026-12-14T10:40:01Z', updated_at = '2026-12-14T10:40:01Z'
+         WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND window_type = '7d'`,
+      )
+      .run();
+
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO config_kv (group_id, key, value_json, updated_at)
+         VALUES ('home-ultra', 'cal4:gemini:7d', ?, '2026-12-14T10:40:02Z')
+         ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run(
+        JSON.stringify({
+          version: 4,
+          rev: 4,
+          cycle_start_at: '2026-12-14T10:40:01Z',
+          cycle_end_at: '2026-12-21T02:07:13Z',
+          is_full_cycle: false,
+          trust_start_at: null,
+          p_trust_pct: null,
+          trust_start_by_device: {},
+          device_anchors: {
+            [aliceDeviceId]: {
+              remaining_pct: 93.76,
+              reset_at: '2026-12-21T02:07:13Z',
+              observed_at_ms: Date.parse('2026-12-14T10:40:01Z'),
+              source: 't3_cache',
+            },
+          },
+          median_ring: [
+            { observed_at_ms: Date.parse('2026-12-14T10:40:01Z'), remaining_pct: 93.76 },
+          ],
+          last_calibrated_step: 0,
+          last_sample: null,
+          drop_alert: null,
+          prev_final_cap_usd: null,
+          last_eval_at_ms: null,
+          fin_token: null,
+        }),
+      );
+
+    // Also insert a finalized cap_cycles row at the colliding 10:40:01Z key to verify self-heal runs before cap_cycles guard
+    h.db.sqlite
+      .prepare(
+        `INSERT INTO cap_cycles (
+           group_id, pool_id, window_type, cycle_start_at, cycle_end_at,
+           prior_cap_usd, prior_rel_sd, prior_source, cap_usd, rel_sd,
+           u_post_usd, p_post_pct, pre_trust_gap_pct, finalized_at, updated_at
+         ) VALUES (
+           'home-ultra', 'gemini', '7d', '2026-12-14T10:40:01Z', '2026-12-14T10:40:02Z',
+           2400, 0.15, 'preset', 2400, 0.15, 0, 0, 0, '2026-12-14T10:40:02Z', '2026-12-14T10:40:02Z'
+         )`,
+      )
+      .run();
+
+    // 1. Incoming anchor for the active Gemini 7D cycle self-heals to 10:40:02Z and updates remaining_pct
+    h.setNowMs(Date.parse('2026-12-14T10:45:00Z'));
+    const healRes = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: '2026-12-14T10:45:00Z',
+        anchors: [
+          {
+            pool_id: 'gemini',
+            window_type: '7d',
+            remaining_pct: 89.4,
+            reset_at: '2026-12-21T02:07:13Z',
+            observed_at: '2026-12-14T10:45:00Z',
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(healRes.status).toBe(200);
+    const healBody = (await healRes.json()) as {
+      updated_windows: number;
+      ignored_out_of_order: number;
+    };
+    expect(healBody.updated_windows).toBe(1);
+    expect(healBody.ignored_out_of_order).toBe(0);
+
+    const healedWin = h.db.sqlite
+      .prepare(
+        `SELECT remaining_pct, accounting_started_at FROM quota_windows
+         WHERE group_id = 'home-ultra' AND pool_id = 'gemini' AND window_type = '7d'`,
+      )
+      .get() as { remaining_pct: number; accounting_started_at: string };
+    expect(healedWin.remaining_pct).toBeCloseTo(89.4, 2);
+    expect(healedWin.accounting_started_at).toBe('2026-12-14T10:40:02Z');
+
+    const healedCal = JSON.parse(
+      (
+        h.db.sqlite
+          .prepare(
+            `SELECT value_json FROM config_kv WHERE group_id = 'home-ultra' AND key = 'cal4:gemini:7d'`,
+          )
+          .get() as { value_json: string }
+      ).value_json,
+    ) as { cycle_start_at: string | null };
+    expect(healedCal.cycle_start_at).toBe('2026-12-14T10:40:02Z');
+
+    // 2. Genuine late anchor belonging to closed & finalized 3P 7D cycle is STILL rejected
+    h.db.sqlite
+      .prepare(
+        `UPDATE quota_windows
+         SET remaining_pct = 40, reset_at = '2026-12-14T11:20:20Z',
+             accounting_started_at = '2026-12-07T11:20:20Z', source = 't3_cache',
+             observed_at = '2026-12-14T11:19:00Z', updated_at = '2026-12-14T11:19:00Z'
+         WHERE group_id = 'home-ultra' AND pool_id = '3p' AND window_type = '7d'`,
+      )
+      .run();
+
+    h.setNowMs(Date.parse('2026-12-14T11:25:00Z'));
+    const late3pRes = await h.req('/v1/anchor', {
+      method: 'POST',
+      bearer: aliceDeviceToken,
+      body: JSON.stringify({
+        schema_version: '2.1.0',
+        logs_flushed_until: '2026-12-14T11:25:00Z',
+        anchors: [
+          {
+            pool_id: '3p',
+            window_type: '7d',
+            remaining_pct: 38,
+            reset_at: '2026-12-14T11:20:20Z',
+            observed_at: '2026-12-14T11:25:00Z',
+            source: 't3_cache',
+            account_verified: true,
+          },
+        ],
+      }),
+    });
+    expect(late3pRes.status).toBe(200);
+    const late3pBody = (await late3pRes.json()) as {
+      updated_windows: number;
+      ignored_out_of_order: number;
+    };
+    expect(late3pBody.updated_windows).toBe(0);
+    expect(late3pBody.ignored_out_of_order).toBe(1);
+  });
 });
