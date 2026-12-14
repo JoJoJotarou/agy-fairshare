@@ -4,6 +4,20 @@ All notable changes to `agy-fairshare` will be documented in this file.
 
 ## [Unreleased]
 
+## [v0.1.0-beta.4] - 2026-12-14
+
+### Decoupled Dual-Pool Cycles & Faster Post-Expiry 7D Refresh
+
+- **Independent Overview & Breakdown Cycle Controls (`apps/server`, `apps/web`, `packages/shared`)**:
+  - **Overview (`OverviewView`)**: Decoupled Gemini and 3P `5H`/`7D` toggles into independent per-pool state (`winByPool`), defaulting automatically to `7D` when `5H` is idle and `7D` is active.
+  - **Breakdown & Recent Events (`/v1/breakdown`, `/v1/events/recent`)**: Single-pool views (`?mode=cycle&pool_id=gemini|3p&cycle=N`) now paginate and compare along each pool's independent official 7D cycle timeline with remembered per-view cycle offsets; the All-pools view (`?mode=calendar&cycle=N`) aggregates across unified hour-aligned rolling 7-day windows so staggered Gemini/3P reset schedules never misalign. Extended `/v1/events/recent` cursors with `mode` pinning and validation while preserving `pool_id` as an independent filter in both modes.
+- **Post-Expiry Cycle Refresh & Syncing State (`apps/server`, `apps/web`, `collector`)**:
+  - **Bounded Post-Expiry Syncing State**: `computeWindowEffectiveTiming` now emits `awaiting_new_cycle: true` on expired windows for a bounded 15-minute window (`POST_EXPIRY_REFRESH_WINDOW_MS`, clamping cache `nextBoundaryMs`), cleanly distinguishing post-expiry refresh gaps from never-anchored idle pools. Overview displays a syncing pill, polls at 15s while awaiting, and schedules a one-shot refresh shortly after upcoming reset boundaries.
+  - **Collector Fast Anchor Refresh (`collector/internal/syncer`)**: During the 15-minute post-expiry window (tracked from both sent anchors and Hub state snapshots), T3 cache anchor uploads shorten their throttle floor to 15s and CLI fallback probes (`agy usage --json`) temporarily bypass `group_skip_minutes` with a 60s probe cooldown while preserving full exponential backoff on probe failures.
+- **Phantom Cycle Tolerance & Calibration Orphan Cleanup (`apps/server`)**:
+  - Shared `computePool7dSynthesisThreshold` with `SYNTHETIC_USAGE_TOLERANCE_MS` (60s) eliminates phantom `-2` synthetic history cycles caused by sub-minute clock jitter between earliest usage events and Google's initial anchor start.
+  - `finalizePendingClosedCyclesForGroup` now deletes unlearned `finalized_at IS NULL` orphan rows in `cap_cycles` (0-SCAN PK delete inside the CAS batch) when a closing cycle has insufficient quiet/full-cycle signal to finalize.
+
 ## [v0.1.0-beta.3] - 2026-12-13
 
 ### Calibration v4 (Quiet-Median Milestones & Linked 5H Caps)
