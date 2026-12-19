@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowRight, Pencil, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Pencil, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { type FormEvent, useId, useMemo, useState } from 'react';
 import { ApiError, hubApi } from '@/api';
 import {
@@ -14,6 +14,7 @@ import {
 import { ModelBrandIcon } from '@/components/shared/BrandIcons';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -28,9 +29,9 @@ import { useNowTick } from '@/hooks/useHubData';
 import { useOptionalUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n } from '@/i18n';
 import {
+  buildDisplayRateRows,
   lookupUpstreamPrice,
   normalizeModelPriceSource,
-  resolveRateSourceBadge,
   type UnpricedModelSummary,
 } from '@/lib/modelRatesHelpers';
 import { formatMonthDayTimeInTimeZone } from '@/lib/timezone';
@@ -53,6 +54,7 @@ interface ModelRatesViewProps {
   rates: ModelRates | null;
   upstreamSync?: UpstreamSyncStatus | null;
   upstreamPrices?: Record<string, UpstreamResolvedPrice> | null;
+  observedModels?: readonly string[] | null;
   unpricedModels?: UnpricedModelSummary[];
   readOnly?: boolean;
   onEditClick?: () => void;
@@ -95,6 +97,7 @@ export function ModelRatesView({
   rates,
   upstreamSync = null,
   upstreamPrices = null,
+  observedModels = null,
   unpricedModels = [],
   readOnly = false,
   onEditClick,
@@ -121,6 +124,10 @@ export function ModelRatesView({
   const [aliasBusy, setAliasBusy] = useState(false);
   const [aliasErr, setAliasErr] = useState<string | null>(null);
   const [deletingAliasKey, setDeletingAliasKey] = useState<string | null>(null);
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogPool, setCatalogPool] = useState<'all' | PoolId>('all');
+  const [catalogHideDeprecated, setCatalogHideDeprecated] = useState(true);
 
   const modelIdFieldId = useId();
   const poolLabelId = useId();
@@ -153,6 +160,21 @@ export function ModelRatesView({
     ];
   }, [rates?.models, upstreamPrices, t]);
 
+  const allCatalogEntries = useMemo(
+    () => Object.entries(upstreamPrices ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+    [upstreamPrices],
+  );
+
+  const filteredCatalogEntries = useMemo(() => {
+    const query = catalogSearch.trim().toLowerCase();
+    return allCatalogEntries.filter(([modelId, price]) => {
+      if (catalogPool !== 'all' && price.pool_id !== catalogPool) return false;
+      if (catalogHideDeprecated && price.deprecated) return false;
+      if (query && !modelId.toLowerCase().includes(query)) return false;
+      return true;
+    });
+  }, [allCatalogEntries, catalogPool, catalogHideDeprecated, catalogSearch]);
+
   if (!rates) {
     return (
       <div className="flex flex-col gap-5" aria-busy="true" aria-label={t('rates.loadingAria')}>
@@ -167,9 +189,10 @@ export function ModelRatesView({
     );
   }
 
-  const entries = Object.entries(rates.models).sort(([a], [b]) => a.localeCompare(b));
+  const displayRows = buildDisplayRateRows(rates, upstreamPrices, observedModels);
   const aliasEntries = Object.entries(rates.aliases).sort(([a], [b]) => a.localeCompare(b));
   const totalUnpricedSteps = unpricedModels.reduce((sum, item) => sum + item.count, 0);
+  const hasUpstreamCatalog = allCatalogEntries.length > 0;
 
   async function persistRates(nextRates: ModelRates) {
     if (onSave) {
@@ -227,6 +250,44 @@ export function ModelRatesView({
       quota_multiplier: '1.0',
     });
     setErr(null);
+  }
+
+  function openConfigureUpstream(
+    modelId: string,
+    seed: Pick<
+      ModelRateEntry,
+      | 'pool_id'
+      | 'input_per_1m_usd'
+      | 'cache_read_per_1m_usd'
+      | 'cache_creation_per_1m_usd'
+      | 'output_per_1m_usd'
+    >,
+  ) {
+    if (Object.hasOwn(rates!.models, modelId)) {
+      openEdit(modelId, rates!.models[modelId]!);
+      return;
+    }
+    setEditing({
+      isNew: true,
+      originalId: '',
+      modelId,
+      pool_id: seed.pool_id,
+      poolTouched: false,
+      price_source: 'upstream',
+      input_per_1m_usd: String(seed.input_per_1m_usd),
+      cache_read_per_1m_usd: String(seed.cache_read_per_1m_usd),
+      cache_creation_per_1m_usd: String(seed.cache_creation_per_1m_usd),
+      output_per_1m_usd: String(seed.output_per_1m_usd),
+      quota_multiplier: '1',
+    });
+    setErr(null);
+  }
+
+  function openCatalog() {
+    setCatalogSearch('');
+    setCatalogPool('all');
+    setCatalogHideDeprecated(true);
+    setCatalogOpen(true);
   }
 
   function openEdit(modelId: string, entry: ModelRateEntry) {
@@ -540,9 +601,24 @@ export function ModelRatesView({
                     })
                   : t('rates.syncNever')}
               </span>
-              <span className="tnum text-muted-foreground">
-                {t('rates.syncModelCount', { count: upstreamSync.model_count })}
-              </span>
+              {hasUpstreamCatalog ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="pill-sm"
+                  onClick={openCatalog}
+                  aria-label={t('rates.catalogOpenAria', { count: upstreamSync.model_count })}
+                >
+                  <Search className="size-3 text-muted-foreground" aria-hidden="true" />
+                  <span className="tnum">
+                    {t('rates.syncModelCount', { count: upstreamSync.model_count })}
+                  </span>
+                </Button>
+              ) : (
+                <span className="tnum text-muted-foreground">
+                  {t('rates.syncModelCount', { count: upstreamSync.model_count })}
+                </span>
+              )}
               <div className="flex flex-wrap items-center gap-1.5">
                 {PROVIDER_ORDER.map((providerId) => {
                   const meta = providerMetaMap.get(providerId);
@@ -697,8 +773,8 @@ export function ModelRatesView({
               </tr>
             </thead>
             <tbody>
-              {entries.map(([id, entry]) => {
-                const sourceKind = resolveRateSourceBadge(entry, id, upstreamPrices);
+              {displayRows.map((row) => {
+                const { id, entry, sourceBadge: sourceKind, isAutoObserved, isDeprecated } = row;
                 const sourceBadge =
                   sourceKind === 'custom'
                     ? { variant: 'secondary' as const, label: t('rates.sourceCustom') }
@@ -714,6 +790,16 @@ export function ModelRatesView({
                         <Badge variant={sourceBadge.variant} size="xs">
                           {sourceBadge.label}
                         </Badge>
+                        {isAutoObserved && (
+                          <Badge variant="muted" size="xs">
+                            {t('rates.observedBadge')}
+                          </Badge>
+                        )}
+                        {isDeprecated && (
+                          <Badge variant="warning" size="xs" title={t('rates.deprecatedTooltip')}>
+                            {t('rates.deprecatedBadge')}
+                          </Badge>
+                        )}
                       </div>
                     </td>
                     <td className="px-3 py-2.5">
@@ -742,21 +828,32 @@ export function ModelRatesView({
                     </td>
                     {!readOnly && (
                       <td className="px-3 py-2.5 text-right last:rounded-r-xl">
-                        <div className="inline-flex items-center justify-end gap-1">
-                          <ActionIconButton
-                            label={t('rates.editAria')}
-                            onClick={() => openEdit(id, entry)}
+                        {isAutoObserved ? (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="xs"
+                            onClick={() => openConfigureUpstream(id, entry)}
                           >
-                            <Pencil className="size-3.5" />
-                          </ActionIconButton>
-                          <ActionIconButton
-                            label={t('rates.deleteAria')}
-                            destructive
-                            onClick={() => requestDeleteModel(id)}
-                          >
-                            <Trash2 className="size-3.5" />
-                          </ActionIconButton>
-                        </div>
+                            {t('rates.configureMultiplier')}
+                          </Button>
+                        ) : (
+                          <div className="inline-flex items-center justify-end gap-1">
+                            <ActionIconButton
+                              label={t('rates.editAria')}
+                              onClick={() => openEdit(id, entry)}
+                            >
+                              <Pencil className="size-3.5" />
+                            </ActionIconButton>
+                            <ActionIconButton
+                              label={t('rates.deleteAria')}
+                              destructive
+                              onClick={() => requestDeleteModel(id)}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </ActionIconButton>
+                          </div>
+                        )}
                       </td>
                     )}
                   </tr>
@@ -1217,6 +1314,169 @@ export function ModelRatesView({
           onCancel={() => setDeletingModel(null)}
         />
       )}
+
+      {/* Upstream Catalog Explorer Dialog */}
+      <Dialog open={catalogOpen} onOpenChange={setCatalogOpen}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{t('rates.catalogTitle')}</DialogTitle>
+          </DialogHeader>
+          <DialogBody className="flex flex-col gap-3.5">
+            <div className="flex flex-col gap-2.5">
+              <div className="flex h-9 w-full items-center gap-2 rounded-3xl border border-transparent bg-input/50 px-3 transition-[color,box-shadow,background-color] focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30">
+                <Search className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <Input
+                  variant="bare"
+                  type="search"
+                  value={catalogSearch}
+                  onChange={(e) => setCatalogSearch(e.target.value)}
+                  placeholder={t('rates.catalogSearchPlaceholder')}
+                  aria-label={t('rates.catalogSearchAria')}
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-3">
+                  <Tabs
+                    value={catalogPool}
+                    onValueChange={(next) => {
+                      if (next === 'all' || next === 'gemini' || next === '3p') {
+                        setCatalogPool(next);
+                      }
+                    }}
+                  >
+                    <TabsList
+                      size="sm"
+                      tone={catalogPool === 'all' ? 'default' : catalogPool}
+                      aria-label={t('rates.catalogPoolAria')}
+                    >
+                      <TabsTrigger value="all" size="sm">
+                        {t('rates.catalogPoolAll')}
+                      </TabsTrigger>
+                      <TabsTrigger value="gemini" size="sm" tone="gemini">
+                        Gemini
+                      </TabsTrigger>
+                      <TabsTrigger value="3p" size="sm" tone="3p">
+                        3P
+                      </TabsTrigger>
+                    </TabsList>
+                  </Tabs>
+
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-foreground select-none">
+                    <Checkbox
+                      size="sm"
+                      checked={catalogHideDeprecated}
+                      onCheckedChange={(checked) => setCatalogHideDeprecated(Boolean(checked))}
+                    />
+                    <span>{t('rates.catalogHideDeprecated')}</span>
+                  </label>
+                </div>
+
+                <span className="tnum text-xs text-muted-foreground">
+                  {t('rates.catalogCountSummary', {
+                    shown: filteredCatalogEntries.length,
+                    total: allCatalogEntries.length,
+                  })}
+                </span>
+              </div>
+            </div>
+
+            {filteredCatalogEntries.length === 0 ? (
+              <div className="rounded-xl bg-secondary/45 px-4 py-8 text-center text-xs text-muted-foreground">
+                {t('rates.catalogEmpty')}
+              </div>
+            ) : (
+              <div className="flex max-h-[55vh] flex-col gap-1.5 overflow-y-auto overscroll-contain pr-0.5">
+                {filteredCatalogEntries.map(([modelId, price]) => {
+                  const isConfigured = Object.hasOwn(rates.models, modelId);
+                  return (
+                    <div
+                      key={modelId}
+                      className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-secondary/45 px-3 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <ModelBrandIcon modelId={modelId} className="size-3.5 shrink-0" />
+                          <span className="mono truncate text-xs font-medium text-foreground">
+                            {modelId}
+                          </span>
+                          <Badge variant="muted" size="xs">
+                            {price.pool_id === 'gemini' ? 'Gemini' : '3P'}
+                          </Badge>
+                          {price.deprecated && (
+                            <Badge variant="warning" size="xs" title={t('rates.deprecatedTooltip')}>
+                              {t('rates.deprecatedBadge')}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="tnum mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+                          <span>
+                            {t('rates.catalogPriceIn', {
+                              price: formatRateUsd(price.input_per_1m_usd),
+                            })}
+                          </span>
+                          <span>
+                            {t('rates.catalogPriceCr', {
+                              price: formatRateUsd(price.cache_read_per_1m_usd),
+                            })}
+                          </span>
+                          <span>
+                            {t('rates.catalogPriceCw', {
+                              price: formatRateUsd(price.cache_creation_per_1m_usd),
+                            })}
+                          </span>
+                          <span>
+                            {t('rates.catalogPriceOut', {
+                              price: formatRateUsd(price.output_per_1m_usd),
+                            })}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {isConfigured ? (
+                          <>
+                            <Badge variant="success" size="xs">
+                              {t('rates.catalogConfigured')}
+                            </Badge>
+                            {!readOnly && (
+                              <ActionIconButton
+                                label={t('rates.editAria')}
+                                size="icon-xs"
+                                onClick={() => {
+                                  setCatalogOpen(false);
+                                  openEdit(modelId, rates.models[modelId]!);
+                                }}
+                              >
+                                <Pencil className="size-3" />
+                              </ActionIconButton>
+                            )}
+                          </>
+                        ) : (
+                          !readOnly && (
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="xs"
+                              onClick={() => {
+                                setCatalogOpen(false);
+                                openConfigureUpstream(modelId, price);
+                              }}
+                            >
+                              {t('rates.configureMultiplier')}
+                            </Button>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </DialogBody>
+          <DialogFooter showCloseButton />
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

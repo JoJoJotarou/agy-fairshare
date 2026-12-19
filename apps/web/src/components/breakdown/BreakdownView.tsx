@@ -58,6 +58,7 @@ export interface BreakdownViewProps {
   adminRates?: ModelRates | null;
   adminUpstreamSync?: UpstreamSyncStatus | null;
   adminUpstreamPrices?: Record<string, UpstreamResolvedPrice> | null;
+  observedModels?: readonly string[] | null;
   onSaveRates?: (next: ModelRates) => Promise<void>;
   onSyncUpstream?: () => Promise<AdminRatesSyncResponse | void>;
   onRefreshAdmin?: () => Promise<void>;
@@ -85,6 +86,7 @@ export function BreakdownView({
   adminRates,
   adminUpstreamSync = null,
   adminUpstreamPrices = null,
+  observedModels,
   onSaveRates,
   onSyncUpstream,
   onRefreshAdmin,
@@ -190,6 +192,10 @@ export function BreakdownView({
     () => extractUnpricedModels(breakdown?.items ?? []),
     [breakdown?.items],
   );
+  const resolvedObservedModels = useMemo(() => {
+    if (observedModels !== undefined) return observedModels;
+    return (breakdown?.items ?? []).map((item) => item.model);
+  }, [observedModels, breakdown?.items]);
   const navigateToRates =
     onNavigateEditRates ?? (onSubTabChange ? () => onSubTabChange('rates') : undefined);
 
@@ -460,6 +466,7 @@ export function BreakdownView({
               rates={adminRates ?? breakdown?.model_rates ?? null}
               upstreamSync={adminUpstreamSync}
               upstreamPrices={adminUpstreamPrices}
+              observedModels={resolvedObservedModels}
               unpricedModels={ratesUnpricedModels}
               onSave={onSaveRates}
               onSyncUpstream={onSyncUpstream}
@@ -471,6 +478,7 @@ export function BreakdownView({
               rates={breakdown.model_rates}
               upstreamSync={adminUpstreamSync}
               upstreamPrices={adminUpstreamPrices}
+              observedModels={resolvedObservedModels}
               unpricedModels={ratesUnpricedModels}
               readOnly
               onEditClick={canManageGroup ? navigateToRates : undefined}

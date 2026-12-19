@@ -36,6 +36,7 @@ import {
   DELETE_ALL_BREAKDOWN_CACHE_SQL,
   DEVICE_ACTIVE_GUARD_SQL,
   GROUP_WRITE_TOKEN_GUARD_SQL,
+  QUERY_GROUP_OBSERVED_MODELS_SQL,
   SQL_ACTIVE_EMAIL_CONFLICT,
   SQL_ALERT_KV_USER_RANGE,
   SQL_BACKFILL_SELECT_ADMIN,
@@ -1250,6 +1251,11 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           name: 'GROUP_SUMMARY_BY_ID',
           sql: SQL_GROUP_SUMMARY_BY_ID,
           binds: ['grp-alpha'],
+        },
+        {
+          name: 'GROUP_OBSERVED_MODELS',
+          sql: QUERY_GROUP_OBSERVED_MODELS_SQL,
+          binds: ['grp-alpha', '2026-11-08T12:00:00Z'],
         },
       ];
 

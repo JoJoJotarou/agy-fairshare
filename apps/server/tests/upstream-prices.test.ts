@@ -22,6 +22,7 @@ import {
   resolveUpstreamEntryAtDate,
   shouldTriggerOnDemandSync,
   syncUpstreamModelPrices,
+  UPSTREAM_PARSER_VERSION,
   UPSTREAM_PRICE_KV_KEY,
 } from '../src/upstreamPrices.js';
 import { createTestD1 } from './d1Mock.js';
@@ -368,6 +369,233 @@ describe('upstream prices parser, bounded reader, scheduled overrides & sync res
       expect(res304.catalog.providers.anthropic?.status).toBe('not_modified');
       expect(res304.catalog.models['gemini-helium']).toBeDefined();
       expect(res304.catalog.models['claude-opus-5-5']).toBeDefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('preserves deprecated: true for status: deprecated (omitting on active models) and bypasses If-None-Match once for legacy catalogs without parser_version: 2', async () => {
+    const parsed = parseModelsDevV2Provider(
+      makeGoogleProviderPayload({
+        extraModels: {
+          'gemini-4-argon': {
+            status: 'deprecated',
+            cost: {
+              text: {
+                input: { price: 1.0, cache: { read: 0.05, write: 1.0 } },
+                output: { price: 5.0 },
+              },
+            },
+          },
+        },
+      }),
+      'gemini',
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const argon = parsed.models['gemini-4-argon']!;
+    expect(argon.deprecated).toBe(true);
+    expect(Object.hasOwn(parsed.models['gemini-helium']!, 'deprecated')).toBe(false);
+
+    const resolvedArgon = resolveUpstreamEntryAtDate(argon, '2026-12-18');
+    expect(resolvedArgon.deprecated).toBe(true);
+    const resolvedHelium = resolveUpstreamEntryAtDate(
+      parsed.models['gemini-helium']!,
+      '2026-12-18',
+    );
+    expect(Object.hasOwn(resolvedHelium, 'deprecated')).toBe(false);
+
+    const db = createTestD1();
+    try {
+      // Seed legacy cached catalog (no parser_version) with an ETag
+      const legacyCatalog: UpstreamPriceCatalog = {
+        schema_version: '1.0.0',
+        source: 'models.dev/v2.0',
+        synced_at: '2026-12-18T09:00:00Z',
+        last_attempt_at: '2026-12-18T09:00:00Z',
+        providers: {
+          google: {
+            provider: 'google',
+            pool_id: 'gemini',
+            etag: '"legacy-g-etag"',
+            fetched_at: '2026-12-18T09:00:00Z',
+            model_count: 1,
+            status: 'ok',
+          },
+          anthropic: {
+            provider: 'anthropic',
+            pool_id: '3p',
+            etag: '"legacy-a-etag"',
+            fetched_at: '2026-12-18T09:00:00Z',
+            model_count: 1,
+            status: 'ok',
+          },
+        },
+        models: {
+          'gemini-helium': {
+            pool_id: 'gemini',
+            input_per_1m_usd: 1.5,
+            cache_read_per_1m_usd: 0.075,
+            cache_creation_per_1m_usd: 1.5,
+            output_per_1m_usd: 7.5,
+          },
+        },
+      };
+      await db
+        .prepare(`INSERT INTO global_kv (key, value_json, updated_at) VALUES (?, ?, ?)`)
+        .bind(UPSTREAM_PRICE_KV_KEY, JSON.stringify(legacyCatalog), '2026-12-18T09:00:00Z')
+        .run();
+
+      const seenHeadersFirst: Record<string, string | null> = {};
+      const firstRes = await syncUpstreamModelPrices(db, {
+        nowMs: Date.parse('2026-12-18T10:00:00Z'),
+        fetchImpl: makeMockUpstreamFetch({
+          onCall: (url, headers) => {
+            seenHeadersFirst[url.endsWith('google.json') ? 'google' : 'anthropic'] =
+              headers.get('if-none-match');
+          },
+          google: () =>
+            new Response(
+              JSON.stringify(
+                makeGoogleProviderPayload({
+                  extraModels: {
+                    'gemini-4-argon': {
+                      status: 'deprecated',
+                      cost: {
+                        text: {
+                          input: { price: 1.0, cache: { read: 0.05, write: 1.0 } },
+                          output: { price: 5.0 },
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+              {
+                status: 200,
+                headers: { 'content-type': 'application/json', etag: '"g-v2"' },
+              },
+            ),
+        }),
+      });
+
+      expect(seenHeadersFirst.google).toBeNull();
+      expect(seenHeadersFirst.anthropic).toBeNull();
+      expect(firstRes.catalog.parser_version).toBe(UPSTREAM_PARSER_VERSION);
+      expect(UPSTREAM_PARSER_VERSION).toBe(2);
+      expect(firstRes.catalog.models['gemini-4-argon']?.deprecated).toBe(true);
+      expect(firstRes.catalog.models['gemini-helium']?.deprecated).toBeUndefined();
+
+      // Subsequent sync with parser_version === 2 sends If-None-Match normally
+      const seenHeadersSecond: Record<string, string | null> = {};
+      const secondRes = await syncUpstreamModelPrices(db, {
+        nowMs: Date.parse('2026-12-18T11:00:00Z'),
+        fetchImpl: makeMockUpstreamFetch({
+          onCall: (url, headers) => {
+            seenHeadersSecond[url.endsWith('google.json') ? 'google' : 'anthropic'] =
+              headers.get('if-none-match');
+          },
+          google: () => new Response(null, { status: 304, headers: { etag: '"g-v2"' } }),
+          anthropic: () => new Response(null, { status: 304, headers: { etag: '"a-v1"' } }),
+        }),
+      });
+
+      expect(seenHeadersSecond.google).toBe('"g-v2"');
+      expect(seenHeadersSecond.anthropic).toBe('"a-v1"');
+      expect(secondRes.catalog.parser_version).toBe(2);
+      expect(secondRes.catalog.providers.google?.status).toBe('not_modified');
+      expect(secondRes.catalog.models['gemini-4-argon']?.deprecated).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('does not bump parser_version when a legacy cache upgrade partially fails, so next sync still bypasses If-None-Match and populates deprecated', async () => {
+    const db = createTestD1();
+    try {
+      const legacyCatalog: UpstreamPriceCatalog = {
+        schema_version: '1.0.0',
+        source: 'models.dev/v2.0',
+        synced_at: '2026-12-18T09:00:00Z',
+        last_attempt_at: '2026-12-18T09:00:00Z',
+        providers: {
+          google: {
+            provider: 'google',
+            pool_id: 'gemini',
+            etag: '"legacy-g1"',
+            fetched_at: '2026-12-18T09:00:00Z',
+            model_count: 1,
+            status: 'ok',
+          },
+          anthropic: {
+            provider: 'anthropic',
+            pool_id: '3p',
+            etag: '"legacy-a1"',
+            fetched_at: '2026-12-18T09:00:00Z',
+            model_count: 1,
+            status: 'ok',
+          },
+        },
+        models: {
+          'gemini-4-argon': {
+            pool_id: 'gemini',
+            input_per_1m_usd: 4.0,
+            cache_read_per_1m_usd: 0.2,
+            cache_creation_per_1m_usd: 4.0,
+            output_per_1m_usd: 20.0,
+          },
+        },
+      };
+      await db
+        .prepare(`INSERT INTO global_kv (key, value_json, updated_at) VALUES (?, ?, ?)`)
+        .bind(UPSTREAM_PRICE_KV_KEY, JSON.stringify(legacyCatalog), '2026-12-18T09:00:00Z')
+        .run();
+
+      // 1st upgrade attempt: google fails transiently, anthropic succeeds -> must NOT bump parser_version
+      const failedUpgrade = await syncUpstreamModelPrices(db, {
+        nowMs: Date.parse('2026-12-18T10:00:00Z'),
+        fetchImpl: makeMockUpstreamFetch({
+          google: () => new Response('upstream error', { status: 503 }),
+        }),
+      });
+      expect(failedUpgrade.catalog.parser_version).toBeUndefined();
+      expect(failedUpgrade.catalog.providers.google?.status).toBe('error');
+      expect(failedUpgrade.catalog.models['gemini-4-argon']).toBeDefined();
+
+      // 2nd attempt after google recovers: still skips If-None-Match and upgrades cleanly to parser_version 2
+      const seenHeadersRetry: Record<string, string | null> = {};
+      const recovered = await syncUpstreamModelPrices(db, {
+        nowMs: Date.parse('2026-12-18T11:00:00Z'),
+        fetchImpl: makeMockUpstreamFetch({
+          onCall: (url, headers) => {
+            seenHeadersRetry[url.endsWith('google.json') ? 'google' : 'anthropic'] =
+              headers.get('if-none-match');
+          },
+          google: () =>
+            new Response(
+              JSON.stringify(
+                makeGoogleProviderPayload({
+                  extraModels: {
+                    'gemini-4-argon': {
+                      status: 'deprecated',
+                      cost: {
+                        text: {
+                          input: { price: 4.0, cache: { read: 0.2 } },
+                          output: { price: 20.0 },
+                        },
+                      },
+                    },
+                  },
+                }),
+              ),
+              { status: 200, headers: { 'content-type': 'application/json', etag: '"legacy-g1"' } },
+            ),
+        }),
+      });
+      expect(seenHeadersRetry.google).toBeNull();
+      expect(recovered.catalog.parser_version).toBe(UPSTREAM_PARSER_VERSION);
+      expect(recovered.catalog.models['gemini-4-argon']?.deprecated).toBe(true);
     } finally {
       db.close();
     }
@@ -867,6 +1095,65 @@ describe('E2E: POST /v1/admin/rates/sync, breakdown cache invalidation, session 
       const r3 = await sendUnpriced(9003, '2026-12-18T15:01:00Z');
       expect(r3.status).toBe(200);
       expect(syncFetches).toBe(4);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('returns observed_models containing gemini-helium on /v1/admin/overview, /v1/admin/rates?group_id=..., and /v1/admin/rates/sync?group_id=... after ingesting usage', async () => {
+    const h = createServerTestHarness({ nowIso: '2026-12-18T12:00:00Z' });
+    try {
+      const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra', 'ultra_20x');
+      h.env.UPSTREAM_PRICE_SYNC_FETCH = makeMockUpstreamFetch({});
+
+      // Before any usage, observed_models is empty
+      const ovEmpty = await h.req('/v1/admin/overview?group_id=home-ultra', {
+        bearer: ADMIN_TOKEN,
+      });
+      expect(ovEmpty.status).toBe(200);
+      expect(((await ovEmpty.json()) as { observed_models?: string[] }).observed_models).toEqual(
+        [],
+      );
+
+      // Ingest a gemini-helium usage event
+      const ingestRes = await h.req('/v1/ingest', {
+        method: 'POST',
+        bearer: aliceDeviceToken,
+        body: JSON.stringify({
+          schema_version: '2.1.0',
+          client_sent_at: '2026-12-18T12:00:00Z',
+          logs_flushed_until: '2026-12-18T12:00:00Z',
+          agent_version: '0.1.0-beta.4',
+          is_backfill: false,
+          events: [makeTestUsageEvent(9101, 'gemini-helium', 2500, '2026-12-18T11:45:00Z')],
+        }),
+      });
+      expect(ingestRes.status).toBe(200);
+
+      const ovRes = await h.req('/v1/admin/overview?group_id=home-ultra', { bearer: ADMIN_TOKEN });
+      expect(ovRes.status).toBe(200);
+      const ovJson = (await ovRes.json()) as { observed_models?: string[] };
+      expect(ovJson.observed_models).toContain('gemini-helium');
+
+      const ratesGroupRes = await h.req('/v1/admin/rates?group_id=home-ultra', {
+        bearer: ADMIN_TOKEN,
+      });
+      expect(ratesGroupRes.status).toBe(200);
+      const ratesGroupJson = (await ratesGroupRes.json()) as { observed_models?: string[] };
+      expect(ratesGroupJson.observed_models).toContain('gemini-helium');
+
+      const ratesGlobalRes = await h.req('/v1/admin/rates', { bearer: ADMIN_TOKEN });
+      expect(ratesGlobalRes.status).toBe(200);
+      const ratesGlobalJson = (await ratesGlobalRes.json()) as { observed_models?: string[] };
+      expect(ratesGlobalJson.observed_models).toBeUndefined();
+
+      const syncGroupRes = await h.req('/v1/admin/rates/sync?group_id=home-ultra', {
+        method: 'POST',
+        bearer: ADMIN_TOKEN,
+      });
+      expect(syncGroupRes.status).toBe(200);
+      const syncGroupJson = (await syncGroupRes.json()) as { observed_models?: string[] };
+      expect(syncGroupJson.observed_models).toContain('gemini-helium');
     } finally {
       h.close();
     }

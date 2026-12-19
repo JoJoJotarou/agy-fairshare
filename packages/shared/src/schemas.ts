@@ -273,6 +273,7 @@ export const UpstreamModelPriceEntrySchema = z.strictObject({
   cache_read_per_1m_usd: z.number().min(0),
   cache_creation_per_1m_usd: z.number().min(0),
   output_per_1m_usd: z.number().min(0),
+  deprecated: z.boolean().optional(),
   scheduled_overrides: z.array(UpstreamScheduledOverrideSchema).optional(),
 });
 
@@ -282,6 +283,7 @@ export const UpstreamResolvedPriceSchema = z.strictObject({
   cache_read_per_1m_usd: z.number().min(0),
   cache_creation_per_1m_usd: z.number().min(0),
   output_per_1m_usd: z.number().min(0),
+  deprecated: z.boolean().optional(),
 });
 
 export const UpstreamProviderSyncMetaSchema = z.strictObject({
@@ -296,6 +298,7 @@ export const UpstreamProviderSyncMetaSchema = z.strictObject({
 
 export const UpstreamPriceCatalogSchema = z.strictObject({
   schema_version: z.literal('1.0.0'),
+  parser_version: z.number().int().min(1).optional(),
   source: z.literal('models.dev/v2.0'),
   synced_at: UtcIsoSchema.nullable(),
   last_attempt_at: UtcIsoSchema,

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { SQL_GROUP_MEMBERS_WITH_PERSON } from '../db/queries.js';
+import { QUERY_GROUP_OBSERVED_MODELS_SQL, SQL_GROUP_MEMBERS_WITH_PERSON } from '../db/queries.js';
 import { normalizePlanTier, toUtcIso, validateGroupConfig } from '../defaults.js';
 import {
   buildAdminSessionGuardClause,
@@ -28,6 +28,7 @@ import {
   getGroupConfig,
   getModelRates,
 } from '../state.js';
+import { floorUtcHour } from '../storage/usageStore.js';
 import type {
   DeviceRecord,
   Env,
@@ -54,12 +55,28 @@ const UpdateConfigBodySchema = z
 
 const RawObjectSchema = z.record(z.string(), z.unknown());
 
+async function listGroupObservedModels(
+  db: D1Database,
+  groupId: string,
+  nowMs: number,
+): Promise<string[]> {
+  const sinceHour = floorUtcHour(toUtcIso(nowMs - 30 * 86400 * 1000));
+  const res = await db
+    .prepare(QUERY_GROUP_OBSERVED_MODELS_SQL)
+    .bind(groupId, sinceHour)
+    .all<{ model: string }>();
+  return (res.results ?? [])
+    .map((r) => r.model)
+    .filter((m) => typeof m === 'string' && m.length > 0);
+}
+
 export function createConfigRoutes(deps: RouteDeps) {
   const router = new Hono<{ Bindings: Env }>();
 
   // GET /v1/admin/overview
   router.get('/v1/admin/overview', async (c) => {
-    const nowIso = toUtcIso(deps.getNow());
+    const nowMs = deps.getNow().getTime();
+    const nowIso = toUtcIso(nowMs);
     const guard = await requireAdmin(c, nowIso, false);
     if (!guard.ok) return guard.response;
 
@@ -69,29 +86,37 @@ export function createConfigRoutes(deps: RouteDeps) {
     }
     const groupId = groupRes.groupId;
 
-    const [membersRes, devicesRes, windowsRes, groupConfig, modelRates, upstreamCatalog] =
-      await Promise.all([
-        c.env.DB.prepare(SQL_GROUP_MEMBERS_WITH_PERSON).bind(groupId).all<MemberDbRow>(),
-        c.env.DB.prepare(
-          `SELECT device_id, device_name, user_id, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms
-           FROM devices
-           WHERE group_id = ?
-           ORDER BY last_seen_at DESC`,
-        )
-          .bind(groupId)
-          .all<DeviceRecord>(),
-        c.env.DB.prepare(
-          `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
-           FROM quota_windows
-           WHERE group_id = ?
-           ORDER BY pool_id ASC, window_type ASC`,
-        )
-          .bind(groupId)
-          .all<QuotaWindowRecord>(),
-        getGroupConfig(c.env.DB, groupId),
-        getModelRates(c.env.DB, groupId),
-        getUpstreamPriceCatalog(c.env.DB),
-      ]);
+    const [
+      membersRes,
+      devicesRes,
+      windowsRes,
+      groupConfig,
+      modelRates,
+      upstreamCatalog,
+      observedModels,
+    ] = await Promise.all([
+      c.env.DB.prepare(SQL_GROUP_MEMBERS_WITH_PERSON).bind(groupId).all<MemberDbRow>(),
+      c.env.DB.prepare(
+        `SELECT device_id, device_name, user_id, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms
+         FROM devices
+         WHERE group_id = ?
+         ORDER BY last_seen_at DESC`,
+      )
+        .bind(groupId)
+        .all<DeviceRecord>(),
+      c.env.DB.prepare(
+        `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
+         FROM quota_windows
+         WHERE group_id = ?
+         ORDER BY pool_id ASC, window_type ASC`,
+      )
+        .bind(groupId)
+        .all<QuotaWindowRecord>(),
+      getGroupConfig(c.env.DB, groupId),
+      getModelRates(c.env.DB, groupId),
+      getUpstreamPriceCatalog(c.env.DB),
+      listGroupObservedModels(c.env.DB, groupId, nowMs),
+    ]);
 
     const windows = windowsRes.results ?? [];
     const nowDateUtc = nowIso.slice(0, 10);
@@ -104,6 +129,7 @@ export function createConfigRoutes(deps: RouteDeps) {
       model_rates: materializeEffectiveModelRates(modelRates, upstreamCatalog, nowDateUtc),
       upstream_sync: buildUpstreamSyncStatus(upstreamCatalog, nowDateUtc),
       upstream_prices: buildUpstreamResolvedPrices(upstreamCatalog, nowDateUtc),
+      observed_models: observedModels,
     });
   });
 
@@ -233,7 +259,8 @@ export function createConfigRoutes(deps: RouteDeps) {
 
   // GET /v1/admin/rates
   router.get('/v1/admin/rates', async (c) => {
-    const nowIso = toUtcIso(deps.getNow());
+    const nowMs = deps.getNow().getTime();
+    const nowIso = toUtcIso(nowMs);
     const nowDateUtc = nowIso.slice(0, 10);
     const guard = await requireAdmin(c, nowIso, false);
     if (!guard.ok) return guard.response;
@@ -244,14 +271,16 @@ export function createConfigRoutes(deps: RouteDeps) {
       if (!groupRes.ok) {
         return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
       }
-      const [rates, upstreamCatalog] = await Promise.all([
+      const [rates, upstreamCatalog, observedModels] = await Promise.all([
         getModelRates(c.env.DB, groupRes.groupId),
         getUpstreamPriceCatalog(c.env.DB),
+        listGroupObservedModels(c.env.DB, groupRes.groupId, nowMs),
       ]);
       return c.json({
         model_rates: materializeEffectiveModelRates(rates, upstreamCatalog, nowDateUtc),
         upstream_sync: buildUpstreamSyncStatus(upstreamCatalog, nowDateUtc),
         upstream_prices: buildUpstreamResolvedPrices(upstreamCatalog, nowDateUtc),
+        observed_models: observedModels,
       });
     }
 
@@ -305,9 +334,12 @@ export function createConfigRoutes(deps: RouteDeps) {
       return rejectRevokedAdminSession(c, nowIso);
     }
 
-    const rawRates = targetGroupId
-      ? await getModelRates(c.env.DB, targetGroupId)
-      : await getGlobalModelRates(c.env.DB);
+    const [rawRates, observedModels] = targetGroupId
+      ? await Promise.all([
+          getModelRates(c.env.DB, targetGroupId),
+          listGroupObservedModels(c.env.DB, targetGroupId, nowMs),
+        ])
+      : [await getGlobalModelRates(c.env.DB), undefined];
 
     return c.json({
       synced_at: syncRes.catalog.synced_at,
@@ -315,6 +347,7 @@ export function createConfigRoutes(deps: RouteDeps) {
       upstream_sync: buildUpstreamSyncStatus(syncRes.catalog, nowDateUtc),
       upstream_prices: buildUpstreamResolvedPrices(syncRes.catalog, nowDateUtc),
       model_rates: materializeEffectiveModelRates(rawRates, syncRes.catalog, nowDateUtc),
+      ...(observedModels !== undefined ? { observed_models: observedModels } : {}),
     });
   });
 

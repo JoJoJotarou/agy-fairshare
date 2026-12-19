@@ -451,12 +451,14 @@ export interface AdminOverview {
   model_rates: ModelRates;
   upstream_sync?: UpstreamSyncStatus;
   upstream_prices?: Record<string, UpstreamResolvedPrice>;
+  observed_models?: string[];
 }
 
 export interface AdminRatesResponse {
   model_rates: ModelRates;
   upstream_sync?: UpstreamSyncStatus;
   upstream_prices?: Record<string, UpstreamResolvedPrice>;
+  observed_models?: string[];
 }
 
 export interface AdminRatesSyncResponse {
@@ -465,6 +467,7 @@ export interface AdminRatesSyncResponse {
   upstream_sync: UpstreamSyncStatus;
   upstream_prices: Record<string, UpstreamResolvedPrice>;
   model_rates: ModelRates;
+  observed_models?: string[];
 }
 
 export interface IngestRejectedItem {

@@ -67,6 +67,9 @@ describe('ModelRatesView & unpriced radar UI', () => {
       ],
     };
 
+    const { 'gemini-helium': _omittedHelium, ...baseModelsWithoutHelium } =
+      DEFAULT_MODEL_RATES.models;
+
     const upstreamPrices: Record<string, UpstreamResolvedPrice> = {
       'gemini-neon': {
         pool_id: 'gemini',
@@ -74,6 +77,29 @@ describe('ModelRatesView & unpriced radar UI', () => {
         cache_read_per_1m_usd: 0.3,
         cache_creation_per_1m_usd: 3,
         output_per_1m_usd: 15,
+      },
+      'gemini-helium': {
+        pool_id: 'gemini',
+        input_per_1m_usd: 1.25,
+        cache_read_per_1m_usd: 0.125,
+        cache_creation_per_1m_usd: 1.25,
+        output_per_1m_usd: 5,
+      },
+      'gemini-4-argon': {
+        pool_id: 'gemini',
+        input_per_1m_usd: 0.5,
+        cache_read_per_1m_usd: 0.05,
+        cache_creation_per_1m_usd: 0.5,
+        output_per_1m_usd: 2,
+        deprecated: true,
+      },
+      'custom-override': {
+        pool_id: '3p',
+        input_per_1m_usd: 3,
+        cache_read_per_1m_usd: 0.3,
+        cache_creation_per_1m_usd: 3.75,
+        output_per_1m_usd: 15,
+        deprecated: true,
       },
     };
 
@@ -83,7 +109,16 @@ describe('ModelRatesView & unpriced radar UI', () => {
         rates={{
           ...DEFAULT_MODEL_RATES,
           models: {
-            ...DEFAULT_MODEL_RATES.models,
+            ...baseModelsWithoutHelium,
+            'gemini-4-argon': {
+              pool_id: 'gemini',
+              input_per_1m_usd: 0.5,
+              cache_read_per_1m_usd: 0.05,
+              cache_creation_per_1m_usd: 0.5,
+              output_per_1m_usd: 2,
+              quota_multiplier: 1,
+              price_source: 'upstream',
+            },
             'custom-override': {
               pool_id: '3p',
               input_per_1m_usd: 5,
@@ -97,6 +132,7 @@ describe('ModelRatesView & unpriced radar UI', () => {
         }}
         upstreamSync={upstreamSync}
         upstreamPrices={upstreamPrices}
+        observedModels={['gemini-helium']}
         unpricedModels={[{ model: 'foo-model', count: 12, pool_id: '3p' }]}
         onSyncUpstream={async () => {}}
         onRefresh={async () => {}}
@@ -107,6 +143,7 @@ describe('ModelRatesView & unpriced radar UI', () => {
 
     expect(htmlZh).toContain('models.dev · Google &amp; Anthropic');
     expect(htmlZh).toContain('已缓存 77 个模型');
+    expect(htmlZh).toContain('浏览已缓存的 models.dev 上游模型目录（共 77 个）');
     expect(htmlZh).toContain('立即同步');
     expect(htmlZh).toContain('foo-model');
     expect(htmlZh).toContain('× 12');
@@ -115,14 +152,49 @@ describe('ModelRatesView & unpriced radar UI', () => {
     expect(htmlZh).toContain('上游自动');
     expect(htmlZh).toContain('手动单价');
     expect(htmlZh).toContain('内置保底');
+    expect(htmlZh).toContain('gemini-helium');
+    expect(htmlZh).toContain('近期使用');
+    expect(htmlZh).toContain('设倍率');
+    expect(htmlZh).toContain('gemini-4-argon');
+    expect(htmlZh).toContain('上游已弃用');
     expect(htmlZh).toContain('模型别名');
     expect(htmlZh).toContain('antigravity-default');
 
+    // Auto-observed row must show Configure button instead of Delete button
+    const heliumRowMatch = htmlZh.match(
+      /<tr[^>]*>(?:(?!<\/tr>).)*?gemini-helium(?:(?!<\/tr>).)*?<\/tr>/,
+    );
+    expect(heliumRowMatch).not.toBeNull();
+    expect(heliumRowMatch![0]).toContain('设倍率');
+    expect(heliumRowMatch![0]).not.toContain('删除模型');
+
+    // Custom price_source models must not show Upstream Deprecated badge
+    const customRowMatch = htmlZh.match(
+      /<tr[^>]*>(?:(?!<\/tr>).)*?custom-override(?:(?!<\/tr>).)*?<\/tr>/,
+    );
+    expect(customRowMatch).not.toBeNull();
+    expect(customRowMatch![0]).not.toContain('上游已弃用');
+
     const htmlEnReadOnly = renderWithLocale(
       <ModelRatesView
-        rates={DEFAULT_MODEL_RATES}
+        rates={{
+          ...DEFAULT_MODEL_RATES,
+          models: {
+            ...baseModelsWithoutHelium,
+            'gemini-4-argon': {
+              pool_id: 'gemini',
+              input_per_1m_usd: 0.5,
+              cache_read_per_1m_usd: 0.05,
+              cache_creation_per_1m_usd: 0.5,
+              output_per_1m_usd: 2,
+              quota_multiplier: 1,
+              price_source: 'upstream',
+            },
+          },
+        }}
         upstreamSync={{ ...upstreamSync, synced_at: null }}
         upstreamPrices={upstreamPrices}
+        observedModels={['gemini-helium']}
         unpricedModels={[{ model: 'foo-model', count: 12, pool_id: '3p' }]}
         readOnly
         onRefresh={async () => {}}
@@ -132,8 +204,28 @@ describe('ModelRatesView & unpriced radar UI', () => {
     );
 
     expect(htmlEnReadOnly).toContain('Not synced yet');
+    expect(htmlEnReadOnly).toContain('77 models cached');
+    expect(htmlEnReadOnly).toContain('Browse cached models.dev upstream catalog (77 models)');
+    expect(htmlEnReadOnly).toContain('gemini-helium');
+    expect(htmlEnReadOnly).toContain('Observed');
+    expect(htmlEnReadOnly).toContain('Deprecated');
     expect(htmlEnReadOnly).toContain('12 unpriced call(s) detected');
     expect(htmlEnReadOnly).not.toContain('Sync Now');
+    expect(htmlEnReadOnly).not.toContain('>Configure<');
+
+    // When upstreamPrices is absent, cached model count should not render as a catalog button
+    const htmlNoCatalog = renderWithLocale(
+      <ModelRatesView
+        rates={DEFAULT_MODEL_RATES}
+        upstreamSync={upstreamSync}
+        upstreamPrices={null}
+        onRefresh={async () => {}}
+        notify={() => {}}
+      />,
+      'zh-CN',
+    );
+    expect(htmlNoCatalog).toContain('已缓存 77 个模型');
+    expect(htmlNoCatalog).not.toContain('浏览已缓存的 models.dev 上游模型目录');
   });
 
   it('renders BreakdownSummaryTab unpriced banner when unpriced models exist', () => {

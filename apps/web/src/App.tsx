@@ -434,6 +434,24 @@ function AppShellContent({
     [ws.breakdownQ.data?.items],
   );
 
+  const observedModels = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of ws.adminQ.data?.observed_models ?? []) {
+      const id = raw.trim().toLowerCase();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    for (const item of ws.breakdownQ.data?.items ?? []) {
+      const id = item.model.trim().toLowerCase();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  }, [ws.adminQ.data?.observed_models, ws.breakdownQ.data?.items]);
+
   const handleSyncUpstreamRates = async (targetGroupId: string) => {
     const res = await hubApi.syncUpstreamRates(targetGroupId);
     await ws.refreshAdmin();
@@ -735,6 +753,7 @@ function AppShellContent({
                         adminRates={adminOverview?.model_rates ?? null}
                         adminUpstreamSync={adminOverview?.upstream_sync ?? null}
                         adminUpstreamPrices={adminOverview?.upstream_prices ?? null}
+                        observedModels={observedModels}
                         onSaveRates={
                           ws.canManageGroup
                             ? async (next) => {
@@ -900,6 +919,7 @@ function AppShellContent({
                             rates={adminOverview.model_rates}
                             upstreamSync={adminOverview.upstream_sync ?? null}
                             upstreamPrices={adminOverview.upstream_prices ?? null}
+                            observedModels={observedModels}
                             unpricedModels={unpricedModels}
                             onSave={async (next) => {
                               await hubApi.updateGroupRates(gid, next);

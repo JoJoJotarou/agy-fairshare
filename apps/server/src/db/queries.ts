@@ -897,3 +897,11 @@ export function buildCapCycleDeleteUnfinalizedWithGuardSql(guardSql = ''): strin
  WHERE group_id = ? AND pool_id = ? AND window_type = '7d'
    AND cycle_start_at = ? AND finalized_at IS NULL${guardSql}`;
 }
+
+export const QUERY_GROUP_OBSERVED_MODELS_SQL = `SELECT DISTINCT model
+ FROM usage_rollups
+ WHERE group_id = ?
+   AND pool_id IN ('gemini', '3p')
+   AND bucket_hour >= ?
+ ORDER BY model ASC
+ LIMIT 100`;

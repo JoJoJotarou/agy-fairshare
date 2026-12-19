@@ -17,6 +17,7 @@ import type {
 } from './types.js';
 
 export const UPSTREAM_PRICE_KV_KEY = 'upstream_model_prices';
+export const UPSTREAM_PARSER_VERSION = 2;
 export const ON_DEMAND_SYNC_COOLDOWN_MS = 60 * 60 * 1000;
 export const FETCH_TIMEOUT_MS = 8_000;
 export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -199,6 +200,7 @@ export function parseModelsDevV2Provider(
       cache_read_per_1m_usd: cacheRead,
       cache_creation_per_1m_usd: cacheCreation,
       output_per_1m_usd: outputPrice,
+      ...(item.status === 'deprecated' ? { deprecated: true } : {}),
       ...(scheduledOverrides.length > 0 ? { scheduled_overrides: scheduledOverrides } : {}),
     };
     parsedEntries.push([modelKey, entry]);
@@ -312,6 +314,7 @@ export function resolveUpstreamEntryAtDate(
     cache_read_per_1m_usd,
     cache_creation_per_1m_usd,
     output_per_1m_usd,
+    ...(entry.deprecated ? { deprecated: true } : {}),
   };
 }
 
@@ -402,7 +405,11 @@ export async function syncUpstreamModelPrices(
 
       try {
         const headers = new Headers({ Accept: 'application/json' });
-        if (!opts?.force && prevMeta?.etag) {
+        if (
+          !opts?.force &&
+          existing?.parser_version === UPSTREAM_PARSER_VERSION &&
+          prevMeta?.etag
+        ) {
           headers.set('If-None-Match', prevMeta.etag);
         }
 
@@ -530,8 +537,16 @@ export async function syncUpstreamModelPrices(
   const hasModels = Object.keys(nextModels).length > 0;
   const syncedAt = anySucceeded && hasModels ? nowIso : (existing?.synced_at ?? null);
 
+  const alreadyCurrentParser = existing?.parser_version === UPSTREAM_PARSER_VERSION;
+  const allProvidersSucceeded = providerResults.every((r) => r.meta.status !== 'error');
+  const nextParserVersion =
+    alreadyCurrentParser || allProvidersSucceeded
+      ? UPSTREAM_PARSER_VERSION
+      : existing?.parser_version;
+
   const nextCatalog: UpstreamPriceCatalog = {
     schema_version: '1.0.0',
+    ...(nextParserVersion !== undefined ? { parser_version: nextParserVersion } : {}),
     source: 'models.dev/v2.0',
     synced_at: syncedAt,
     last_attempt_at: nowIso,
