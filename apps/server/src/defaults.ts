@@ -1,5 +1,6 @@
 import {
   BACKFILL_ID_RE,
+  BUILTIN_SAFETY_ALIASES,
   CONFIG_SCHEMA_VERSION,
   createDefaultGroupConfig,
   DEFAULT_EFFORT_SUFFIX_REGEX,
@@ -12,6 +13,7 @@ import {
   groupNotifierEnvPrefix,
   isSafeEffortSuffixRegex,
   isValidUtcIso,
+  LEGACY_DEFAULT_EFFORT_SUFFIX_REGEX,
   MAX_BREAKDOWN_HISTORY_CYCLES,
   MAX_TOKENS_PER_EVENT,
   normalizeGoogleEmail,
@@ -21,6 +23,7 @@ import {
   POOL_LOW_THRESHOLD_MIN,
   POOLS,
   resolvePoolLowThresholds,
+  SAFE_EFFORT_SUFFIXES,
   sanitizeGroupIdForEnv,
   SCHEMA_VER_RE,
   SCHEMA_VERSION,
@@ -34,6 +37,7 @@ import type { GroupConfig } from './types.js';
 
 export {
   BACKFILL_ID_RE,
+  BUILTIN_SAFETY_ALIASES,
   CONFIG_SCHEMA_VERSION,
   createDefaultGroupConfig,
   DEFAULT_EFFORT_SUFFIX_REGEX,
@@ -45,6 +49,7 @@ export {
   groupNotifierEnvPrefix,
   isSafeEffortSuffixRegex,
   isValidUtcIso,
+  LEGACY_DEFAULT_EFFORT_SUFFIX_REGEX,
   MAX_BREAKDOWN_HISTORY_CYCLES,
   MAX_TOKENS_PER_EVENT,
   normalizeGoogleEmail,
@@ -54,6 +59,7 @@ export {
   POOL_LOW_THRESHOLD_MIN,
   POOLS,
   resolvePoolLowThresholds,
+  SAFE_EFFORT_SUFFIXES,
   sanitizeGroupIdForEnv,
   SCHEMA_VER_RE,
   SCHEMA_VERSION,

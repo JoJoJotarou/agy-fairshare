@@ -173,7 +173,7 @@ export const dashboardZh = {
   // Overview — member fairness list
   'overview.fairness.title': '成员配额',
   'overview.fairness.tip':
-    '「已用」按计额金额（参考单价估算 × 模型倍率，如 Gemini 4 Carbon 按 3× 计入）计入共享池；「剩余」按估算满池基准 × 份额 − 已用推算，美元仅为分摊估算，非官方账单。点击任意成员行可查看 API 估算与 4 类 Token 构成。',
+    '「已用」按计额金额（参考单价估算 × 模型倍率，如 Gemini Carbon 按 3× 计入）计入共享池；「剩余」按估算满池基准 × 份额 − 已用推算，美元仅为分摊估算，非官方账单。点击任意成员行可查看 API 估算与 4 类 Token 构成。',
   'overview.fairness.tipLabel': '计额说明',
   'overview.fairness.expandHint': '点击成员行展开本窗 4 类 Token 构成',
   'overview.fairness.me': '（我）',
@@ -373,10 +373,13 @@ export const dashboardZh = {
   'breakdown.table.quota': '计额消耗',
   'breakdown.table.apiTooltip': '等价 API 估算 {api}（未乘模型倍率，非官方账单）',
   'breakdown.table.quotaTip':
-    '按参考单价 × 模型倍率估算并计入共享池的金额（例如 Gemini 4 Carbon 按 3× 计入，非官方账单）。',
+    '按参考单价 × 模型倍率估算并计入共享池的金额（例如 Gemini Carbon 按 3× 计入，非官方账单）。',
   'breakdown.table.quotaTipLabel': '计额消耗说明',
   'breakdown.table.totalAll': '合计',
   'breakdown.table.footerTotal': '筛选合计',
+  'breakdown.unpriced.title': '发现未定价模型（{count} 次调用按保底费率估算）',
+  'breakdown.unpriced.desc': '可在「模型费率」中同步上游价格、录入费率或添加别名：',
+  'breakdown.unpriced.action': '前往模型费率',
 
   // Client app labels
   'client.antigravityApp': 'Antigravity App',
@@ -636,7 +639,7 @@ export const dashboardEn: Record<keyof typeof dashboardZh, string> = {
   // Overview — member fairness list
   'overview.fairness.title': 'Member quotas',
   'overview.fairness.tip':
-    '"Used" is the quota amount (reference price × model multiplier, e.g. Gemini 4 Carbon at 3×) counted against the shared pool; "left" is est. full-pool baseline × share − used. Dollar values are allocation estimates, not an official bill. Tap a member row for API estimates and the 4-class token mix.',
+    '"Used" is the quota amount (reference price × model multiplier, e.g. Gemini Carbon at 3×) counted against the shared pool; "left" is est. full-pool baseline × share − used. Dollar values are allocation estimates, not an official bill. Tap a member row for API estimates and the 4-class token mix.',
   'overview.fairness.tipLabel': 'About quota amounts',
   'overview.fairness.expandHint': 'Tap a member row for this window token mix',
   'overview.fairness.me': ' (me)',
@@ -840,10 +843,14 @@ export const dashboardEn: Record<keyof typeof dashboardZh, string> = {
   'breakdown.table.apiTooltip':
     'API estimate {api} (before model multiplier, not an official bill)',
   'breakdown.table.quotaTip':
-    'Reference price × model multiplier, counted against the shared pool (e.g. Gemini 4 Carbon at 3×). Not an official bill.',
+    'Reference price × model multiplier, counted against the shared pool (e.g. Gemini Carbon at 3×). Not an official bill.',
   'breakdown.table.quotaTipLabel': 'About quota spent',
   'breakdown.table.totalAll': 'Total',
   'breakdown.table.footerTotal': 'Filtered total',
+  'breakdown.unpriced.title':
+    'Unpriced models detected ({count} calls estimated with fallback rates)',
+  'breakdown.unpriced.desc': 'Sync upstream prices, add rates, or map aliases in Model Rates:',
+  'breakdown.unpriced.action': 'Model Rates',
 
   // Client app labels
   'client.antigravityApp': 'Antigravity App',

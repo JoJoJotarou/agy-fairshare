@@ -32,6 +32,7 @@ import type {
   LocalePreferenceSchema,
   MemberRoleSchema,
   MemberStatusSchema,
+  ModelPriceSourceSchema,
   ModelRateEntrySchema,
   ModelRatesSchema,
   NotificationCategorySchema,
@@ -55,6 +56,13 @@ import type {
   UpdatePersonInputSchema,
   UpdateSharesInputSchema,
   UpdateWindowCapInputSchema,
+  UpstreamModelPriceEntrySchema,
+  UpstreamPriceCatalogSchema,
+  UpstreamProviderIdSchema,
+  UpstreamProviderSyncMetaSchema,
+  UpstreamResolvedPriceSchema,
+  UpstreamScheduledOverrideSchema,
+  UpstreamSyncStatusSchema,
   UsageEventInputSchema,
   UserPreferencesPatchSchema,
   WecomNotifierConfigSchema,
@@ -86,8 +94,16 @@ export type NotificationCategory = z.infer<typeof NotificationCategorySchema>;
 export type IngestRejectCode = z.infer<typeof IngestRejectCodeSchema>;
 export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
 
+export type ModelPriceSource = z.infer<typeof ModelPriceSourceSchema>;
 export type ModelRateEntry = z.infer<typeof ModelRateEntrySchema>;
 export type ModelRates = z.infer<typeof ModelRatesSchema>;
+export type UpstreamProviderId = z.infer<typeof UpstreamProviderIdSchema>;
+export type UpstreamScheduledOverride = z.infer<typeof UpstreamScheduledOverrideSchema>;
+export type UpstreamModelPriceEntry = z.infer<typeof UpstreamModelPriceEntrySchema>;
+export type UpstreamResolvedPrice = z.infer<typeof UpstreamResolvedPriceSchema>;
+export type UpstreamProviderSyncMeta = z.infer<typeof UpstreamProviderSyncMetaSchema>;
+export type UpstreamPriceCatalog = z.infer<typeof UpstreamPriceCatalogSchema>;
+export type UpstreamSyncStatus = z.infer<typeof UpstreamSyncStatusSchema>;
 export type FairnessConfig = z.infer<typeof FairnessConfigSchema>;
 export type WecomNotifierConfig = z.infer<typeof WecomNotifierConfigSchema>;
 export type FeishuNotifierConfig = z.infer<typeof FeishuNotifierConfigSchema>;
@@ -432,6 +448,22 @@ export interface AdminOverview {
   devices: DeviceRecord[];
   windows: QuotaWindowRecord[];
   group_config: GroupConfig;
+  model_rates: ModelRates;
+  upstream_sync?: UpstreamSyncStatus;
+  upstream_prices?: Record<string, UpstreamResolvedPrice>;
+}
+
+export interface AdminRatesResponse {
+  model_rates: ModelRates;
+  upstream_sync?: UpstreamSyncStatus;
+  upstream_prices?: Record<string, UpstreamResolvedPrice>;
+}
+
+export interface AdminRatesSyncResponse {
+  synced_at: string | null;
+  changed: boolean;
+  upstream_sync: UpstreamSyncStatus;
+  upstream_prices: Record<string, UpstreamResolvedPrice>;
   model_rates: ModelRates;
 }
 

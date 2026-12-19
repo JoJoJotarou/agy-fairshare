@@ -49,6 +49,11 @@ import type {
   IngestRejectedItem,
   PoolId,
 } from '../types.js';
+import {
+  getUpstreamPriceCatalog,
+  shouldTriggerOnDemandSync,
+  syncUpstreamModelPrices,
+} from '../upstreamPrices.js';
 
 export const MAX_INGEST_BYTES = 256 * 1024;
 export { MAX_INGEST_EVENTS };
@@ -772,9 +777,10 @@ export function createIngestRoutes(deps: RouteDeps) {
       return c.json(resp);
     }
 
-    const [groupConfig, modelRates] = await Promise.all([
+    const [groupConfig, modelRates, upstreamCatalog] = await Promise.all([
       getGroupConfig(c.env.DB, auth.groupId),
       getModelRates(c.env.DB, auth.groupId),
+      getUpstreamPriceCatalog(c.env.DB),
     ]);
 
     const maxFutureMs = nowMs + 120_000;
@@ -783,6 +789,7 @@ export function createIngestRoutes(deps: RouteDeps) {
     const rejected: IngestRejectedItem[] = [];
     let ignoredCount = 0;
     let totalValidCount = 0;
+    let hasUnpriced = false;
     const seenInBatch = new Set<string>();
     const eventsByHour = new Map<string, PreparedEvent[]>();
 
@@ -838,6 +845,11 @@ export function createIngestRoutes(deps: RouteDeps) {
           output_tokens: ev.output_tokens,
         },
         modelRates,
+        {
+          upstreamCatalog,
+          eventDateUtc: ev.event_ts.slice(0, 10),
+          allowBuiltinDefaults: true,
+        },
       );
 
       if (priced.ignored) {
@@ -860,6 +872,10 @@ export function createIngestRoutes(deps: RouteDeps) {
           message: 'Computed USD cost is not a finite non-negative number',
         });
         continue;
+      }
+
+      if (priced.is_unpriced === 1) {
+        hasUnpriced = true;
       }
 
       totalValidCount += 1;
@@ -1282,6 +1298,33 @@ export function createIngestRoutes(deps: RouteDeps) {
       }
       if (!scheduledInBg) {
         await alertTask;
+      }
+    }
+
+    if (hasUnpriced && shouldTriggerOnDemandSync(upstreamCatalog, nowMs)) {
+      let scheduledInBg = false;
+      try {
+        if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+          c.executionCtx.waitUntil(
+            syncUpstreamModelPrices(c.env.DB, {
+              nowMs,
+              fetchImpl: c.env.UPSTREAM_PRICE_SYNC_FETCH,
+            }).catch((err) => {
+              console.error('on-demand syncUpstreamModelPrices error:', err);
+            }),
+          );
+          scheduledInBg = true;
+        }
+      } catch {
+        scheduledInBg = false;
+      }
+      if (!scheduledInBg && typeof c.env.UPSTREAM_PRICE_SYNC_FETCH === 'function') {
+        await syncUpstreamModelPrices(c.env.DB, {
+          nowMs,
+          fetchImpl: c.env.UPSTREAM_PRICE_SYNC_FETCH,
+        }).catch((err) => {
+          console.error('on-demand syncUpstreamModelPrices error:', err);
+        });
       }
     }
 

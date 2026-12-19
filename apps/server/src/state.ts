@@ -51,6 +51,7 @@ import {
   formatAdvisoryMarkdown,
   mostSevereStatus,
 } from './fairness.js';
+import { materializeEffectiveModelRates } from './pricing.js';
 import {
   type BreakdownPoolQueryPlan,
   parseSegmentEvents,
@@ -75,8 +76,10 @@ import type {
   QuotaWindowRecord,
   RemainingSeriesPoint,
   TokenStats,
+  UpstreamPriceCatalog,
   WindowSnapshot,
 } from './types.js';
+import { getUpstreamPriceCatalog } from './upstreamPrices.js';
 
 export const STATE_CACHE_ADMIN_LOOKUP_VERSION = 6;
 
@@ -1232,18 +1235,21 @@ export async function getOrComputeBreakdown(
 
     let groupConfig: GroupConfig;
     let modelRates: ModelRates;
+    let upstreamCatalog: UpstreamPriceCatalog | null;
     let timelines: Record<PoolId, Pool7dCycleTimeline>;
 
     if (mode === 'calendar') {
-      [groupConfig, modelRates] = await Promise.all([
+      [groupConfig, modelRates, upstreamCatalog] = await Promise.all([
         getGroupConfig(db, groupId, { name: groupRow.name, plan_tier: normalizedTier }),
         getModelRates(db, groupId),
+        getUpstreamPriceCatalog(db),
       ]);
       timelines = await loadCalendar7dTimelines(db, groupId, groupConfig.retention_days, nowMs);
     } else {
-      const [cfg, rates, windowsRes, ledgerKv] = await Promise.all([
+      const [cfg, rates, catalog, windowsRes, ledgerKv] = await Promise.all([
         getGroupConfig(db, groupId, { name: groupRow.name, plan_tier: normalizedTier }),
         getModelRates(db, groupId),
+        getUpstreamPriceCatalog(db),
         db
           .prepare(
             `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
@@ -1256,6 +1262,7 @@ export async function getOrComputeBreakdown(
       ]);
       groupConfig = cfg;
       modelRates = rates;
+      upstreamCatalog = catalog;
       const win7dMap = new Map<PoolId, QuotaWindowRecord>();
       for (const w of windowsRes.results ?? []) {
         win7dMap.set(w.pool_id, w);
@@ -1498,7 +1505,7 @@ export async function getOrComputeBreakdown(
       items: currentRes.items,
       daily: currentRes.daily,
       comparison,
-      model_rates: modelRates,
+      model_rates: materializeEffectiveModelRates(modelRates, upstreamCatalog, nowIso.slice(0, 10)),
     };
     latestResponse = response;
 

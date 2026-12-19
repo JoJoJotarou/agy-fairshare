@@ -33,6 +33,7 @@ import {
   buildSegmentsByHoursSql,
   buildUserSegmentsByHoursSql,
   buildWindowCapUpdateSql,
+  DELETE_ALL_BREAKDOWN_CACHE_SQL,
   DEVICE_ACTIVE_GUARD_SQL,
   GROUP_WRITE_TOKEN_GUARD_SQL,
   SQL_ACTIVE_EMAIL_CONFLICT,
@@ -856,6 +857,11 @@ describe('SQLite schema invariants & 0-SCAN EXPLAIN QUERY PLAN on real runtime S
           name: 'CONFIG_KV_INVALIDATE_ALL_CACHES',
           sql: SQL_CONFIG_KV_INVALIDATE_ALL_CACHES,
           binds: ['grp-alpha'],
+        },
+        {
+          name: 'DELETE_ALL_BREAKDOWN_CACHE',
+          sql: DELETE_ALL_BREAKDOWN_CACHE_SQL,
+          binds: [],
         },
         {
           name: 'CONFIG_KV_INVALIDATE_STATE_AND_7D',

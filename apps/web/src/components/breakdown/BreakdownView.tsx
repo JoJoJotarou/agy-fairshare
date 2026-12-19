@@ -25,7 +25,17 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import type { BreakdownPoolFilter, BreakdownSubTab } from '@/hooks/useHubData';
 import { useOptionalUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n } from '@/i18n';
-import type { BreakdownMode, BreakdownResponse, ModelRates, PoolId, PoolSnapshot } from '@/types';
+import { extractUnpricedModels } from '@/lib/modelRatesHelpers';
+import type {
+  AdminRatesSyncResponse,
+  BreakdownMode,
+  BreakdownResponse,
+  ModelRates,
+  PoolId,
+  PoolSnapshot,
+  UpstreamResolvedPrice,
+  UpstreamSyncStatus,
+} from '@/types';
 
 export interface BreakdownViewProps {
   groupId: string;
@@ -46,7 +56,10 @@ export interface BreakdownViewProps {
   onSubTabChange?: (sub: BreakdownSubTab) => void;
   onNavigateEditRates?: () => void;
   adminRates?: ModelRates | null;
+  adminUpstreamSync?: UpstreamSyncStatus | null;
+  adminUpstreamPrices?: Record<string, UpstreamResolvedPrice> | null;
   onSaveRates?: (next: ModelRates) => Promise<void>;
+  onSyncUpstream?: () => Promise<AdminRatesSyncResponse | void>;
   onRefreshAdmin?: () => Promise<void>;
   notify?: (msg: string) => void;
 }
@@ -67,9 +80,13 @@ export function BreakdownView({
   dashboardPools = null,
   canManageGroup = false,
   activeSubTab,
+  onSubTabChange,
   onNavigateEditRates,
   adminRates,
+  adminUpstreamSync = null,
+  adminUpstreamPrices = null,
   onSaveRates,
+  onSyncUpstream,
   onRefreshAdmin,
   notify,
 }: BreakdownViewProps) {
@@ -164,6 +181,17 @@ export function BreakdownView({
   const effectiveCycle = Math.max(breakdownCycle, minCycle);
   const matchingBreakdown =
     isModeMatchedBreakdown && breakdown?.cycle === effectiveCycle ? breakdown : null;
+
+  const summaryUnpricedModels = useMemo(
+    () => extractUnpricedModels(matchingBreakdown?.items ?? []),
+    [matchingBreakdown?.items],
+  );
+  const ratesUnpricedModels = useMemo(
+    () => extractUnpricedModels(breakdown?.items ?? []),
+    [breakdown?.items],
+  );
+  const navigateToRates =
+    onNavigateEditRates ?? (onSubTabChange ? () => onSubTabChange('rates') : undefined);
 
   // Clamp breakdownCycle safely only after the active (mode, pool) response has loaded
   useEffect(() => {
@@ -419,6 +447,8 @@ export function BreakdownView({
           onPoolFilterChange={setPoolFilter}
           selectedMembers={selectedMembers}
           onSelectedMembersChange={handleSelectedMembersChange}
+          unpricedModels={summaryUnpricedModels}
+          onNavigateEditRates={navigateToRates}
         />
       </div>
 
@@ -428,15 +458,22 @@ export function BreakdownView({
             <ModelRatesView
               groupId={groupId}
               rates={adminRates ?? breakdown?.model_rates ?? null}
+              upstreamSync={adminUpstreamSync}
+              upstreamPrices={adminUpstreamPrices}
+              unpricedModels={ratesUnpricedModels}
               onSave={onSaveRates}
+              onSyncUpstream={onSyncUpstream}
               onRefresh={onRefreshAdmin}
               notify={notify ?? (() => {})}
             />
           ) : breakdown ? (
             <ModelRatesView
               rates={breakdown.model_rates}
+              upstreamSync={adminUpstreamSync}
+              upstreamPrices={adminUpstreamPrices}
+              unpricedModels={ratesUnpricedModels}
               readOnly
-              onEditClick={canManageGroup ? onNavigateEditRates : undefined}
+              onEditClick={canManageGroup ? navigateToRates : undefined}
               onRefresh={async () => {}}
               notify={() => {}}
             />

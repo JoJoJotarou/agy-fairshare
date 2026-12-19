@@ -21,7 +21,7 @@ import {
   sendTestNotifications,
   validateNotifierConfigForGroup,
 } from '../notify.js';
-import { validateModelRates } from '../pricing.js';
+import { materializeEffectiveModelRates, validateModelRates } from '../pricing.js';
 import {
   buildBumpStateVersionStatements,
   getGlobalModelRates,
@@ -36,6 +36,12 @@ import type {
   ModelRates,
   QuotaWindowRecord,
 } from '../types.js';
+import {
+  buildUpstreamResolvedPrices,
+  buildUpstreamSyncStatus,
+  getUpstreamPriceCatalog,
+  syncUpstreamModelPrices,
+} from '../upstreamPrices.js';
 
 const UpdateConfigBodySchema = z
   .object({
@@ -63,36 +69,41 @@ export function createConfigRoutes(deps: RouteDeps) {
     }
     const groupId = groupRes.groupId;
 
-    const [membersRes, devicesRes, windowsRes, groupConfig, modelRates] = await Promise.all([
-      c.env.DB.prepare(SQL_GROUP_MEMBERS_WITH_PERSON).bind(groupId).all<MemberDbRow>(),
-      c.env.DB.prepare(
-        `SELECT device_id, device_name, user_id, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms
-         FROM devices
-         WHERE group_id = ?
-         ORDER BY last_seen_at DESC`,
-      )
-        .bind(groupId)
-        .all<DeviceRecord>(),
-      c.env.DB.prepare(
-        `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
-         FROM quota_windows
-         WHERE group_id = ?
-         ORDER BY pool_id ASC, window_type ASC`,
-      )
-        .bind(groupId)
-        .all<QuotaWindowRecord>(),
-      getGroupConfig(c.env.DB, groupId),
-      getModelRates(c.env.DB, groupId),
-    ]);
+    const [membersRes, devicesRes, windowsRes, groupConfig, modelRates, upstreamCatalog] =
+      await Promise.all([
+        c.env.DB.prepare(SQL_GROUP_MEMBERS_WITH_PERSON).bind(groupId).all<MemberDbRow>(),
+        c.env.DB.prepare(
+          `SELECT device_id, device_name, user_id, status, os, agent_version, enrolled_at, last_seen_at, logs_flushed_until, clock_skew_ms
+           FROM devices
+           WHERE group_id = ?
+           ORDER BY last_seen_at DESC`,
+        )
+          .bind(groupId)
+          .all<DeviceRecord>(),
+        c.env.DB.prepare(
+          `SELECT pool_id, window_type, cap_usd, cap_source, cap_rel_sd, remaining_pct, reset_at, accounting_started_at, source, observed_at
+           FROM quota_windows
+           WHERE group_id = ?
+           ORDER BY pool_id ASC, window_type ASC`,
+        )
+          .bind(groupId)
+          .all<QuotaWindowRecord>(),
+        getGroupConfig(c.env.DB, groupId),
+        getModelRates(c.env.DB, groupId),
+        getUpstreamPriceCatalog(c.env.DB),
+      ]);
 
     const windows = windowsRes.results ?? [];
+    const nowDateUtc = nowIso.slice(0, 10);
 
     return c.json({
       members: toMemberRecordsWithNormalizedShares(membersRes.results ?? []),
       devices: devicesRes.results ?? [],
       windows,
       group_config: redactGroupConfigForClient(groupConfig),
-      model_rates: modelRates,
+      model_rates: materializeEffectiveModelRates(modelRates, upstreamCatalog, nowDateUtc),
+      upstream_sync: buildUpstreamSyncStatus(upstreamCatalog, nowDateUtc),
+      upstream_prices: buildUpstreamResolvedPrices(upstreamCatalog, nowDateUtc),
     });
   });
 
@@ -223,6 +234,7 @@ export function createConfigRoutes(deps: RouteDeps) {
   // GET /v1/admin/rates
   router.get('/v1/admin/rates', async (c) => {
     const nowIso = toUtcIso(deps.getNow());
+    const nowDateUtc = nowIso.slice(0, 10);
     const guard = await requireAdmin(c, nowIso, false);
     if (!guard.ok) return guard.response;
 
@@ -232,12 +244,78 @@ export function createConfigRoutes(deps: RouteDeps) {
       if (!groupRes.ok) {
         return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
       }
-      const rates = await getModelRates(c.env.DB, groupRes.groupId);
-      return c.json({ model_rates: rates });
+      const [rates, upstreamCatalog] = await Promise.all([
+        getModelRates(c.env.DB, groupRes.groupId),
+        getUpstreamPriceCatalog(c.env.DB),
+      ]);
+      return c.json({
+        model_rates: materializeEffectiveModelRates(rates, upstreamCatalog, nowDateUtc),
+        upstream_sync: buildUpstreamSyncStatus(upstreamCatalog, nowDateUtc),
+        upstream_prices: buildUpstreamResolvedPrices(upstreamCatalog, nowDateUtc),
+      });
     }
 
-    const rates = await getGlobalModelRates(c.env.DB);
-    return c.json({ model_rates: rates });
+    const [rates, upstreamCatalog] = await Promise.all([
+      getGlobalModelRates(c.env.DB),
+      getUpstreamPriceCatalog(c.env.DB),
+    ]);
+    return c.json({
+      model_rates: materializeEffectiveModelRates(rates, upstreamCatalog, nowDateUtc),
+      upstream_sync: buildUpstreamSyncStatus(upstreamCatalog, nowDateUtc),
+      upstream_prices: buildUpstreamResolvedPrices(upstreamCatalog, nowDateUtc),
+    });
+  });
+
+  // POST /v1/admin/rates/sync
+  router.post('/v1/admin/rates/sync', async (c) => {
+    const nowMs = deps.getNow().getTime();
+    const nowIso = toUtcIso(nowMs);
+    const nowDateUtc = nowIso.slice(0, 10);
+    const guard = await requireAdmin(c, nowIso, true);
+    if (!guard.ok) return guard.response;
+
+    const requestedGroupId = c.req.query('group_id')?.trim();
+    let targetGroupId: string | null = null;
+    if (requestedGroupId) {
+      const groupRes = await resolveTargetGroupId(c.env.DB, guard.auth, requestedGroupId);
+      if (!groupRes.ok) {
+        return jsonError(c, groupRes.status, groupRes.error, groupRes.message);
+      }
+      targetGroupId = groupRes.groupId;
+    }
+
+    const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
+    const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
+    const adminSessionGuard = sessionVerify
+      ? {
+          verifyStmt: sessionVerify,
+          guardClause: sessionGuard.sql,
+          guardBinds: sessionGuard.binds,
+        }
+      : undefined;
+
+    const syncRes = await syncUpstreamModelPrices(c.env.DB, {
+      nowMs,
+      force: true,
+      fetchImpl: c.env.UPSTREAM_PRICE_SYNC_FETCH,
+      adminSessionGuard,
+    });
+
+    if (syncRes.sessionRevoked) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+
+    const rawRates = targetGroupId
+      ? await getModelRates(c.env.DB, targetGroupId)
+      : await getGlobalModelRates(c.env.DB);
+
+    return c.json({
+      synced_at: syncRes.catalog.synced_at,
+      changed: syncRes.changed,
+      upstream_sync: buildUpstreamSyncStatus(syncRes.catalog, nowDateUtc),
+      upstream_prices: buildUpstreamResolvedPrices(syncRes.catalog, nowDateUtc),
+      model_rates: materializeEffectiveModelRates(rawRates, syncRes.catalog, nowDateUtc),
+    });
   });
 
   // PUT /v1/admin/rates

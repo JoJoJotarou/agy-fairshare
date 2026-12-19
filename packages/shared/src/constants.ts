@@ -14,6 +14,7 @@ export const MAX_INGEST_EVENTS = 100;
 
 export const SAFE_EFFORT_SUFFIXES = [
   'extra-low',
+  'minimal',
   'low',
   'medium',
   'high',
@@ -27,7 +28,16 @@ export const SAFE_EFFORT_SUFFIXES = [
   'r',
 ] as const;
 
+export const LEGACY_DEFAULT_EFFORT_SUFFIX_REGEX =
+  '-(extra-low|low|medium|high|xhigh|max|tiered|control|thinking|trial|n|r)$';
+
 export const DEFAULT_EFFORT_SUFFIX_REGEX = `-(${SAFE_EFFORT_SUFFIXES.join('|')})$`;
+
+export const BUILTIN_SAFETY_ALIASES: Record<string, string> = {
+  'gemini-neon': 'gemini-4-neon',
+  'gemini-carbon': 'gemini-4-carbon',
+  'gemini-hydrogen': 'gemini-4-hydrogen',
+};
 
 export function normalizePlanTier(raw: unknown): PlanTier {
   if (raw === 'pro_1x' || raw === 'ultra_5x' || raw === 'ultra_20x') {
@@ -249,7 +259,7 @@ export function formatRelativeTime(iso: string | null | undefined, nowMs = Date.
 
 export const DEFAULT_MODEL_RATES: ModelRates = {
   schema_version: '2.0.0',
-  updated_at: '2026-12-07T00:00:00Z',
+  updated_at: '2026-12-18T00:00:00Z',
   effort_suffix_regex: DEFAULT_EFFORT_SUFFIX_REGEX,
   ignored_patterns: ['*byom*'],
   fallback_rate: {
@@ -263,10 +273,10 @@ export const DEFAULT_MODEL_RATES: ModelRates = {
   aliases: {
     'antigravity-default': 'gemini-4-neon',
     'gemini-pro-orchestrator-neon': 'gemini-4-neon',
-    'gemini-pro-orchestrator-argon': 'gemini-4-argon',
     'gemini-pro-orchestrator': 'gemini-4-carbon',
     'gemini-4-hydrogen-orchestrator': 'gemini-4-hydrogen',
     'gemini-flash-worker-agy': 'gemini-4-hydrogen',
+    ...BUILTIN_SAFETY_ALIASES,
   },
   models: {
     'gemini-4-neon': {
@@ -276,6 +286,7 @@ export const DEFAULT_MODEL_RATES: ModelRates = {
       cache_creation_per_1m_usd: 3.0,
       output_per_1m_usd: 15.0,
       quota_multiplier: 1.0,
+      price_source: 'upstream',
     },
     'gemini-4-carbon': {
       pool_id: 'gemini',
@@ -284,6 +295,7 @@ export const DEFAULT_MODEL_RATES: ModelRates = {
       cache_creation_per_1m_usd: 4.0,
       output_per_1m_usd: 20.0,
       quota_multiplier: 3.0,
+      price_source: 'upstream',
     },
     'gemini-4-hydrogen': {
       pool_id: 'gemini',
@@ -292,14 +304,16 @@ export const DEFAULT_MODEL_RATES: ModelRates = {
       cache_creation_per_1m_usd: 1.5,
       output_per_1m_usd: 7.5,
       quota_multiplier: 1.0,
+      price_source: 'upstream',
     },
-    'gemini-4-argon': {
+    'gemini-helium': {
       pool_id: 'gemini',
-      input_per_1m_usd: 4.0,
-      cache_read_per_1m_usd: 0.2,
-      cache_creation_per_1m_usd: 4.0,
-      output_per_1m_usd: 20.0,
+      input_per_1m_usd: 1.5,
+      cache_read_per_1m_usd: 0.075,
+      cache_creation_per_1m_usd: 1.5,
+      output_per_1m_usd: 7.5,
       quota_multiplier: 1.0,
+      price_source: 'upstream',
     },
     'claude-opus-5-5': {
       pool_id: '3p',
@@ -308,6 +322,7 @@ export const DEFAULT_MODEL_RATES: ModelRates = {
       cache_creation_per_1m_usd: 5.0,
       output_per_1m_usd: 20.0,
       quota_multiplier: 1.0,
+      price_source: 'upstream',
     },
     'claude-sonnet-5-5': {
       pool_id: '3p',
@@ -316,6 +331,7 @@ export const DEFAULT_MODEL_RATES: ModelRates = {
       cache_creation_per_1m_usd: 2.5,
       output_per_1m_usd: 10.0,
       quota_multiplier: 1.0,
+      price_source: 'upstream',
     },
   },
 };

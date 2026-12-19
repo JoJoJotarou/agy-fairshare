@@ -1,4 +1,4 @@
-import { AlertCircle, FilterX, RefreshCw } from 'lucide-react';
+import { AlertCircle, AlertTriangle, FilterX, RefreshCw } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { clientAppLabel, clientAppOptions } from '@/components/breakdown/clientAppLabels';
 import { MultiSelectDropdown } from '@/components/breakdown/MultiSelectDropdown';
@@ -23,11 +23,13 @@ import {
 } from '@/components/shared/AppPrimitives';
 import { ClientSourceIcon, ModelBrandIcon } from '@/components/shared/BrandIcons';
 import { cacheHitPct, SEG_COLORS, sumTokens } from '@/components/shared/TokenStats';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useOptionalUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n } from '@/i18n';
+import { extractUnpricedModels, type UnpricedModelSummary } from '@/lib/modelRatesHelpers';
 import { cn } from '@/lib/utils';
 import type {
   BreakdownItem,
@@ -231,6 +233,8 @@ export function BreakdownSummaryTab({
   onPoolFilterChange,
   selectedMembers,
   onSelectedMembersChange,
+  unpricedModels,
+  onNavigateEditRates,
 }: {
   breakdown: BreakdownResponse | null;
   cycle: number;
@@ -246,6 +250,8 @@ export function BreakdownSummaryTab({
   onPoolFilterChange: (pool: 'all' | PoolId) => void;
   selectedMembers: string[];
   onSelectedMembersChange: (next: string[]) => void;
+  unpricedModels?: UnpricedModelSummary[];
+  onNavigateEditRates?: () => void;
 }) {
   const effectiveMode: BreakdownMode = breakdown?.mode ?? mode ?? 'cycle';
   const isCalendarMode = effectiveMode === 'calendar';
@@ -259,6 +265,14 @@ export function BreakdownSummaryTab({
   const daily = breakdown?.daily ?? [];
   const comparison = breakdown?.comparison ?? null;
   const modelRatesMap = breakdown?.model_rates?.models;
+  const resolvedUnpricedModels = useMemo(
+    () => unpricedModels ?? extractUnpricedModels(items),
+    [unpricedModels, items],
+  );
+  const totalUnpricedSteps = useMemo(
+    () => resolvedUnpricedModels.reduce((sum, item) => sum + item.count, 0),
+    [resolvedUnpricedModels],
+  );
 
   const getModelMultiplier = (model: string): number | null => {
     const m = modelRatesMap?.[model]?.quota_multiplier;
@@ -547,6 +561,41 @@ export function BreakdownSummaryTab({
 
   return (
     <>
+      {resolvedUnpricedModels.length > 0 && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-warning/35 bg-warning/10 px-4 py-2.5 text-xs"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
+            <div className="flex min-w-0 flex-col gap-1">
+              <span className="font-medium text-foreground">
+                {t('breakdown.unpriced.title', { count: totalUnpricedSteps })}
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+                <span>{t('breakdown.unpriced.desc')}</span>
+                {resolvedUnpricedModels.map((item) => (
+                  <Badge key={item.model} variant="warning" size="xs" tnum>
+                    <span className="mono">{item.model}</span> × {item.count}
+                  </Badge>
+                ))}
+              </div>
+            </div>
+          </div>
+          {onNavigateEditRates && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              onClick={onNavigateEditRates}
+              className="shrink-0"
+            >
+              {t('breakdown.unpriced.action')}
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Member Scope Bar (controls KPIs, 7D Daily Trend, Share Distribution & Detail Table below) */}
       <div className="flex flex-wrap items-center gap-2">
         <MultiSelectDropdown

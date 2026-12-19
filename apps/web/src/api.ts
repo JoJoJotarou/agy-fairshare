@@ -1,3 +1,4 @@
+import type { AdminRatesResponse, AdminRatesSyncResponse } from '@agy-fairshare/shared';
 import type {
   AdminCalibrationResponse,
   AdminOverview,
@@ -399,10 +400,15 @@ export const hubApi = {
     ),
 
   // Group Model Rates
-  getGroupRates: (groupId: string) =>
-    requestJson<{ model_rates: ModelRates }>(
-      `/v1/admin/rates?group_id=${encodeURIComponent(groupId)}`,
-    ),
+  getGroupRates: (groupId: string): Promise<AdminRatesResponse> =>
+    requestJson<AdminRatesResponse>(`/v1/admin/rates?group_id=${encodeURIComponent(groupId)}`),
+
+  syncUpstreamRates: (groupId?: string): Promise<AdminRatesSyncResponse> => {
+    const query = groupId ? `?group_id=${encodeURIComponent(groupId)}` : '';
+    return requestJson<AdminRatesSyncResponse>(`/v1/admin/rates/sync${query}`, {
+      method: 'POST',
+    });
+  },
 
   updateGroupRates: (groupId: string, modelRates: ModelRates) =>
     requestJson<{ updated_at: string; state_version: number }>(

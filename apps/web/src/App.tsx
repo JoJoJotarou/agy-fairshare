@@ -7,6 +7,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -35,6 +36,7 @@ import {
 } from '@/hooks/useHubData';
 import { UserPreferencesProvider, useUserPreferences } from '@/hooks/useUserPreferences';
 import { useI18n } from '@/i18n';
+import { extractUnpricedModels } from '@/lib/modelRatesHelpers';
 import type { GroupSummary } from '@/types';
 
 function lazyWithRetry<T extends ComponentType<any>>(factory: () => Promise<{ default: T }>) {
@@ -427,6 +429,17 @@ function AppShellContent({
     });
   }, []);
 
+  const unpricedModels = useMemo(
+    () => extractUnpricedModels(ws.breakdownQ.data?.items ?? []),
+    [ws.breakdownQ.data?.items],
+  );
+
+  const handleSyncUpstreamRates = async (targetGroupId: string) => {
+    const res = await hubApi.syncUpstreamRates(targetGroupId);
+    await ws.refreshAdmin();
+    return res;
+  };
+
   useEffect(() => {
     if (ws.authState === 'authed' && ws.me) {
       const sessionKey = ws.isOperator ? 'operator' : `member:${ws.me.user_id ?? ''}`;
@@ -720,12 +733,17 @@ function AppShellContent({
                           ws.navigate({ tab: 'breakdown', breakdownSub: 'rates' });
                         }}
                         adminRates={adminOverview?.model_rates ?? null}
+                        adminUpstreamSync={adminOverview?.upstream_sync ?? null}
+                        adminUpstreamPrices={adminOverview?.upstream_prices ?? null}
                         onSaveRates={
                           ws.canManageGroup
                             ? async (next) => {
                                 await hubApi.updateGroupRates(gid, next);
                               }
                             : undefined
+                        }
+                        onSyncUpstream={
+                          ws.canManageGroup ? () => handleSyncUpstreamRates(gid) : undefined
                         }
                         onRefreshAdmin={ws.canManageGroup ? ws.refreshAdmin : undefined}
                         notify={notify}
@@ -880,9 +898,13 @@ function AppShellContent({
                             key={`rates-${gid}`}
                             groupId={gid}
                             rates={adminOverview.model_rates}
+                            upstreamSync={adminOverview.upstream_sync ?? null}
+                            upstreamPrices={adminOverview.upstream_prices ?? null}
+                            unpricedModels={unpricedModels}
                             onSave={async (next) => {
                               await hubApi.updateGroupRates(gid, next);
                             }}
+                            onSyncUpstream={() => handleSyncUpstreamRates(gid)}
                             onRefresh={ws.refreshAdmin}
                             notify={notify}
                           />

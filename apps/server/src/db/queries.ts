@@ -672,6 +672,9 @@ export const SQL_PERSON_DELETE_REMOVED_SEATS = `DELETE FROM members
 export const SQL_CONFIG_KV_INVALIDATE_ALL_CACHES = `DELETE FROM config_kv
  WHERE group_id = ? AND (key = 'state_cache' OR (key >= 'breakdown_cache' AND key < 'breakdown_cachf'))`;
 
+export const DELETE_ALL_BREAKDOWN_CACHE_SQL = `DELETE FROM config_kv
+ WHERE key >= 'breakdown_cache' AND key < 'breakdown_cachf'`;
+
 export const SQL_CONFIG_KV_INVALIDATE_STATE_AND_7D = `DELETE FROM config_kv
  WHERE group_id = ? AND key IN ('state_cache', 'breakdown_cache', 'breakdown_cache:c0')`;
 

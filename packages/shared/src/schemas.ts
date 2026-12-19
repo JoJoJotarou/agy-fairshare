@@ -245,6 +245,8 @@ export function normalizeGoogleEmail(
 // Core Data Contract Schemas
 // ---------------------------------------------------------------------------
 
+export const ModelPriceSourceSchema = z.enum(['upstream', 'custom']);
+
 export const ModelRateEntrySchema = z.strictObject({
   pool_id: PoolIdSchema,
   input_per_1m_usd: z.number().min(0),
@@ -252,6 +254,61 @@ export const ModelRateEntrySchema = z.strictObject({
   cache_creation_per_1m_usd: z.number().min(0),
   output_per_1m_usd: z.number().min(0),
   quota_multiplier: z.number().gt(0).max(20),
+  price_source: ModelPriceSourceSchema.optional(),
+});
+
+export const UpstreamProviderIdSchema = z.enum(['google', 'anthropic']);
+
+export const UpstreamScheduledOverrideSchema = z.strictObject({
+  effective_from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD'),
+  input_per_1m_usd: z.number().min(0).optional(),
+  cache_read_per_1m_usd: z.number().min(0).optional(),
+  cache_creation_per_1m_usd: z.number().min(0).optional(),
+  output_per_1m_usd: z.number().min(0).optional(),
+});
+
+export const UpstreamModelPriceEntrySchema = z.strictObject({
+  pool_id: PoolIdSchema,
+  input_per_1m_usd: z.number().min(0),
+  cache_read_per_1m_usd: z.number().min(0),
+  cache_creation_per_1m_usd: z.number().min(0),
+  output_per_1m_usd: z.number().min(0),
+  scheduled_overrides: z.array(UpstreamScheduledOverrideSchema).optional(),
+});
+
+export const UpstreamResolvedPriceSchema = z.strictObject({
+  pool_id: PoolIdSchema,
+  input_per_1m_usd: z.number().min(0),
+  cache_read_per_1m_usd: z.number().min(0),
+  cache_creation_per_1m_usd: z.number().min(0),
+  output_per_1m_usd: z.number().min(0),
+});
+
+export const UpstreamProviderSyncMetaSchema = z.strictObject({
+  provider: UpstreamProviderIdSchema,
+  pool_id: PoolIdSchema,
+  etag: z.string().nullable(),
+  fetched_at: UtcIsoSchema,
+  model_count: z.number().int().min(0),
+  status: z.enum(['ok', 'not_modified', 'error']),
+  error: z.string().nullable().optional(),
+});
+
+export const UpstreamPriceCatalogSchema = z.strictObject({
+  schema_version: z.literal('1.0.0'),
+  source: z.literal('models.dev/v2.0'),
+  synced_at: UtcIsoSchema.nullable(),
+  last_attempt_at: UtcIsoSchema,
+  providers: z.partialRecord(UpstreamProviderIdSchema, UpstreamProviderSyncMetaSchema),
+  models: z.record(z.string().min(1).max(128), UpstreamModelPriceEntrySchema),
+});
+
+export const UpstreamSyncStatusSchema = z.strictObject({
+  source: z.literal('models.dev/v2.0'),
+  synced_at: UtcIsoSchema.nullable(),
+  last_attempt_at: UtcIsoSchema.nullable(),
+  model_count: z.number().int().min(0),
+  providers: z.array(UpstreamProviderSyncMetaSchema),
 });
 
 export const ModelRatesSchema = z

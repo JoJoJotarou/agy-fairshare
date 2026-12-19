@@ -3,6 +3,8 @@ import type { GroupNotifierBinding } from '@agy-fairshare/shared';
 export type {
   AdminCalibrationResponse,
   AdminOverview,
+  AdminRatesResponse,
+  AdminRatesSyncResponse,
   AlertStatus,
   AlertWindowState,
   AuthContext,
@@ -59,6 +61,7 @@ export type {
   MemberSessionBinding,
   MemberStatus,
   MeProfile,
+  ModelPriceSource,
   ModelRateEntry,
   ModelRates,
   NotificationCategory,
@@ -91,6 +94,13 @@ export type {
   UpdatePersonInput,
   UpdateSharesInput,
   UpdateWindowCapInput,
+  UpstreamModelPriceEntry,
+  UpstreamPriceCatalog,
+  UpstreamProviderId,
+  UpstreamProviderSyncMeta,
+  UpstreamResolvedPrice,
+  UpstreamScheduledOverride,
+  UpstreamSyncStatus,
   UsageEventInput,
   UserPreferences,
   UserPreferencesPatch,
@@ -105,5 +115,6 @@ export interface Env {
   ADMIN_TOKENS?: string;
   GROUP_NOTIFIER_BINDINGS?: string | Record<string, GroupNotifierBinding>;
   ASSETS?: Fetcher;
+  UPSTREAM_PRICE_SYNC_FETCH?: typeof fetch;
   [key: string]: unknown;
 }
