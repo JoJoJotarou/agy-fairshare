@@ -211,8 +211,16 @@ export function ModelRatesView({
       await onRefresh();
       if (res && 'upstream_sync' in res) {
         const hasError = res.upstream_sync.providers.some((p) => p.status === 'error');
+        const repriced = res.repriced_events ?? 0;
         if (hasError) {
           notify(t('rates.syncPartialErrorToast'));
+        } else if (repriced > 0) {
+          notify(
+            t('rates.syncUpdatedRepricedToast', {
+              count: res.upstream_sync.model_count,
+              repriced,
+            }),
+          );
         } else if (res.changed) {
           notify(t('rates.syncUpdatedToast', { count: res.upstream_sync.model_count }));
         } else {
@@ -828,23 +836,18 @@ export function ModelRatesView({
                     </td>
                     {!readOnly && (
                       <td className="px-3 py-2.5 text-right last:rounded-r-xl">
-                        {isAutoObserved ? (
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            size="xs"
-                            onClick={() => openConfigureUpstream(id, entry)}
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <ActionIconButton
+                            label={t('rates.editAria')}
+                            onClick={() =>
+                              isAutoObserved
+                                ? openConfigureUpstream(id, entry)
+                                : openEdit(id, entry)
+                            }
                           >
-                            {t('rates.configureMultiplier')}
-                          </Button>
-                        ) : (
-                          <div className="inline-flex items-center justify-end gap-1">
-                            <ActionIconButton
-                              label={t('rates.editAria')}
-                              onClick={() => openEdit(id, entry)}
-                            >
-                              <Pencil className="size-3.5" />
-                            </ActionIconButton>
+                            <Pencil className="size-3.5" />
+                          </ActionIconButton>
+                          {!isAutoObserved && (
                             <ActionIconButton
                               label={t('rates.deleteAria')}
                               destructive
@@ -852,8 +855,8 @@ export function ModelRatesView({
                             >
                               <Trash2 className="size-3.5" />
                             </ActionIconButton>
-                          </div>
-                        )}
+                          )}
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -1463,7 +1466,7 @@ export function ModelRatesView({
                                 openConfigureUpstream(modelId, price);
                               }}
                             >
-                              {t('rates.configureMultiplier')}
+                              {t('rates.catalogConfigureAction')}
                             </Button>
                           )
                         )}

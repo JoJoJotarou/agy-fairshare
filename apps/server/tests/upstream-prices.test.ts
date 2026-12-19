@@ -1158,4 +1158,257 @@ describe('E2E: POST /v1/admin/rates/sync, breakdown cache invalidation, session 
       h.close();
     }
   });
+
+  it('sync-before-price: 1st ingest batch with brand-new upstream model is written already priced (u absent, unpriced_count=0)', async () => {
+    const h = createServerTestHarness({ nowIso: '2026-12-18T15:00:00Z' });
+    try {
+      const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra', 'ultra_20x');
+      let syncFetches = 0;
+      h.env.UPSTREAM_PRICE_SYNC_FETCH = makeMockUpstreamFetch({
+        onCall: () => {
+          syncFetches += 1;
+        },
+        google: () =>
+          new Response(
+            JSON.stringify(
+              makeGoogleProviderPayload({
+                extraModels: {
+                  'gemini-5-aurora': {
+                    cost: {
+                      text: {
+                        input: { price: 2.0, cache: { read: 0.1, write: 2.0 } },
+                        output: { price: 10.0 },
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+            { status: 200, headers: { 'content-type': 'application/json', etag: '"g-aurora"' } },
+          ),
+      });
+
+      const ts = '2026-12-18T15:00:00Z';
+      const ingestRes = await h.req('/v1/ingest', {
+        method: 'POST',
+        bearer: aliceDeviceToken,
+        body: JSON.stringify({
+          schema_version: '2.1.0',
+          client_sent_at: ts,
+          logs_flushed_until: ts,
+          agent_version: '0.1.0-beta.4',
+          is_backfill: false,
+          events: [makeTestUsageEvent(9201, 'gemini-5-aurora', 1_000_000, ts)],
+        }),
+      });
+      expect(ingestRes.status).toBe(200);
+      expect(syncFetches).toBe(2);
+
+      // Segment written ALREADY priced (no u: 1)
+      const segRow = h.db.sqlite
+        .prepare(`SELECT events_json FROM usage_segments WHERE group_id = 'home-ultra'`)
+        .get() as { events_json: string } | undefined;
+      expect(segRow).toBeDefined();
+      const events = JSON.parse(segRow!.events_json) as Array<{
+        m: string;
+        p: string;
+        an: number;
+        qn: number;
+        u?: number;
+      }>;
+      expect(events).toHaveLength(1);
+      expect(events[0]!.m).toBe('gemini-5-aurora');
+      expect(events[0]!.p).toBe('gemini');
+      expect(events[0]!.u).toBeUndefined();
+      // 1M output tokens @ $10/1M = $10 = 10_000_000_000 nano USD
+      expect(events[0]!.an).toBe(10_000_000_000);
+      expect(events[0]!.qn).toBe(10_000_000_000);
+
+      // Rollup has unpriced_count = 0 and exact priced nano-USD
+      const rollup = h.db.sqlite
+        .prepare(
+          `SELECT pool_id, model, api_nano_usd, quota_nano_usd, unpriced_count, step_count
+           FROM usage_rollups WHERE group_id = 'home-ultra'`,
+        )
+        .get() as {
+        pool_id: string;
+        model: string;
+        api_nano_usd: number;
+        quota_nano_usd: number;
+        unpriced_count: number;
+        step_count: number;
+      };
+      expect(rollup).toEqual({
+        pool_id: 'gemini',
+        model: 'gemini-5-aurora',
+        api_nano_usd: 10_000_000_000,
+        quota_nano_usd: 10_000_000_000,
+        unpriced_count: 0,
+        step_count: 1,
+      });
+    } finally {
+      h.close();
+    }
+  });
+
+  it('sync-before-price falls back gracefully on 503/timeout: returns 200 with u:1 and writes last_attempt_at so 2nd ingest within 1h skips sync', async () => {
+    const h = createServerTestHarness({ nowIso: '2026-12-18T16:00:00Z' });
+    try {
+      const { aliceDeviceToken } = await h.seedGroupWithMembers('home-ultra', 'ultra_20x');
+      let syncFetches = 0;
+      h.env.UPSTREAM_PRICE_SYNC_FETCH = makeMockUpstreamFetch({
+        onCall: () => {
+          syncFetches += 1;
+        },
+        google: () => new Response('upstream unavailable', { status: 503 }),
+        anthropic: () => {
+          const abortErr = new Error('aborted');
+          abortErr.name = 'AbortError';
+          return Promise.reject(abortErr);
+        },
+      });
+
+      const ts1 = '2026-12-18T16:00:00Z';
+      const r1 = await h.req('/v1/ingest', {
+        method: 'POST',
+        bearer: aliceDeviceToken,
+        body: JSON.stringify({
+          schema_version: '2.1.0',
+          client_sent_at: ts1,
+          logs_flushed_until: ts1,
+          agent_version: '0.1.0-beta.4',
+          is_backfill: false,
+          events: [makeTestUsageEvent(9211, 'brand-new-timeout-model', 1000, ts1)],
+        }),
+      });
+      expect(r1.status).toBe(200);
+      expect(syncFetches).toBe(2);
+
+      // Written as u: 1 with unpriced_count = 1
+      const segRow = h.db.sqlite
+        .prepare(`SELECT events_json FROM usage_segments WHERE group_id = 'home-ultra'`)
+        .get() as { events_json: string };
+      expect(segRow.events_json).toContain('"u":1');
+
+      // last_attempt_at persisted in global_kv
+      const cat = await getUpstreamPriceCatalog(h.db);
+      expect(cat?.last_attempt_at).toBe(ts1);
+      expect(cat?.providers.google?.error).toBe('http_503');
+      expect(cat?.providers.anthropic?.error).toBe('timeout');
+
+      // 2nd ingest 10 minutes later skips sync due to cooldown
+      h.advanceNowMs(10 * 60_000);
+      const ts2 = '2026-12-18T16:10:00Z';
+      const r2 = await h.req('/v1/ingest', {
+        method: 'POST',
+        bearer: aliceDeviceToken,
+        body: JSON.stringify({
+          schema_version: '2.1.0',
+          client_sent_at: ts2,
+          logs_flushed_until: ts2,
+          agent_version: '0.1.0-beta.4',
+          is_backfill: false,
+          events: [makeTestUsageEvent(9212, 'brand-new-timeout-model', 1000, ts2)],
+        }),
+      });
+      expect(r2.status).toBe(200);
+      expect(syncFetches).toBe(2);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('concurrency guard: slow failing sync never overwrites a concurrent fast succeeding sync in global_kv, and timeoutMs/existingCatalog work cleanly', async () => {
+    const db = createTestD1();
+    try {
+      let releaseSlowFetch!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlowFetch = resolve;
+      });
+      let slowFetchStartedCount = 0;
+      let resolveBothStarted!: () => void;
+      const bothSlowStarted = new Promise<void>((resolve) => {
+        resolveBothStarted = resolve;
+      });
+
+      const t1 = Date.parse('2026-12-18T17:00:00Z');
+      const t2 = Date.parse('2026-12-18T17:00:02Z');
+
+      // Start slow failing sync with empty DB (existing = null)
+      const slowPromise = syncUpstreamModelPrices(db, {
+        nowMs: t1,
+        existingCatalog: null,
+        fetchImpl: makeMockUpstreamFetch({
+          google: async () => {
+            slowFetchStartedCount += 1;
+            if (slowFetchStartedCount === 2) resolveBothStarted();
+            await slowGate;
+            return new Response('slow timeout', { status: 503 });
+          },
+          anthropic: async () => {
+            slowFetchStartedCount += 1;
+            if (slowFetchStartedCount === 2) resolveBothStarted();
+            await slowGate;
+            return new Response('slow timeout', { status: 503 });
+          },
+        }),
+      });
+
+      await bothSlowStarted;
+
+      // Fast sync runs and succeeds while slow sync is in-flight
+      const fastRes = await syncUpstreamModelPrices(db, {
+        nowMs: t2,
+        fetchImpl: makeMockUpstreamFetch({
+          google: () =>
+            new Response(JSON.stringify(makeGoogleProviderPayload({ carbonInput: 7.25 })), {
+              status: 200,
+              headers: { 'content-type': 'application/json', etag: '"g-fast"' },
+            }),
+        }),
+      });
+      expect(fastRes.changed).toBe(true);
+      expect(fastRes.d1Calls).toBe(3); // 1 read + 1 upsert + 1 breakdown_cache clear
+      expect(fastRes.catalog.models['gemini-4-carbon']?.input_per_1m_usd).toBe(7.25);
+
+      // Now release the slow failing sync
+      releaseSlowFetch();
+      const slowRes = await slowPromise;
+      expect(slowRes.changed).toBe(false);
+      // 0 initial read (existingCatalog passed) + 1 fresh re-read on error + 1 upsert = 2 D1 calls
+      expect(slowRes.d1Calls).toBe(2);
+
+      // Persisted catalog in global_kv MUST retain fast sync's fresh models, provider meta, synced_at, parser_version, and last_attempt_at
+      const stored = await getUpstreamPriceCatalog(db);
+      expect(stored).not.toBeNull();
+      expect(stored?.models['gemini-4-carbon']?.input_per_1m_usd).toBe(7.25);
+      expect(stored?.models['claude-opus-5-5']?.input_per_1m_usd).toBe(4.0);
+      expect(stored?.providers.google?.status).toBe('ok');
+      expect(stored?.providers.anthropic?.status).toBe('ok');
+      expect(stored?.synced_at).toBe('2026-12-18T17:00:02Z');
+      expect(stored?.last_attempt_at).toBe('2026-12-18T17:00:02Z');
+      expect(stored?.parser_version).toBe(UPSTREAM_PARSER_VERSION);
+
+      // Verify internal AbortController honors short timeoutMs and still writes last_attempt_at
+      const t3 = Date.parse('2026-12-18T18:00:00Z');
+      const abortedRes = await syncUpstreamModelPrices(db, {
+        nowMs: t3,
+        timeoutMs: 25,
+        existingCatalog: stored,
+        fetchImpl: (_input, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const err = new Error('The operation was aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+      });
+      expect(abortedRes.catalog.last_attempt_at).toBe('2026-12-18T18:00:00Z');
+      expect(abortedRes.catalog.providers.google?.error).toBe('timeout');
+      expect(abortedRes.catalog.models['gemini-4-carbon']?.input_per_1m_usd).toBe(7.25);
+    } finally {
+      db.close();
+    }
+  });
 });

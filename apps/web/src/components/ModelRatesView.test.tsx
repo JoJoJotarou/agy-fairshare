@@ -154,18 +154,18 @@ describe('ModelRatesView & unpriced radar UI', () => {
     expect(htmlZh).toContain('内置保底');
     expect(htmlZh).toContain('gemini-helium');
     expect(htmlZh).toContain('近期使用');
-    expect(htmlZh).toContain('设倍率');
     expect(htmlZh).toContain('gemini-4-argon');
     expect(htmlZh).toContain('上游已弃用');
     expect(htmlZh).toContain('模型别名');
     expect(htmlZh).toContain('antigravity-default');
 
-    // Auto-observed row must show Configure button instead of Delete button
+    // Auto-observed row must show unified Edit icon button instead of Configure pill or Delete button
     const heliumRowMatch = htmlZh.match(
       /<tr[^>]*>(?:(?!<\/tr>).)*?gemini-helium(?:(?!<\/tr>).)*?<\/tr>/,
     );
     expect(heliumRowMatch).not.toBeNull();
-    expect(heliumRowMatch![0]).toContain('设倍率');
+    expect(heliumRowMatch![0]).toContain('aria-label="编辑模型"');
+    expect(heliumRowMatch![0]).not.toContain('设倍率');
     expect(heliumRowMatch![0]).not.toContain('删除模型');
 
     // Custom price_source models must not show Upstream Deprecated badge
@@ -211,7 +211,8 @@ describe('ModelRatesView & unpriced radar UI', () => {
     expect(htmlEnReadOnly).toContain('Deprecated');
     expect(htmlEnReadOnly).toContain('12 unpriced call(s) detected');
     expect(htmlEnReadOnly).not.toContain('Sync Now');
-    expect(htmlEnReadOnly).not.toContain('>Configure<');
+    expect(htmlEnReadOnly).not.toContain('>Add<');
+    expect(htmlEnReadOnly).not.toContain('aria-label="Edit model"');
 
     // When upstreamPrices is absent, cached model count should not render as a catalog button
     const htmlNoCatalog = renderWithLocale(

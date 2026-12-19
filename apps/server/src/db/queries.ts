@@ -905,3 +905,83 @@ export const QUERY_GROUP_OBSERVED_MODELS_SQL = `SELECT DISTINCT model
    AND bucket_hour >= ?
  ORDER BY model ASC
  LIMIT 100`;
+
+// Historical unpriced (u: 1) repricing queries — all 0-SCAN via PK / idx_groups_status_created
+export const SQL_ACTIVE_GROUPS_WITH_UNPRICED = `SELECT DISTINCT g.group_id
+ FROM groups g
+ WHERE g.status = 'active'
+   AND EXISTS (
+     SELECT 1 FROM usage_rollups r
+     WHERE r.group_id = g.group_id
+       AND r.pool_id IN ('gemini', '3p')
+       AND r.bucket_hour >= ?
+       AND r.unpriced_count > 0
+   )
+ ORDER BY g.group_id ASC
+ LIMIT 100`;
+
+export const SQL_GROUP_UNPRICED_HOURS_MODELS = `SELECT DISTINCT bucket_hour, model
+ FROM usage_rollups
+ WHERE group_id = ?
+   AND pool_id IN ('gemini', '3p')
+   AND bucket_hour >= ?
+   AND unpriced_count > 0
+ ORDER BY bucket_hour DESC
+ LIMIT 200`;
+
+export function buildSelectUnpricedSegmentsByHoursSql(hourCount: number): string {
+  return `SELECT bucket_hour, batch_id, user_id, events_json
+ FROM usage_segments
+ WHERE group_id = ?
+   AND bucket_hour IN (${sqlPlaceholders(hourCount)})
+   AND instr(events_json, '"u":1') > 0
+ ORDER BY bucket_hour DESC, batch_id DESC
+ LIMIT ?`;
+}
+
+export const SQL_UPDATE_SEGMENT_EVENTS_JSON_GUARDED = `UPDATE usage_segments
+ SET events_json = ?
+ WHERE group_id = ? AND bucket_hour = ? AND batch_id = ?${GROUP_WRITE_TOKEN_GUARD_SQL}`;
+
+export const SQL_REPRICE_ROLLUP_UPDATE_GUARDED = `UPDATE usage_rollups
+ SET input_tokens = MAX(0, input_tokens + ?),
+     cache_read_tokens = MAX(0, cache_read_tokens + ?),
+     cache_creation_tokens = MAX(0, cache_creation_tokens + ?),
+     output_tokens = MAX(0, output_tokens + ?),
+     api_nano_usd = MAX(0, api_nano_usd + ?),
+     quota_nano_usd = MAX(0, quota_nano_usd + ?),
+     step_count = MAX(0, step_count + ?),
+     unpriced_count = MAX(0, unpriced_count + ?),
+     updated_at = ?
+ WHERE group_id = ?
+   AND pool_id = ?
+   AND bucket_hour = ?
+   AND user_id = ?
+   AND client_app = ?
+   AND model = ?${GROUP_WRITE_TOKEN_GUARD_SQL}`;
+
+export function buildRepriceRollupInsertSql(rowCount: number): string {
+  const selectBranches = Array.from(
+    { length: rowCount },
+    () =>
+      `SELECT g_cas.group_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+ FROM groups g_cas
+ WHERE g_cas.group_id = ? AND g_cas.usage_version = ? AND g_cas.usage_write_token = ?`,
+  ).join('\n UNION ALL\n ');
+  return `INSERT INTO usage_rollups (
+   group_id, pool_id, bucket_hour, user_id, client_app, model,
+   input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
+   api_nano_usd, quota_nano_usd, step_count, unpriced_count, updated_at
+ )
+ ${selectBranches}
+ ON CONFLICT(group_id, pool_id, bucket_hour, user_id, client_app, model) DO UPDATE SET
+   input_tokens = usage_rollups.input_tokens + excluded.input_tokens,
+   cache_read_tokens = usage_rollups.cache_read_tokens + excluded.cache_read_tokens,
+   cache_creation_tokens = usage_rollups.cache_creation_tokens + excluded.cache_creation_tokens,
+   output_tokens = usage_rollups.output_tokens + excluded.output_tokens,
+   api_nano_usd = usage_rollups.api_nano_usd + excluded.api_nano_usd,
+   quota_nano_usd = usage_rollups.quota_nano_usd + excluded.quota_nano_usd,
+   step_count = usage_rollups.step_count + excluded.step_count,
+   unpriced_count = usage_rollups.unpriced_count + excluded.unpriced_count,
+   updated_at = excluded.updated_at`;
+}

@@ -372,6 +372,12 @@ function extractExistingProviderModels(
   return out;
 }
 
+function maxIso(a: string | null | undefined, b: string | null | undefined): string | null {
+  if (!a) return b ?? null;
+  if (!b) return a;
+  return a >= b ? a : b;
+}
+
 export interface AdminSessionSyncGuard {
   verifyStmt: D1PreparedStatement;
   guardClause: string;
@@ -381,6 +387,8 @@ export interface AdminSessionSyncGuard {
 export interface SyncUpstreamPricesOptions {
   nowMs?: number;
   force?: boolean;
+  timeoutMs?: number;
+  existingCatalog?: UpstreamPriceCatalog | null;
   fetchImpl?: typeof fetch;
   adminSessionGuard?: AdminSessionSyncGuard;
 }
@@ -388,11 +396,28 @@ export interface SyncUpstreamPricesOptions {
 export async function syncUpstreamModelPrices(
   db: D1Database,
   opts?: SyncUpstreamPricesOptions,
-): Promise<{ catalog: UpstreamPriceCatalog; changed: boolean; sessionRevoked?: boolean }> {
+): Promise<{
+  catalog: UpstreamPriceCatalog;
+  changed: boolean;
+  d1Calls: number;
+  sessionRevoked?: boolean;
+}> {
   const nowMs = opts?.nowMs ?? Date.now();
   const nowIso = toUtcIso(nowMs);
   const fetchFn = opts?.fetchImpl ?? fetch;
-  const existing = await getUpstreamPriceCatalog(db);
+  const timeoutMs =
+    typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : FETCH_TIMEOUT_MS;
+
+  let d1Calls = 0;
+  let existing: UpstreamPriceCatalog | null;
+  if (opts && opts.existingCatalog !== undefined) {
+    existing = opts.existingCatalog;
+  } else {
+    existing = await getUpstreamPriceCatalog(db);
+    d1Calls += 1;
+  }
 
   const providerResults = await Promise.all(
     UPSTREAM_PROVIDERS.map(async (spec) => {
@@ -401,7 +426,7 @@ export async function syncUpstreamModelPrices(
       const prevMeta = existing?.providers[spec.provider];
 
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
       try {
         const headers = new Headers({ Accept: 'application/json' });
@@ -516,40 +541,84 @@ export async function syncUpstreamModelPrices(
     }),
   );
 
+  // Concurrency guard: if any provider errored during this sync, re-read the latest
+  // global_kv catalog so a slow failing sync NEVER overwrites a concurrent fast success.
+  const anyErrored = providerResults.some((r) => r.meta.status === 'error');
+  let freshExisting: UpstreamPriceCatalog | null = null;
+  if (anyErrored) {
+    freshExisting = await getUpstreamPriceCatalog(db);
+    d1Calls += 1;
+  }
+
   const mergedModelsRaw: Record<string, UpstreamModelPriceEntry> = {};
   const providersMap: Partial<Record<UpstreamProviderId, UpstreamProviderSyncMeta>> = {};
   let anySucceeded = false;
 
   for (const res of providerResults) {
-    providersMap[res.provider] = res.meta;
+    let chosenModels = res.models;
+    let chosenMeta = res.meta;
+
+    if (res.meta.status === 'error' && freshExisting) {
+      const freshProviderModels = extractExistingProviderModels(freshExisting, res.meta.pool_id);
+      const freshCount = Object.keys(freshProviderModels).length;
+      const initialCount = Object.keys(res.models).length;
+      const freshMeta = freshExisting.providers[res.provider];
+      const initialMeta = existing?.providers[res.provider];
+      const freshIsSuccess =
+        freshMeta !== undefined &&
+        (freshMeta.status === 'ok' || freshMeta.status === 'not_modified');
+      const freshMetaNewer =
+        freshIsSuccess &&
+        (!initialMeta ||
+          freshMeta.fetched_at > initialMeta.fetched_at ||
+          (freshMeta.fetched_at === initialMeta.fetched_at && initialMeta.status === 'error'));
+      const freshHasNewerModels =
+        freshCount > 0 &&
+        (initialCount === 0 ||
+          (freshIsSuccess &&
+            JSON.stringify(stableSortModels(freshProviderModels)) !==
+              JSON.stringify(stableSortModels(res.models))));
+
+      if (freshMetaNewer || freshHasNewerModels) {
+        chosenModels = freshProviderModels;
+        chosenMeta = freshMeta ?? { ...res.meta, model_count: freshCount };
+      }
+    }
+
+    providersMap[res.provider] = chosenMeta;
     if (res.meta.status === 'ok' || res.meta.status === 'not_modified') {
       anySucceeded = true;
     }
-    for (const key of Object.keys(res.models)) {
-      if (!Object.hasOwn(res.models, key) || FORBIDDEN_MODEL_KEYS.has(key)) continue;
-      mergedModelsRaw[key] = res.models[key]!;
+    for (const key of Object.keys(chosenModels)) {
+      if (!Object.hasOwn(chosenModels, key) || FORBIDDEN_MODEL_KEYS.has(key)) continue;
+      mergedModelsRaw[key] = chosenModels[key]!;
     }
   }
 
+  const baseline = freshExisting ?? existing;
   const nextModels = stableSortModels(mergedModelsRaw);
-  const prevModels = existing ? stableSortModels(existing.models) : {};
+  const prevModels = baseline ? stableSortModels(baseline.models) : {};
   const changed = JSON.stringify(prevModels) !== JSON.stringify(nextModels);
   const hasModels = Object.keys(nextModels).length > 0;
-  const syncedAt = anySucceeded && hasModels ? nowIso : (existing?.synced_at ?? null);
+  const computedSyncedAt = anySucceeded && hasModels ? nowIso : (existing?.synced_at ?? null);
+  const syncedAt = maxIso(computedSyncedAt, freshExisting?.synced_at ?? null);
+  const lastAttemptAt = maxIso(nowIso, freshExisting?.last_attempt_at ?? null) ?? nowIso;
 
-  const alreadyCurrentParser = existing?.parser_version === UPSTREAM_PARSER_VERSION;
+  const alreadyCurrentParser =
+    existing?.parser_version === UPSTREAM_PARSER_VERSION ||
+    freshExisting?.parser_version === UPSTREAM_PARSER_VERSION;
   const allProvidersSucceeded = providerResults.every((r) => r.meta.status !== 'error');
   const nextParserVersion =
     alreadyCurrentParser || allProvidersSucceeded
       ? UPSTREAM_PARSER_VERSION
-      : existing?.parser_version;
+      : (freshExisting?.parser_version ?? existing?.parser_version);
 
   const nextCatalog: UpstreamPriceCatalog = {
     schema_version: '1.0.0',
     ...(nextParserVersion !== undefined ? { parser_version: nextParserVersion } : {}),
     source: 'models.dev/v2.0',
     synced_at: syncedAt,
-    last_attempt_at: nowIso,
+    last_attempt_at: lastAttemptAt,
     providers: providersMap,
     models: nextModels,
   };
@@ -568,30 +637,35 @@ export async function syncUpstreamModelPrices(
            WHERE 1 = 1${guardClause}
            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
         )
-        .bind(UPSTREAM_PRICE_KV_KEY, serializedCatalog, nowIso, ...guardBinds),
+        .bind(UPSTREAM_PRICE_KV_KEY, serializedCatalog, lastAttemptAt, ...guardBinds),
     ];
     if (changed) {
       stmts.push(db.prepare(`${DELETE_ALL_BREAKDOWN_CACHE_SQL}${guardClause}`).bind(...guardBinds));
     }
     const batchRes = await db.batch(stmts);
+    d1Calls += stmts.length;
     if ((batchRes[0]?.meta?.changes ?? 0) === 0) {
       return {
-        catalog: existing ?? nextCatalog,
+        catalog: baseline ?? nextCatalog,
         changed: false,
+        d1Calls,
         sessionRevoked: true,
       };
     }
   } else {
     const stmts: D1PreparedStatement[] = [
-      db.prepare(SQL_GLOBAL_KV_UPSERT).bind(UPSTREAM_PRICE_KV_KEY, serializedCatalog, nowIso),
+      db
+        .prepare(SQL_GLOBAL_KV_UPSERT)
+        .bind(UPSTREAM_PRICE_KV_KEY, serializedCatalog, lastAttemptAt),
     ];
     if (changed) {
       stmts.push(db.prepare(DELETE_ALL_BREAKDOWN_CACHE_SQL));
     }
     await db.batch(stmts);
+    d1Calls += stmts.length;
   }
 
-  return { catalog: nextCatalog, changed };
+  return { catalog: nextCatalog, changed, d1Calls };
 }
 
 export function buildUpstreamSyncStatus(

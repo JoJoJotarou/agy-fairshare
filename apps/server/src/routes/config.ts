@@ -22,11 +22,13 @@ import {
   validateNotifierConfigForGroup,
 } from '../notify.js';
 import { materializeEffectiveModelRates, validateModelRates } from '../pricing.js';
+import { repriceActiveGroupsUnpricedEvents, repriceGroupUnpricedEvents } from '../reprice.js';
 import {
   buildBumpStateVersionStatements,
   getGlobalModelRates,
   getGroupConfig,
   getModelRates,
+  getStateVersion,
 } from '../state.js';
 import { floorUtcHour } from '../storage/usageStore.js';
 import type {
@@ -135,7 +137,8 @@ export function createConfigRoutes(deps: RouteDeps) {
 
   // PUT /v1/admin/config
   router.put('/v1/admin/config', async (c) => {
-    const nowIso = toUtcIso(deps.getNow());
+    const nowMs = deps.getNow().getTime();
+    const nowIso = toUtcIso(nowMs);
     const guard = await requireAdmin(c, nowIso, true);
     if (!guard.ok) return guard.response;
 
@@ -212,12 +215,13 @@ export function createConfigRoutes(deps: RouteDeps) {
       }
     }
 
+    let validatedRates: ModelRates | null = null;
     if (body.model_rates !== undefined) {
       const check = validateModelRates(body.model_rates);
       if (!check.ok) {
         return jsonError(c, 400, 'bad_request', check.message);
       }
-      const rates: ModelRates = check.value;
+      validatedRates = check.value;
       stmts.push(
         c.env.DB.prepare(
           `INSERT INTO config_kv (group_id, key, value_json, updated_at)
@@ -225,7 +229,7 @@ export function createConfigRoutes(deps: RouteDeps) {
            FROM (SELECT 1)
            WHERE 1 = 1${sessionGuard.sql}
            ON CONFLICT(group_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-        ).bind(groupId, JSON.stringify(rates), nowIso, ...sessionGuard.binds),
+        ).bind(groupId, JSON.stringify(validatedRates), nowIso, ...sessionGuard.binds),
       );
     }
 
@@ -249,11 +253,42 @@ export function createConfigRoutes(deps: RouteDeps) {
     }
     const verRow =
       (batchRes[batchRes.length - 1]?.results?.[0] as { v?: number } | undefined) ?? undefined;
-    const stateVersion = Number(verRow?.v ?? 1);
+    let stateVersion = Number(verRow?.v ?? 1);
+    let repricedEvents: number | undefined;
+
+    if (validatedRates !== null) {
+      const estimatedUsedD1Calls =
+        (guard.auth.kind === 'web_session' ? 1 : 0) +
+        1 /* resolveTargetGroupId */ +
+        (body.group_config !== undefined ? 2 : 0) +
+        stmts.length +
+        2; /* reserve getUpstreamPriceCatalog + getStateVersion */
+      const remainingRepriceBudget = Math.max(0, 46 - estimatedUsedD1Calls);
+      if (remainingRepriceBudget >= 8) {
+        const upstreamCatalog = await getUpstreamPriceCatalog(c.env.DB);
+        const repriceRes = await repriceGroupUnpricedEvents(c.env.DB, groupId, {
+          nowMs,
+          modelRates: validatedRates,
+          upstreamCatalog,
+          maxD1Calls: remainingRepriceBudget,
+          adminSessionGuard: sessionVerify ? { auth: guard.auth, nowIso } : undefined,
+        });
+        if (repriceRes.sessionRevoked) {
+          return rejectRevokedAdminSession(c, nowIso);
+        }
+        repricedEvents = repriceRes.repricedEvents;
+        if (repriceRes.stateVersionBumped) {
+          stateVersion = await getStateVersion(c.env.DB, groupId);
+        }
+      } else {
+        repricedEvents = 0;
+      }
+    }
 
     return c.json({
       updated_at: nowIso,
       state_version: stateVersion,
+      ...(repricedEvents !== undefined ? { repriced_events: repricedEvents } : {}),
     });
   });
 
@@ -334,16 +369,43 @@ export function createConfigRoutes(deps: RouteDeps) {
       return rejectRevokedAdminSession(c, nowIso);
     }
 
-    const [rawRates, observedModels] = targetGroupId
-      ? await Promise.all([
-          getModelRates(c.env.DB, targetGroupId),
-          listGroupObservedModels(c.env.DB, targetGroupId, nowMs),
-        ])
-      : [await getGlobalModelRates(c.env.DB), undefined];
+    const repriceSessionGuard = sessionVerify ? { auth: guard.auth, nowIso } : undefined;
+    let rawRates: ModelRates;
+    let observedModels: string[] | undefined;
+    let repricedEvents = 0;
+
+    if (targetGroupId) {
+      rawRates = await getModelRates(c.env.DB, targetGroupId);
+      const repriceRes = await repriceGroupUnpricedEvents(c.env.DB, targetGroupId, {
+        nowMs,
+        modelRates: rawRates,
+        upstreamCatalog: syncRes.catalog,
+        maxD1Calls: 28,
+        adminSessionGuard: repriceSessionGuard,
+      });
+      if (repriceRes.sessionRevoked) {
+        return rejectRevokedAdminSession(c, nowIso);
+      }
+      repricedEvents = repriceRes.repricedEvents;
+      observedModels = await listGroupObservedModels(c.env.DB, targetGroupId, nowMs);
+    } else {
+      const repriceRes = await repriceActiveGroupsUnpricedEvents(c.env.DB, {
+        nowMs,
+        upstreamCatalog: syncRes.catalog,
+        maxD1Calls: 30,
+        adminSessionGuard: repriceSessionGuard,
+      });
+      if (repriceRes.sessionRevoked) {
+        return rejectRevokedAdminSession(c, nowIso);
+      }
+      repricedEvents = repriceRes.repricedEvents;
+      rawRates = await getGlobalModelRates(c.env.DB);
+    }
 
     return c.json({
       synced_at: syncRes.catalog.synced_at,
       changed: syncRes.changed,
+      repriced_events: repricedEvents,
       upstream_sync: buildUpstreamSyncStatus(syncRes.catalog, nowDateUtc),
       upstream_prices: buildUpstreamResolvedPrices(syncRes.catalog, nowDateUtc),
       model_rates: materializeEffectiveModelRates(rawRates, syncRes.catalog, nowDateUtc),
@@ -353,7 +415,8 @@ export function createConfigRoutes(deps: RouteDeps) {
 
   // PUT /v1/admin/rates
   router.put('/v1/admin/rates', async (c) => {
-    const nowIso = toUtcIso(deps.getNow());
+    const nowMs = deps.getNow().getTime();
+    const nowIso = toUtcIso(nowMs);
     const guard = await requireAdmin(c, nowIso, true);
     if (!guard.ok) return guard.response;
 
@@ -366,6 +429,7 @@ export function createConfigRoutes(deps: RouteDeps) {
       return jsonError(c, 400, 'bad_request', check.message);
     }
 
+    const validatedRates: ModelRates = { ...check.value, updated_at: nowIso };
     const requestedGroupId = c.req.query('group_id')?.trim();
 
     // Global Hub-wide model_rates mode when operator omits ?group_id=
@@ -377,7 +441,7 @@ export function createConfigRoutes(deps: RouteDeps) {
 
       const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
       const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
-      const ratesJson = JSON.stringify({ ...check.value, updated_at: nowIso });
+      const ratesJson = JSON.stringify(validatedRates);
 
       const headStmts: D1PreparedStatement[] = [];
       if (sessionVerify) headStmts.push(sessionVerify);
@@ -394,6 +458,8 @@ export function createConfigRoutes(deps: RouteDeps) {
       if (sessionVerify && (headRes[0]?.meta?.changes ?? 0) === 0) {
         return rejectRevokedAdminSession(c, nowIso);
       }
+
+      let estimatedUsedD1Calls = (guard.auth.kind === 'web_session' ? 1 : 0) + 1 + headStmts.length;
 
       const GROUPS_PER_BATCH = 10;
       for (let i = 0; i < groupIds.length; i += GROUPS_PER_BATCH) {
@@ -420,13 +486,33 @@ export function createConfigRoutes(deps: RouteDeps) {
         }
         if (chunkStmts.length > 0) {
           await c.env.DB.batch(chunkStmts);
+          estimatedUsedD1Calls += chunkStmts.length;
         }
+      }
+
+      let repricedEvents = 0;
+      // Reserve 1 D1 call for getUpstreamPriceCatalog + at least 8 calls for repricing
+      const remainingBudget = Math.max(0, 44 - estimatedUsedD1Calls - 1);
+      if (remainingBudget >= 8) {
+        const upstreamCatalog = await getUpstreamPriceCatalog(c.env.DB);
+        const repriceRes = await repriceActiveGroupsUnpricedEvents(c.env.DB, {
+          nowMs,
+          upstreamCatalog,
+          sharedModelRates: validatedRates,
+          maxD1Calls: remainingBudget,
+          adminSessionGuard: sessionVerify ? { auth: guard.auth, nowIso } : undefined,
+        });
+        if (repriceRes.sessionRevoked) {
+          return rejectRevokedAdminSession(c, nowIso);
+        }
+        repricedEvents = repriceRes.repricedEvents;
       }
 
       return c.json({
         updated_at: nowIso,
         updated_groups: groupIds.length,
         state_version: 1,
+        repriced_events: repricedEvents,
       });
     }
 
@@ -438,7 +524,7 @@ export function createConfigRoutes(deps: RouteDeps) {
 
     const sessionVerify = buildAdminSessionVerifyStmt(c.env.DB, guard.auth, nowIso);
     const sessionGuard = buildAdminSessionGuardClause(guard.auth, nowIso);
-    const ratesJson = JSON.stringify({ ...check.value, updated_at: nowIso });
+    const ratesJson = JSON.stringify(validatedRates);
     const stmts: D1PreparedStatement[] = [];
     if (sessionVerify) stmts.push(sessionVerify);
     stmts.push(
@@ -468,11 +554,27 @@ export function createConfigRoutes(deps: RouteDeps) {
     }
     const verRow =
       (batchRes[batchRes.length - 1]?.results?.[0] as { v?: number } | undefined) ?? undefined;
-    const stateVersion = Number(verRow?.v ?? 1);
+    let stateVersion = Number(verRow?.v ?? 1);
+
+    const upstreamCatalog = await getUpstreamPriceCatalog(c.env.DB);
+    const repriceRes = await repriceGroupUnpricedEvents(c.env.DB, groupId, {
+      nowMs,
+      modelRates: validatedRates,
+      upstreamCatalog,
+      maxD1Calls: 28,
+      adminSessionGuard: sessionVerify ? { auth: guard.auth, nowIso } : undefined,
+    });
+    if (repriceRes.sessionRevoked) {
+      return rejectRevokedAdminSession(c, nowIso);
+    }
+    if (repriceRes.stateVersionBumped) {
+      stateVersion = await getStateVersion(c.env.DB, groupId);
+    }
 
     return c.json({
       updated_at: nowIso,
       state_version: stateVersion,
+      repriced_events: repriceRes.repricedEvents,
     });
   });
 

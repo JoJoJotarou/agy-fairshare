@@ -47,7 +47,10 @@ import type {
   Env,
   IngestBatchResponse,
   IngestRejectedItem,
+  ModelRates,
   PoolId,
+  UpstreamPriceCatalog,
+  UsageEventInput,
 } from '../types.js';
 import {
   getUpstreamPriceCatalog,
@@ -673,6 +676,103 @@ async function executeBackfillRollbackChunk(opts: {
   };
 }
 
+interface ValidatedIngestEvent {
+  index: number;
+  event: UsageEventInput;
+}
+
+function priceValidatedEvents(
+  validEvents: ValidatedIngestEvent[],
+  modelRates: ModelRates,
+  upstreamCatalog: UpstreamPriceCatalog | null,
+): {
+  eventsByHour: Map<string, PreparedEvent[]>;
+  ignoredCount: number;
+  totalValidCount: number;
+  hasUnpriced: boolean;
+  pricingRejected: IngestRejectedItem[];
+} {
+  let ignoredCount = 0;
+  let totalValidCount = 0;
+  let hasUnpriced = false;
+  const pricingRejected: IngestRejectedItem[] = [];
+  const seenInBatch = new Set<string>();
+  const eventsByHour = new Map<string, PreparedEvent[]>();
+
+  for (const { index, event: ev } of validEvents) {
+    const priced = priceUsageEvent(
+      ev.model,
+      {
+        input_tokens: ev.input_tokens,
+        cache_read_tokens: ev.cache_read_tokens,
+        cache_creation_tokens: ev.cache_creation_tokens,
+        output_tokens: ev.output_tokens,
+      },
+      modelRates,
+      {
+        upstreamCatalog,
+        eventDateUtc: ev.event_ts.slice(0, 10),
+        allowBuiltinDefaults: true,
+      },
+    );
+
+    if (priced.ignored) {
+      ignoredCount += 1;
+      continue;
+    }
+
+    if (
+      !Number.isFinite(priced.api_usd) ||
+      priced.api_usd < 0 ||
+      !Number.isFinite(priced.quota_usd) ||
+      priced.quota_usd < 0 ||
+      !Number.isFinite(priced.quota_multiplier) ||
+      priced.quota_multiplier <= 0
+    ) {
+      pricingRejected.push({
+        index,
+        event_id: ev.event_id,
+        error_code: 'invalid_schema',
+        message: 'Computed USD cost is not a finite non-negative number',
+      });
+      continue;
+    }
+
+    if (priced.is_unpriced === 1) {
+      hasUnpriced = true;
+    }
+
+    totalValidCount += 1;
+    if (seenInBatch.has(ev.event_id)) {
+      continue;
+    }
+    seenInBatch.add(ev.event_id);
+
+    const bucketHour = floorUtcHour(ev.event_ts);
+    const list = eventsByHour.get(bucketHour) ?? [];
+    list.push({
+      event_id: ev.event_id,
+      os: ev.os,
+      client_app: ev.client_app,
+      model: priced.canonical_model,
+      pool_id: priced.pool_id,
+      input_tokens: ev.input_tokens,
+      cache_read_tokens: ev.cache_read_tokens,
+      cache_creation_tokens: ev.cache_creation_tokens,
+      output_tokens: ev.output_tokens,
+      api_nano_usd: Math.round(priced.api_usd * NANO_PER_USD),
+      quota_multiplier: priced.quota_multiplier,
+      quota_nano_usd: Math.round(priced.quota_usd * NANO_PER_USD),
+      is_unpriced: priced.is_unpriced,
+      event_ts: ev.event_ts,
+      bucket_hour: bucketHour,
+    });
+    eventsByHour.set(bucketHour, list);
+  }
+
+  return { eventsByHour, ignoredCount, totalValidCount, hasUnpriced, pricingRejected };
+}
+
 export function createIngestRoutes(deps: RouteDeps) {
   const router = new Hono<{ Bindings: Env }>();
 
@@ -777,7 +877,7 @@ export function createIngestRoutes(deps: RouteDeps) {
       return c.json(resp);
     }
 
-    const [groupConfig, modelRates, upstreamCatalog] = await Promise.all([
+    const [groupConfig, modelRates, initialUpstreamCatalog] = await Promise.all([
       getGroupConfig(c.env.DB, auth.groupId),
       getModelRates(c.env.DB, auth.groupId),
       getUpstreamPriceCatalog(c.env.DB),
@@ -787,11 +887,7 @@ export function createIngestRoutes(deps: RouteDeps) {
     const minRetainedMs = nowMs - groupConfig.retention_days * 86400 * 1000;
 
     const rejected: IngestRejectedItem[] = [];
-    let ignoredCount = 0;
-    let totalValidCount = 0;
-    let hasUnpriced = false;
-    const seenInBatch = new Set<string>();
-    const eventsByHour = new Map<string, PreparedEvent[]>();
+    const validEvents: ValidatedIngestEvent[] = [];
 
     for (let idx = 0; idx < body.events.length; idx++) {
       const rawItem = body.events[idx];
@@ -836,75 +932,45 @@ export function createIngestRoutes(deps: RouteDeps) {
         continue;
       }
 
-      const priced = priceUsageEvent(
-        ev.model,
-        {
-          input_tokens: ev.input_tokens,
-          cache_read_tokens: ev.cache_read_tokens,
-          cache_creation_tokens: ev.cache_creation_tokens,
-          output_tokens: ev.output_tokens,
-        },
-        modelRates,
-        {
-          upstreamCatalog,
-          eventDateUtc: ev.event_ts.slice(0, 10),
-          allowBuiltinDefaults: true,
-        },
-      );
-
-      if (priced.ignored) {
-        ignoredCount += 1;
-        continue;
-      }
-
-      if (
-        !Number.isFinite(priced.api_usd) ||
-        priced.api_usd < 0 ||
-        !Number.isFinite(priced.quota_usd) ||
-        priced.quota_usd < 0 ||
-        !Number.isFinite(priced.quota_multiplier) ||
-        priced.quota_multiplier <= 0
-      ) {
-        rejected.push({
-          index: idx,
-          event_id: ev.event_id,
-          error_code: 'invalid_schema',
-          message: 'Computed USD cost is not a finite non-negative number',
-        });
-        continue;
-      }
-
-      if (priced.is_unpriced === 1) {
-        hasUnpriced = true;
-      }
-
-      totalValidCount += 1;
-      if (seenInBatch.has(ev.event_id)) {
-        continue;
-      }
-      seenInBatch.add(ev.event_id);
-
-      const bucketHour = floorUtcHour(ev.event_ts);
-      const list = eventsByHour.get(bucketHour) ?? [];
-      list.push({
-        event_id: ev.event_id,
-        os: ev.os,
-        client_app: ev.client_app,
-        model: priced.canonical_model,
-        pool_id: priced.pool_id,
-        input_tokens: ev.input_tokens,
-        cache_read_tokens: ev.cache_read_tokens,
-        cache_creation_tokens: ev.cache_creation_tokens,
-        output_tokens: ev.output_tokens,
-        api_nano_usd: Math.round(priced.api_usd * NANO_PER_USD),
-        quota_multiplier: priced.quota_multiplier,
-        quota_nano_usd: Math.round(priced.quota_usd * NANO_PER_USD),
-        is_unpriced: priced.is_unpriced,
-        event_ts: ev.event_ts,
-        bucket_hour: bucketHour,
-      });
-      eventsByHour.set(bucketHour, list);
+      validEvents.push({ index: idx, event: ev });
     }
+
+    let upstreamCatalog = initialUpstreamCatalog;
+    let pricedPass = priceValidatedEvents(validEvents, modelRates, upstreamCatalog);
+
+    let hasExecutionCtx = false;
+    try {
+      hasExecutionCtx = Boolean(c.executionCtx && typeof c.executionCtx.waitUntil === 'function');
+    } catch {
+      hasExecutionCtx = false;
+    }
+    const canRunOnDemandSync =
+      hasExecutionCtx || typeof c.env.UPSTREAM_PRICE_SYNC_FETCH === 'function';
+
+    if (
+      pricedPass.hasUnpriced &&
+      canRunOnDemandSync &&
+      shouldTriggerOnDemandSync(upstreamCatalog, nowMs)
+    ) {
+      try {
+        const syncRes = await syncUpstreamModelPrices(c.env.DB, {
+          nowMs,
+          timeoutMs: 4_000,
+          existingCatalog: upstreamCatalog,
+          fetchImpl: c.env.UPSTREAM_PRICE_SYNC_FETCH,
+        });
+        upstreamCatalog = syncRes.catalog;
+        pricedPass = priceValidatedEvents(validEvents, modelRates, upstreamCatalog);
+      } catch (err) {
+        console.error('on-demand syncUpstreamModelPrices error:', err);
+      }
+    }
+
+    if (pricedPass.pricingRejected.length > 0) {
+      rejected.push(...pricedPass.pricingRejected);
+      rejected.sort((a, b) => a.index - b.index);
+    }
+    const { eventsByHour, ignoredCount, totalValidCount } = pricedPass;
 
     const deviceGuardBinds = [auth.groupId, auth.deviceId, auth.tokenHash!];
 
@@ -1298,33 +1364,6 @@ export function createIngestRoutes(deps: RouteDeps) {
       }
       if (!scheduledInBg) {
         await alertTask;
-      }
-    }
-
-    if (hasUnpriced && shouldTriggerOnDemandSync(upstreamCatalog, nowMs)) {
-      let scheduledInBg = false;
-      try {
-        if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
-          c.executionCtx.waitUntil(
-            syncUpstreamModelPrices(c.env.DB, {
-              nowMs,
-              fetchImpl: c.env.UPSTREAM_PRICE_SYNC_FETCH,
-            }).catch((err) => {
-              console.error('on-demand syncUpstreamModelPrices error:', err);
-            }),
-          );
-          scheduledInBg = true;
-        }
-      } catch {
-        scheduledInBg = false;
-      }
-      if (!scheduledInBg && typeof c.env.UPSTREAM_PRICE_SYNC_FETCH === 'function') {
-        await syncUpstreamModelPrices(c.env.DB, {
-          nowMs,
-          fetchImpl: c.env.UPSTREAM_PRICE_SYNC_FETCH,
-        }).catch((err) => {
-          console.error('on-demand syncUpstreamModelPrices error:', err);
-        });
       }
     }
 

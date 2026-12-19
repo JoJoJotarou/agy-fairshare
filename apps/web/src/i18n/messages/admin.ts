@@ -563,6 +563,8 @@ export const adminZh = {
   'rates.syncNow': '立即同步',
   'rates.syncing': '同步中…',
   'rates.syncUpdatedToast': '已同步上游模型价格（共 {count} 个模型）',
+  'rates.syncUpdatedRepricedToast':
+    '已同步上游价格（{count} 个模型），并重算修正了 {repriced} 条暂估记录',
   'rates.syncUpToDateToast': '上游价格已是最新（共 {count} 个模型）',
   'rates.syncSuccessToast': '上游模型价格同步完成',
   'rates.syncPartialErrorToast': '部分上游源同步失败，请检查提供方状态',
@@ -608,7 +610,7 @@ export const adminZh = {
   'rates.observedBadge': '近期使用',
   'rates.deprecatedBadge': '上游已弃用',
   'rates.deprecatedTooltip': '上游 models.dev 已将该模型标记为弃用，历史用量仍保留当前价格估算。',
-  'rates.configureMultiplier': '设倍率',
+  'rates.catalogConfigureAction': '添加',
   'rates.catalogOpenAria': '浏览已缓存的 models.dev 上游模型目录（共 {count} 个）',
   'rates.catalogTitle': '上游模型目录 · models.dev',
   'rates.catalogSearchPlaceholder': '搜索模型 ID（如 gemini、claude）…',
@@ -1328,6 +1330,8 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'rates.syncNow': 'Sync Now',
   'rates.syncing': 'Syncing…',
   'rates.syncUpdatedToast': 'Synced upstream model prices ({count} models)',
+  'rates.syncUpdatedRepricedToast':
+    'Synced upstream prices ({count} models) and repriced {repriced} estimated records',
   'rates.syncUpToDateToast': 'Upstream prices are up to date ({count} models)',
   'rates.syncSuccessToast': 'Upstream model price sync completed',
   'rates.syncPartialErrorToast': 'Some upstream providers failed to sync; check provider status',
@@ -1375,7 +1379,7 @@ export const adminEn: Record<keyof typeof adminZh, string> = {
   'rates.deprecatedBadge': 'Deprecated',
   'rates.deprecatedTooltip':
     'Marked deprecated upstream on models.dev; historical usage retains current pricing.',
-  'rates.configureMultiplier': 'Configure',
+  'rates.catalogConfigureAction': 'Add',
   'rates.catalogOpenAria': 'Browse cached models.dev upstream catalog ({count} models)',
   'rates.catalogTitle': 'Upstream Model Catalog · models.dev',
   'rates.catalogSearchPlaceholder': 'Search model ID (e.g. gemini, claude)…',

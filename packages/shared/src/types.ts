@@ -464,6 +464,7 @@ export interface AdminRatesResponse {
 export interface AdminRatesSyncResponse {
   synced_at: string | null;
   changed: boolean;
+  repriced_events?: number;
   upstream_sync: UpstreamSyncStatus;
   upstream_prices: Record<string, UpstreamResolvedPrice>;
   model_rates: ModelRates;
